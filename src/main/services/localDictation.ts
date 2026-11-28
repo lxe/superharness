@@ -20,7 +20,7 @@ import { whichBinary } from '../utils/system';
 const DEFAULT_DICTATION_DIR = path.join(os.homedir(), '.config', 'super-harness', 'dictation');
 const execFileAsync = promisify(execFile);
 
-export const WHISPERD_RELEASE_TAG = process.env.SUPER_HARNESS_WHISPERD_TAG || 'v0.1.3';
+export const WHISPERD_RELEASE_TAG = process.env.SUPER_HARNESS_WHISPERD_TAG || 'v0.1.4';
 export const WHISPERD_RELEASE_BASE =
   process.env.SUPER_HARNESS_WHISPERD_BASE_URL ||
   `https://github.com/lxe/whisperd/releases/download/${WHISPERD_RELEASE_TAG}`;
