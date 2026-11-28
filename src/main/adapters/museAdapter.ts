@@ -1409,7 +1409,7 @@ export function createMuseDriver(): HarnessDriver {
                 fs.rmSync(tmpDir, { recursive: true, force: true });
               }
             } else {
-              await execFileAsync(tmuxBin, ['send-keys', '-t', tmuxTarget, '-l', body], {
+              await execFileAsync(tmuxBin, ['send-keys', '-t', tmuxTarget, '-l', '--', body], {
                 timeout: 4000,
               });
             }

@@ -7,8 +7,14 @@ describe('remote Claude mirror', () => {
   });
   it('types lines with Ctrl+J and submits once', () => {
     const script = buildRemoteTmuxTypingScript('s:@1.%1', "a'b\nc");
-    expect(script).toContain(`tmux send-keys -t 's:@1.%1' -l 'a'\\''b'`);
+    expect(script).toContain(`tmux send-keys -t 's:@1.%1' C-e`);
+    expect(script).toContain(`tmux send-keys -t 's:@1.%1' C-u`);
+    expect(script).toContain(`tmux send-keys -t 's:@1.%1' -l -- 'a'\\''b'`);
     expect(script).toContain(`tmux send-keys -t 's:@1.%1' C-j`);
+
+    // Prompts starting with a leading dash must not be parsed as tmux flags
+    const dashScript = buildRemoteTmuxTypingScript('s:@1.%1', '- leading dash prompt');
+    expect(dashScript).toContain(`tmux send-keys -t 's:@1.%1' -l -- '- leading dash prompt'`);
     expect(script.match(/C-m/g)).toHaveLength(1);
   });
   it('maps a remote entry to a session grouped under its host', () => {

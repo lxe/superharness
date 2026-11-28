@@ -924,7 +924,7 @@ async function typeIntoTmux(target: string, text: string, submitKey: 'Enter' | '
       fs.rmSync(dir, { recursive: true, force: true });
     }
   } else {
-    await execFileAsync('tmux', ['send-keys', '-t', target, '-l', text], { timeout: 4000 });
+    await execFileAsync('tmux', ['send-keys', '-t', target, '-l', '--', text], { timeout: 4000 });
   }
   await new Promise((r) => setTimeout(r, 150));
   await execFileAsync('tmux', ['send-keys', '-t', target, submitKey], { timeout: 4000 });

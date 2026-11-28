@@ -173,7 +173,7 @@ export function buildRemoteClaudeQuestionTmuxScript(
       }
       lines.push(
         'sleep 0.1',
-        `tmux send-keys -t ${t} -l ${shQuote(choice.text)}`,
+        `tmux send-keys -t ${t} -l -- ${shQuote(choice.text)}`,
         'sleep 0.12',
         `tmux send-keys -t ${t} C-m`,
         'sleep 0.28'
@@ -243,7 +243,7 @@ export async function driveLocalClaudeQuestionTmux(
         await sleep(80);
       }
       await sleep(100);
-      await execFileAsync('tmux', ['send-keys', '-t', target, '-l', choice.text], { timeout: 4000 });
+      await execFileAsync('tmux', ['send-keys', '-t', target, '-l', '--', choice.text], { timeout: 4000 });
       await sleep(120);
       await execFileAsync('tmux', ['send-keys', '-t', target, 'C-m'], { timeout: 4000 });
       await sleep(280);

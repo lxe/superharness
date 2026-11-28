@@ -273,9 +273,14 @@ export function shQuote(s: string): string {
 /** Shell script that types `text` into a Claude TUI in tmux and presses Enter. */
 export function buildRemoteTmuxTypingScript(target: string, text: string): string {
   const t = shQuote(target);
-  const lines = [REMOTE_PATH];
+  const lines = [
+    REMOTE_PATH,
+    `tmux send-keys -t ${t} C-e`,
+    `tmux send-keys -t ${t} C-u`,
+    'sleep 0.03',
+  ];
   for (const step of claudeTmuxTypingSteps(text)) {
-    lines.push(step === '\n' ? `tmux send-keys -t ${t} C-j` : `tmux send-keys -t ${t} -l ${shQuote(step)}`);
+    lines.push(step === '\n' ? `tmux send-keys -t ${t} C-j` : `tmux send-keys -t ${t} -l -- ${shQuote(step)}`);
     lines.push('sleep 0.03');
   }
   lines.push('sleep 0.15', `tmux send-keys -t ${t} C-m`);

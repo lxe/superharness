@@ -2035,11 +2035,20 @@ export async function typeIntoClaudeTmux(target: string, text: string, tmuxBin =
   } catch {
     // Non-fatal: proceed with typing
   }
+  // Clear any leftover input in Claude's TUI prompt (e.g. a previous turn restored after Escape/abort)
+  // without sending Ctrl-C (which would interrupt an active turn when steering).
+  try {
+    await execFileAsync(tmuxBin, ['send-keys', '-t', target, 'C-e'], { timeout: 2000 });
+    await execFileAsync(tmuxBin, ['send-keys', '-t', target, 'C-u'], { timeout: 2000 });
+    await new Promise((r) => setTimeout(r, 30));
+  } catch {
+    // Non-fatal: proceed with typing
+  }
   for (const step of claudeTmuxTypingSteps(text)) {
     if (step === '\n') {
       await execFileAsync(tmuxBin, ['send-keys', '-t', target, 'C-j'], { timeout: 4000 });
     } else {
-      await execFileAsync(tmuxBin, ['send-keys', '-t', target, '-l', step], { timeout: 4000 });
+      await execFileAsync(tmuxBin, ['send-keys', '-t', target, '-l', '--', step], { timeout: 4000 });
     }
     await new Promise((r) => setTimeout(r, 30));
   }
