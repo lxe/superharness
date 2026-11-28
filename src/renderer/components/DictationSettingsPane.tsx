@@ -52,10 +52,10 @@ function backendLabel(backend: string): string {
   }
 }
 
-/** Settings → Dictation: either an external OpenAI-compatible server or the built-in local Whisper server. */
+/** Settings → Dictation: built-in native whisperd server (default) or an external OpenAI-compatible server. */
 export const DictationSettingsPane: React.FC<Props> = ({ settings, onUpdateSettings, extraRows }) => {
   const saved: DictationSettings = settings.dictation ?? { baseUrl: '' };
-  const mode: DictationMode = saved.mode ?? 'external';
+  const mode: DictationMode = saved.mode ?? (saved.baseUrl?.trim() ? 'external' : 'local');
 
   const [draft, setDraft] = useState({
     baseUrl: saved.baseUrl ?? '',
@@ -299,8 +299,8 @@ export const DictationSettingsPane: React.FC<Props> = ({ settings, onUpdateSetti
               value={mode}
               onChange={setMode}
               options={[
-                { value: 'external', label: 'External server' },
                 { value: 'local', label: 'Built-in (Local)' },
+                { value: 'external', label: 'External server' },
               ]}
             />
           }
