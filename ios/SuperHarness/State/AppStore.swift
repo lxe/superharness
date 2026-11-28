@@ -2777,10 +2777,10 @@ public final class AppStore {
         }.joined(separator: "\n")
     }
 
-    private static func pendingMatchesPersistedTranscript(
-        _ pending: PendingOutgoingMessage,
-        messages: [UnifiedMessage]
-    ) -> Bool {
+    private static func matchedPersistedMessage(
+        for pending: PendingOutgoingMessage,
+        in messages: [UnifiedMessage]
+    ) -> UnifiedMessage? {
         let normPending = normalizeForDedup(pending.text)
 
         // Prefer structural ordering after the baseline message captured when the user hit Send.
@@ -2798,7 +2798,7 @@ public final class AppStore {
             }
         }
 
-        return candidates.contains { msg in
+        return candidates.first { msg in
             let normMsg = normalizeForDedup(extractPlainText(from: msg))
             if !normPending.isEmpty {
                 return normMsg == normPending || normMsg.contains(normPending)
@@ -2810,6 +2810,45 @@ public final class AppStore {
                 }
             }
             return false
+        }
+    }
+
+    private static func pendingMatchesPersistedTranscript(
+        _ pending: PendingOutgoingMessage,
+        messages: [UnifiedMessage]
+    ) -> Bool {
+        matchedPersistedMessage(for: pending, in: messages) != nil
+    }
+
+    /// Aliases locally attached image bytes onto the host's persisted image paths (e.g. when a
+    /// harness copies an uploaded screenshot into `.user_uploaded/`), so the thread displays the
+    /// local screenshot immediately with zero blank flash and zero re-download.
+    private func aliasLocalAttachments(
+        from pending: PendingOutgoingMessage,
+        to persisted: UnifiedMessage
+    ) {
+        let pendingImages = pending.attachments.filter { $0.mimeType.lowercased().hasPrefix("image/") }
+        guard !pendingImages.isEmpty else { return }
+        let persistedImagePaths: [String] = persisted.blocks.compactMap { block in
+            if case .image(let path, _, _) = block, !path.isEmpty { return path }
+            return nil
+        }
+        guard !persistedImagePaths.isEmpty else { return }
+        for (att, persistedPath) in zip(pendingImages, persistedImagePaths) {
+            if let localData = mediaCache[att.path] ?? mediaCache[att.id] {
+                mediaCache[persistedPath] = localData
+                #if canImport(UIKit)
+                SHMediaImageCache.shared.store(data: localData, for: persistedPath)
+                #endif
+            } else {
+                #if canImport(UIKit)
+                if let cachedImg = SHMediaImageCache.shared.image(for: att.path)
+                    ?? SHMediaImageCache.shared.image(for: att.id)
+                    ?? DataURLImageDecoder.decode(att.previewDataUrl) {
+                    SHMediaImageCache.shared.store(cachedImg, for: persistedPath)
+                }
+                #endif
+            }
         }
     }
 
@@ -2826,14 +2865,15 @@ public final class AppStore {
                 return false
             }
 
-            let matchedInTranscript = Self.pendingMatchesPersistedTranscript(
-                pending,
-                messages: transcript.messages
-            )
-            if matchedInTranscript {
+            if let matchedMsg = Self.matchedPersistedMessage(
+                for: pending,
+                in: transcript.messages
+            ) {
+                aliasLocalAttachments(from: pending, to: matchedMsg)
                 PerfLogger.markFirstTranscriptPushWithUserMessage(sessionId: sessionId, pendingId: pending.id)
+                return false
             }
-            return !matchedInTranscript
+            return true
         }
 
         if remaining != current {
@@ -2915,6 +2955,12 @@ public final class AppStore {
         current.append(optimistic)
         draftAttachments[sessionId] = current
         uploadingAttachmentIds.insert(localId)
+        if mimeType.lowercased().hasPrefix("image/") {
+            mediaCache[localId] = data
+            #if canImport(UIKit)
+            SHMediaImageCache.shared.store(data: data, for: localId)
+            #endif
+        }
 
         let activeClient = client
         let uploadTask = Task<ImageAttachment?, Never> { [weak self] in

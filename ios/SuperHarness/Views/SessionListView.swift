@@ -752,7 +752,7 @@ public struct SessionListView: View {
             }
             .padding(.horizontal, 12)
             .padding(.top, 6)
-            .padding(.bottom, 6)
+            .padding(.bottom, 0)
             .animation(.easeOut(duration: 0.2), value: store.machineSwitchNotice)
         }
         .contentMargins(.top, 4, for: .scrollContent)
@@ -1081,8 +1081,8 @@ private struct SHNativeHarnessTabBarHost: View {
                         }
                     }
                     .frame(width: rect.width, height: rect.height)
-                    .position(x: rect.midX, y: rect.midY)
-                    .allowsHitTesting(false)
+                    // Attach confirmationDialog BEFORE .position() so UIKit's popover sourceRect
+                    // is the 40x40 gauge itself rather than the full-width .position() container.
                     .confirmationDialog(
                         group.title,
                         isPresented: Binding(
@@ -1096,6 +1096,8 @@ private struct SHNativeHarnessTabBarHost: View {
                     } message: {
                         Text("Hold and drag a gauge to reorder the harnesses.")
                     }
+                    .position(x: rect.midX, y: rect.midY)
+                    .allowsHitTesting(false)
                 }
 
                 // Lifted drag ghost that follows the finger cleanly while reordering.
