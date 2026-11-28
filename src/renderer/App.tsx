@@ -289,6 +289,7 @@ export const App: React.FC = () => {
       saveBootstrapCache(payload.harnesses, payload.sessions);
       setLiveWorkingMap((prev) => (Object.keys(prev).length === 0 ? prev : {}));
     });
+    const offOpenSession = window.superHarness.onOpenSession((id) => setActiveSessionId(id));
     const offState = window.superHarness.onStateChanged((next) => {
       setState(next);
     });
@@ -332,6 +333,7 @@ export const App: React.FC = () => {
       mounted = false;
       offSessions();
       offState();
+      offOpenSession();
       offUsage();
       offStream();
       offTranscript();
