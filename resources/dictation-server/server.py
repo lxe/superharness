@@ -236,7 +236,23 @@ def pick_port(host: str, requested_port: int) -> int:
         return int(s.getsockname()[1])
 
 
+def _enable_parent_death_signal() -> None:
+    """On Linux, ask the kernel to send SIGTERM if the Electron parent dies unexpectedly."""
+    if sys.platform != "linux":
+        return
+    try:
+        import ctypes
+        import signal
+
+        PR_SET_PDEATHSIG = 1
+        libc = ctypes.CDLL("libc.so.6")
+        libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
+    except Exception:
+        pass
+
+
 def main(argv: list[str] | None = None) -> None:
+    _enable_parent_death_signal()
     parser = argparse.ArgumentParser(description="Superharness built-in dictation server")
     parser.add_argument("--engine", default="whispercpp", choices=["whispercpp", "openvino"])
     parser.add_argument("--model-path", required=True, help="Local ggml .bin file or OpenVINO model dir / HF repo")

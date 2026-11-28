@@ -58,6 +58,14 @@ import { staleWorkingIds, WorkingCompletionTracker } from './utils/workingSet';
 // Ensure macOS/Linux GUI-launched packaged builds inherit Homebrew & user CLI bins
 ensureRichPath();
 
+// Guard against transient background promise/stream errors taking down the main process
+process.on('uncaughtException', (err) => {
+  console.error('[super-harness] uncaughtException:', err);
+});
+process.on('unhandledRejection', (reason) => {
+  console.error('[super-harness] unhandledRejection:', reason);
+});
+
 // Expose our Electron PID to child agent processes (Codex, Claude, Antigravity, Muse)
 // so running `scripts/launch-electron.mjs` or `npm run restart` from inside a session
 // automatically delegates to the detached restart watchdog instead of dying mid-shutdown.
@@ -688,7 +696,8 @@ const controlServer = new ControlServer(
   },
   {
     getUsage: async (force) => usageService.getUsage(force),
-    resolveDictationSettings: (saved) => localDictation.resolveEffectiveSettings(saved),
+    resolveDictationSettings: (saved, opts) =>
+      localDictation.resolveEffectiveSettingsAsync(saved, opts?.waitForReady ? 15_000 : 0),
     onOrganize: (actions) => liveModelApplier.note(actions),
     getCatalog: async (force) => {
       let { sessions } = registry.getCached();
@@ -1192,7 +1201,10 @@ function registerIpcHandlers(): void {
     async (_ev, audio: Uint8Array, mimeType: string): Promise<DictationResult> => {
       try {
         const buf = Buffer.from(audio.buffer, audio.byteOffset, audio.byteLength);
-        const effective = localDictation.resolveEffectiveSettings(store.getState().settings.dictation);
+        const effective = await localDictation.resolveEffectiveSettingsAsync(
+          store.getState().settings.dictation,
+          15_000
+        );
         const res = await transcribeAudio(effective, buf, mimeType);
         return { ok: true, text: res.text, timing: res.timing };
       } catch (err) {
@@ -1436,7 +1448,9 @@ app.whenReady().then(async () => {
   createWindow();
   liveSync.start();
   harnessUpdates.start();
-  void localDictation.autoStartIfConfigured(store.getState().settings.dictation);
+  void localDictation
+    .autoStartIfConfigured(store.getState().settings.dictation)
+    .catch((err) => console.error('[LocalDictation] auto-start failed:', err));
   schedulePolling(store.getState().settings.pollIntervalMs);
   // Claude tmux sessions that died with the last boot come back in tmux sessions of the same name.
   void claudeTmuxRecords

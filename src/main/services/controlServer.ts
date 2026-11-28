@@ -97,7 +97,10 @@ export const MOBILE_PROTOCOL_VERSION = 2;
 export interface ControlServerHooks {
   getUsage?: (force: boolean) => Promise<UsageSnapshot>;
   /** Resolves effective dictation settings (pointing to the built-in server when mode === 'local'). */
-  resolveDictationSettings?: (saved: DictationSettings | undefined) => DictationSettings | undefined;
+  resolveDictationSettings?: (
+    saved: DictationSettings | undefined,
+    opts?: { waitForReady?: boolean }
+  ) => DictationSettings | undefined | Promise<DictationSettings | undefined>;
   /** Told about every batch of organize actions a client posts (after they are stored). */
   onOrganize?: (actions: OrganizeAction[]) => void;
   getCatalog?: (force: boolean) => Promise<HarnessCatalog>;
@@ -605,7 +608,7 @@ export class ControlServer {
         if (req.method === 'GET' && url.pathname === '/api/dictate/status') {
           const saved = this.store.getState().settings.dictation;
           const effective = this.hooks.resolveDictationSettings
-            ? this.hooks.resolveDictationSettings(saved)
+            ? await this.hooks.resolveDictationSettings(saved, { waitForReady: false })
             : saved;
           sendJson(await checkDictationServer(effective, 3000));
           return;
@@ -618,7 +621,7 @@ export class ControlServer {
           const contentType = String(req.headers['content-type'] || 'audio/wav');
           const saved = this.store.getState().settings.dictation;
           const effective = this.hooks.resolveDictationSettings
-            ? this.hooks.resolveDictationSettings(saved)
+            ? await this.hooks.resolveDictationSettings(saved, { waitForReady: true })
             : saved;
           try {
             const result = await transcribeAudio(effective, audioBuf, contentType, {

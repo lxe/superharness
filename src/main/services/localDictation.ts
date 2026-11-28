@@ -452,6 +452,40 @@ export class LocalDictationService {
     };
   }
 
+  /**
+   * Like `resolveEffectiveSettings`, but if the local server is currently booting/warming up,
+   * waits up to `waitMs` for it to finish starting so requests arriving right after restart succeed.
+   */
+  async resolveEffectiveSettingsAsync(
+    saved: DictationSettings | undefined,
+    waitMs = 15_000
+  ): Promise<DictationSettings | undefined> {
+    if (saved?.mode !== 'local') return saved;
+    if (this.phase !== 'running' && this.startPromise && waitMs > 0) {
+      await Promise.race([
+        this.startPromise.catch(() => ({ ok: false })),
+        new Promise<void>((resolve) => setTimeout(resolve, waitMs)),
+      ]);
+    }
+    return this.resolveEffectiveSettings(saved);
+  }
+
+  private resolveVenvSitePackagesDirs(): string[] {
+    const dirs: string[] = [];
+    const libDir = path.join(this.venvDir, 'lib');
+    try {
+      if (fs.existsSync(libDir)) {
+        for (const entry of fs.readdirSync(libDir)) {
+          const sp = path.join(libDir, entry, 'site-packages');
+          if (fs.existsSync(sp)) dirs.push(sp);
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return dirs;
+  }
+
   isRunning(): boolean {
     return this.phase === 'running' && Boolean(this.port) && Boolean(this.proc);
   }
@@ -689,8 +723,18 @@ export class LocalDictationService {
     const runStep = (cmd: string, args: string[], envPatch: Record<string, string> = {}) =>
       new Promise<void>((resolve, reject) => {
         const env: NodeJS.ProcessEnv = { ...process.env, ...envPatch };
-        if (wantCudaBuild && fs.existsSync('/opt/cuda/bin') && !String(env.PATH || '').includes('/opt/cuda/bin')) {
-          env.PATH = `/opt/cuda/bin:${env.PATH || ''}`;
+        if (wantCudaBuild) {
+          for (const cudaRoot of ['/opt/cuda', '/usr/local/cuda']) {
+            const cudaBin = path.join(cudaRoot, 'bin');
+            if (fs.existsSync(path.join(cudaBin, 'nvcc'))) {
+              if (!String(env.PATH || '').includes(cudaBin)) {
+                env.PATH = `${cudaBin}:${env.PATH || ''}`;
+              }
+              if (!env.CUDA_HOME) env.CUDA_HOME = cudaRoot;
+              if (!env.CUDACXX) env.CUDACXX = path.join(cudaBin, 'nvcc');
+              break;
+            }
+          }
         }
         const child = spawn(cmd, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
         let logTail = '';
@@ -728,8 +772,12 @@ export class LocalDictationService {
         await installPkgs([...basePackages, 'openvino-genai', 'huggingface-hub']);
       } else if (wantCudaBuild) {
         try {
-          const noBinFlag = uvBin ? ['--no-binary-package', 'pywhispercpp'] : ['--no-binary', 'pywhispercpp'];
-          await installPkgs([...basePackages, 'pywhispercpp'], noBinFlag, { GGML_CUDA: '1' });
+          // `uv pip install` uses `--no-binary` (unlike `uv tool install`'s `--no-binary-package`).
+          const cudaFlags = uvBin
+            ? ['--no-binary', 'pywhispercpp', '--reinstall-package', 'pywhispercpp']
+            : ['--no-binary', 'pywhispercpp', '--force-reinstall', '--no-deps'];
+          await installPkgs(basePackages);
+          await installPkgs(['pywhispercpp'], cudaFlags, { GGML_CUDA: '1' });
         } catch (cudaErr) {
           console.warn('[LocalDictation] CUDA build failed, falling back to prebuilt pywhispercpp:', cudaErr);
           await installPkgs([...basePackages, 'pywhispercpp']);
@@ -857,13 +905,29 @@ export class LocalDictationService {
       args.push('--cache-dir', this.openvinoCacheDir);
     }
 
+    const cudaCacheDir = path.join(this.baseDir, 'cuda-cache');
+    fs.mkdirSync(cudaCacheDir, { recursive: true });
+    const spawnEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      SH_DICTATION_TOKEN: token,
+      PYTHONUNBUFFERED: '1',
+      CUDA_CACHE_PATH: cudaCacheDir,
+    };
+    if (process.platform === 'linux') {
+      const ldParts = [
+        ...this.resolveVenvSitePackagesDirs(),
+        ...(fs.existsSync('/opt/cuda/lib64') ? ['/opt/cuda/lib64'] : []),
+        ...(fs.existsSync('/usr/local/cuda/lib64') ? ['/usr/local/cuda/lib64'] : []),
+        ...(process.env.LD_LIBRARY_PATH ? [process.env.LD_LIBRARY_PATH] : []),
+      ];
+      if (ldParts.length > 0) {
+        spawnEnv.LD_LIBRARY_PATH = ldParts.join(':');
+      }
+    }
+
     return new Promise<{ ok: boolean; error?: string }>((resolve) => {
       const child = spawn(this.venvPythonPath(), args, {
-        env: {
-          ...process.env,
-          SH_DICTATION_TOKEN: token,
-          PYTHONUNBUFFERED: '1',
-        },
+        env: spawnEnv,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       this.proc = child;
