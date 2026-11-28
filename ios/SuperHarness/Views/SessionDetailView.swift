@@ -201,7 +201,6 @@ public struct SessionDetailView: View {
                     .defaultScrollAnchor(.bottom, for: .initialOffset)
                     .defaultScrollAnchor(isPinnedToBottom ? .bottom : nil, for: .sizeChanges)
                     .scrollDismissesKeyboard(.never)
-                    .modifier(SHSoftTopScrollEdgeModifier())
                     .background(SHColor.surfaceCanvas)
                     .onScrollPhaseChange { _, newPhase in
                         userIsDragging = (newPhase == .interacting || newPhase == .decelerating)
@@ -1059,18 +1058,6 @@ struct SessionNoticeRow: View {
         .background(SHColor.statusDanger.opacity(0.09), in: RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("session.notice")
-    }
-}
-
-private struct SHSoftTopScrollEdgeModifier: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            content
-                .scrollEdgeEffectStyle(.soft, for: .top)
-                .scrollEdgeEffectHidden(true, for: .bottom)
-        } else {
-            content
-        }
     }
 }
 
