@@ -217,7 +217,7 @@ describe('local built-in dictation service', () => {
     expect(nvidia.hasGpu).toBe(true);
     expect(nvidia.recommendedBackend).toBe('cuda');
     expect(nvidia.availableBackends).toEqual(['cuda', 'vulkan', 'cpu']);
-    expect(nvidia.recommendedModelId).toBe('large-v3-turbo-q8_0');
+    expect(nvidia.recommendedModelId).toBe('large-v3-turbo');
     expect(resolveBackend('auto', nvidia)).toBe('cuda');
     expect(resolveBackend('vulkan', nvidia)).toBe('vulkan');
     expect(resolveBackend('cpu', nvidia)).toBe('cpu');
@@ -232,7 +232,7 @@ describe('local built-in dictation service', () => {
     });
     expect(apple.hasGpu).toBe(true);
     expect(apple.recommendedBackend).toBe('metal');
-    expect(apple.recommendedModelId).toBe('large-v3-turbo-q8_0');
+    expect(apple.recommendedModelId).toBe('large-v3-turbo');
 
     const intelOrAmd = buildHardwareProfile({
       platform: 'linux',
@@ -255,7 +255,7 @@ describe('local built-in dictation service', () => {
       hasFfmpeg: false,
     });
     expect(winNvidia.recommendedBackend).toBe('vulkan');
-    expect(winNvidia.recommendedModelId).toBe('large-v3-turbo-q8_0');
+    expect(winNvidia.recommendedModelId).toBe('large-v3-turbo');
 
     const cpuOnly = buildHardwareProfile({
       platform: 'linux',

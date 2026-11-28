@@ -20,7 +20,7 @@ import { whichBinary } from '../utils/system';
 const DEFAULT_DICTATION_DIR = path.join(os.homedir(), '.config', 'super-harness', 'dictation');
 const execFileAsync = promisify(execFile);
 
-export const WHISPERD_RELEASE_TAG = process.env.SUPER_HARNESS_WHISPERD_TAG || 'v0.1.1';
+export const WHISPERD_RELEASE_TAG = process.env.SUPER_HARNESS_WHISPERD_TAG || 'v0.1.2';
 export const WHISPERD_RELEASE_BASE =
   process.env.SUPER_HARNESS_WHISPERD_BASE_URL ||
   `https://github.com/lxe/whisperd/releases/download/${WHISPERD_RELEASE_TAG}`;
@@ -39,9 +39,18 @@ export interface ModelCatalogEntry {
 
 export const LOCAL_DICTATION_MODEL_CATALOG: readonly ModelCatalogEntry[] = [
   {
+    id: 'large-v3-turbo',
+    label: 'Whisper Large v3 Turbo (FP16)',
+    description: 'Full unquantized precision · best accuracy on GPU · 99 languages',
+    filename: 'ggml-large-v3-turbo.bin',
+    downloadUrl: `${WHISPERCPP_HF_BASE}/ggml-large-v3-turbo.bin`,
+    sizeBytes: 1_620_000_000,
+    tier: 'gpu',
+  },
+  {
     id: 'large-v3-turbo-q8_0',
     label: 'Whisper Large v3 Turbo (Q8)',
-    description: 'Best accuracy & speed on GPU · 99 languages',
+    description: 'Compact 8-bit Turbo for smaller GPUs · 99 languages',
     filename: 'ggml-large-v3-turbo-q8_0.bin',
     downloadUrl: `${WHISPERCPP_HF_BASE}/ggml-large-v3-turbo-q8_0.bin`,
     sizeBytes: 874_000_000,
@@ -99,9 +108,14 @@ export function resolveBackend(
 
 export function recommendedModelForHardware(
   backend: LocalDictationResolvedBackend,
-  hasGpu: boolean
+  hasGpu: boolean,
+  vramMb?: number
 ): string {
-  return hasGpu && backend !== 'cpu' ? 'large-v3-turbo-q8_0' : 'small-q8_0';
+  if (!hasGpu || backend === 'cpu') return 'small-q8_0';
+  if (backend === 'metal' || (typeof vramMb === 'number' && vramMb >= 6000)) {
+    return 'large-v3-turbo';
+  }
+  return 'large-v3-turbo-q8_0';
 }
 
 export function findCatalogModel(modelId: string): ModelCatalogEntry | undefined {
@@ -176,7 +190,7 @@ export function buildHardwareProfile(input: {
     hasVulkan: input.hasVulkan,
     recommendedBackend,
     availableBackends,
-    recommendedModelId: recommendedModelForHardware(recommendedBackend, hasGpu),
+    recommendedModelId: recommendedModelForHardware(recommendedBackend, hasGpu, vramMb),
     hasFfmpeg: input.hasFfmpeg,
   };
 }
