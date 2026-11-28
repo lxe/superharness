@@ -18,31 +18,30 @@ import type {
 import { whichBinary } from '../utils/system';
 
 const DEFAULT_DICTATION_DIR = path.join(os.homedir(), '.config', 'super-harness', 'dictation');
-
 const execFileAsync = promisify(execFile);
+
+export const WHISPERD_RELEASE_TAG = process.env.SUPER_HARNESS_WHISPERD_TAG || 'v0.1.0';
+export const WHISPERD_RELEASE_BASE =
+  process.env.SUPER_HARNESS_WHISPERD_BASE_URL ||
+  `https://github.com/lxe/whisperd/releases/download/${WHISPERD_RELEASE_TAG}`;
+export const WHISPERCPP_HF_BASE = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main';
 
 export interface ModelCatalogEntry {
   id: string;
   label: string;
   description: string;
-  engine: 'whispercpp' | 'openvino';
-  /** Filename for ggml single-file downloads (whisper.cpp). */
-  filename?: string;
-  /** Direct download URL for ggml models. */
-  downloadUrl?: string;
+  filename: string;
+  downloadUrl: string;
   /** Approximate size in bytes (used before Content-Length is known). */
   sizeBytes: number;
   tier: 'gpu' | 'cpu' | 'any';
 }
-
-export const WHISPERCPP_HF_BASE = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main';
 
 export const LOCAL_DICTATION_MODEL_CATALOG: readonly ModelCatalogEntry[] = [
   {
     id: 'large-v3-turbo-q8_0',
     label: 'Whisper Large v3 Turbo (Q8)',
     description: 'Best accuracy & speed on GPU · 99 languages',
-    engine: 'whispercpp',
     filename: 'ggml-large-v3-turbo-q8_0.bin',
     downloadUrl: `${WHISPERCPP_HF_BASE}/ggml-large-v3-turbo-q8_0.bin`,
     sizeBytes: 874_000_000,
@@ -52,7 +51,6 @@ export const LOCAL_DICTATION_MODEL_CATALOG: readonly ModelCatalogEntry[] = [
     id: 'large-v3-turbo-q5_0',
     label: 'Whisper Large v3 Turbo (Q5)',
     description: 'Lighter Turbo model for smaller GPUs or fast CPUs',
-    engine: 'whispercpp',
     filename: 'ggml-large-v3-turbo-q5_0.bin',
     downloadUrl: `${WHISPERCPP_HF_BASE}/ggml-large-v3-turbo-q5_0.bin`,
     sizeBytes: 574_000_000,
@@ -62,7 +60,6 @@ export const LOCAL_DICTATION_MODEL_CATALOG: readonly ModelCatalogEntry[] = [
     id: 'small-q8_0',
     label: 'Whisper Small (Q8)',
     description: 'Fast & accurate on CPU · 99 languages',
-    engine: 'whispercpp',
     filename: 'ggml-small-q8_0.bin',
     downloadUrl: `${WHISPERCPP_HF_BASE}/ggml-small-q8_0.bin`,
     sizeBytes: 264_000_000,
@@ -72,33 +69,18 @@ export const LOCAL_DICTATION_MODEL_CATALOG: readonly ModelCatalogEntry[] = [
     id: 'base-q8_0',
     label: 'Whisper Base (Q8)',
     description: 'Ultra-lightweight for older CPUs · instant downloads',
-    engine: 'whispercpp',
     filename: 'ggml-base-q8_0.bin',
     downloadUrl: `${WHISPERCPP_HF_BASE}/ggml-base-q8_0.bin`,
     sizeBytes: 82_000_000,
     tier: 'cpu',
   },
-  {
-    id: 'OpenVINO/whisper-large-v3-turbo-fp16-ov',
-    label: 'Whisper Large v3 Turbo (OpenVINO FP16)',
-    description: 'Intel Arc / Iris Xe / Core Ultra GPU · 99 languages',
-    engine: 'openvino',
-    sizeBytes: 1_620_000_000,
-    tier: 'gpu',
-  },
-  {
-    id: 'OpenVINO/whisper-small-fp16-ov',
-    label: 'Whisper Small (OpenVINO FP16)',
-    description: 'Lighter Intel integrated GPU model',
-    engine: 'openvino',
-    sizeBytes: 490_000_000,
-    tier: 'gpu',
-  },
 ] as const;
 
 interface RuntimeMarker {
-  engine: 'whispercpp' | 'openvino';
-  cudaBuilt: boolean;
+  releaseTag: string;
+  platform: string;
+  arch: string;
+  backend: LocalDictationResolvedBackend;
   installedAt: number;
 }
 
@@ -119,12 +101,20 @@ export function recommendedModelForHardware(
   backend: LocalDictationResolvedBackend,
   hasGpu: boolean
 ): string {
-  if (backend === 'openvino') return 'OpenVINO/whisper-large-v3-turbo-fp16-ov';
   return hasGpu && backend !== 'cpu' ? 'large-v3-turbo-q8_0' : 'small-q8_0';
 }
 
 export function findCatalogModel(modelId: string): ModelCatalogEntry | undefined {
   return LOCAL_DICTATION_MODEL_CATALOG.find((m) => m.id === modelId);
+}
+
+export function whisperdArtifactName(
+  platform: string,
+  arch: string,
+  backend: LocalDictationResolvedBackend
+): string {
+  const ext = platform === 'win32' ? 'zip' : 'tar.gz';
+  return `whisperd-${platform}-${arch}-${backend}.${ext}`;
 }
 
 /**
@@ -135,11 +125,9 @@ export function buildHardwareProfile(input: {
   arch: string;
   cpuCores: number;
   nvidiaGpu?: { name: string; vramMb?: number } | null;
-  hasCudaToolkit: boolean;
-  intelGpuName?: string | null;
+  gpuName?: string | null;
+  hasVulkan: boolean;
   appleChipName?: string | null;
-  hasUv: boolean;
-  hasPython: boolean;
   hasFfmpeg: boolean;
 }): LocalDictationHardware {
   const availableBackends: LocalDictationResolvedBackend[] = [];
@@ -159,17 +147,21 @@ export function buildHardwareProfile(input: {
     hasGpu = true;
     gpuName = input.nvidiaGpu.name;
     vramMb = input.nvidiaGpu.vramMb;
-    availableBackends.push('cuda');
-    recommendedBackend = 'cuda';
-  }
-
-  if (input.intelGpuName && input.platform === 'linux') {
-    if (!hasGpu) {
-      hasGpu = true;
-      gpuName = input.intelGpuName;
-      recommendedBackend = 'openvino';
+    if (input.platform === 'linux') {
+      // Both CUDA (instant 400ms boot) and Vulkan (tiny ~14 MB binary) work on Linux NVIDIA.
+      availableBackends.push('cuda');
+      if (input.hasVulkan) availableBackends.push('vulkan');
+      recommendedBackend = 'cuda';
+    } else if (input.platform === 'win32') {
+      // On Windows, prebuilt Vulkan covers NVIDIA/AMD/Intel cleanly without 500 MB cuBLAS DLLs.
+      availableBackends.push('vulkan');
+      recommendedBackend = 'vulkan';
     }
-    availableBackends.push('openvino');
+  } else if (input.hasVulkan && input.platform !== 'darwin') {
+    hasGpu = true;
+    gpuName = input.gpuName || 'Vulkan GPU';
+    availableBackends.push('vulkan');
+    recommendedBackend = 'vulkan';
   }
 
   availableBackends.push('cpu');
@@ -181,12 +173,10 @@ export function buildHardwareProfile(input: {
     hasGpu,
     gpuName,
     vramMb,
-    hasCudaToolkit: input.hasCudaToolkit,
+    hasVulkan: input.hasVulkan,
     recommendedBackend,
     availableBackends,
     recommendedModelId: recommendedModelForHardware(recommendedBackend, hasGpu),
-    hasUv: input.hasUv,
-    hasPython: input.hasPython,
     hasFfmpeg: input.hasFfmpeg,
   };
 }
@@ -212,31 +202,48 @@ async function probeNvidiaGpu(): Promise<{ name: string; vramMb?: number } | nul
   }
 }
 
-async function probeCudaToolkit(): Promise<boolean> {
-  if (await whichBinary('nvcc')) return true;
-  const candidates = [
-    '/opt/cuda/bin/nvcc',
-    '/usr/local/cuda/bin/nvcc',
-    'C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.6\\bin\\nvcc.exe',
-  ];
-  return candidates.some((p) => fs.existsSync(p));
-}
+async function probeLinuxGpu(): Promise<{ name: string | null; hasVulkan: boolean }> {
+  if (process.platform !== 'linux') return { name: null, hasVulkan: false };
+  const hasRenderNode = fs.existsSync('/dev/dri/renderD128');
+  const hasVulkanLib =
+    fs.existsSync('/usr/lib/libvulkan.so.1') ||
+    fs.existsSync('/usr/lib64/libvulkan.so.1') ||
+    fs.existsSync('/usr/lib/x86_64-linux-gnu/libvulkan.so.1') ||
+    fs.existsSync('/usr/lib/aarch64-linux-gnu/libvulkan.so.1');
 
-async function probeIntelGpuLinux(): Promise<string | null> {
-  if (process.platform !== 'linux') return null;
-  if (!fs.existsSync('/dev/dri/renderD128')) return null;
+  let name: string | null = null;
   try {
     const { stdout } = await execFileAsync('lspci', [], { timeout: 3000 });
     for (const line of stdout.split(/\r?\n/)) {
-      if (/(vga|3d|display)/i.test(line) && /intel/i.test(line)) {
+      if (/(vga|3d|display)/i.test(line) && /(amd|radeon|intel|nvidia)/i.test(line)) {
         const parts = line.split(':');
-        return parts.slice(2).join(':').trim() || 'Intel GPU';
+        name = parts.slice(2).join(':').trim() || null;
+        if (name) break;
       }
     }
   } catch {
     // ignore
   }
-  return null;
+  return { name, hasVulkan: hasRenderNode && hasVulkanLib };
+}
+
+async function probeWindowsGpu(): Promise<{ name: string | null; hasVulkan: boolean }> {
+  if (process.platform !== 'win32') return { name: null, hasVulkan: false };
+  const hasVulkanDll = fs.existsSync(
+    path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'vulkan-1.dll')
+  );
+  let name: string | null = null;
+  try {
+    const { stdout } = await execFileAsync(
+      'powershell',
+      ['-NoProfile', '-Command', '(Get-CimInstance Win32_VideoController | Select-Object -First 1 -ExpandProperty Name)'],
+      { timeout: 3000 }
+    );
+    name = stdout.trim() || null;
+  } catch {
+    // ignore
+  }
+  return { name, hasVulkan: hasVulkanDll };
 }
 
 async function probeAppleChip(): Promise<string | null> {
@@ -252,52 +259,38 @@ async function probeAppleChip(): Promise<string | null> {
 }
 
 export async function detectLocalDictationHardware(): Promise<LocalDictationHardware> {
-  const [nvidiaGpu, hasCudaToolkit, intelGpuName, appleChipName, uvBin, py3Bin, pyBin, ffmpegBin] =
-    await Promise.all([
-      probeNvidiaGpu(),
-      probeCudaToolkit(),
-      probeIntelGpuLinux(),
-      probeAppleChip(),
-      whichBinary('uv'),
-      whichBinary('python3'),
-      whichBinary('python'),
-      whichBinary('ffmpeg'),
-    ]);
+  const [nvidiaGpu, linuxGpu, winGpu, appleChipName, ffmpegBin] = await Promise.all([
+    probeNvidiaGpu(),
+    probeLinuxGpu(),
+    probeWindowsGpu(),
+    probeAppleChip(),
+    whichBinary('ffmpeg'),
+  ]);
+
+  const gpuProbe = process.platform === 'win32' ? winGpu : linuxGpu;
 
   return buildHardwareProfile({
     platform: process.platform,
     arch: process.arch,
     cpuCores: os.cpus().length || 4,
     nvidiaGpu,
-    hasCudaToolkit,
-    intelGpuName,
+    gpuName: gpuProbe.name,
+    hasVulkan: gpuProbe.hasVulkan,
     appleChipName,
-    hasUv: Boolean(uvBin),
-    hasPython: Boolean(py3Bin || pyBin),
     hasFfmpeg: Boolean(ffmpegBin),
   });
 }
 
-function resolveServerScriptPath(): string {
-  const candidates = [
-    // Packaged Electron app (resources/ bundled alongside dist/)
-    path.resolve(__dirname, '../../../resources/dictation-server/server.py'),
-    // Dev checkout root
-    path.resolve(__dirname, '../../../../resources/dictation-server/server.py'),
-    path.resolve(process.cwd(), 'resources/dictation-server/server.py'),
-  ];
-  for (const p of candidates) {
-    if (fs.existsSync(p)) return p;
-  }
-  return candidates[0];
+function formatBytesShort(bytes: number): string {
+  if (bytes >= 1_000_000_000) return `${(bytes / 1_000_000_000).toFixed(2)} GB`;
+  if (bytes >= 1_000_000) return `${Math.round(bytes / 1_000_000)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1_000))} KB`;
 }
 
 export class LocalDictationService {
   readonly baseDir: string;
   readonly modelsDir: string;
-  readonly openvinoCacheDir: string;
-  readonly venvDir: string;
-  readonly runtimeMarkerPath: string;
+  readonly runtimeDir: string;
 
   private hardware: LocalDictationHardware | null = null;
   private phase: LocalDictationServerPhase = 'stopped';
@@ -316,9 +309,7 @@ export class LocalDictationService {
   constructor(baseDir = DEFAULT_DICTATION_DIR) {
     this.baseDir = baseDir;
     this.modelsDir = path.join(baseDir, 'models');
-    this.openvinoCacheDir = path.join(this.modelsDir, 'openvino-cache');
-    this.venvDir = path.join(baseDir, 'venv');
-    this.runtimeMarkerPath = path.join(baseDir, 'runtime.json');
+    this.runtimeDir = path.join(baseDir, 'runtime');
   }
 
   subscribe(listener: (state: LocalDictationState) => void): () => void {
@@ -338,46 +329,43 @@ export class LocalDictationService {
     }
   }
 
-  private venvPythonPath(): string {
-    return process.platform === 'win32'
-      ? path.join(this.venvDir, 'Scripts', 'python.exe')
-      : path.join(this.venvDir, 'bin', 'python');
+  runtimeInstallDir(platform: string, arch: string, backend: LocalDictationResolvedBackend): string {
+    return path.join(this.runtimeDir, `${platform}-${arch}-${backend}`);
   }
 
-  private readRuntimeMarker(): RuntimeMarker | null {
+  whisperdBinaryPath(platform: string, arch: string, backend: LocalDictationResolvedBackend): string {
+    const exe = platform === 'win32' ? 'whisperd.exe' : 'whisperd';
+    return path.join(this.runtimeInstallDir(platform, arch, backend), exe);
+  }
+
+  private runtimeMarkerPath(platform: string, arch: string, backend: LocalDictationResolvedBackend): string {
+    return path.join(this.runtimeInstallDir(platform, arch, backend), 'runtime.json');
+  }
+
+  private isRuntimeInstalled(platform: string, arch: string, backend: LocalDictationResolvedBackend): boolean {
+    const bin = this.whisperdBinaryPath(platform, arch, backend);
+    if (!fs.existsSync(bin)) return false;
     try {
-      if (!fs.existsSync(this.runtimeMarkerPath)) return null;
-      return JSON.parse(fs.readFileSync(this.runtimeMarkerPath, 'utf8')) as RuntimeMarker;
+      const markerPath = this.runtimeMarkerPath(platform, arch, backend);
+      if (fs.existsSync(markerPath)) {
+        const marker = JSON.parse(fs.readFileSync(markerPath, 'utf8')) as RuntimeMarker;
+        return marker.backend === backend && marker.releaseTag === WHISPERD_RELEASE_TAG;
+      }
+      // Allow manually placed / locally compiled whisperd binary inside runtime dir
+      return fs.statSync(bin).size > 100_000;
     } catch {
-      return null;
+      return false;
     }
-  }
-
-  private writeRuntimeMarker(marker: RuntimeMarker): void {
-    fs.mkdirSync(this.baseDir, { recursive: true });
-    fs.writeFileSync(this.runtimeMarkerPath, JSON.stringify(marker, null, 2), 'utf8');
   }
 
   getModelFilePath(entry: ModelCatalogEntry): string {
-    if (entry.engine === 'openvino') {
-      const folderName = `models--${entry.id.replace(/\//g, '--')}`;
-      return path.join(this.openvinoCacheDir, folderName);
-    }
-    return path.join(this.modelsDir, entry.filename || `ggml-${entry.id}.bin`);
+    return path.join(this.modelsDir, entry.filename);
   }
 
   private isModelDownloaded(entry: ModelCatalogEntry): { downloaded: boolean; bytes?: number; localPath: string } {
     const localPath = this.getModelFilePath(entry);
     try {
-      if (entry.engine === 'openvino') {
-        const snapshotsDir = path.join(localPath, 'snapshots');
-        if (fs.existsSync(snapshotsDir) && fs.readdirSync(snapshotsDir).length > 0) {
-          return { downloaded: true, localPath };
-        }
-        return { downloaded: false, localPath };
-      }
       const st = fs.statSync(localPath);
-      // Guard against tiny corrupt/HTML error files (< 1 MB)
       if (st.isFile() && st.size > 1_000_000) {
         return { downloaded: true, bytes: st.size, localPath };
       }
@@ -388,14 +376,12 @@ export class LocalDictationService {
   }
 
   private listModels(hardware: LocalDictationHardware): LocalDictationModelInfo[] {
-    const showOpenVino = hardware.availableBackends.includes('openvino');
-    return LOCAL_DICTATION_MODEL_CATALOG.filter((m) => showOpenVino || m.engine === 'whispercpp').map((m) => {
+    return LOCAL_DICTATION_MODEL_CATALOG.map((m) => {
       const check = this.isModelDownloaded(m);
       return {
         id: m.id,
         label: m.label,
         description: m.description,
-        engine: m.engine,
         sizeBytes: m.sizeBytes,
         tier: m.tier,
         recommended: m.id === hardware.recommendedModelId,
@@ -407,8 +393,9 @@ export class LocalDictationService {
   }
 
   private buildState(hardware: LocalDictationHardware): LocalDictationState {
-    const runtimeInstalled =
-      fs.existsSync(this.venvPythonPath()) && this.readRuntimeMarker() !== null;
+    const runtimeInstalled = hardware.availableBackends.some((b) =>
+      this.isRuntimeInstalled(hardware.platform, hardware.arch, b)
+    );
     return {
       hardware,
       models: this.listModels(hardware),
@@ -431,10 +418,6 @@ export class LocalDictationService {
     return this.buildState(this.hardware);
   }
 
-  /**
-   * Returns effective DictationSettings for callers (Desktop IPC + Mobile /api/dictate proxy).
-   * When `saved?.mode === 'local'`, points at the running local server with its per-launch token.
-   */
   resolveEffectiveSettings(saved: DictationSettings | undefined): DictationSettings | undefined {
     if (saved?.mode !== 'local') return saved;
     if (this.phase === 'running' && this.port) {
@@ -452,10 +435,6 @@ export class LocalDictationService {
     };
   }
 
-  /**
-   * Like `resolveEffectiveSettings`, but if the local server is currently booting/warming up,
-   * waits up to `waitMs` for it to finish starting so requests arriving right after restart succeed.
-   */
   async resolveEffectiveSettingsAsync(
     saved: DictationSettings | undefined,
     waitMs = 15_000
@@ -470,22 +449,6 @@ export class LocalDictationService {
     return this.resolveEffectiveSettings(saved);
   }
 
-  private resolveVenvSitePackagesDirs(): string[] {
-    const dirs: string[] = [];
-    const libDir = path.join(this.venvDir, 'lib');
-    try {
-      if (fs.existsSync(libDir)) {
-        for (const entry of fs.readdirSync(libDir)) {
-          const sp = path.join(libDir, entry, 'site-packages');
-          if (fs.existsSync(sp)) dirs.push(sp);
-        }
-      }
-    } catch {
-      // ignore
-    }
-    return dirs;
-  }
-
   isRunning(): boolean {
     return this.phase === 'running' && Boolean(this.port) && Boolean(this.proc);
   }
@@ -498,19 +461,11 @@ export class LocalDictationService {
     const entry = findCatalogModel(modelId);
     if (!entry) return { ok: false, error: `Unknown model: ${modelId}` };
     if (this.downloadAbort) {
-      return { ok: false, error: 'Another model download is already in progress' };
+      return { ok: false, error: 'Another download is already in progress' };
     }
 
     if (!this.hardware) {
       this.hardware = await detectLocalDictationHardware();
-    }
-
-    if (entry.engine === 'openvino') {
-      return this.downloadOpenVinoModel(entry);
-    }
-
-    if (!entry.downloadUrl) {
-      return { ok: false, error: `No download URL configured for ${modelId}` };
     }
 
     fs.mkdirSync(this.modelsDir, { recursive: true });
@@ -528,57 +483,15 @@ export class LocalDictationService {
     this.emit();
 
     try {
-      const res = await fetch(entry.downloadUrl, {
-        redirect: 'follow',
-        signal: ac.signal,
-        headers: { 'User-Agent': 'Superharness-Dictation/1.0' },
+      await this.streamDownloadToFile(entry.downloadUrl, partPath, entry.sizeBytes, ac.signal, (dl, total, pct) => {
+        this.downloadState = {
+          modelId: entry.id,
+          downloadedBytes: dl,
+          totalBytes: total,
+          percent: pct,
+        };
+        this.emit();
       });
-      if (!res.ok || !res.body) {
-        throw new Error(`Download failed (HTTP ${res.status})`);
-      }
-      const headerTotal = Number(res.headers.get('content-length') || 0);
-      const totalBytes = headerTotal > 0 ? headerTotal : entry.sizeBytes;
-      let downloadedBytes = 0;
-      let lastEmitAt = 0;
-
-      const ws = fs.createWriteStream(partPath);
-      const reader = res.body.getReader();
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (!value) continue;
-          if (!ws.write(value)) {
-            await new Promise<void>((resolve) => ws.once('drain', resolve));
-          }
-          downloadedBytes += value.byteLength;
-          const now = Date.now();
-          if (now - lastEmitAt >= 150 || downloadedBytes >= totalBytes) {
-            lastEmitAt = now;
-            this.downloadState = {
-              modelId: entry.id,
-              downloadedBytes,
-              totalBytes,
-              percent: Math.min(100, Math.round((downloadedBytes / Math.max(1, totalBytes)) * 100)),
-            };
-            this.emit();
-          }
-        }
-        await new Promise<void>((resolve, reject) => {
-          ws.on('finish', resolve);
-          ws.on('error', reject);
-          ws.end();
-        });
-      } catch (err) {
-        ws.destroy();
-        try {
-          fs.unlinkSync(partPath);
-        } catch {
-          // ignore cleanup error
-        }
-        throw err;
-      }
-
       fs.renameSync(partPath, targetPath);
       this.downloadState = undefined;
       this.downloadAbort = null;
@@ -588,69 +501,64 @@ export class LocalDictationService {
       this.downloadState = undefined;
       this.downloadAbort = null;
       const aborted = err instanceof Error && err.name === 'AbortError';
-      const msg = aborted
-        ? 'Download cancelled'
-        : err instanceof Error
-          ? err.message
-          : String(err);
+      const msg = aborted ? 'Download cancelled' : err instanceof Error ? err.message : String(err);
       if (!aborted) this.error = msg;
       this.emit();
       return { ok: false, error: msg };
     }
   }
 
-  private async downloadOpenVinoModel(entry: ModelCatalogEntry): Promise<{ ok: boolean; error?: string }> {
-    const hardware = this.hardware ?? (await detectLocalDictationHardware());
-    this.hardware = hardware;
-    const runtimeRes = await this.ensureRuntime('openvino', hardware);
-    if (!runtimeRes.ok) return runtimeRes;
+  private async streamDownloadToFile(
+    url: string,
+    destPath: string,
+    fallbackTotalBytes: number,
+    signal: AbortSignal,
+    onProgress: (downloadedBytes: number, totalBytes: number, percent: number) => void
+  ): Promise<void> {
+    const res = await fetch(url, {
+      redirect: 'follow',
+      signal,
+      headers: { 'User-Agent': 'Superharness-Dictation/1.0' },
+    });
+    if (!res.ok || !res.body) {
+      throw new Error(`Download failed (HTTP ${res.status}) for ${url}`);
+    }
+    const headerTotal = Number(res.headers.get('content-length') || 0);
+    const totalBytes = headerTotal > 0 ? headerTotal : fallbackTotalBytes;
+    let downloadedBytes = 0;
+    let lastEmitAt = 0;
 
-    fs.mkdirSync(this.openvinoCacheDir, { recursive: true });
-    const ac = new AbortController();
-    this.downloadAbort = ac;
-    this.downloadState = {
-      modelId: entry.id,
-      downloadedBytes: 0,
-      totalBytes: entry.sizeBytes,
-      percent: 5,
-    };
-    this.emit();
-
+    const ws = fs.createWriteStream(destPath);
+    const reader = res.body.getReader();
     try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        if (!ws.write(value)) {
+          await new Promise<void>((resolve) => ws.once('drain', resolve));
+        }
+        downloadedBytes += value.byteLength;
+        const now = Date.now();
+        if (now - lastEmitAt >= 150 || downloadedBytes >= totalBytes) {
+          lastEmitAt = now;
+          const pct = Math.min(100, Math.round((downloadedBytes / Math.max(1, totalBytes)) * 100));
+          onProgress(downloadedBytes, totalBytes, pct);
+        }
+      }
       await new Promise<void>((resolve, reject) => {
-        const py = this.venvPythonPath();
-        const child = spawn(
-          py,
-          [
-            '-c',
-            `from huggingface_hub import snapshot_download; snapshot_download(${JSON.stringify(entry.id)}, cache_dir=${JSON.stringify(this.openvinoCacheDir)})`,
-          ],
-          { stdio: ['ignore', 'pipe', 'pipe'] }
-        );
-        const onAbort = () => child.kill('SIGTERM');
-        ac.signal.addEventListener('abort', onAbort, { once: true });
-        let stderr = '';
-        child.stderr?.on('data', (d) => {
-          stderr = (stderr + d.toString()).slice(-1500);
-        });
-        child.on('error', reject);
-        child.on('exit', (code) => {
-          ac.signal.removeEventListener('abort', onAbort);
-          if (code === 0) resolve();
-          else reject(new Error(stderr.trim() || `OpenVINO model download exited with code ${code}`));
-        });
+        ws.on('finish', resolve);
+        ws.on('error', reject);
+        ws.end();
       });
-      this.downloadState = undefined;
-      this.downloadAbort = null;
-      this.emit();
-      return { ok: true };
     } catch (err) {
-      this.downloadState = undefined;
-      this.downloadAbort = null;
-      const msg = err instanceof Error ? err.message : String(err);
-      this.error = msg;
-      this.emit();
-      return { ok: false, error: msg };
+      ws.destroy();
+      try {
+        fs.unlinkSync(destPath);
+      } catch {
+        // ignore cleanup error
+      }
+      throw err;
     }
   }
 
@@ -682,126 +590,110 @@ export class LocalDictationService {
     }
   }
 
-  private async ensureRuntime(
+  /**
+   * Ensures the prebuilt native `whisperd` binary for the target platform/arch/backend is installed.
+   * Downloads directly from `lxe/whisperd` GitHub Releases (zero Python, zero compiler required).
+   */
+  private async ensureNativeRuntime(
     backend: LocalDictationResolvedBackend,
     hardware: LocalDictationHardware
-  ): Promise<{ ok: boolean; error?: string }> {
-    const neededEngine: 'whispercpp' | 'openvino' = backend === 'openvino' ? 'openvino' : 'whispercpp';
-    const wantCudaBuild = backend === 'cuda' && hardware.hasCudaToolkit;
-    const marker = this.readRuntimeMarker();
-    const pyPath = this.venvPythonPath();
+  ): Promise<{ ok: boolean; binaryPath?: string; resolvedBackend?: LocalDictationResolvedBackend; error?: string }> {
+    const { platform, arch } = hardware;
 
-    if (
-      marker &&
-      fs.existsSync(pyPath) &&
-      marker.engine === neededEngine &&
-      (!wantCudaBuild || marker.cudaBuilt)
-    ) {
-      return { ok: true };
-    }
+    // Fallback chain if a GPU release archive isn't published for this platform/arch
+    const candidates: LocalDictationResolvedBackend[] = [backend];
+    if (backend === 'cuda' && hardware.hasVulkan) candidates.push('vulkan');
+    if (backend !== 'cpu') candidates.push('cpu');
 
-    const uvBin = await whichBinary('uv');
-    const sysPython = (await whichBinary('python3')) || (await whichBinary('python'));
-    if (!uvBin && !sysPython) {
-      return {
-        ok: false,
-        error: 'Python 3.12+ or uv is required to run the built-in dictation server. Install uv (https://docs.astral.sh/uv/) or Python 3.',
-      };
-    }
-
-    this.phase = 'installing';
-    this.error = undefined;
-    this.statusMessage = wantCudaBuild
-      ? 'Setting up CUDA dictation runtime (first-time compile may take 1–2 min)...'
-      : neededEngine === 'openvino'
-        ? 'Setting up OpenVINO dictation runtime...'
-        : 'Setting up local Whisper runtime...';
-    this.emit();
-
-    fs.mkdirSync(this.baseDir, { recursive: true });
-
-    const runStep = (cmd: string, args: string[], envPatch: Record<string, string> = {}) =>
-      new Promise<void>((resolve, reject) => {
-        const env: NodeJS.ProcessEnv = { ...process.env, ...envPatch };
-        if (wantCudaBuild) {
-          for (const cudaRoot of ['/opt/cuda', '/usr/local/cuda']) {
-            const cudaBin = path.join(cudaRoot, 'bin');
-            if (fs.existsSync(path.join(cudaBin, 'nvcc'))) {
-              if (!String(env.PATH || '').includes(cudaBin)) {
-                env.PATH = `${cudaBin}:${env.PATH || ''}`;
-              }
-              if (!env.CUDA_HOME) env.CUDA_HOME = cudaRoot;
-              if (!env.CUDACXX) env.CUDACXX = path.join(cudaBin, 'nvcc');
-              break;
-            }
-          }
-        }
-        const child = spawn(cmd, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
-        let logTail = '';
-        const collect = (buf: Buffer) => {
-          logTail = (logTail + buf.toString()).slice(-2000);
+    // Fast path: already installed locally
+    for (const candidate of candidates) {
+      if (this.isRuntimeInstalled(platform, arch, candidate)) {
+        return {
+          ok: true,
+          binaryPath: this.whisperdBinaryPath(platform, arch, candidate),
+          resolvedBackend: candidate,
         };
-        child.stdout?.on('data', collect);
-        child.stderr?.on('data', collect);
-        child.on('error', reject);
-        child.on('exit', (code) => {
-          if (code === 0) resolve();
-          else reject(new Error(logTail.trim().split('\n').slice(-4).join(' ') || `${cmd} exited with code ${code}`));
-        });
-      });
-
-    try {
-      if (!fs.existsSync(pyPath)) {
-        if (uvBin) {
-          await runStep(uvBin, ['venv', '--python', '>=3.12', this.venvDir]);
-        } else if (sysPython) {
-          await runStep(sysPython, ['-m', 'venv', this.venvDir]);
-        }
       }
-
-      const basePackages = ['numpy', 'starlette', 'uvicorn', 'python-multipart'];
-      const installPkgs = async (pkgs: string[], extraArgs: string[] = [], envPatch: Record<string, string> = {}) => {
-        if (uvBin) {
-          await runStep(uvBin, ['pip', 'install', '--python', pyPath, ...extraArgs, ...pkgs], envPatch);
-        } else {
-          await runStep(pyPath, ['-m', 'pip', 'install', ...extraArgs, ...pkgs], envPatch);
-        }
-      };
-
-      if (neededEngine === 'openvino') {
-        await installPkgs([...basePackages, 'openvino-genai', 'huggingface-hub']);
-      } else if (wantCudaBuild) {
-        try {
-          // `uv pip install` uses `--no-binary` (unlike `uv tool install`'s `--no-binary-package`).
-          const cudaFlags = uvBin
-            ? ['--no-binary', 'pywhispercpp', '--reinstall-package', 'pywhispercpp']
-            : ['--no-binary', 'pywhispercpp', '--force-reinstall', '--no-deps'];
-          await installPkgs(basePackages);
-          await installPkgs(['pywhispercpp'], cudaFlags, { GGML_CUDA: '1' });
-        } catch (cudaErr) {
-          console.warn('[LocalDictation] CUDA build failed, falling back to prebuilt pywhispercpp:', cudaErr);
-          await installPkgs([...basePackages, 'pywhispercpp']);
-          this.writeRuntimeMarker({ engine: 'whispercpp', cudaBuilt: false, installedAt: Date.now() });
-          return { ok: true };
-        }
-      } else {
-        await installPkgs([...basePackages, 'pywhispercpp']);
-      }
-
-      this.writeRuntimeMarker({
-        engine: neededEngine,
-        cudaBuilt: wantCudaBuild,
-        installedAt: Date.now(),
-      });
-      return { ok: true };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.phase = 'error';
-      this.error = `Runtime setup failed: ${msg}`;
-      this.statusMessage = undefined;
-      this.emit();
-      return { ok: false, error: this.error };
     }
+
+    fs.mkdirSync(this.runtimeDir, { recursive: true });
+    let lastError = 'Could not download native whisperd runtime';
+
+    for (const candidate of candidates) {
+      const artifact = whisperdArtifactName(platform, arch, candidate);
+      const url = `${WHISPERD_RELEASE_BASE}/${artifact}`;
+      const installDir = this.runtimeInstallDir(platform, arch, candidate);
+      const tmpArchive = path.join(this.runtimeDir, `${artifact}.part`);
+      const stageDir = `${installDir}.staging`;
+
+      this.phase = 'installing';
+      this.error = undefined;
+      this.statusMessage = `Downloading whisperd (${candidate.toUpperCase()}) runtime...`;
+      this.emit();
+
+      try {
+        const ac = new AbortController();
+        await this.streamDownloadToFile(url, tmpArchive, 15_000_000, ac.signal, (dl, total, pct) => {
+          this.statusMessage = `Downloading whisperd (${candidate.toUpperCase()}) · ${pct}% (${formatBytesShort(dl)} / ${formatBytesShort(total)})`;
+          this.emit();
+        });
+
+        this.statusMessage = `Extracting whisperd (${candidate.toUpperCase()})...`;
+        this.emit();
+
+        fs.rmSync(stageDir, { recursive: true, force: true });
+        fs.mkdirSync(stageDir, { recursive: true });
+
+        if (platform === 'win32') {
+          await execFileAsync(
+            'powershell',
+            ['-NoProfile', '-Command', `Expand-Archive -Path '${tmpArchive}' -DestinationPath '${stageDir}' -Force`],
+            { timeout: 120_000 }
+          );
+        } else {
+          await execFileAsync('tar', ['-xzf', tmpArchive, '-C', stageDir], { timeout: 120_000 });
+        }
+        fs.rmSync(tmpArchive, { force: true });
+
+        const exeName = platform === 'win32' ? 'whisperd.exe' : 'whisperd';
+        const stagedBin = path.join(stageDir, exeName);
+        if (!fs.existsSync(stagedBin)) {
+          throw new Error(`Downloaded archive did not contain ${exeName}`);
+        }
+        if (platform !== 'win32') {
+          fs.chmodSync(stagedBin, 0o755);
+        }
+
+        const marker: RuntimeMarker = {
+          releaseTag: WHISPERD_RELEASE_TAG,
+          platform,
+          arch,
+          backend: candidate,
+          installedAt: Date.now(),
+        };
+        fs.writeFileSync(path.join(stageDir, 'runtime.json'), JSON.stringify(marker, null, 2), 'utf8');
+
+        fs.rmSync(installDir, { recursive: true, force: true });
+        fs.renameSync(stageDir, installDir);
+
+        return {
+          ok: true,
+          binaryPath: this.whisperdBinaryPath(platform, arch, candidate),
+          resolvedBackend: candidate,
+        };
+      } catch (err) {
+        fs.rmSync(tmpArchive, { force: true });
+        fs.rmSync(stageDir, { recursive: true, force: true });
+        lastError = err instanceof Error ? err.message : String(err);
+        console.warn(`[LocalDictation] Failed to fetch ${artifact}: ${lastError}`);
+      }
+    }
+
+    this.phase = 'error';
+    this.error = `Runtime download failed: ${lastError}`;
+    this.statusMessage = undefined;
+    this.emit();
+    return { ok: false, error: this.error };
   }
 
   async start(opts?: Partial<LocalDictationSettings>): Promise<{ ok: boolean; error?: string }> {
@@ -816,8 +708,8 @@ export class LocalDictationService {
     const hardware = this.hardware ?? (await detectLocalDictationHardware());
     this.hardware = hardware;
 
-    const resolvedBackend = resolveBackend(opts?.backend, hardware);
-    const desiredModelId = opts?.modelId?.trim() || recommendedModelForHardware(resolvedBackend, hardware.hasGpu);
+    const requestedBackend = resolveBackend(opts?.backend, hardware);
+    const desiredModelId = opts?.modelId?.trim() || recommendedModelForHardware(requestedBackend, hardware.hasGpu);
     const catalogEntry = findCatalogModel(desiredModelId);
     if (!catalogEntry) {
       this.phase = 'error';
@@ -826,21 +718,18 @@ export class LocalDictationService {
       return { ok: false, error: this.error };
     }
 
-    // If already running with the exact same model & backend, no-op!
     if (
       this.isRunning() &&
       this.activeModelId === catalogEntry.id &&
-      this.activeBackend === resolvedBackend
+      this.activeBackend === requestedBackend
     ) {
       return { ok: true };
     }
 
-    // Stop any existing server first
     if (this.proc) {
       await this.stop();
     }
 
-    // Ensure the model is downloaded first (auto-download if missing)
     const check = this.isModelDownloaded(catalogEntry);
     if (!check.downloaded) {
       const dl = await this.downloadModel(catalogEntry.id);
@@ -852,46 +741,36 @@ export class LocalDictationService {
       }
     }
 
-    // Ensure Python venv & engine packages are installed
-    const rt = await this.ensureRuntime(resolvedBackend, hardware);
-    if (!rt.ok) return rt;
-
-    const scriptPath = resolveServerScriptPath();
-    if (!fs.existsSync(scriptPath)) {
-      this.phase = 'error';
-      this.error = `Built-in dictation server script missing at ${scriptPath}`;
-      this.emit();
-      return { ok: false, error: this.error };
+    const rt = await this.ensureNativeRuntime(requestedBackend, hardware);
+    if (!rt.ok || !rt.binaryPath || !rt.resolvedBackend) {
+      return { ok: false, error: rt.error || 'Native whisperd runtime unavailable' };
     }
 
+    const activeBackend = rt.resolvedBackend;
     const token = crypto.randomBytes(24).toString('hex');
     const deviceLabel =
-      resolvedBackend === 'cuda'
+      activeBackend === 'cuda'
         ? 'CUDA'
-        : resolvedBackend === 'metal'
-          ? 'Metal'
-          : resolvedBackend === 'openvino'
-            ? 'GPU'
+        : activeBackend === 'vulkan'
+          ? 'Vulkan'
+          : activeBackend === 'metal'
+            ? 'Metal'
             : 'CPU';
-    const modelArg =
-      catalogEntry.engine === 'openvino' ? catalogEntry.id : this.getModelFilePath(catalogEntry);
+    const modelPath = this.getModelFilePath(catalogEntry);
     const requestedPort = opts?.port && opts.port > 0 ? opts.port : 0;
 
     this.phase = 'starting';
     this.error = undefined;
     this.statusMessage = `Starting ${catalogEntry.label} (${deviceLabel})...`;
     this.activeModelId = catalogEntry.id;
-    this.activeBackend = resolvedBackend;
+    this.activeBackend = activeBackend;
     this.token = token;
     this.port = undefined;
     this.emit();
 
     const args = [
-      scriptPath,
-      '--engine',
-      catalogEntry.engine,
       '--model-path',
-      modelArg,
+      modelPath,
       '--model-name',
       catalogEntry.id,
       '--device',
@@ -901,32 +780,20 @@ export class LocalDictationService {
       '--port',
       String(requestedPort),
     ];
-    if (catalogEntry.engine === 'openvino') {
-      args.push('--cache-dir', this.openvinoCacheDir);
+    if (activeBackend === 'cpu') {
+      args.push('--no-gpu');
     }
 
     const cudaCacheDir = path.join(this.baseDir, 'cuda-cache');
     fs.mkdirSync(cudaCacheDir, { recursive: true });
     const spawnEnv: NodeJS.ProcessEnv = {
       ...process.env,
-      SH_DICTATION_TOKEN: token,
-      PYTHONUNBUFFERED: '1',
+      WHISPERD_TOKEN: token,
       CUDA_CACHE_PATH: cudaCacheDir,
     };
-    if (process.platform === 'linux') {
-      const ldParts = [
-        ...this.resolveVenvSitePackagesDirs(),
-        ...(fs.existsSync('/opt/cuda/lib64') ? ['/opt/cuda/lib64'] : []),
-        ...(fs.existsSync('/usr/local/cuda/lib64') ? ['/usr/local/cuda/lib64'] : []),
-        ...(process.env.LD_LIBRARY_PATH ? [process.env.LD_LIBRARY_PATH] : []),
-      ];
-      if (ldParts.length > 0) {
-        spawnEnv.LD_LIBRARY_PATH = ldParts.join(':');
-      }
-    }
 
     return new Promise<{ ok: boolean; error?: string }>((resolve) => {
-      const child = spawn(this.venvPythonPath(), args, {
+      const child = spawn(rt.binaryPath!, args, {
         env: spawnEnv,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
@@ -952,7 +819,7 @@ export class LocalDictationService {
         this.emit();
         void this.stop();
         finish({ ok: false, error: msg });
-      }, 180_000);
+      }, 120_000);
 
       child.stdout?.on('data', (chunk: Buffer) => {
         stdoutBuf += chunk.toString('utf8');
@@ -967,7 +834,6 @@ export class LocalDictationService {
               event?: string;
               message?: string;
               port?: number;
-              model?: string;
             };
             if (ev.event === 'status' && ev.message) {
               this.statusMessage = ev.message;
@@ -979,7 +845,7 @@ export class LocalDictationService {
               this.error = undefined;
               this.emit();
               console.log(
-                `[LocalDictation] ready on http://127.0.0.1:${ev.port} model=${catalogEntry.id} backend=${resolvedBackend}`
+                `[LocalDictation] whisperd ready on http://127.0.0.1:${ev.port} model=${catalogEntry.id} backend=${activeBackend}`
               );
               finish({ ok: true });
             } else if (ev.event === 'error' && ev.message) {
@@ -990,7 +856,7 @@ export class LocalDictationService {
               finish({ ok: false, error: ev.message });
             }
           } catch {
-            // non-JSON stdout line
+            // ignore non-JSON stdout lines
           }
         }
       });
@@ -1015,7 +881,7 @@ export class LocalDictationService {
         this.port = undefined;
         if (!settled) {
           const detail = stderrTail.trim().split('\n').slice(-3).join(' ');
-          const msg = detail || `Dictation server exited (${signal || `code ${code}`})`;
+          const msg = detail || `whisperd exited (${signal || `code ${code}`})`;
           this.phase = 'error';
           this.error = msg;
           this.statusMessage = undefined;
@@ -1064,10 +930,6 @@ export class LocalDictationService {
     return { ok: true };
   }
 
-  /**
-   * Auto-starts the built-in server on app boot when mode === 'local', autoStart !== false,
-   * and the chosen model is already downloaded on disk.
-   */
   async autoStartIfConfigured(saved: DictationSettings | undefined): Promise<void> {
     if (saved?.mode !== 'local') return;
     if (saved.local?.autoStart === false) return;

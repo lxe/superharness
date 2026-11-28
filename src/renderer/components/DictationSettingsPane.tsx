@@ -41,10 +41,10 @@ function backendLabel(backend: string): string {
   switch (backend) {
     case 'cuda':
       return 'NVIDIA CUDA';
+    case 'vulkan':
+      return 'Vulkan GPU';
     case 'metal':
       return 'Apple Metal';
-    case 'openvino':
-      return 'Intel OpenVINO';
     case 'cpu':
       return 'CPU';
     default:
@@ -370,7 +370,7 @@ export const DictationSettingsPane: React.FC<Props> = ({ settings, onUpdateSetti
         <>
           <SettingsGroup
             title="Built-in Server"
-            description="Runs a local OpenAI-compatible Whisper server (distilled from Yap Yap) bound to 127.0.0.1 with an ephemeral token."
+            description="Runs whisperd (native C++ over whisper.cpp, zero Python) bound to 127.0.0.1 with an ephemeral Bearer token."
           >
             <SettingsRow
               label="Hardware"
@@ -381,11 +381,6 @@ export const DictationSettingsPane: React.FC<Props> = ({ settings, onUpdateSetti
                   {hw && !hw.hasFfmpeg && (
                     <Badge tone="warning" size="xs">
                       ffmpeg missing (needed for iPhone m4a)
-                    </Badge>
-                  )}
-                  {hw && !hw.hasUv && !hw.hasPython && (
-                    <Badge tone="danger" size="xs">
-                      Install uv or Python 3.12+
                     </Badge>
                   )}
                 </span>
@@ -427,11 +422,7 @@ export const DictationSettingsPane: React.FC<Props> = ({ settings, onUpdateSetti
             />
             <SettingsRow
               label="Accelerator"
-              description={
-                hw?.recommendedBackend === 'cuda' && !hw.hasCudaToolkit
-                  ? 'CUDA GPU detected (install CUDA toolkit nvcc for GPU compilation, otherwise runs on CPU)'
-                  : 'Auto picks the fastest detected accelerator on this machine'
-              }
+              description="Auto picks the fastest prebuilt native whisperd backend for this machine (Metal, CUDA, Vulkan, or CPU)"
               control={
                 <Select
                   inputSize="sm"

@@ -481,13 +481,13 @@ export interface PairedDevice {
 }
 
 export type DictationMode = 'external' | 'local';
-export type LocalDictationBackend = 'auto' | 'cuda' | 'metal' | 'openvino' | 'cpu';
-export type LocalDictationResolvedBackend = 'cuda' | 'metal' | 'openvino' | 'cpu';
+export type LocalDictationBackend = 'auto' | 'cuda' | 'vulkan' | 'metal' | 'cpu';
+export type LocalDictationResolvedBackend = 'cuda' | 'vulkan' | 'metal' | 'cpu';
 
 export interface LocalDictationSettings {
   /** Model ID from the built-in catalog (e.g. 'large-v3-turbo-q8_0' or 'small-q8_0'). */
   modelId: string;
-  /** Accelerator preference; 'auto' picks CUDA / Metal / OpenVINO when available, else CPU. */
+  /** Accelerator preference; 'auto' picks Metal / CUDA / Vulkan when available, else CPU. */
   backend: LocalDictationBackend;
   /** Automatically start the built-in server when Superharness launches. */
   autoStart?: boolean;
@@ -521,12 +521,10 @@ export interface LocalDictationHardware {
   hasGpu: boolean;
   gpuName?: string;
   vramMb?: number;
-  hasCudaToolkit: boolean;
+  hasVulkan: boolean;
   recommendedBackend: LocalDictationResolvedBackend;
   availableBackends: LocalDictationResolvedBackend[];
   recommendedModelId: string;
-  hasUv: boolean;
-  hasPython: boolean;
   hasFfmpeg: boolean;
 }
 
@@ -534,7 +532,6 @@ export interface LocalDictationModelInfo {
   id: string;
   label: string;
   description: string;
-  engine: 'whispercpp' | 'openvino';
   sizeBytes: number;
   tier: 'gpu' | 'cpu' | 'any';
   recommended: boolean;

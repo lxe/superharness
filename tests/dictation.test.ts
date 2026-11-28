@@ -211,15 +211,15 @@ describe('local built-in dictation service', () => {
       arch: 'x64',
       cpuCores: 24,
       nvidiaGpu: { name: 'NVIDIA GeForce RTX 5090', vramMb: 32607 },
-      hasCudaToolkit: true,
-      hasUv: true,
-      hasPython: true,
+      hasVulkan: true,
       hasFfmpeg: true,
     });
     expect(nvidia.hasGpu).toBe(true);
     expect(nvidia.recommendedBackend).toBe('cuda');
+    expect(nvidia.availableBackends).toEqual(['cuda', 'vulkan', 'cpu']);
     expect(nvidia.recommendedModelId).toBe('large-v3-turbo-q8_0');
     expect(resolveBackend('auto', nvidia)).toBe('cuda');
+    expect(resolveBackend('vulkan', nvidia)).toBe('vulkan');
     expect(resolveBackend('cpu', nvidia)).toBe('cpu');
 
     const apple = buildHardwareProfile({
@@ -227,35 +227,41 @@ describe('local built-in dictation service', () => {
       arch: 'arm64',
       cpuCores: 10,
       appleChipName: 'Apple M1 Max',
-      hasCudaToolkit: false,
-      hasUv: true,
-      hasPython: true,
+      hasVulkan: false,
       hasFfmpeg: true,
     });
     expect(apple.hasGpu).toBe(true);
     expect(apple.recommendedBackend).toBe('metal');
     expect(apple.recommendedModelId).toBe('large-v3-turbo-q8_0');
 
-    const intel = buildHardwareProfile({
+    const intelOrAmd = buildHardwareProfile({
       platform: 'linux',
       arch: 'x64',
       cpuCores: 16,
-      intelGpuName: 'Intel Arc Graphics',
-      hasCudaToolkit: false,
-      hasUv: true,
-      hasPython: true,
+      gpuName: 'Intel Arc Graphics',
+      hasVulkan: true,
       hasFfmpeg: true,
     });
-    expect(intel.recommendedBackend).toBe('openvino');
-    expect(intel.recommendedModelId).toBe('OpenVINO/whisper-large-v3-turbo-fp16-ov');
+    expect(intelOrAmd.hasGpu).toBe(true);
+    expect(intelOrAmd.recommendedBackend).toBe('vulkan');
+    expect(intelOrAmd.recommendedModelId).toBe('large-v3-turbo-q8_0');
+
+    const winNvidia = buildHardwareProfile({
+      platform: 'win32',
+      arch: 'x64',
+      cpuCores: 16,
+      nvidiaGpu: { name: 'NVIDIA GeForce RTX 4080', vramMb: 16384 },
+      hasVulkan: true,
+      hasFfmpeg: false,
+    });
+    expect(winNvidia.recommendedBackend).toBe('vulkan');
+    expect(winNvidia.recommendedModelId).toBe('large-v3-turbo-q8_0');
 
     const cpuOnly = buildHardwareProfile({
       platform: 'linux',
       arch: 'x64',
       cpuCores: 8,
-      hasCudaToolkit: false,
-      hasUv: false,
-      hasPython: true,
+      hasVulkan: false,
       hasFfmpeg: false,
     });
     expect(cpuOnly.hasGpu).toBe(false);
