@@ -742,7 +742,7 @@ public struct SessionListView: View {
                 }
                 #if canImport(UIKit)
                 if #available(iOS 26.0, *), store.dockHarnesses.count <= 5 {
-                    SHNativeHarnessTabBar(store: store)
+                    SHNativeHarnessTabBarHost(store: store)
                 } else {
                     HarnessSwitcherStrip(store: store)
                 }
@@ -996,15 +996,106 @@ enum MachineSwipe {
 // MARK: - Native iOS 26 Liquid Glass Tab Bar Harness Switcher
 
 #if canImport(UIKit)
+/// SwiftUI host around `SHNativeHarnessTabBar` that adds long-press shortcut sheets
+/// (`New Session` / `Usage`), hold-and-drag harness reordering, and smooth filter animations
+/// while preserving iOS 26's native floating Liquid Glass `UITabBar` lensing pill.
+@available(iOS 26.0, *)
+private struct SHNativeHarnessTabBarHost: View {
+    @Bindable var store: AppStore
+    @State private var shortcutsHarness: HarnessGroup? = nil
+    @State private var draggingHarness: HarnessGroup? = nil
+
+    var body: some View {
+        ZStack {
+            SHNativeHarnessTabBar(
+                store: store,
+                onLongPressShortcuts: { group in
+                    shortcutsHarness = group
+                },
+                onDraggingHarnessChange: { group in
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        draggingHarness = group
+                    }
+                }
+            )
+
+            // Live animated SHRadialGauge overlay for actively working harnesses so the
+            // continuous progress shimmer wave stays silky 120Hz while idle tabs get full
+            // native iOS 26 Liquid Glass optical lensing inside UITabBar.
+            HStack(spacing: 0) {
+                ForEach(store.dockHarnesses, id: \.self) { group in
+                    let working = store.isAnyWorking(for: group)
+                    let isSelected = store.selectedHarnessFilter == group
+                    let summary = store.usage?[group]
+                    let barPct = summary?.barPercent ?? UsageMetrics.pickHeroWindow(summary?.windows ?? []).hero?.usedPercent
+                    let needsUpdate = store.needsUpdateAttention(group)
+                    ZStack(alignment: .topTrailing) {
+                        if working {
+                            SHRadialGauge(
+                                value: barPct,
+                                tint: SHColor.harness(group),
+                                estimated: summary?.barIsEstimated ?? false,
+                                isWorking: true,
+                                isActive: isSelected,
+                                size: 36
+                            ) {
+                                HarnessLogoView(group: group, size: 16)
+                                    .opacity(isSelected ? 1.0 : 0.85)
+                            }
+                            if needsUpdate {
+                                Circle()
+                                    .fill(SHColor.statusWarning)
+                                    .frame(width: 8, height: 8)
+                                    .overlay(Circle().stroke(SHColor.surfaceRail, lineWidth: 1.5))
+                                    .offset(x: 1, y: -1)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 40)
+                }
+            }
+            .padding(.horizontal, 4)
+            .allowsHitTesting(false)
+        }
+        .scaleEffect(draggingHarness != nil ? 1.03 : 1.0)
+        .animation(.spring(response: 0.25, dampingFraction: 0.78), value: draggingHarness)
+        .confirmationDialog(
+            shortcutsHarness?.title ?? "",
+            isPresented: Binding(
+                get: { shortcutsHarness != nil },
+                set: { if !$0 { shortcutsHarness = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let group = shortcutsHarness {
+                Button("New \(group.title) Session") { store.openDraftChat(for: group) }
+                Button("\(group.title) Usage") { store.openUsageSheet(for: group) }
+            }
+        } message: {
+            Text("Hold and drag a gauge to reorder the harnesses.")
+        }
+        .accessibilityAction(named: "Next Machine") { Task { await store.switchMachine(offset: 1) } }
+    }
+}
+
 @available(iOS 26.0, *)
 private struct SHNativeHarnessTabBar: UIViewRepresentable {
     @Bindable var store: AppStore
+    let onLongPressShortcuts: (HarnessGroup) -> Void
+    let onDraggingHarnessChange: (HarnessGroup?) -> Void
 
     @MainActor
     private static let iconCache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
         c.countLimit = 128
         return c
+    }()
+
+    @MainActor
+    private static let transparentPlaceholder: UIImage = {
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 40, height: 40))
+        return renderer.image { _ in }.withRenderingMode(.alwaysOriginal)
     }()
 
     @MainActor
@@ -1016,6 +1107,9 @@ private struct SHNativeHarnessTabBar: UIViewRepresentable {
         isSelected: Bool,
         needsUpdate: Bool
     ) -> UIImage {
+        // Working harnesses render as live animated SwiftUI SHRadialGauge overlays so the
+        // progress shimmer animates continuously without rasterizing every frame.
+        if isWorking { return transparentPlaceholder }
         let pctBucket = barPct.map { Int(($0 * 2).rounded()) } ?? -1
         let key = "\(group.rawValue)|\(pctBucket)|\(estimated ? 1 : 0)|\(isWorking ? 1 : 0)|\(isSelected ? 1 : 0)|\(needsUpdate ? 1 : 0)" as NSString
         if let hit = iconCache.object(forKey: key) { return hit }
@@ -1051,7 +1145,11 @@ private struct SHNativeHarnessTabBar: UIViewRepresentable {
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(store: store)
+        Coordinator(
+            store: store,
+            onLongPressShortcuts: onLongPressShortcuts,
+            onDraggingHarnessChange: onDraggingHarnessChange
+        )
     }
 
     func makeUIView(context: Context) -> UITabBar {
@@ -1060,12 +1158,27 @@ private struct SHNativeHarnessTabBar: UIViewRepresentable {
         tabBar.isTranslucent = true
         tabBar.tintColor = UIColor(SHColor.inkPrimary)
         tabBar.unselectedItemTintColor = UIColor(SHColor.inkMuted)
+
+        let longPress = UILongPressGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleLongPress(_:))
+        )
+        longPress.minimumPressDuration = 0.42
+        longPress.allowableMovement = 12
+        longPress.cancelsTouchesInView = true
+        longPress.delegate = context.coordinator
+        tabBar.addGestureRecognizer(longPress)
+        context.coordinator.tabBar = tabBar
+        context.coordinator.longPress = longPress
+
         syncItems(on: tabBar, coordinator: context.coordinator)
         return tabBar
     }
 
     func updateUIView(_ uiView: UITabBar, context: Context) {
         context.coordinator.store = store
+        context.coordinator.onLongPressShortcuts = onLongPressShortcuts
+        context.coordinator.onDraggingHarnessChange = onDraggingHarnessChange
         syncItems(on: uiView, coordinator: context.coordinator)
     }
 
@@ -1083,9 +1196,19 @@ private struct SHNativeHarnessTabBar: UIViewRepresentable {
         // Clear filter if the active harness was disabled in Settings.
         if let selected, !docked.contains(selected) {
             DispatchQueue.main.async {
-                store.selectedHarnessFilter = nil
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    store.selectedHarnessFilter = nil
+                }
             }
         }
+
+        let prevHarnesses = coordinator.harnesses
+        let existingItemsByGroup: [HarnessGroup: UITabBarItem] = {
+            guard let existing = tabBar.items, existing.count == prevHarnesses.count else { return [:] }
+            var map: [HarnessGroup: UITabBarItem] = [:]
+            for (i, g) in prevHarnesses.enumerated() { map[g] = existing[i] }
+            return map
+        }()
 
         var items: [UITabBarItem] = []
         var selectedItem: UITabBarItem? = nil
@@ -1115,9 +1238,9 @@ private struct SHNativeHarnessTabBar: UIViewRepresentable {
             )
 
             let item: UITabBarItem
-            if let existing = tabBar.items, index < existing.count, existing[index].tag == index,
-               coordinator.harnesses.indices.contains(index), coordinator.harnesses[index] == group {
-                item = existing[index]
+            if let reused = existingItemsByGroup[group] {
+                item = reused
+                item.tag = index
                 item.image = normalImg
                 item.selectedImage = selectedImg
             } else {
@@ -1131,10 +1254,10 @@ private struct SHNativeHarnessTabBar: UIViewRepresentable {
             }
         }
 
-        let orderChanged = coordinator.harnesses != docked || (tabBar.items?.count ?? 0) != items.count
+        let orderChanged = prevHarnesses != docked || (tabBar.items?.count ?? 0) != items.count
         coordinator.harnesses = docked
         if orderChanged {
-            tabBar.setItems(items, animated: false)
+            tabBar.setItems(items, animated: !prevHarnesses.isEmpty)
         }
         if tabBar.selectedItem !== selectedItem {
             tabBar.selectedItem = selectedItem
@@ -1142,23 +1265,107 @@ private struct SHNativeHarnessTabBar: UIViewRepresentable {
     }
 
     @MainActor
-    final class Coordinator: NSObject, UITabBarDelegate {
+    final class Coordinator: NSObject, UITabBarDelegate, UIGestureRecognizerDelegate {
         var store: AppStore
+        var onLongPressShortcuts: (HarnessGroup) -> Void
+        var onDraggingHarnessChange: (HarnessGroup?) -> Void
         var harnesses: [HarnessGroup] = []
+        weak var tabBar: UITabBar?
+        weak var longPress: UILongPressGestureRecognizer?
 
-        init(store: AppStore) {
+        private var heldHarness: HarnessGroup? = nil
+        private var startX: CGFloat = 0
+        private var maxMoveX: CGFloat = 0
+        private var ignoreSelectUntil: Date = .distantPast
+
+        init(
+            store: AppStore,
+            onLongPressShortcuts: @escaping (HarnessGroup) -> Void,
+            onDraggingHarnessChange: @escaping (HarnessGroup?) -> Void
+        ) {
             self.store = store
+            self.onLongPressShortcuts = onLongPressShortcuts
+            self.onDraggingHarnessChange = onDraggingHarnessChange
         }
 
         func tabBar(_ tabBar: UITabBar, didSelect item: UITabBarItem) {
+            guard Date() >= ignoreSelectUntil, heldHarness == nil else {
+                // Restore current selection without toggling after a long-press or reorder.
+                if let current = store.selectedHarnessFilter,
+                   let idx = harnesses.firstIndex(of: current),
+                   let items = tabBar.items, idx < items.count {
+                    tabBar.selectedItem = items[idx]
+                } else {
+                    tabBar.selectedItem = nil
+                }
+                return
+            }
             guard harnesses.indices.contains(item.tag) else { return }
             let tapped = harnesses[item.tag]
-            if store.selectedHarnessFilter == tapped {
-                // Tapping the active harness toggles back to All.
-                store.selectedHarnessFilter = nil
-                tabBar.selectedItem = nil
-            } else {
-                store.selectedHarnessFilter = tapped
+            withAnimation(.easeInOut(duration: 0.18)) {
+                if store.selectedHarnessFilter == tapped {
+                    // Tapping the active harness toggles back to All.
+                    store.selectedHarnessFilter = nil
+                    tabBar.selectedItem = nil
+                } else {
+                    store.selectedHarnessFilter = tapped
+                }
+            }
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            // Allow UITabBar's native tap & quick drag-scrubbing to work freely until the 0.42s hold fires.
+            true
+        }
+
+        private func slotIndex(for x: CGFloat, in width: CGFloat) -> Int? {
+            guard !harnesses.isEmpty, width > 1 else { return nil }
+            let slotW = width / CGFloat(harnesses.count)
+            let raw = Int((x / slotW).rounded(.down))
+            return min(max(raw, 0), harnesses.count - 1)
+        }
+
+        @objc func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
+            guard let tb = tabBar else { return }
+            let pt = gesture.location(in: tb)
+
+            switch gesture.state {
+            case .began:
+                guard let idx = slotIndex(for: pt.x, in: tb.bounds.width) else { return }
+                let group = harnesses[idx]
+                heldHarness = group
+                startX = pt.x
+                maxMoveX = 0
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                onDraggingHarnessChange(group)
+
+            case .changed:
+                guard let held = heldHarness,
+                      let idx = slotIndex(for: pt.x, in: tb.bounds.width) else { return }
+                maxMoveX = max(maxMoveX, abs(pt.x - startX))
+                let target = harnesses[idx]
+                if target != held {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        store.moveHarness(held, onto: target)
+                    }
+                    UISelectionFeedbackGenerator().selectionChanged()
+                }
+
+            case .ended, .cancelled, .failed:
+                let finishedHarness = heldHarness
+                let moved = maxMoveX
+                heldHarness = nil
+                ignoreSelectUntil = Date().addingTimeInterval(0.35)
+                onDraggingHarnessChange(nil)
+                if gesture.state == .ended, let finishedHarness, moved < 12 {
+                    onLongPressShortcuts(finishedHarness)
+                }
+
+            default:
+                break
             }
         }
     }
