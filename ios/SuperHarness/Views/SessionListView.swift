@@ -740,7 +740,15 @@ public struct SessionListView: View {
                     .accessibilityLabel("Now showing \(notice)")
                     .accessibilityIdentifier("machine.notice")
                 }
+                #if canImport(UIKit)
+                if #available(iOS 26.0, *), store.dockHarnesses.count <= 5 {
+                    SHNativeHarnessTabBar(store: store)
+                } else {
+                    HarnessSwitcherStrip(store: store)
+                }
+                #else
                 HarnessSwitcherStrip(store: store)
+                #endif
             }
             .padding(.horizontal, 12)
             .padding(.top, 6)
@@ -984,6 +992,178 @@ enum MachineSwipe {
         max(-36, min(36, dx * 0.33))
     }
 }
+
+// MARK: - Native iOS 26 Liquid Glass Tab Bar Harness Switcher
+
+#if canImport(UIKit)
+@available(iOS 26.0, *)
+private struct SHNativeHarnessTabBar: UIViewRepresentable {
+    @Bindable var store: AppStore
+
+    @MainActor
+    private static let iconCache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 128
+        return c
+    }()
+
+    @MainActor
+    private static func renderedGaugeImage(
+        group: HarnessGroup,
+        barPct: Double?,
+        estimated: Bool,
+        isWorking: Bool,
+        isSelected: Bool,
+        needsUpdate: Bool
+    ) -> UIImage {
+        let pctBucket = barPct.map { Int(($0 * 2).rounded()) } ?? -1
+        let key = "\(group.rawValue)|\(pctBucket)|\(estimated ? 1 : 0)|\(isWorking ? 1 : 0)|\(isSelected ? 1 : 0)|\(needsUpdate ? 1 : 0)" as NSString
+        if let hit = iconCache.object(forKey: key) { return hit }
+
+        let tint = SHColor.harness(group)
+        let gauge = ZStack(alignment: .topTrailing) {
+            SHRadialGauge(
+                value: barPct,
+                tint: tint,
+                estimated: estimated,
+                isWorking: isWorking,
+                isActive: isSelected,
+                size: 36
+            ) {
+                HarnessLogoView(group: group, size: 16)
+                    .opacity(isSelected ? 1.0 : 0.85)
+            }
+            if needsUpdate {
+                Circle()
+                    .fill(SHColor.statusWarning)
+                    .frame(width: 8, height: 8)
+                    .overlay(Circle().stroke(SHColor.surfaceRail, lineWidth: 1.5))
+                    .offset(x: 1, y: -1)
+            }
+        }
+        .frame(width: 40, height: 40)
+
+        let renderer = ImageRenderer(content: gauge)
+        renderer.scale = 3.0
+        let img = (renderer.uiImage ?? UIImage()).withRenderingMode(.alwaysOriginal)
+        iconCache.setObject(img, forKey: key)
+        return img
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(store: store)
+    }
+
+    func makeUIView(context: Context) -> UITabBar {
+        let tabBar = UITabBar()
+        tabBar.delegate = context.coordinator
+        tabBar.isTranslucent = true
+        tabBar.tintColor = UIColor(SHColor.inkPrimary)
+        tabBar.unselectedItemTintColor = UIColor(SHColor.inkMuted)
+        syncItems(on: tabBar, coordinator: context.coordinator)
+        return tabBar
+    }
+
+    func updateUIView(_ uiView: UITabBar, context: Context) {
+        context.coordinator.store = store
+        syncItems(on: uiView, coordinator: context.coordinator)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITabBar, context: Context) -> CGSize? {
+        let w = proposal.width ?? uiView.bounds.width
+        guard w > 1 else { return nil }
+        let fitting = uiView.sizeThatFits(CGSize(width: w, height: .greatestFiniteMagnitude))
+        return CGSize(width: w, height: max(58, fitting.height))
+    }
+
+    private func syncItems(on tabBar: UITabBar, coordinator: Coordinator) {
+        let docked = store.dockHarnesses
+        let selected = store.selectedHarnessFilter
+
+        // Clear filter if the active harness was disabled in Settings.
+        if let selected, !docked.contains(selected) {
+            DispatchQueue.main.async {
+                store.selectedHarnessFilter = nil
+            }
+        }
+
+        var items: [UITabBarItem] = []
+        var selectedItem: UITabBarItem? = nil
+
+        for (index, group) in docked.enumerated() {
+            let summary = store.usage?[group]
+            let barPct = summary?.barPercent ?? UsageMetrics.pickHeroWindow(summary?.windows ?? []).hero?.usedPercent
+            let estimated = summary?.barIsEstimated ?? false
+            let working = store.isAnyWorking(for: group)
+            let needsUpdate = store.needsUpdateAttention(group)
+
+            let normalImg = Self.renderedGaugeImage(
+                group: group,
+                barPct: barPct,
+                estimated: estimated,
+                isWorking: working,
+                isSelected: false,
+                needsUpdate: needsUpdate
+            )
+            let selectedImg = Self.renderedGaugeImage(
+                group: group,
+                barPct: barPct,
+                estimated: estimated,
+                isWorking: working,
+                isSelected: true,
+                needsUpdate: needsUpdate
+            )
+
+            let item: UITabBarItem
+            if let existing = tabBar.items, index < existing.count, existing[index].tag == index,
+               coordinator.harnesses.indices.contains(index), coordinator.harnesses[index] == group {
+                item = existing[index]
+                item.image = normalImg
+                item.selectedImage = selectedImg
+            } else {
+                item = UITabBarItem(title: nil, image: normalImg, selectedImage: selectedImg)
+                item.tag = index
+                item.accessibilityLabel = needsUpdate ? "\(group.title), update available" : group.title
+            }
+            items.append(item)
+            if group == selected {
+                selectedItem = item
+            }
+        }
+
+        let orderChanged = coordinator.harnesses != docked || (tabBar.items?.count ?? 0) != items.count
+        coordinator.harnesses = docked
+        if orderChanged {
+            tabBar.setItems(items, animated: false)
+        }
+        if tabBar.selectedItem !== selectedItem {
+            tabBar.selectedItem = selectedItem
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UITabBarDelegate {
+        var store: AppStore
+        var harnesses: [HarnessGroup] = []
+
+        init(store: AppStore) {
+            self.store = store
+        }
+
+        func tabBar(_ tabBar: UITabBar, didSelect item: UITabBarItem) {
+            guard harnesses.indices.contains(item.tag) else { return }
+            let tapped = harnesses[item.tag]
+            if store.selectedHarnessFilter == tapped {
+                // Tapping the active harness toggles back to All.
+                store.selectedHarnessFilter = nil
+                tabBar.selectedItem = nil
+            } else {
+                store.selectedHarnessFilter = tapped
+            }
+        }
+    }
+}
+#endif
 
 // MARK: - Harness Switcher (fixed bottom Liquid Glass dock, matches desktop sidebar)
 
