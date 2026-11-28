@@ -88,7 +88,18 @@ export async function checkDictationServer(
   cfg: DictationSettings | undefined,
   timeoutMs = 4000
 ): Promise<DictationStatus> {
-  if (!isDictationConfigured(cfg)) return { ok: true, configured: false, healthy: false };
+  const isLocal = cfg?.mode === 'local';
+  if (!isDictationConfigured(cfg)) {
+    if (isLocal) {
+      return {
+        ok: true,
+        configured: true,
+        healthy: false,
+        error: 'Built-in dictation server is stopped. Start it in Settings → Dictation.',
+      };
+    }
+    return { ok: true, configured: false, healthy: false };
+  }
   const base = normalizeDictationBaseUrl(cfg.baseUrl);
   try {
     const res = await fetchWithTimeout(`${base}/v1/models`, { headers: authHeaders(cfg) }, timeoutMs);
@@ -151,8 +162,12 @@ export async function transcribeAudio(
   contentType: string,
   opts: { language?: string; prompt?: string } = {}
 ): Promise<DictationResult & { ok: true; text: string; timing: { upstreamMs: number } }> {
+  const isLocal = cfg?.mode === 'local';
   if (!isDictationConfigured(cfg)) {
-    throw new DictationError('Dictation is not set up. Add a server in Superharness Settings → Dictation.', 503);
+    const msg = isLocal
+      ? 'Built-in dictation server is not running. Start it in Superharness Settings → Dictation.'
+      : 'Dictation is not set up. Add a server in Superharness Settings → Dictation.';
+    throw new DictationError(msg, 503);
   }
   if (audio.length === 0) throw new DictationError('Empty audio payload', 400);
   const base = normalizeDictationBaseUrl(cfg.baseUrl);

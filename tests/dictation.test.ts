@@ -12,6 +12,12 @@ import {
   transcribeAudio,
 } from '../src/main/services/dictation';
 import { redactStateForClients } from '../src/main/services/controlServer';
+import {
+  buildHardwareProfile,
+  LocalDictationService,
+  recommendedModelForHardware,
+  resolveBackend,
+} from '../src/main/services/localDictation';
 import type { SuperHarnessState } from '../src/shared/types';
 
 interface Captured {
@@ -194,6 +200,107 @@ describe('ConfigStore dictation prefill', () => {
     } finally {
       process.env.HOME = prevHome;
       vi.resetModules();
+    }
+  });
+});
+
+describe('local built-in dictation service', () => {
+  it('recommends GPU vs CPU backends and models accurately across hardware profiles', () => {
+    const nvidia = buildHardwareProfile({
+      platform: 'linux',
+      arch: 'x64',
+      cpuCores: 24,
+      nvidiaGpu: { name: 'NVIDIA GeForce RTX 5090', vramMb: 32607 },
+      hasCudaToolkit: true,
+      hasUv: true,
+      hasPython: true,
+      hasFfmpeg: true,
+    });
+    expect(nvidia.hasGpu).toBe(true);
+    expect(nvidia.recommendedBackend).toBe('cuda');
+    expect(nvidia.recommendedModelId).toBe('large-v3-turbo-q8_0');
+    expect(resolveBackend('auto', nvidia)).toBe('cuda');
+    expect(resolveBackend('cpu', nvidia)).toBe('cpu');
+
+    const apple = buildHardwareProfile({
+      platform: 'darwin',
+      arch: 'arm64',
+      cpuCores: 10,
+      appleChipName: 'Apple M1 Max',
+      hasCudaToolkit: false,
+      hasUv: true,
+      hasPython: true,
+      hasFfmpeg: true,
+    });
+    expect(apple.hasGpu).toBe(true);
+    expect(apple.recommendedBackend).toBe('metal');
+    expect(apple.recommendedModelId).toBe('large-v3-turbo-q8_0');
+
+    const intel = buildHardwareProfile({
+      platform: 'linux',
+      arch: 'x64',
+      cpuCores: 16,
+      intelGpuName: 'Intel Arc Graphics',
+      hasCudaToolkit: false,
+      hasUv: true,
+      hasPython: true,
+      hasFfmpeg: true,
+    });
+    expect(intel.recommendedBackend).toBe('openvino');
+    expect(intel.recommendedModelId).toBe('OpenVINO/whisper-large-v3-turbo-fp16-ov');
+
+    const cpuOnly = buildHardwareProfile({
+      platform: 'linux',
+      arch: 'x64',
+      cpuCores: 8,
+      hasCudaToolkit: false,
+      hasUv: false,
+      hasPython: true,
+      hasFfmpeg: false,
+    });
+    expect(cpuOnly.hasGpu).toBe(false);
+    expect(cpuOnly.recommendedBackend).toBe('cpu');
+    expect(cpuOnly.recommendedModelId).toBe('small-q8_0');
+    expect(resolveBackend('cuda', cpuOnly)).toBe('cpu');
+    expect(recommendedModelForHardware('cpu', false)).toBe('small-q8_0');
+  });
+
+  it('reports clear local-mode errors when stopped and resolves external settings untouched', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-local-dict-'));
+    try {
+      const svc = new LocalDictationService(dir);
+      const ext = { mode: 'external' as const, baseUrl: 'http://10.0.0.5:8122', apiKey: 'secret' };
+      expect(svc.resolveEffectiveSettings(ext)).toEqual(ext);
+
+      const stoppedLocal = svc.resolveEffectiveSettings({ mode: 'local', baseUrl: 'http://ignored' });
+      expect(stoppedLocal?.baseUrl).toBe('');
+      const status = await checkDictationServer(stoppedLocal);
+      expect(status.configured).toBe(true);
+      expect(status.healthy).toBe(false);
+      expect(status.error).toMatch(/Built-in dictation server is stopped/i);
+
+      await expect(transcribeAudio(stoppedLocal, Buffer.from('x'), 'audio/wav')).rejects.toMatchObject({
+        statusCode: 503,
+      });
+
+      const state = await svc.getState();
+      expect(state.phase).toBe('stopped');
+      expect(state.models.length).toBeGreaterThanOrEqual(4);
+      expect(state.models.every((m) => !m.downloaded)).toBe(true);
+
+      // Simulate a downloaded model file (>1MB) and verify detection + delete
+      const small = state.models.find((m) => m.id === 'base-q8_0')!;
+      fs.mkdirSync(svc.modelsDir, { recursive: true });
+      fs.writeFileSync(path.join(svc.modelsDir, 'ggml-base-q8_0.bin'), Buffer.alloc(1_100_000));
+      const afterDl = await svc.getState();
+      expect(afterDl.models.find((m) => m.id === small.id)?.downloaded).toBe(true);
+
+      const delRes = await svc.deleteModel(small.id);
+      expect(delRes.ok).toBe(true);
+      const afterDel = await svc.getState();
+      expect(afterDel.models.find((m) => m.id === small.id)?.downloaded).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

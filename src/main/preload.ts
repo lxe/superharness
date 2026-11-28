@@ -78,6 +78,26 @@ const api: SuperHarnessApi = {
     ipcRenderer.invoke('sh:dictation-status', draft),
   transcribeAudio: (audio: Uint8Array, mimeType: string) =>
     ipcRenderer.invoke('sh:dictate', audio, mimeType),
+  getLocalDictationState: (refreshHardware?: boolean) =>
+    ipcRenderer.invoke('sh:local-dictation-state', refreshHardware),
+  downloadLocalDictationModel: (modelId: string) =>
+    ipcRenderer.invoke('sh:local-dictation-download', modelId),
+  cancelLocalDictationDownload: () =>
+    ipcRenderer.invoke('sh:local-dictation-cancel-download'),
+  deleteLocalDictationModel: (modelId: string) =>
+    ipcRenderer.invoke('sh:local-dictation-delete-model', modelId),
+  startLocalDictationServer: (opts?: Partial<import('../shared/types').LocalDictationSettings>) =>
+    ipcRenderer.invoke('sh:local-dictation-start', opts),
+  stopLocalDictationServer: () =>
+    ipcRenderer.invoke('sh:local-dictation-stop'),
+  onLocalDictationState: (cb: (state: import('../shared/types').LocalDictationState) => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      state: import('../shared/types').LocalDictationState
+    ) => cb(state);
+    ipcRenderer.on('sh:local-dictation-state', listener);
+    return () => ipcRenderer.removeListener('sh:local-dictation-state', listener);
+  },
   getMobileAccessInfo: () => ipcRenderer.invoke('sh:mobile-info'),
   openPairing: () => ipcRenderer.invoke('sh:pairing-open'),
   closePairing: () => ipcRenderer.invoke('sh:pairing-close'),

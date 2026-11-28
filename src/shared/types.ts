@@ -480,12 +480,29 @@ export interface PairedDevice {
   lastSeenAt?: number;
 }
 
+export type DictationMode = 'external' | 'local';
+export type LocalDictationBackend = 'auto' | 'cuda' | 'metal' | 'openvino' | 'cpu';
+export type LocalDictationResolvedBackend = 'cuda' | 'metal' | 'openvino' | 'cpu';
+
+export interface LocalDictationSettings {
+  /** Model ID from the built-in catalog (e.g. 'large-v3-turbo-q8_0' or 'small-q8_0'). */
+  modelId: string;
+  /** Accelerator preference; 'auto' picks CUDA / Metal / OpenVINO when available, else CPU. */
+  backend: LocalDictationBackend;
+  /** Automatically start the built-in server when Superharness launches. */
+  autoStart?: boolean;
+  /** Optional loopback port (0 or omitted picks a free port automatically). */
+  port?: number;
+}
+
 /**
- * The desktop's one dictation server: an OpenAI-compatible transcription endpoint
- * (POST {baseUrl}/v1/audio/transcriptions). Phones never talk to it directly; they send
- * audio to the host's /api/dictate, which proxies it here.
+ * The desktop's one dictation server: either an external OpenAI-compatible transcription endpoint
+ * (POST {baseUrl}/v1/audio/transcriptions) or Superharness's built-in local Whisper server.
+ * Phones never talk to it directly; they send audio to the host's /api/dictate, which proxies it.
  */
 export interface DictationSettings {
+  /** 'external' (default) or 'local' (built-in self-hosted Whisper server). */
+  mode?: DictationMode;
   baseUrl: string;
   /** Sent as `Authorization: Bearer <apiKey>` when set. */
   apiKey?: string;
@@ -493,6 +510,65 @@ export interface DictationSettings {
   language?: string;
   /** Desktop shortcut that toggles recording in the focused composer (default Ctrl+Shift+Space). */
   shortcut?: string;
+  /** Settings for the built-in local dictation server when mode === 'local'. */
+  local?: LocalDictationSettings;
+}
+
+export interface LocalDictationHardware {
+  platform: string;
+  arch: string;
+  cpuCores: number;
+  hasGpu: boolean;
+  gpuName?: string;
+  vramMb?: number;
+  hasCudaToolkit: boolean;
+  recommendedBackend: LocalDictationResolvedBackend;
+  availableBackends: LocalDictationResolvedBackend[];
+  recommendedModelId: string;
+  hasUv: boolean;
+  hasPython: boolean;
+  hasFfmpeg: boolean;
+}
+
+export interface LocalDictationModelInfo {
+  id: string;
+  label: string;
+  description: string;
+  engine: 'whispercpp' | 'openvino';
+  sizeBytes: number;
+  tier: 'gpu' | 'cpu' | 'any';
+  recommended: boolean;
+  downloaded: boolean;
+  localPath?: string;
+  downloadedBytes?: number;
+}
+
+export interface LocalDictationDownloadState {
+  modelId: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+}
+
+export type LocalDictationServerPhase =
+  | 'stopped'
+  | 'installing'
+  | 'starting'
+  | 'running'
+  | 'error';
+
+export interface LocalDictationState {
+  hardware: LocalDictationHardware;
+  models: LocalDictationModelInfo[];
+  phase: LocalDictationServerPhase;
+  statusMessage?: string;
+  error?: string;
+  activeModelId?: string;
+  activeBackend?: LocalDictationResolvedBackend;
+  port?: number;
+  baseUrl?: string;
+  download?: LocalDictationDownloadState;
+  runtimeInstalled: boolean;
 }
 
 export interface DictationStatus {
@@ -809,6 +885,14 @@ export interface SuperHarnessApi {
   getDictationStatus: (draft?: DictationSettings) => Promise<DictationStatus>;
   /** Sends recorded audio to the main process, which proxies it to the dictation server. */
   transcribeAudio: (audio: Uint8Array, mimeType: string) => Promise<DictationResult>;
+  /** Built-in local Whisper dictation server management. */
+  getLocalDictationState: (refreshHardware?: boolean) => Promise<LocalDictationState>;
+  downloadLocalDictationModel: (modelId: string) => Promise<{ ok: boolean; error?: string }>;
+  cancelLocalDictationDownload: () => Promise<{ ok: boolean }>;
+  deleteLocalDictationModel: (modelId: string) => Promise<{ ok: boolean; error?: string }>;
+  startLocalDictationServer: (opts?: Partial<LocalDictationSettings>) => Promise<{ ok: boolean; error?: string }>;
+  stopLocalDictationServer: () => Promise<{ ok: boolean }>;
+  onLocalDictationState: (cb: (state: LocalDictationState) => void) => () => void;
   getMobileAccessInfo: () => Promise<MobileAccessInfo>;
   /** Starts pairing: a fresh one-time code plus the QR code that carries it. */
   openPairing: () => Promise<PairingSession | { error: string }>;

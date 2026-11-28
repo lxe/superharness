@@ -24,6 +24,7 @@ import { createProjectDirectory, HarnessCatalogService } from './services/catalo
 import { ControlServer } from './services/controlServer';
 import { LiveModelApplier } from './services/liveModelApplier';
 import { checkDictationServer, transcribeAudio } from './services/dictation';
+import { LocalDictationService } from './services/localDictation';
 import { PairingService } from './services/pairing';
 import { BonjourAdvertiser } from './services/bonjourAdvertiser';
 import { buildPairingUrl, defaultDesktopName, mobileAddresses } from './services/mobileAccess';
@@ -673,6 +674,11 @@ const liveModelApplier = new LiveModelApplier({
 
 registry.setLivePickPendingLookup((id) => liveModelApplier.hasPending(id));
 
+const localDictation = new LocalDictationService();
+localDictation.subscribe((state) => {
+  broadcastToRenderer('sh:local-dictation-state', state);
+});
+
 const controlServer = new ControlServer(
   store,
   registry,
@@ -682,6 +688,7 @@ const controlServer = new ControlServer(
   },
   {
     getUsage: async (force) => usageService.getUsage(force),
+    resolveDictationSettings: (saved) => localDictation.resolveEffectiveSettings(saved),
     onOrganize: (actions) => liveModelApplier.note(actions),
     getCatalog: async (force) => {
       let { sessions } = registry.getCached();
@@ -1164,6 +1171,9 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('sh:update-settings', async (_ev, patch: Partial<SuperHarnessSettings>) => {
     const next = store.updateSettings(patch);
+    if (patch.dictation && patch.dictation.mode === 'external' && localDictation.isRunning()) {
+      void localDictation.stop();
+    }
     void refreshAndBroadcast();
     return next;
   });
@@ -1172,22 +1182,42 @@ function registerIpcHandlers(): void {
   ipcMain.handle('sh:get-summary-stats', async () => sessionSummarizer.getUsageStats());
   ipcMain.handle('sh:reset-summary-stats', async () => sessionSummarizer.resetUsageStats());
 
-  ipcMain.handle('sh:dictation-status', async (_ev, draft?: DictationSettings) =>
-    checkDictationServer(draft ?? store.getState().settings.dictation)
-  );
+  ipcMain.handle('sh:dictation-status', async (_ev, draft?: DictationSettings) => {
+    const raw = draft ?? store.getState().settings.dictation;
+    return checkDictationServer(localDictation.resolveEffectiveSettings(raw));
+  });
 
   ipcMain.handle(
     'sh:dictate',
     async (_ev, audio: Uint8Array, mimeType: string): Promise<DictationResult> => {
       try {
         const buf = Buffer.from(audio.buffer, audio.byteOffset, audio.byteLength);
-        const res = await transcribeAudio(store.getState().settings.dictation, buf, mimeType);
+        const effective = localDictation.resolveEffectiveSettings(store.getState().settings.dictation);
+        const res = await transcribeAudio(effective, buf, mimeType);
         return { ok: true, text: res.text, timing: res.timing };
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
     }
   );
+
+  ipcMain.handle('sh:local-dictation-state', async (_ev, refreshHardware?: boolean) =>
+    localDictation.getState(Boolean(refreshHardware))
+  );
+  ipcMain.handle('sh:local-dictation-download', async (_ev, modelId: string) =>
+    localDictation.downloadModel(modelId)
+  );
+  ipcMain.handle('sh:local-dictation-cancel-download', async () =>
+    localDictation.cancelDownload()
+  );
+  ipcMain.handle('sh:local-dictation-delete-model', async (_ev, modelId: string) =>
+    localDictation.deleteModel(modelId)
+  );
+  ipcMain.handle('sh:local-dictation-start', async (_ev, opts?: Partial<import('../shared/types').LocalDictationSettings>) => {
+    const saved = store.getState().settings.dictation?.local;
+    return localDictation.start({ ...saved, ...opts });
+  });
+  ipcMain.handle('sh:local-dictation-stop', async () => localDictation.stop());
 
   // Pairing codes go to the renderer only (shown in Settings → Mobile); never logged.
   ipcMain.handle('sh:mobile-info', async (): Promise<MobileAccessInfo> => ({
@@ -1406,6 +1436,7 @@ app.whenReady().then(async () => {
   createWindow();
   liveSync.start();
   harnessUpdates.start();
+  void localDictation.autoStartIfConfigured(store.getState().settings.dictation);
   schedulePolling(store.getState().settings.pollIntervalMs);
   // Claude tmux sessions that died with the last boot come back in tmux sessions of the same name.
   void claudeTmuxRecords
@@ -1433,11 +1464,16 @@ app.whenReady().then(async () => {
   });
 });
 
+app.on('before-quit', () => {
+  void localDictation.stop();
+});
+
 app.on('window-all-closed', () => {
   if (pollTimer) clearInterval(pollTimer);
   if (usageTimer) clearInterval(usageTimer);
   liveSync.stop();
   harnessUpdates.stop();
+  void localDictation.stop();
   dispatcher.shutdown();
   bonjourAdvertiser.stop();
   controlServer.close();
