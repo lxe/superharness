@@ -996,84 +996,127 @@ enum MachineSwipe {
 // MARK: - Native iOS 26 Liquid Glass Tab Bar Harness Switcher
 
 #if canImport(UIKit)
-/// SwiftUI host around `SHNativeHarnessTabBar` that adds long-press shortcut sheets
-/// (`New Session` / `Usage`), hold-and-drag harness reordering, and smooth filter animations
-/// while preserving iOS 26's native floating Liquid Glass `UITabBar` lensing pill.
+/// SwiftUI host around `SHNativeHarnessTabBar` that adds per-slot anchored long-press
+/// shortcut sheets (`New Session` / `Usage`), a lifted drag-reorder ghost, live 120Hz
+/// working progress shimmer overlays, and smooth filter animations on top of iOS 26's
+/// native floating Liquid Glass `UITabBar`.
 @available(iOS 26.0, *)
 private struct SHNativeHarnessTabBarHost: View {
     @Bindable var store: AppStore
+
+    private struct DragState: Equatable {
+        var harness: HarnessGroup
+        var x: CGFloat
+    }
+
     @State private var shortcutsHarness: HarnessGroup? = nil
-    @State private var draggingHarness: HarnessGroup? = nil
+    @State private var drag: DragState? = nil
+    @State private var slotFrames: [CGRect] = []
+    @State private var barSize: CGSize = .zero
+
+    private func slotRect(at index: Int, count: Int) -> CGRect {
+        if index < slotFrames.count, slotFrames[index].width > 1 {
+            return slotFrames[index]
+        }
+        let w = max(barSize.width, 1) / CGFloat(max(count, 1))
+        let h = max(barSize.height, 58)
+        return CGRect(x: CGFloat(index) * w, y: 0, width: w, height: h)
+    }
 
     var body: some View {
-        ZStack {
+        let docked = store.dockHarnesses
+        ZStack(alignment: .topLeading) {
             SHNativeHarnessTabBar(
                 store: store,
+                draggedHarness: drag?.harness,
                 onLongPressShortcuts: { group in
                     shortcutsHarness = group
                 },
-                onDraggingHarnessChange: { group in
-                    withAnimation(.easeOut(duration: 0.15)) {
-                        draggingHarness = group
+                onDragChange: { harness, x in
+                    if let harness, let x {
+                        drag = DragState(harness: harness, x: x)
+                    } else {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.8)) {
+                            drag = nil
+                        }
+                    }
+                },
+                onSlotFramesChange: { frames in
+                    if frames != slotFrames {
+                        slotFrames = frames
                     }
                 }
             )
+            .onGeometryChange(for: CGSize.self) { geo in
+                geo.size
+            } action: { newSize in
+                if newSize != barSize { barSize = newSize }
+            }
 
-            // Live animated SHRadialGauge overlay for actively working harnesses so the
-            // continuous progress shimmer wave stays silky 120Hz while idle tabs get full
-            // native iOS 26 Liquid Glass optical lensing inside UITabBar.
-            HStack(spacing: 0) {
-                ForEach(store.dockHarnesses, id: \.self) { group in
-                    let working = store.isAnyWorking(for: group)
-                    let isSelected = store.selectedHarnessFilter == group
-                    let summary = store.usage?[group]
-                    let barPct = summary?.barPercent ?? UsageMetrics.pickHeroWindow(summary?.windows ?? []).hero?.usedPercent
-                    let needsUpdate = store.needsUpdateAttention(group)
-                    ZStack(alignment: .topTrailing) {
-                        if working {
-                            SHRadialGauge(
-                                value: barPct,
-                                tint: SHColor.harness(group),
-                                estimated: summary?.barIsEstimated ?? false,
-                                isWorking: true,
-                                isActive: isSelected,
-                                size: 36
-                            ) {
-                                HarnessLogoView(group: group, size: 16)
-                                    .opacity(isSelected ? 1.0 : 0.85)
-                            }
-                            if needsUpdate {
-                                Circle()
-                                    .fill(SHColor.statusWarning)
-                                    .frame(width: 8, height: 8)
-                                    .overlay(Circle().stroke(SHColor.surfaceRail, lineWidth: 1.5))
-                                    .offset(x: 1, y: -1)
-                            }
-                        }
+            // Per-slot invisible anchors for .confirmationDialog (so the popover chevron points
+            // directly at the held gauge) + live animated SHRadialGauge for working harnesses.
+            ForEach(Array(docked.enumerated()), id: \.element) { index, group in
+                let rect = slotRect(at: index, count: docked.count)
+                let isDragged = drag?.harness == group
+                let working = store.isAnyWorking(for: group)
+                let isSelected = store.selectedHarnessFilter == group
+                let summary = store.usage?[group]
+                let barPct = summary?.barPercent ?? UsageMetrics.pickHeroWindow(summary?.windows ?? []).hero?.usedPercent
+                let needsUpdate = store.needsUpdateAttention(group)
+
+                ZStack {
+                    Color.clear
+                    if working && !isDragged {
+                        SHNativeHarnessTabBar.gaugeView(
+                            group: group,
+                            barPct: barPct,
+                            estimated: summary?.barIsEstimated ?? false,
+                            isWorking: true,
+                            isSelected: isSelected,
+                            needsUpdate: needsUpdate
+                        )
                     }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 40)
+                }
+                .frame(width: rect.width, height: rect.height)
+                .position(x: rect.midX, y: rect.midY)
+                .allowsHitTesting(false)
+                .confirmationDialog(
+                    group.title,
+                    isPresented: Binding(
+                        get: { shortcutsHarness == group },
+                        set: { if !$0, shortcutsHarness == group { shortcutsHarness = nil } }
+                    ),
+                    titleVisibility: .visible
+                ) {
+                    Button("New \(group.title) Session") { store.openDraftChat(for: group) }
+                    Button("\(group.title) Usage") { store.openUsageSheet(for: group) }
+                } message: {
+                    Text("Hold and drag a gauge to reorder the harnesses.")
                 }
             }
-            .padding(.horizontal, 4)
-            .allowsHitTesting(false)
-        }
-        .scaleEffect(draggingHarness != nil ? 1.03 : 1.0)
-        .animation(.spring(response: 0.25, dampingFraction: 0.78), value: draggingHarness)
-        .confirmationDialog(
-            shortcutsHarness?.title ?? "",
-            isPresented: Binding(
-                get: { shortcutsHarness != nil },
-                set: { if !$0 { shortcutsHarness = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            if let group = shortcutsHarness {
-                Button("New \(group.title) Session") { store.openDraftChat(for: group) }
-                Button("\(group.title) Usage") { store.openUsageSheet(for: group) }
+
+            // Lifted drag ghost that follows the finger cleanly while reordering.
+            if let drag, let idx = docked.firstIndex(of: drag.harness) {
+                let rect = slotRect(at: idx, count: docked.count)
+                let group = drag.harness
+                let summary = store.usage?[group]
+                let barPct = summary?.barPercent ?? UsageMetrics.pickHeroWindow(summary?.windows ?? []).hero?.usedPercent
+                let clampedX = min(max(drag.x, 26), max(barSize.width - 26, 26))
+
+                SHNativeHarnessTabBar.gaugeView(
+                    group: group,
+                    barPct: barPct,
+                    estimated: summary?.barIsEstimated ?? false,
+                    isWorking: store.isAnyWorking(for: group),
+                    isSelected: true,
+                    needsUpdate: store.needsUpdateAttention(group)
+                )
+                .scaleEffect(1.18)
+                .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
+                .position(x: clampedX, y: rect.midY - 6)
+                .allowsHitTesting(false)
+                .zIndex(10)
             }
-        } message: {
-            Text("Hold and drag a gauge to reorder the harnesses.")
         }
         .accessibilityAction(named: "Next Machine") { Task { await store.switchMachine(offset: 1) } }
     }
@@ -1082,8 +1125,10 @@ private struct SHNativeHarnessTabBarHost: View {
 @available(iOS 26.0, *)
 private struct SHNativeHarnessTabBar: UIViewRepresentable {
     @Bindable var store: AppStore
+    let draggedHarness: HarnessGroup?
     let onLongPressShortcuts: (HarnessGroup) -> Void
-    let onDraggingHarnessChange: (HarnessGroup?) -> Void
+    let onDragChange: (HarnessGroup?, CGFloat?) -> Void
+    let onSlotFramesChange: ([CGRect]) -> Void
 
     @MainActor
     private static let iconCache: NSCache<NSString, UIImage> = {
@@ -1099,26 +1144,18 @@ private struct SHNativeHarnessTabBar: UIViewRepresentable {
     }()
 
     @MainActor
-    private static func renderedGaugeImage(
+    static func gaugeView(
         group: HarnessGroup,
         barPct: Double?,
         estimated: Bool,
         isWorking: Bool,
         isSelected: Bool,
         needsUpdate: Bool
-    ) -> UIImage {
-        // Working harnesses render as live animated SwiftUI SHRadialGauge overlays so the
-        // progress shimmer animates continuously without rasterizing every frame.
-        if isWorking { return transparentPlaceholder }
-        let pctBucket = barPct.map { Int(($0 * 2).rounded()) } ?? -1
-        let key = "\(group.rawValue)|\(pctBucket)|\(estimated ? 1 : 0)|\(isWorking ? 1 : 0)|\(isSelected ? 1 : 0)|\(needsUpdate ? 1 : 0)" as NSString
-        if let hit = iconCache.object(forKey: key) { return hit }
-
-        let tint = SHColor.harness(group)
-        let gauge = ZStack(alignment: .topTrailing) {
+    ) -> some View {
+        ZStack(alignment: .topTrailing) {
             SHRadialGauge(
                 value: barPct,
-                tint: tint,
+                tint: SHColor.harness(group),
                 estimated: estimated,
                 isWorking: isWorking,
                 isActive: isSelected,
@@ -1136,7 +1173,33 @@ private struct SHNativeHarnessTabBar: UIViewRepresentable {
             }
         }
         .frame(width: 40, height: 40)
+    }
 
+    @MainActor
+    private static func renderedGaugeImage(
+        group: HarnessGroup,
+        barPct: Double?,
+        estimated: Bool,
+        isWorking: Bool,
+        isSelected: Bool,
+        needsUpdate: Bool,
+        isHiddenForDrag: Bool
+    ) -> UIImage {
+        // Working harnesses render as live animated SwiftUI overlays; dragged harnesses render
+        // as a lifted floating ghost above the dock.
+        if isWorking || isHiddenForDrag { return transparentPlaceholder }
+        let pctBucket = barPct.map { Int(($0 * 2).rounded()) } ?? -1
+        let key = "\(group.rawValue)|\(pctBucket)|\(estimated ? 1 : 0)|\(isSelected ? 1 : 0)|\(needsUpdate ? 1 : 0)" as NSString
+        if let hit = iconCache.object(forKey: key) { return hit }
+
+        let gauge = gaugeView(
+            group: group,
+            barPct: barPct,
+            estimated: estimated,
+            isWorking: false,
+            isSelected: isSelected,
+            needsUpdate: needsUpdate
+        )
         let renderer = ImageRenderer(content: gauge)
         renderer.scale = 3.0
         let img = (renderer.uiImage ?? UIImage()).withRenderingMode(.alwaysOriginal)
@@ -1148,16 +1211,20 @@ private struct SHNativeHarnessTabBar: UIViewRepresentable {
         Coordinator(
             store: store,
             onLongPressShortcuts: onLongPressShortcuts,
-            onDraggingHarnessChange: onDraggingHarnessChange
+            onDragChange: onDragChange,
+            onSlotFramesChange: onSlotFramesChange
         )
     }
 
-    func makeUIView(context: Context) -> UITabBar {
-        let tabBar = UITabBar()
+    func makeUIView(context: Context) -> SHTrackedTabBar {
+        let tabBar = SHTrackedTabBar()
         tabBar.delegate = context.coordinator
         tabBar.isTranslucent = true
         tabBar.tintColor = UIColor(SHColor.inkPrimary)
         tabBar.unselectedItemTintColor = UIColor(SHColor.inkMuted)
+        tabBar.onSlotFramesDidLayout = { [weak coord = context.coordinator] frames in
+            coord?.reportSlotFrames(frames)
+        }
 
         let longPress = UILongPressGestureRecognizer(
             target: context.coordinator,
@@ -1175,21 +1242,22 @@ private struct SHNativeHarnessTabBar: UIViewRepresentable {
         return tabBar
     }
 
-    func updateUIView(_ uiView: UITabBar, context: Context) {
+    func updateUIView(_ uiView: SHTrackedTabBar, context: Context) {
         context.coordinator.store = store
         context.coordinator.onLongPressShortcuts = onLongPressShortcuts
-        context.coordinator.onDraggingHarnessChange = onDraggingHarnessChange
+        context.coordinator.onDragChange = onDragChange
+        context.coordinator.onSlotFramesChange = onSlotFramesChange
         syncItems(on: uiView, coordinator: context.coordinator)
     }
 
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITabBar, context: Context) -> CGSize? {
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: SHTrackedTabBar, context: Context) -> CGSize? {
         let w = proposal.width ?? uiView.bounds.width
         guard w > 1 else { return nil }
         let fitting = uiView.sizeThatFits(CGSize(width: w, height: .greatestFiniteMagnitude))
         return CGSize(width: w, height: max(58, fitting.height))
     }
 
-    private func syncItems(on tabBar: UITabBar, coordinator: Coordinator) {
+    private func syncItems(on tabBar: SHTrackedTabBar, coordinator: Coordinator) {
         let docked = store.dockHarnesses
         let selected = store.selectedHarnessFilter
 
@@ -1203,13 +1271,7 @@ private struct SHNativeHarnessTabBar: UIViewRepresentable {
         }
 
         let prevHarnesses = coordinator.harnesses
-        let existingItemsByGroup: [HarnessGroup: UITabBarItem] = {
-            guard let existing = tabBar.items, existing.count == prevHarnesses.count else { return [:] }
-            var map: [HarnessGroup: UITabBarItem] = [:]
-            for (i, g) in prevHarnesses.enumerated() { map[g] = existing[i] }
-            return map
-        }()
-
+        let orderChanged = prevHarnesses != docked || (tabBar.items?.count ?? 0) != docked.count
         var items: [UITabBarItem] = []
         var selectedItem: UITabBarItem? = nil
 
@@ -1219,6 +1281,7 @@ private struct SHNativeHarnessTabBar: UIViewRepresentable {
             let estimated = summary?.barIsEstimated ?? false
             let working = store.isAnyWorking(for: group)
             let needsUpdate = store.needsUpdateAttention(group)
+            let isHiddenForDrag = (draggedHarness == group)
 
             let normalImg = Self.renderedGaugeImage(
                 group: group,
@@ -1226,7 +1289,8 @@ private struct SHNativeHarnessTabBar: UIViewRepresentable {
                 estimated: estimated,
                 isWorking: working,
                 isSelected: false,
-                needsUpdate: needsUpdate
+                needsUpdate: needsUpdate,
+                isHiddenForDrag: isHiddenForDrag
             )
             let selectedImg = Self.renderedGaugeImage(
                 group: group,
@@ -1234,13 +1298,15 @@ private struct SHNativeHarnessTabBar: UIViewRepresentable {
                 estimated: estimated,
                 isWorking: working,
                 isSelected: true,
-                needsUpdate: needsUpdate
+                needsUpdate: needsUpdate,
+                isHiddenForDrag: isHiddenForDrag
             )
 
+            // When the order changes, build fresh UITabBarItems instead of mutating tags on
+            // reused instances so iOS 26's internal Liquid Glass layout never corrupts.
             let item: UITabBarItem
-            if let reused = existingItemsByGroup[group] {
-                item = reused
-                item.tag = index
+            if !orderChanged, let existing = tabBar.items, index < existing.count {
+                item = existing[index]
                 item.image = normalImg
                 item.selectedImage = selectedImg
             } else {
@@ -1254,13 +1320,84 @@ private struct SHNativeHarnessTabBar: UIViewRepresentable {
             }
         }
 
-        let orderChanged = prevHarnesses != docked || (tabBar.items?.count ?? 0) != items.count
         coordinator.harnesses = docked
         if orderChanged {
-            tabBar.setItems(items, animated: !prevHarnesses.isEmpty)
+            tabBar.setItems(items, animated: false)
+            tabBar.setNeedsLayout()
+            tabBar.layoutIfNeeded()
         }
         if tabBar.selectedItem !== selectedItem {
             tabBar.selectedItem = selectedItem
+        }
+    }
+
+    /// Subclass of `UITabBar` that reports the exact laid-out frames of its tab slots so
+    /// working-gauge overlays, long-press popover chevrons, and drag ghosts align to the pixel.
+    final class SHTrackedTabBar: UITabBar {
+        var onSlotFramesDidLayout: (([CGRect]) -> Void)?
+        private var lastReportedFrames: [CGRect] = []
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            let count = items?.count ?? 0
+            guard count > 0, bounds.width > 1, bounds.height > 1 else { return }
+
+            // Find the laid-out UITabBarButton subviews (or image centers) sorted left-to-right.
+            var buttonFrames: [CGRect] = []
+            func collectButtons(in view: UIView) {
+                for sub in view.subviews {
+                    let cls = String(describing: type(of: sub))
+                    if cls.contains("TabBarButton") || cls.contains("PlatterTab") {
+                        let f = sub.convert(sub.bounds, to: self)
+                        if f.width > 10 && f.height > 10 {
+                            buttonFrames.append(f)
+                            continue
+                        }
+                    }
+                    collectButtons(in: sub)
+                }
+            }
+            collectButtons(in: self)
+            buttonFrames.sort { $0.minX < $1.minX }
+
+            let resolved: [CGRect]
+            if buttonFrames.count == count {
+                resolved = buttonFrames
+            } else {
+                // Fallback: inspect UIImageViews inside the tab bar for exact vertical center.
+                var imgCentersY: [CGFloat] = []
+                func collectImageCenters(in view: UIView) {
+                    for sub in view.subviews {
+                        if let iv = sub as? UIImageView, iv.bounds.width >= 30, iv.bounds.width <= 48 {
+                            let f = iv.convert(iv.bounds, to: self)
+                            if f.midY > 4 && f.midY < bounds.height {
+                                imgCentersY.append(f.midY)
+                            }
+                        }
+                        collectImageCenters(in: sub)
+                    }
+                }
+                collectImageCenters(in: self)
+                let midY = imgCentersY.isEmpty ? (bounds.height * 0.5) : (imgCentersY.reduce(0, +) / CGFloat(imgCentersY.count))
+                let slotW = bounds.width / CGFloat(count)
+                let slotH: CGFloat = 44
+                resolved = (0..<count).map { i in
+                    CGRect(x: CGFloat(i) * slotW, y: midY - slotH * 0.5, width: slotW, height: slotH)
+                }
+            }
+
+            let changed = resolved.count != lastReportedFrames.count || zip(resolved, lastReportedFrames).contains {
+                abs($0.origin.x - $1.origin.x) > 0.5 ||
+                abs($0.origin.y - $1.origin.y) > 0.5 ||
+                abs($0.width - $1.width) > 0.5 ||
+                abs($0.height - $1.height) > 0.5
+            }
+            if changed {
+                lastReportedFrames = resolved
+                DispatchQueue.main.async { [weak self] in
+                    self?.onSlotFramesDidLayout?(resolved)
+                }
+            }
         }
     }
 
@@ -1268,11 +1405,13 @@ private struct SHNativeHarnessTabBar: UIViewRepresentable {
     final class Coordinator: NSObject, UITabBarDelegate, UIGestureRecognizerDelegate {
         var store: AppStore
         var onLongPressShortcuts: (HarnessGroup) -> Void
-        var onDraggingHarnessChange: (HarnessGroup?) -> Void
+        var onDragChange: (HarnessGroup?, CGFloat?) -> Void
+        var onSlotFramesChange: ([CGRect]) -> Void
         var harnesses: [HarnessGroup] = []
-        weak var tabBar: UITabBar?
+        weak var tabBar: SHTrackedTabBar?
         weak var longPress: UILongPressGestureRecognizer?
 
+        private var slotFrames: [CGRect] = []
         private var heldHarness: HarnessGroup? = nil
         private var startX: CGFloat = 0
         private var maxMoveX: CGFloat = 0
@@ -1281,23 +1420,23 @@ private struct SHNativeHarnessTabBar: UIViewRepresentable {
         init(
             store: AppStore,
             onLongPressShortcuts: @escaping (HarnessGroup) -> Void,
-            onDraggingHarnessChange: @escaping (HarnessGroup?) -> Void
+            onDragChange: @escaping (HarnessGroup?, CGFloat?) -> Void,
+            onSlotFramesChange: @escaping ([CGRect]) -> Void
         ) {
             self.store = store
             self.onLongPressShortcuts = onLongPressShortcuts
-            self.onDraggingHarnessChange = onDraggingHarnessChange
+            self.onDragChange = onDragChange
+            self.onSlotFramesChange = onSlotFramesChange
+        }
+
+        func reportSlotFrames(_ frames: [CGRect]) {
+            slotFrames = frames
+            onSlotFramesChange(frames)
         }
 
         func tabBar(_ tabBar: UITabBar, didSelect item: UITabBarItem) {
             guard Date() >= ignoreSelectUntil, heldHarness == nil else {
-                // Restore current selection without toggling after a long-press or reorder.
-                if let current = store.selectedHarnessFilter,
-                   let idx = harnesses.firstIndex(of: current),
-                   let items = tabBar.items, idx < items.count {
-                    tabBar.selectedItem = items[idx]
-                } else {
-                    tabBar.selectedItem = nil
-                }
+                restoreSelection(on: tabBar)
                 return
             }
             guard harnesses.indices.contains(item.tag) else { return }
@@ -1313,16 +1452,33 @@ private struct SHNativeHarnessTabBar: UIViewRepresentable {
             }
         }
 
+        private func restoreSelection(on tabBar: UITabBar) {
+            if let current = store.selectedHarnessFilter,
+               let idx = harnesses.firstIndex(of: current),
+               let items = tabBar.items, idx < items.count {
+                tabBar.selectedItem = items[idx]
+            } else {
+                tabBar.selectedItem = nil
+            }
+        }
+
         func gestureRecognizer(
             _ gestureRecognizer: UIGestureRecognizer,
             shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            // Allow UITabBar's native tap & quick drag-scrubbing to work freely until the 0.42s hold fires.
-            true
+            // Allow UITabBar's native tap & quick drag-scrubbing while the long press is still
+            // waiting; once the 0.42s hold triggers, take exclusive ownership of the gesture.
+            gestureRecognizer.state == .possible
         }
 
         private func slotIndex(for x: CGFloat, in width: CGFloat) -> Int? {
             guard !harnesses.isEmpty, width > 1 else { return nil }
+            if slotFrames.count == harnesses.count {
+                if let exact = slotFrames.firstIndex(where: { x >= $0.minX && x <= $0.maxX }) {
+                    return exact
+                }
+                return slotFrames.enumerated().min(by: { abs($0.element.midX - x) < abs($1.element.midX - x) })?.offset
+            }
             let slotW = width / CGFloat(harnesses.count)
             let raw = Int((x / slotW).rounded(.down))
             return min(max(raw, 0), harnesses.count - 1)
@@ -1340,17 +1496,16 @@ private struct SHNativeHarnessTabBar: UIViewRepresentable {
                 startX = pt.x
                 maxMoveX = 0
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                onDraggingHarnessChange(group)
+                onDragChange(group, pt.x)
 
             case .changed:
                 guard let held = heldHarness,
                       let idx = slotIndex(for: pt.x, in: tb.bounds.width) else { return }
                 maxMoveX = max(maxMoveX, abs(pt.x - startX))
+                onDragChange(held, pt.x)
                 let target = harnesses[idx]
                 if target != held {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        store.moveHarness(held, onto: target)
-                    }
+                    store.moveHarness(held, onto: target)
                     UISelectionFeedbackGenerator().selectionChanged()
                 }
 
@@ -1359,7 +1514,8 @@ private struct SHNativeHarnessTabBar: UIViewRepresentable {
                 let moved = maxMoveX
                 heldHarness = nil
                 ignoreSelectUntil = Date().addingTimeInterval(0.35)
-                onDraggingHarnessChange(nil)
+                onDragChange(nil, nil)
+                restoreSelection(on: tb)
                 if gesture.state == .ended, let finishedHarness, moved < 12 {
                     onLongPressShortcuts(finishedHarness)
                 }
