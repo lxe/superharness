@@ -1025,98 +1025,105 @@ private struct SHNativeHarnessTabBarHost: View {
 
     var body: some View {
         let docked = store.dockHarnesses
-        ZStack(alignment: .topLeading) {
-            SHNativeHarnessTabBar(
-                store: store,
-                draggedHarness: drag?.harness,
-                onLongPressShortcuts: { group in
-                    shortcutsHarness = group
-                },
-                onDragChange: { harness, x in
-                    if let harness, let x {
-                        drag = DragState(harness: harness, x: x)
-                    } else {
-                        withAnimation(.spring(response: 0.24, dampingFraction: 0.8)) {
-                            drag = nil
+        // IMPORTANT: Overlays MUST be attached via `.overlay` (never inside a `ZStack` with
+        // `.position(...)`), because `.position(...)` inside a `ZStack` expands the container
+        // to `.infinity` height and pushes the bottom safe-area inset up to the top of the screen!
+        SHNativeHarnessTabBar(
+            store: store,
+            draggedHarness: drag?.harness,
+            onLongPressShortcuts: { group in
+                shortcutsHarness = group
+            },
+            onDragChange: { harness, x in
+                if let harness, let x {
+                    drag = DragState(harness: harness, x: x)
+                } else {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.8)) {
+                        drag = nil
+                    }
+                }
+            },
+            onSlotFramesChange: { frames in
+                if frames != slotFrames {
+                    slotFrames = frames
+                }
+            }
+        )
+        .onGeometryChange(for: CGSize.self) { geo in
+            geo.size
+        } action: { newSize in
+            if newSize != barSize { barSize = newSize }
+        }
+        .overlay(alignment: .topLeading) {
+            ZStack(alignment: .topLeading) {
+                // Per-slot invisible anchors for .confirmationDialog (so the popover chevron points
+                // directly at the held gauge) + live animated SHRadialGauge for working harnesses.
+                ForEach(Array(docked.enumerated()), id: \.element) { index, group in
+                    let rect = slotRect(at: index, count: docked.count)
+                    let isDragged = drag?.harness == group
+                    let working = store.isAnyWorking(for: group)
+                    let isSelected = store.selectedHarnessFilter == group
+                    let summary = store.usage?[group]
+                    let barPct = summary?.barPercent ?? UsageMetrics.pickHeroWindow(summary?.windows ?? []).hero?.usedPercent
+                    let needsUpdate = store.needsUpdateAttention(group)
+
+                    ZStack {
+                        Color.clear
+                        if working && !isDragged {
+                            SHNativeHarnessTabBar.gaugeView(
+                                group: group,
+                                barPct: barPct,
+                                estimated: summary?.barIsEstimated ?? false,
+                                isWorking: true,
+                                isSelected: isSelected,
+                                needsUpdate: needsUpdate
+                            )
                         }
                     }
-                },
-                onSlotFramesChange: { frames in
-                    if frames != slotFrames {
-                        slotFrames = frames
+                    .frame(width: rect.width, height: rect.height)
+                    .position(x: rect.midX, y: rect.midY)
+                    .allowsHitTesting(false)
+                    .confirmationDialog(
+                        group.title,
+                        isPresented: Binding(
+                            get: { shortcutsHarness == group },
+                            set: { if !$0, shortcutsHarness == group { shortcutsHarness = nil } }
+                        ),
+                        titleVisibility: .visible
+                    ) {
+                        Button("New \(group.title) Session") { store.openDraftChat(for: group) }
+                        Button("\(group.title) Usage") { store.openUsageSheet(for: group) }
+                    } message: {
+                        Text("Hold and drag a gauge to reorder the harnesses.")
                     }
                 }
-            )
-            .onGeometryChange(for: CGSize.self) { geo in
-                geo.size
-            } action: { newSize in
-                if newSize != barSize { barSize = newSize }
-            }
 
-            // Per-slot invisible anchors for .confirmationDialog (so the popover chevron points
-            // directly at the held gauge) + live animated SHRadialGauge for working harnesses.
-            ForEach(Array(docked.enumerated()), id: \.element) { index, group in
-                let rect = slotRect(at: index, count: docked.count)
-                let isDragged = drag?.harness == group
-                let working = store.isAnyWorking(for: group)
-                let isSelected = store.selectedHarnessFilter == group
-                let summary = store.usage?[group]
-                let barPct = summary?.barPercent ?? UsageMetrics.pickHeroWindow(summary?.windows ?? []).hero?.usedPercent
-                let needsUpdate = store.needsUpdateAttention(group)
+                // Lifted drag ghost that follows the finger cleanly while reordering.
+                if let drag, let idx = docked.firstIndex(of: drag.harness) {
+                    let rect = slotRect(at: idx, count: docked.count)
+                    let group = drag.harness
+                    let summary = store.usage?[group]
+                    let barPct = summary?.barPercent ?? UsageMetrics.pickHeroWindow(summary?.windows ?? []).hero?.usedPercent
+                    let minX = (slotFrames.first?.minX ?? 26)
+                    let maxX = (slotFrames.last?.maxX ?? max(barSize.width - 26, 26))
+                    let clampedX = min(max(drag.x, minX), max(maxX, minX))
 
-                ZStack {
-                    Color.clear
-                    if working && !isDragged {
-                        SHNativeHarnessTabBar.gaugeView(
-                            group: group,
-                            barPct: barPct,
-                            estimated: summary?.barIsEstimated ?? false,
-                            isWorking: true,
-                            isSelected: isSelected,
-                            needsUpdate: needsUpdate
-                        )
-                    }
-                }
-                .frame(width: rect.width, height: rect.height)
-                .position(x: rect.midX, y: rect.midY)
-                .allowsHitTesting(false)
-                .confirmationDialog(
-                    group.title,
-                    isPresented: Binding(
-                        get: { shortcutsHarness == group },
-                        set: { if !$0, shortcutsHarness == group { shortcutsHarness = nil } }
-                    ),
-                    titleVisibility: .visible
-                ) {
-                    Button("New \(group.title) Session") { store.openDraftChat(for: group) }
-                    Button("\(group.title) Usage") { store.openUsageSheet(for: group) }
-                } message: {
-                    Text("Hold and drag a gauge to reorder the harnesses.")
+                    SHNativeHarnessTabBar.gaugeView(
+                        group: group,
+                        barPct: barPct,
+                        estimated: summary?.barIsEstimated ?? false,
+                        isWorking: store.isAnyWorking(for: group),
+                        isSelected: true,
+                        needsUpdate: store.needsUpdateAttention(group)
+                    )
+                    .scaleEffect(1.18)
+                    .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
+                    .position(x: clampedX, y: rect.midY - 6)
+                    .allowsHitTesting(false)
+                    .zIndex(10)
                 }
             }
-
-            // Lifted drag ghost that follows the finger cleanly while reordering.
-            if let drag, let idx = docked.firstIndex(of: drag.harness) {
-                let rect = slotRect(at: idx, count: docked.count)
-                let group = drag.harness
-                let summary = store.usage?[group]
-                let barPct = summary?.barPercent ?? UsageMetrics.pickHeroWindow(summary?.windows ?? []).hero?.usedPercent
-                let clampedX = min(max(drag.x, 26), max(barSize.width - 26, 26))
-
-                SHNativeHarnessTabBar.gaugeView(
-                    group: group,
-                    barPct: barPct,
-                    estimated: summary?.barIsEstimated ?? false,
-                    isWorking: store.isAnyWorking(for: group),
-                    isSelected: true,
-                    needsUpdate: store.needsUpdateAttention(group)
-                )
-                .scaleEffect(1.18)
-                .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
-                .position(x: clampedX, y: rect.midY - 6)
-                .allowsHitTesting(false)
-                .zIndex(10)
-            }
+            .allowsHitTesting(false)
         }
         .accessibilityAction(named: "Next Machine") { Task { await store.switchMachine(offset: 1) } }
     }
@@ -1342,43 +1349,42 @@ private struct SHNativeHarnessTabBar: UIViewRepresentable {
             let count = items?.count ?? 0
             guard count > 0, bounds.width > 1, bounds.height > 1 else { return }
 
-            // Find the laid-out UITabBarButton subviews (or image centers) sorted left-to-right.
-            var buttonFrames: [CGRect] = []
-            func collectButtons(in view: UIView) {
+            // Find the exact laid-out 40x40 UIImageViews for our tab items inside UITabBar
+            // (works across all iOS 26 Liquid Glass internal subview hierarchies regardless of
+            // private class names, and matches both normal icons and 40x40 transparent placeholders).
+            var rawImgFrames: [CGRect] = []
+            func collectImageFrames(in view: UIView) {
                 for sub in view.subviews {
-                    let cls = String(describing: type(of: sub))
-                    if cls.contains("TabBarButton") || cls.contains("PlatterTab") {
-                        let f = sub.convert(sub.bounds, to: self)
-                        if f.width > 10 && f.height > 10 {
-                            buttonFrames.append(f)
-                            continue
+                    if let iv = sub as? UIImageView,
+                       iv.bounds.width >= 36 && iv.bounds.width <= 44,
+                       iv.bounds.height >= 36 && iv.bounds.height <= 44 {
+                        let f = iv.convert(iv.bounds, to: self)
+                        if f.midX > 0 && f.midX < bounds.width && f.midY > 0 && f.midY < bounds.height {
+                            rawImgFrames.append(f)
                         }
                     }
-                    collectButtons(in: sub)
+                    collectImageFrames(in: sub)
                 }
             }
-            collectButtons(in: self)
-            buttonFrames.sort { $0.minX < $1.minX }
+            collectImageFrames(in: self)
+            rawImgFrames.sort { $0.midX < $1.midX }
+
+            // Deduplicate overlapping image views (iOS 26 lensing/selected layer can have 2 views per slot).
+            var uniqueImgFrames: [CGRect] = []
+            for f in rawImgFrames {
+                if let last = uniqueImgFrames.last, abs(last.midX - f.midX) < 12 {
+                    continue
+                }
+                uniqueImgFrames.append(f)
+            }
 
             let resolved: [CGRect]
-            if buttonFrames.count == count {
-                resolved = buttonFrames
+            if uniqueImgFrames.count == count {
+                resolved = uniqueImgFrames
             } else {
-                // Fallback: inspect UIImageViews inside the tab bar for exact vertical center.
-                var imgCentersY: [CGFloat] = []
-                func collectImageCenters(in view: UIView) {
-                    for sub in view.subviews {
-                        if let iv = sub as? UIImageView, iv.bounds.width >= 30, iv.bounds.width <= 48 {
-                            let f = iv.convert(iv.bounds, to: self)
-                            if f.midY > 4 && f.midY < bounds.height {
-                                imgCentersY.append(f.midY)
-                            }
-                        }
-                        collectImageCenters(in: sub)
-                    }
-                }
-                collectImageCenters(in: self)
-                let midY = imgCentersY.isEmpty ? (bounds.height * 0.5) : (imgCentersY.reduce(0, +) / CGFloat(imgCentersY.count))
+                let midY = uniqueImgFrames.isEmpty
+                    ? (bounds.height * 0.5)
+                    : (uniqueImgFrames.reduce(0) { $0 + $1.midY } / CGFloat(uniqueImgFrames.count))
                 let slotW = bounds.width / CGFloat(count)
                 let slotH: CGFloat = 44
                 resolved = (0..<count).map { i in
