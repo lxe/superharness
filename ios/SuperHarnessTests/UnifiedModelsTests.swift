@@ -1200,6 +1200,43 @@ final class UnifiedModelsTests: XCTestCase {
         XCTAssertEqual(ComposerView.resolvedEffort(embedded: nil, sessionEffort: "", modelDefault: nil, harnessDefault: "medium"), "medium")
         XCTAssertNil(ComposerView.resolvedEffort(embedded: nil, sessionEffort: nil, modelDefault: nil, harnessDefault: nil), "nothing known: no effort label")
         XCTAssertEqual(ComposerView.resolvedEffort(embedded: "low", sessionEffort: "high", modelDefault: nil, harnessDefault: nil), "low", "an effort in the model id wins")
+        // Non-Antigravity harnesses (e.g. Codex) honor ~/.codex/config.toml harnessDefault over
+        // models_cache.json's generic low defaultReasoningLevel when a session reports no effort.
+        XCTAssertEqual(
+            ComposerView.resolvedEffort(
+                embedded: nil,
+                sessionEffort: nil,
+                modelDefault: "low",
+                harnessDefault: "high",
+                preferHarnessDefault: true
+            ),
+            "high"
+        )
+        XCTAssertEqual(
+            ComposerView.resolvedEffort(
+                embedded: nil,
+                sessionEffort: "medium",
+                modelDefault: "low",
+                harnessDefault: "high",
+                preferHarnessDefault: true
+            ),
+            "medium"
+        )
+        let codexModel = HarnessModelOption(
+            id: "gpt-6.2-sol",
+            label: "GPT-6.2-Sol",
+            reasoningLevels: ["low", "medium", "high", "xhigh"],
+            defaultReasoningLevel: "low"
+        )
+        let resolvedCodex = ComposerView.resolveModelSelection(
+            picked: codexModel,
+            currentEffort: nil,
+            availableModels: [codexModel],
+            allowExtreme: false,
+            harnessDefault: "high",
+            preferHarnessDefault: true
+        )
+        XCTAssertEqual(resolvedCodex.effort, "high")
     }
 
     func testErrorsShowWhatTheHostSaid() {

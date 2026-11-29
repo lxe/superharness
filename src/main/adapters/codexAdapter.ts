@@ -78,6 +78,7 @@ interface CodexThreadRow {
   preview: string | null;
   first_user_message: string | null;
   model: string | null;
+  reasoning_effort: string | null;
   git_branch: string | null;
   archived: number | null;
   is_pinned: number | null;
@@ -174,10 +175,64 @@ function inspectCodexRolloutActivity(
   }
 }
 
+export interface StartedCodexEffort {
+  effort: string;
+  startedAt: number;
+}
+
+const STARTED_EFFORT_GRACE_MS = 5_000;
+
+export async function queryCodexThreadRows(
+  stateDb: string,
+  maxSessions: number,
+  showArchived: boolean
+): Promise<CodexThreadRow[]> {
+  const cols = await querySqliteReadOnly<{ name: string }>(
+    stateDb,
+    'PRAGMA table_info(threads)'
+  );
+  const hasReasoningEffort = cols.some((c) => c.name === 'reasoning_effort');
+  const effortCol = hasReasoningEffort ? 'reasoning_effort' : 'NULL AS reasoning_effort';
+  const whereClause = showArchived ? '' : 'WHERE COALESCE(archived, 0) = 0';
+  return querySqliteReadOnly<CodexThreadRow>(
+    stateDb,
+    `SELECT id, rollout_path, created_at, updated_at, created_at_ms, updated_at_ms,
+            source, originator, cwd, title, name, preview, first_user_message,
+            model, ${effortCol}, git_branch, archived, is_pinned, tokens_used, project_id, thread_section_id
+     FROM threads
+     ${whereClause}
+     ORDER BY COALESCE(updated_at_ms, updated_at * 1000, created_at * 1000) DESC
+     LIMIT ?`,
+    [maxSessions]
+  );
+}
+
+export function resolveCodexThreadEffort(
+  threadId: string,
+  dbEffortRaw: string | null | undefined,
+  startedEfforts?: Map<string, StartedCodexEffort>,
+  now = Date.now()
+): string | undefined {
+  const dbEffort = dbEffortRaw?.trim().toLowerCase() || undefined;
+  const started = startedEfforts?.get(threadId);
+  if (started) {
+    if (dbEffort === started.effort) {
+      startedEfforts?.delete(threadId);
+      return dbEffort;
+    }
+    if (now - started.startedAt <= STARTED_EFFORT_GRACE_MS) {
+      return started.effort;
+    }
+    startedEfforts?.delete(threadId);
+  }
+  return dbEffort;
+}
+
 export async function detectCodex(
   processes: ProcessRow[],
   maxSessions: number,
-  showArchived: boolean
+  showArchived: boolean,
+  startedEfforts?: Map<string, StartedCodexEffort>
 ): Promise<{ detection: HarnessDetection; sessions: UnifiedSession[] }> {
   const binPath = await resolveCodexBinary();
   cachedCodexVersion = await getBinaryVersionCached(binPath);
@@ -299,18 +354,7 @@ export async function detectCodex(
   );
   const totalCount = Number(countRows[0]?.cnt ?? 0);
 
-  const whereClause = showArchived ? '' : 'WHERE COALESCE(archived, 0) = 0';
-  const rows = await querySqliteReadOnly<CodexThreadRow>(
-    STATE_DB,
-    `SELECT id, rollout_path, created_at, updated_at, created_at_ms, updated_at_ms,
-            source, originator, cwd, title, name, preview, first_user_message,
-            model, git_branch, archived, is_pinned, tokens_used, project_id, thread_section_id
-     FROM threads
-     ${whereClause}
-     ORDER BY COALESCE(updated_at_ms, updated_at * 1000, created_at * 1000) DESC
-     LIMIT ?`,
-    [maxSessions]
-  );
+  const rows = await queryCodexThreadRows(STATE_DB, maxSessions, showArchived);
 
   const sessions: UnifiedSession[] = rows.map((row) => {
     const cwd = row.cwd || os.homedir();
@@ -362,6 +406,7 @@ export async function detectCodex(
       nativeSectionOrder,
       gitBranch: row.git_branch || undefined,
       model: row.model || undefined,
+      reasoningEffort: resolveCodexThreadEffort(row.id, row.reasoning_effort, startedEfforts),
       status: row.archived ? 'archived' : isWorking ? 'running' : 'idle',
       isLive,
       isRemote: remoteControlEnabled,
@@ -1152,6 +1197,7 @@ export function isCodexActiveWriterError(text: string): boolean {
 export function createCodexDriver(): HarnessDriver {
   let activitySink: ((sessionId: string) => void) | null = null;
   const activityCounters = new Map<string, number>();
+  const startedEfforts = new Map<string, StartedCodexEffort>();
   const appServer = new CodexAppServerClient(
     undefined,
     (itemType, raw) => parseCodexItemToBlocks(itemType, raw),
@@ -1210,7 +1256,7 @@ export function createCodexDriver(): HarnessDriver {
     displayName: 'OpenAI Codex',
 
     detect(processes, maxSessions, showArchived) {
-      return detectCodex(processes, maxSessions, showArchived);
+      return detectCodex(processes, maxSessions, showArchived, startedEfforts);
     },
 
     async getTranscriptFingerprint(session) {
@@ -1463,11 +1509,19 @@ export function createCodexDriver(): HarnessDriver {
         };
       }
       try {
+        const requestedEffort = req.reasoningEffort?.trim().toLowerCase() || undefined;
         const threadId = await appServer.startThread({
           cwd,
           model: req.model,
-          reasoningEffort: req.reasoningEffort,
+          reasoningEffort: requestedEffort,
         });
+        if (requestedEffort) {
+          startedEfforts.set(threadId, { effort: requestedEffort, startedAt: Date.now() });
+          if (startedEfforts.size > 64) {
+            const oldest = startedEfforts.keys().next().value;
+            if (oldest) startedEfforts.delete(oldest);
+          }
+        }
         const shId = `codex:${threadId}`;
         const prompt = req.prompt?.trim();
         if (prompt) {
@@ -1478,7 +1532,7 @@ export function createCodexDriver(): HarnessDriver {
             cwd,
             prompt,
             model: req.model,
-            reasoningEffort: req.reasoningEffort,
+            reasoningEffort: requestedEffort,
             runId,
             onEvent: ctx.emitStream,
             onComplete: () => {

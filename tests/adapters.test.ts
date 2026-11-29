@@ -21,6 +21,8 @@ import {
   isCodexActiveWriterError,
   loadCodexTranscriptFromPaths,
   parseCodexQueuedPayload,
+  queryCodexThreadRows,
+  resolveCodexThreadEffort,
 } from '../src/main/adapters/codexAdapter';
 import { extractAttachedImagesFromText } from '../src/main/adapters/types';
 import {
@@ -594,6 +596,69 @@ describe('Codex SQLite paginated loading & fingerprinting', () => {
 
     const fp2 = await getCodexTranscriptFingerprint('thr-1', undefined, dbs);
     expect(fp2).not.toBe(fp1);
+  });
+
+  it('reads reasoning_effort from Codex state SQLite, handles legacy schemas, and preserves freshly started effort', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { DatabaseSync } = require('node:sqlite') as {
+      DatabaseSync: new (p: string) => { exec: (s: string) => void; close: () => void };
+    };
+
+    const modernDb = path.join(tmpDir, 'codex_state_modern.sqlite');
+    const mdb = new DatabaseSync(modernDb);
+    mdb.exec(`
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY, rollout_path TEXT, created_at INTEGER, updated_at INTEGER,
+        created_at_ms INTEGER, updated_at_ms INTEGER, source TEXT, originator TEXT,
+        cwd TEXT, title TEXT, name TEXT, preview TEXT, first_user_message TEXT,
+        model TEXT, reasoning_effort TEXT, git_branch TEXT, archived INTEGER DEFAULT 0,
+        is_pinned INTEGER DEFAULT 0, tokens_used INTEGER DEFAULT 0,
+        project_id TEXT, thread_section_id TEXT
+      );
+      INSERT INTO threads (id, created_at_ms, updated_at_ms, cwd, title, model, reasoning_effort)
+      VALUES ('t-med', 1000, 2000, '/tmp', 'Medium thread', 'gpt-6.2-sol', 'medium'),
+             ('t-high', 1000, 3000, '/tmp', 'High thread', 'gpt-6.2-sol', 'HIGH');
+    `);
+    mdb.close();
+
+    const rows = await queryCodexThreadRows(modernDb, 10, false);
+    expect(rows.map((r) => [r.id, r.reasoning_effort])).toEqual([
+      ['t-high', 'HIGH'],
+      ['t-med', 'medium'],
+    ]);
+
+    const legacyDb = path.join(tmpDir, 'codex_state_legacy.sqlite');
+    const ldb = new DatabaseSync(legacyDb);
+    ldb.exec(`
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY, rollout_path TEXT, created_at INTEGER, updated_at INTEGER,
+        created_at_ms INTEGER, updated_at_ms INTEGER, source TEXT, originator TEXT,
+        cwd TEXT, title TEXT, name TEXT, preview TEXT, first_user_message TEXT,
+        model TEXT, git_branch TEXT, archived INTEGER DEFAULT 0,
+        is_pinned INTEGER DEFAULT 0, tokens_used INTEGER DEFAULT 0,
+        project_id TEXT, thread_section_id TEXT
+      );
+      INSERT INTO threads (id, created_at_ms, updated_at_ms, cwd, title, model)
+      VALUES ('t-legacy', 1000, 2000, '/tmp', 'Legacy thread', 'gpt-5.4');
+    `);
+    ldb.close();
+
+    const legacyRows = await queryCodexThreadRows(legacyDb, 10, false);
+    expect(legacyRows).toHaveLength(1);
+    expect(legacyRows[0].id).toBe('t-legacy');
+    expect(legacyRows[0].reasoning_effort).toBeNull();
+
+    const started = new Map([['t-new', { effort: 'medium', startedAt: 10_000 }]]);
+    // Holds freshly started effort while SQLite has not written it yet
+    expect(resolveCodexThreadEffort('t-new', null, started, 11_000)).toBe('medium');
+    expect(started.has('t-new')).toBe(true);
+    // Clears the temporary cache once SQLite catches up
+    expect(resolveCodexThreadEffort('t-new', 'MEDIUM', started, 11_500)).toBe('medium');
+    expect(started.has('t-new')).toBe(false);
+    // Yields to SQLite after grace expiry so later Codex Desktop edits win
+    started.set('t-desk', { effort: 'medium', startedAt: 10_000 });
+    expect(resolveCodexThreadEffort('t-desk', 'high', started, 20_000)).toBe('high');
+    expect(started.has('t-desk')).toBe(false);
   });
 
   it('infers Claude weekly reset timestamps and computes hero window + pace projection', () => {

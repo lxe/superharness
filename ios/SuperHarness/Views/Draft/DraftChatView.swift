@@ -171,7 +171,9 @@ public struct DraftChatView: View {
                             picked: modelOption,
                             currentEffort: selectedReasoning.isEmpty ? nil : selectedReasoning,
                             availableModels: availableModels,
-                            allowExtreme: store.allowExtremeReasoning
+                            allowExtreme: store.allowExtremeReasoning,
+                            harnessDefault: store.catalog?.defaultReasoning(for: selectedHarness.harnessGroup),
+                            preferHarnessDefault: selectedHarness.harnessGroup != .antigravity
                         )
                         store.newThreadConfig.modelId = resolved.modelId
                         store.newThreadConfig.reasoning = resolved.effort ?? ""
@@ -192,7 +194,9 @@ public struct DraftChatView: View {
                             picked: modelOption,
                             currentEffort: draftedEffort ?? (selectedReasoning.isEmpty ? nil : selectedReasoning),
                             availableModels: availableModels,
-                            allowExtreme: store.allowExtremeReasoning
+                            allowExtreme: store.allowExtremeReasoning,
+                            harnessDefault: store.catalog?.defaultReasoning(for: selectedHarness.harnessGroup),
+                            preferHarnessDefault: selectedHarness.harnessGroup != .antigravity
                         )
                         store.newThreadConfig.modelId = resolved.modelId
                         store.newThreadConfig.reasoning = resolved.effort ?? ""
@@ -450,9 +454,10 @@ public struct DraftChatView: View {
             }
             return
         }
-        let preferred = currentModel?.defaultReasoningLevel
-            ?? store.catalog?.defaultReasoning(for: selectedHarness.harnessGroup)
-            ?? "high"
+        let harnessDefault = store.catalog?.defaultReasoning(for: selectedHarness.harnessGroup)
+        let preferred: String = selectedHarness.harnessGroup == .antigravity
+            ? (currentModel?.defaultReasoningLevel ?? harnessDefault ?? "high")
+            : (harnessDefault ?? currentModel?.defaultReasoningLevel ?? "high")
         store.newThreadConfig.reasoning = ReasoningEffortPolicy.defaultLevel(
             from: levels, preferred: preferred, allowExtreme: store.allowExtremeReasoning
         ) ?? ""

@@ -361,11 +361,15 @@ public struct SessionDetailView: View {
                     )
                 },
                 onSelectModel: { modelOption in
+                    let harnessDefault = HarnessGroup(rawValue: currentSession.harnessGroup.rawValue)
+                        .flatMap { store.catalog?.defaultReasoning(for: $0) }
                     let resolved = ComposerView.resolveModelSelection(
                         picked: modelOption,
                         currentEffort: currentSession.reasoningEffort,
                         availableModels: availableModels,
-                        allowExtreme: store.allowExtremeReasoning
+                        allowExtreme: store.allowExtremeReasoning,
+                        harnessDefault: harnessDefault,
+                        preferHarnessDefault: currentSession.harness.harnessGroup != .antigravity
                     )
                     store.commitSessionModel(
                         sessionId: session.id,
@@ -386,11 +390,15 @@ public struct SessionDetailView: View {
                     )
                 },
                 onSelectModelAndEffort: { modelOption, draftedEffort in
+                    let harnessDefault = HarnessGroup(rawValue: currentSession.harnessGroup.rawValue)
+                        .flatMap { store.catalog?.defaultReasoning(for: $0) }
                     let resolved = ComposerView.resolveModelSelection(
                         picked: modelOption,
                         currentEffort: draftedEffort ?? currentSession.reasoningEffort,
                         availableModels: availableModels,
-                        allowExtreme: store.allowExtremeReasoning
+                        allowExtreme: store.allowExtremeReasoning,
+                        harnessDefault: harnessDefault,
+                        preferHarnessDefault: currentSession.harness.harnessGroup != .antigravity
                     )
                     store.commitSessionModel(
                         sessionId: session.id,

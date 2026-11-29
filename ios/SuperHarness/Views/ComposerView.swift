@@ -237,7 +237,9 @@ public struct ComposerView: View {
         picked: HarnessModelOption,
         currentEffort: String?,
         availableModels: [HarnessModelOption],
-        allowExtreme: Bool
+        allowExtreme: Bool,
+        harnessDefault: String? = nil,
+        preferHarnessDefault: Bool = false
     ) -> (modelId: String, effort: String?) {
         let levels = ReasoningEffortPolicy.offered(picked.reasoningLevels ?? [], allowExtreme: allowExtreme)
         guard !levels.isEmpty else {
@@ -248,9 +250,12 @@ public struct ComposerView: View {
            let matched = levels.first(where: { $0.lowercased() == existing.lowercased() }) {
             nextEffort = matched
         } else {
+            let preferredDefault = preferHarnessDefault
+                ? (harnessDefault ?? picked.defaultReasoningLevel)
+                : (picked.defaultReasoningLevel ?? harnessDefault)
             nextEffort = ReasoningEffortPolicy.defaultLevel(
                 from: levels,
-                preferred: picked.defaultReasoningLevel,
+                preferred: preferredDefault,
                 allowExtreme: allowExtreme
             )
         }
@@ -337,17 +342,21 @@ public struct ComposerView: View {
         return HarnessVisual.forKind(harness).label
     }
 
-    /// The effort the session is using. A session that reports none (most do: a harness only
-    /// records an effort that was set explicitly) runs at its model's default, or else the
-    /// harness's default. When none of these is known there is no effort to show; the highest
-    /// offered level is never assumed.
+    /// The effort the session is using. A session that reports none falls back to the harness's
+    /// configured default (for Codex/Claude/Muse/Pi, e.g. `~/.codex/config.toml`) or the model's
+    /// default (for Antigravity, where each model slug bakes in its own default). When none of
+    /// these is known there is no effort to show; the highest offered level is never assumed.
     nonisolated static func resolvedEffort(
         embedded: String?,
         sessionEffort: String?,
         modelDefault: String?,
-        harnessDefault: String?
+        harnessDefault: String?,
+        preferHarnessDefault: Bool = false
     ) -> String? {
-        for candidate in [embedded, sessionEffort, modelDefault, harnessDefault] {
+        let defaults = preferHarnessDefault
+            ? [harnessDefault, modelDefault]
+            : [modelDefault, harnessDefault]
+        for candidate in [embedded, sessionEffort] + defaults {
             if let candidate, !candidate.isEmpty { return candidate }
         }
         return nil
@@ -366,7 +375,8 @@ public struct ComposerView: View {
             embedded: Self.embeddedEffort(from: model),
             sessionEffort: reasoningEffort,
             modelDefault: currentModelOption?.defaultReasoningLevel,
-            harnessDefault: harnessDefaultEffort
+            harnessDefault: harnessDefaultEffort,
+            preferHarnessDefault: harness.harnessGroup != .antigravity
         )
     }
 

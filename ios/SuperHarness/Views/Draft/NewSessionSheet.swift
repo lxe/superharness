@@ -235,9 +235,10 @@ public struct NewSessionSheet: View {
 
     private func syncReasoningForCurrentModel() {
         let levels = reasoningLevels
-        let preferred = currentModel?.defaultReasoningLevel
-            ?? store.catalog?.defaultReasoning(for: selectedHarness.harnessGroup)
-            ?? "high"
+        let harnessDefault = store.catalog?.defaultReasoning(for: selectedHarness.harnessGroup)
+        let preferred: String = selectedHarness.harnessGroup == .antigravity
+            ? (currentModel?.defaultReasoningLevel ?? harnessDefault ?? "high")
+            : (harnessDefault ?? currentModel?.defaultReasoningLevel ?? "high")
         selectedReasoning = ReasoningEffortPolicy.defaultLevel(
             from: levels, preferred: preferred, allowExtreme: store.allowExtremeReasoning
         ) ?? "medium"

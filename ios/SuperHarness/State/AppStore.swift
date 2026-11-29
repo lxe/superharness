@@ -3431,6 +3431,18 @@ public final class AppStore {
                     pending.append(seed)
                     pendingOutgoingBySessionId[sid] = pending
                 }
+                if request.model != nil || request.reasoningEffort != nil {
+                    modelOverrideGeneration &+= 1
+                    let nowDate = Date()
+                    pendingModelOverrides[sid] = PendingModelOverride(
+                        generation: modelOverrideGeneration,
+                        model: request.model,
+                        reasoningEffort: request.reasoningEffort,
+                        createdAt: nowDate,
+                        acknowledgedAt: nowDate,
+                        serverAcknowledged: true
+                    )
+                }
                 if !sessions.contains(where: { $0.id == sid }) {
                     let project = (request.cwd.trimmingCharacters(in: CharacterSet(charactersIn: "/")) as NSString).lastPathComponent
                     let placeholder = UnifiedSession(
@@ -3452,6 +3464,11 @@ public final class AppStore {
                         sessions.insert(placeholder, at: 1)
                     } else {
                         sessions.insert(placeholder, at: 0)
+                    }
+                } else if request.model != nil || request.reasoningEffort != nil {
+                    mutateSession(sid) { session in
+                        if let model = request.model { session.model = model }
+                        if let effort = request.reasoningEffort { session.reasoningEffort = effort }
                     }
                 }
                 selectSession(sid)
