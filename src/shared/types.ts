@@ -923,6 +923,11 @@ export interface UsageQuotaWindow {
   resetsAt?: number;
   delta24h?: number;
   windowMinutes?: number;
+  /**
+   * The last reading predates this window's most recent reset, so the real figure is unknown.
+   * usedPercent is then 0 and resetsAt is the next reset; clients show the reading's age, no pace.
+   */
+  stale?: boolean;
 }
 
 export interface DailySpendPoint {

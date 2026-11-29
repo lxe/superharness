@@ -19,6 +19,10 @@ const execFileAsync = promisify(execFile);
 
 const HOME = os.homedir();
 const CLAUDE_PLAN_HISTORY = path.join(HOME, '.config', 'Claude', 'plan-usage-history.json');
+const CLAUDE_CREDENTIALS = path.join(HOME, '.claude', '.credentials.json');
+const CLAUDE_OAUTH_USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
+/** Claude's own usage endpoint is asked at most this often; the usage snapshot itself refreshes every 30 s. */
+const CLAUDE_OAUTH_MIN_GAP_MS = 60_000;
 const CLAUDE_PROJECTS_DIR = path.join(HOME, '.claude', 'projects');
 const CODEX_SESSIONS_DIR = path.join(HOME, '.codex', 'sessions');
 const CODEX_STATE_DB = path.join(HOME, '.codex', 'state_5.sqlite');
@@ -80,6 +84,7 @@ interface DiskUsageCache {
   claudeLiveQuota?: CachedHarnessLiveQuota;
   codexLiveQuota?: CachedHarnessLiveQuota;
   museQuotaSamples?: MuseQuotaSample[];
+  claudeQuotaSamples?: MuseQuotaSample[];
 }
 
 interface SpendBucketAccumulator {
@@ -312,6 +317,7 @@ interface LoadedDiskUsageCache {
   claudeLiveQuota?: CachedHarnessLiveQuota;
   codexLiveQuota?: CachedHarnessLiveQuota;
   museQuotaSamples: MuseQuotaSample[];
+  claudeQuotaSamples: MuseQuotaSample[];
 }
 
 function isValidCachedQuota(q: unknown): q is CachedHarnessLiveQuota {
@@ -353,7 +359,7 @@ function shouldPersistQuota(
 
 function loadDiskCache(cachePath = USAGE_CACHE_PATH): LoadedDiskUsageCache {
   try {
-    if (!fs.existsSync(cachePath)) return { files: {}, museQuotaSamples: [] };
+    if (!fs.existsSync(cachePath)) return { files: {}, museQuotaSamples: [], claudeQuotaSamples: [] };
     const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8')) as DiskUsageCache;
     if (parsed?.version === CACHE_VERSION && parsed.files && typeof parsed.files === 'object') {
       return {
@@ -369,12 +375,15 @@ function loadDiskCache(cachePath = USAGE_CACHE_PATH): LoadedDiskUsageCache {
         museQuotaSamples: Array.isArray(parsed.museQuotaSamples)
           ? parsed.museQuotaSamples
           : [],
+        claudeQuotaSamples: Array.isArray(parsed.claudeQuotaSamples)
+          ? parsed.claudeQuotaSamples
+          : [],
       };
     }
   } catch {
     // ignore corrupt cache
   }
-  return { files: {}, museQuotaSamples: [] };
+  return { files: {}, museQuotaSamples: [], claudeQuotaSamples: [] };
 }
 
 function saveDiskCache(
@@ -385,6 +394,7 @@ function saveDiskCache(
     claudeLiveQuota?: CachedHarnessLiveQuota;
     codexLiveQuota?: CachedHarnessLiveQuota;
     museQuotaSamples: MuseQuotaSample[];
+    claudeQuotaSamples?: MuseQuotaSample[];
   },
   cachePath = USAGE_CACHE_PATH
 ): void {
@@ -407,6 +417,7 @@ function saveDiskCache(
         claudeLiveQuota: data.claudeLiveQuota,
         codexLiveQuota: data.codexLiveQuota,
         museQuotaSamples: data.museQuotaSamples,
+        claudeQuotaSamples: data.claudeQuotaSamples ?? [],
       }),
       'utf8'
     );
@@ -730,6 +741,120 @@ export interface MuseLiveQuotaResult {
 export interface UsageServiceOptions {
   cachePath?: string;
   fetchMuseQuota?: (now: number) => Promise<MuseLiveQuotaResult | null>;
+  /** Test seam: replaces the call to Claude's OAuth usage endpoint. */
+  fetchClaudeQuota?: (now: number) => Promise<UsageQuotaWindow[] | null>;
+  /** Test seam: Claude Desktop's plan-usage-history.json path. */
+  claudePlanHistoryPath?: string;
+}
+
+/**
+ * Parses Claude's OAuth usage response (`GET /api/oauth/usage`, the endpoint Claude Code's
+ * /usage reads) into quota windows. Absent windows (no active 5-hour session, extra usage off)
+ * are left out.
+ */
+export function parseClaudeOauthUsage(body: unknown): UsageQuotaWindow[] {
+  const windows: UsageQuotaWindow[] = [];
+  if (!body || typeof body !== 'object') return windows;
+  const b = body as Record<string, unknown>;
+  const win = (raw: unknown, id: string, label: string, windowMinutes: number) => {
+    if (!raw || typeof raw !== 'object') return;
+    const r = raw as { utilization?: unknown; resets_at?: unknown };
+    if (typeof r.utilization !== 'number' || !Number.isFinite(r.utilization)) return;
+    const resetsAt = typeof r.resets_at === 'string' ? Date.parse(r.resets_at) : NaN;
+    windows.push({
+      id,
+      label,
+      usedPercent: Math.min(100, Math.max(0, round2(r.utilization))),
+      resetsAt: Number.isFinite(resetsAt) ? resetsAt : undefined,
+      windowMinutes,
+    });
+  };
+  win(b.five_hour, 'five_hour', '5-hour session', 300);
+  win(b.seven_day, 'weekly', 'Weekly limit', 10080);
+  const extra = b.extra_usage as { is_enabled?: unknown; utilization?: unknown } | undefined;
+  if (extra && extra.is_enabled === true && typeof extra.utilization === 'number' && extra.utilization > 0) {
+    windows.push({ id: 'extra', label: 'Extra usage', usedPercent: Math.min(100, Math.max(0, round2(extra.utilization))) });
+  }
+  return windows;
+}
+
+/**
+ * Reads Claude Code's OAuth token (~/.claude/.credentials.json; Claude Code refreshes it) and
+ * asks Claude's usage endpoint. Throws on any failure so the caller can fall back. The token is
+ * never logged.
+ */
+async function fetchClaudeOauthQuota(now: number): Promise<UsageQuotaWindow[] | null> {
+  let creds: { claudeAiOauth?: { accessToken?: string; expiresAt?: number } };
+  try {
+    creds = JSON.parse(fs.readFileSync(CLAUDE_CREDENTIALS, 'utf8'));
+  } catch {
+    return null; // not signed in to Claude Code on this machine (or the token lives in a keychain)
+  }
+  const oauth = creds.claudeAiOauth;
+  if (!oauth?.accessToken) return null;
+  if (typeof oauth.expiresAt === 'number' && oauth.expiresAt <= now) {
+    throw new Error('Claude Code sign-in token expired; it refreshes the next time Claude Code runs');
+  }
+  const res = await fetch(CLAUDE_OAUTH_USAGE_URL, {
+    headers: {
+      Authorization: `Bearer ${oauth.accessToken}`,
+      'anthropic-beta': 'oauth-2025-04-20',
+      'Content-Type': 'application/json',
+    },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return parseClaudeOauthUsage(await res.json());
+}
+
+/** Claude Desktop's weekly (`sd`) and 5-hour (`fh`) samples plus Superharness's own, oldest first. */
+export function mergeClaudeWeeklySamples(
+  desktop: Array<{ t: number; u?: { fh?: number; sd?: number } }>,
+  own: MuseQuotaSample[]
+): MuseQuotaSample[] {
+  const fromDesktop: MuseQuotaSample[] = desktop
+    .filter((s) => typeof s.t === 'number')
+    .map((s) => ({ t: s.t, w: s.u?.fh, wk: s.u?.sd }));
+  return [...fromDesktop, ...own].sort((a, b) => a.t - b.t);
+}
+
+/**
+ * Applies `expireQuotaWindows` to a harness summary (its reading time is `updatedAt`). When a
+ * window changes, the tab bar's fill follows: the fullest non-extra window, as the collectors do.
+ */
+export function expireSummary(summary: HarnessUsageSummary, now: number): HarnessUsageSummary {
+  if (!summary.windows.length) return summary;
+  const { windows, changed } = expireQuotaWindows(summary.windows, summary.updatedAt, now);
+  if (!changed) return summary;
+  if (summary.barIsEstimated || summary.barPercent === null) return { ...summary, windows };
+  const quota = windows.filter((w) => w.id !== 'extra');
+  const barPercent = quota.length ? Math.max(...quota.map((w) => w.usedPercent)) : summary.barPercent;
+  return { ...summary, windows, barPercent };
+}
+
+/**
+ * Marks windows whose reading is older than their latest reset. A window whose resetsAt has
+ * passed rolls forward by its length; if the reading was taken before the current window
+ * started, its figure belongs to an earlier window, so it shows 0% and `stale`, with no delta.
+ */
+export function expireQuotaWindows(
+  windows: UsageQuotaWindow[],
+  readingAt: number,
+  now: number
+): { windows: UsageQuotaWindow[]; changed: boolean } {
+  let changed = false;
+  const out = windows.map((w) => {
+    if (!w.resetsAt || !w.windowMinutes) return w;
+    const len = w.windowMinutes * 60_000;
+    let resetsAt = w.resetsAt;
+    while (resetsAt <= now) resetsAt += len;
+    const windowStart = resetsAt - len;
+    if (readingAt >= windowStart && resetsAt === w.resetsAt) return w;
+    changed = true;
+    if (readingAt >= windowStart) return { ...w, resetsAt };
+    return { ...w, resetsAt, usedPercent: 0, delta24h: undefined, stale: true };
+  });
+  return { windows: out, changed };
 }
 
 function decorateMuseWindows(
@@ -789,6 +914,11 @@ export class UsageService {
   private claudeLiveQuota?: CachedHarnessLiveQuota;
   private codexLiveQuota?: CachedHarnessLiveQuota;
   private museQuotaSamples: MuseQuotaSample[];
+  private claudeQuotaSamples: MuseQuotaSample[];
+  private fetchClaudeQuotaOverride?: (now: number) => Promise<UsageQuotaWindow[] | null>;
+  private claudePlanHistoryPath: string;
+  private claudeOauthLast?: { at: number; windows: UsageQuotaWindow[] | null };
+  private claudeOauthFailLogged = false;
   private agyQuotaInFlight: Promise<CachedAgyLiveQuota | undefined> | null = null;
 
   constructor(options?: UsageServiceOptions) {
@@ -801,6 +931,9 @@ export class UsageService {
     this.claudeLiveQuota = loaded.claudeLiveQuota;
     this.codexLiveQuota = loaded.codexLiveQuota;
     this.museQuotaSamples = loaded.museQuotaSamples;
+    this.claudeQuotaSamples = loaded.claudeQuotaSamples;
+    this.fetchClaudeQuotaOverride = options?.fetchClaudeQuota;
+    this.claudePlanHistoryPath = options?.claudePlanHistoryPath ?? CLAUDE_PLAN_HISTORY;
   }
 
   async getUsage(force = false): Promise<UsageSnapshot> {
@@ -831,16 +964,17 @@ export class UsageService {
             claudeLiveQuota: this.claudeLiveQuota,
             codexLiveQuota: this.codexLiveQuota,
             museQuotaSamples: this.museQuotaSamples,
+            claudeQuotaSamples: this.claudeQuotaSamples,
           },
           this.cachePath
         );
       }
       const snapshot: UsageSnapshot = {
-        antigravity,
-        codex,
-        claude,
-        muse,
-        pi,
+        antigravity: expireSummary(antigravity, now),
+        codex: expireSummary(codex, now),
+        claude: expireSummary(claude, now),
+        muse: expireSummary(muse, now),
+        pi: expireSummary(pi, now),
       };
       this.cache = snapshot;
       this.lastComputedAt = Date.now();
@@ -996,6 +1130,7 @@ export class UsageService {
           claudeLiveQuota: this.claudeLiveQuota,
           codexLiveQuota: this.codexLiveQuota,
           museQuotaSamples: this.museQuotaSamples,
+          claudeQuotaSamples: this.claudeQuotaSamples,
         },
         this.cachePath
       );
@@ -1195,6 +1330,38 @@ export class UsageService {
     }
   }
 
+  private readClaudeDesktopSamples(): Array<{ t: number; u?: { fh?: number; sd?: number } }> {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.claudePlanHistoryPath, 'utf8')) as {
+        samples?: Array<{ t: number; u?: { fh?: number; sd?: number } }>;
+      };
+      return Array.isArray(parsed.samples) ? parsed.samples : [];
+    } catch {
+      return [];
+    }
+  }
+
+  /** Claude's OAuth usage endpoint, asked at most once a minute; null when unavailable. */
+  private async fetchClaudeOauthQuotaThrottled(now: number): Promise<UsageQuotaWindow[] | null> {
+    if (this.claudeOauthLast && now - this.claudeOauthLast.at < CLAUDE_OAUTH_MIN_GAP_MS) {
+      return this.claudeOauthLast.windows?.map((w) => ({ ...w })) ?? null;
+    }
+    let windows: UsageQuotaWindow[] | null = null;
+    try {
+      windows = this.fetchClaudeQuotaOverride
+        ? await this.fetchClaudeQuotaOverride(now)
+        : await fetchClaudeOauthQuota(now);
+      this.claudeOauthFailLogged = false;
+    } catch (err) {
+      if (!this.claudeOauthFailLogged) {
+        console.warn(`[usage] Claude usage endpoint unavailable, using Claude Desktop's history: ${err instanceof Error ? err.message : String(err)}`);
+        this.claudeOauthFailLogged = true;
+      }
+    }
+    this.claudeOauthLast = { at: now, windows };
+    return windows?.map((w) => ({ ...w })) ?? null;
+  }
+
   private async collectClaudeUsage(
     now: number,
     markDirty: () => void
@@ -1202,10 +1369,32 @@ export class UsageService {
     const windows: UsageQuotaWindow[] = [];
     let updatedAt = now;
 
-    // 1. Official Claude Desktop plan-usage-history.json (5h, 7d weekly, extra usage)
+    // 1. Claude's own usage endpoint (what Claude Code's /usage reads): current figures and exact
+    //    reset times. Superharness keeps its own sample history for "+N% today", seeded by Claude
+    //    Desktop's plan-usage-history.json.
+    const oauthWindows = await this.fetchClaudeOauthQuotaThrottled(now);
+    if (oauthWindows && oauthWindows.length > 0) {
+      const fh = oauthWindows.find((w) => w.id === 'five_hour')?.usedPercent;
+      const wk = oauthWindows.find((w) => w.id === 'weekly')?.usedPercent;
+      const next = appendMuseQuotaSample(this.claudeQuotaSamples, { t: now, w: fh, wk }, now);
+      if (next !== this.claudeQuotaSamples) {
+        this.claudeQuotaSamples = next;
+        markDirty();
+      }
+      const history = mergeClaudeWeeklySamples(this.readClaudeDesktopSamples(), this.claudeQuotaSamples);
+      for (const w of oauthWindows) {
+        if (w.id === 'weekly') w.delta24h = computeMuseQuotaDelta24h(history, 'wk', w.usedPercent, now);
+        if (w.id === 'five_hour') w.delta24h = computeMuseQuotaDelta24h(history, 'w', w.usedPercent, now);
+        windows.push(w);
+      }
+      updatedAt = now;
+    }
+
+    // 2. Fallback: Claude Desktop's plan-usage-history.json (5h, 7d weekly, extra usage), which
+    //    Desktop writes only while it runs, and irregularly.
     try {
-      if (fs.existsSync(CLAUDE_PLAN_HISTORY)) {
-        const parsed = JSON.parse(fs.readFileSync(CLAUDE_PLAN_HISTORY, 'utf8')) as {
+      if (windows.length === 0 && fs.existsSync(this.claudePlanHistoryPath)) {
+        const parsed = JSON.parse(fs.readFileSync(this.claudePlanHistoryPath, 'utf8')) as {
           samples?: Array<{ t: number; u?: { fh?: number; sd?: number; xu?: number } }>;
         };
         const samples = Array.isArray(parsed.samples) ? parsed.samples : [];
@@ -1288,7 +1477,7 @@ export class UsageService {
       // ignore parse error
     }
 
-    // 2. Scan Claude transcripts modified in last 14 days (with per-file mtime+size cache!)
+    // 3. Scan Claude transcripts modified in last 14 days (with per-file mtime+size cache!)
     const acc = createAccumulator();
     const cutoff = now - 14 * DAY_MS;
     const recentFiles: Array<{ path: string; mtimeMs: number; size: number }> = [];
