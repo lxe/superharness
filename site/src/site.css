@@ -83,6 +83,8 @@ main > section { max-width: var(--wrap); margin: 0 auto; padding: 0 24px; }
 .hero { padding-top: 64px !important; display: flex; flex-direction: column; align-items: center; text-align: center; }
 .hero h1 { max-width: 11.5em; }
 .lede { margin-top: 22px; font-size: clamp(1.08rem, 1.6vw, 1.26rem); color: var(--ink-2); max-width: 32em; }
+.free { margin-top: 14px; color: var(--ink); font-size: 0.98rem; font-weight: 560; }
+.free a { color: inherit; }
 .hero-art { display: grid; grid-template-columns: minmax(0, 1.326fr) minmax(0, 0.46fr); gap: 28px; align-items: start; width: 100%; max-width: 1100px; margin-top: 64px; }
 .shot { margin: 0; overflow: hidden; background: var(--rail); border: 1px solid var(--line-2); box-shadow: var(--deep); }
 .shot img { width: 100%; }
