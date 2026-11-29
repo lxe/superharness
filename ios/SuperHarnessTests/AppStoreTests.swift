@@ -426,12 +426,26 @@ final class AppStoreTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 80_000_000)
         let beforeBootstraps = await mock.bootstrapCallCount
 
-        store.lastError = "Stale network error"
+        // Right after a successful fetch, an event-stream drop does not mean the host is gone:
+        // the app stays connected while the stream reconnects.
         await mock.emitServerEventForTesting(.disconnected("Connection lost"))
         try? await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(store.connectionHealth, .connected)
+        await mock.emitServerEventForTesting(.connected)
+        try? await Task.sleep(nanoseconds: 80_000_000)
+
+        // With no recent fetch, failed stream reconnects in a row are a real disconnect.
+        store.hostFetchFreshness = 0
+        store.lastError = "Stale network error"
+        for _ in 0..<3 {
+            await mock.emitServerEventForTesting(.disconnected("Connection lost"))
+            try? await Task.sleep(nanoseconds: 40_000_000)
+        }
+        try? await Task.sleep(nanoseconds: 40_000_000)
         if case .offline = store.connectionHealth {} else {
             XCTFail("Expected .offline on disconnect")
         }
+        XCTAssertFalse(store.isOfflineConfirmed, "the warning waits for the grace period")
 
         await mock.emitServerEventForTesting(.connected)
         for _ in 0..<20 {

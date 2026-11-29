@@ -185,7 +185,30 @@ public final class AppStore {
     public var connectionMode: ConnectionMode
     public var hostURLString: String
     public var bearerToken: String
-    public var connectionHealth: ConnectionHealth = .demo
+    public var connectionHealth: ConnectionHealth = .demo {
+        didSet {
+            guard oldValue != connectionHealth else { return }
+            healthDidChange(from: oldValue)
+        }
+    }
+    /// When the host became unreachable; only a real reconnect clears it, so a view rebuild or
+    /// a brief flip cannot restart the grace period before the warning shows.
+    public private(set) var offlineSince: Date?
+    /// True once the host has stayed unreachable for `ConnectionStatusPill.problemGrace`.
+    public private(set) var isOfflineConfirmed = false
+    private var offlineConfirmTask: Task<Void, Never>?
+    /// Why the next health change happens, for the host-side connection log.
+    private var healthChangeSource = "?"
+    private var autoReconnectLoopId: UUID?
+    /// Last time any full fetch from the host (bootstrap, refresh, resync) succeeded.
+    private var lastHostFetchOkAt: Date?
+    /// How recent that fetch must be for an event-stream drop to leave the app connected.
+    var hostFetchFreshness: TimeInterval = 10
+    /// Live-event stream drops in a row that came within a few seconds of connecting.
+    private var quickStreamDrops = 0
+    private var streamConnectedAt: Date?
+    private var lastClientLogAt: Date = .distantPast
+    private var clientLogSuppressed = 0
     public var lastError: String?
     /// Developer-facing detail for `lastError` (domain, code, failing URL), when it is known.
     public private(set) var lastErrorTechnicalDetail: (message: String, detail: String)?
@@ -786,7 +809,9 @@ public final class AppStore {
             Task { [weak self] in await self?.refreshHarnessUpdateJobs() }
             scheduleSnapshotPersist()
             lastError = nil
+            lastHostFetchOkAt = Date()
             if connectionMode == .live {
+                healthChangeSource = "bootstrap-ok"
                 connectionHealth = .connected
             }
             stopAutoReconnectLoop()
@@ -807,6 +832,7 @@ public final class AppStore {
             }
             reportError(error)
             if connectionMode == .live {
+                healthChangeSource = "bootstrap-fail"
                 connectionHealth = .offline(error.localizedDescription)
                 if sseTask == nil {
                     startEventStream()
@@ -830,7 +856,9 @@ public final class AppStore {
                 await client.watchSession(sessionId: sid, limit: transcriptLimit(for: sid))
                 await loadTranscript(for: sid)
             }
+            lastHostFetchOkAt = Date()
             if connectionMode == .live {
+                healthChangeSource = "refresh-ok"
                 connectionHealth = .connected
                 stopAutoReconnectLoop()
                 if sseTask == nil {
@@ -844,6 +872,7 @@ public final class AppStore {
             }
             reportError(error)
             if connectionMode == .live {
+                healthChangeSource = "refresh-fail"
                 connectionHealth = .offline(error.localizedDescription)
                 startAutoReconnectLoop()
             }
@@ -853,7 +882,10 @@ public final class AppStore {
 
     /// Lightweight bidirectional resync triggered by SSE `resync_required`, reconnect, or returning to foreground.
     public func resync() async {
-        guard !needsPairing, !isResyncing, !isBootstrapping else { return }
+        guard !needsPairing, !isResyncing, !isBootstrapping else {
+            clientLog("resync skipped (resyncing=\(isResyncing) bootstrapping=\(isBootstrapping))")
+            return
+        }
         isResyncing = true
         defer { isResyncing = false }
 
@@ -861,20 +893,24 @@ public final class AppStore {
             let payload = try await client.fetchBootstrap()
             applyBootstrap(payload, stageWhileFrozen: true)
             hasBootstrapped = true
+            lastHostFetchOkAt = Date()
+            // The host answered: that is connected, before the open thread finishes reloading.
+            if connectionMode == .live {
+                healthChangeSource = "resync-ok"
+                connectionHealth = .connected
+                stopAutoReconnectLoop()
+            }
+            lastError = nil
             if isSceneActive { thawList() }
             if let sid = selectedSessionId {
                 await client.watchSession(sessionId: sid, limit: transcriptLimit(for: sid))
                 await loadTranscript(for: sid)
             }
-            if connectionMode == .live {
-                connectionHealth = .connected
-                stopAutoReconnectLoop()
-            }
-            lastError = nil
         } catch {
             if handleAuthFailure(error) { return }
             if isSceneActive { thawList() }
             if connectionMode == .live {
+                healthChangeSource = "resync-fail"
                 connectionHealth = .offline(error.localizedDescription)
                 startAutoReconnectLoop()
             }
@@ -886,6 +922,7 @@ public final class AppStore {
         debugListLog("PHASE \(phase)")
         #endif
         isSceneActive = (phase == .active)
+        if phase != .inactive { clientLog("scene \(phase == .active ? "active" : "background")") }
         switch phase {
         case .active:
             await handleSceneBecameActive()
@@ -913,6 +950,9 @@ public final class AppStore {
                     startEventStream()
                 }
             }
+            // A resync that was skipped (one already running) or failed must not leave the
+            // app offline with nothing retrying.
+            if connectionHealth != .connected { startAutoReconnectLoop() }
         } else if hasBootstrapped {
             await resync()
         }
@@ -955,13 +995,74 @@ public final class AppStore {
         transcriptFallbackTasks.removeAll()
     }
 
+    private func healthDidChange(from old: ConnectionHealth) {
+        let source = healthChangeSource
+        healthChangeSource = "?"
+        switch connectionHealth {
+        case .offline:
+            if offlineSince == nil {
+                offlineSince = Date()
+                offlineConfirmTask?.cancel()
+                offlineConfirmTask = Task { [weak self] in
+                    try? await Task.sleep(for: ConnectionStatusPill.problemGrace)
+                    guard let self, !Task.isCancelled, self.offlineSince != nil else { return }
+                    self.isOfflineConfirmed = true
+                }
+            }
+        case .connected, .demo:
+            offlineSince = nil
+            offlineConfirmTask?.cancel()
+            offlineConfirmTask = nil
+            if isOfflineConfirmed { isOfflineConfirmed = false }
+        case .connecting:
+            break
+        }
+        clientLog("health \(Self.healthTag(old)) -> \(Self.healthTag(connectionHealth)) [\(source)]")
+    }
+
+    private static func healthTag(_ h: ConnectionHealth) -> String {
+        switch h {
+        case .demo: return "demo"
+        case .connecting: return "connecting"
+        case .connected: return "connected"
+        case .offline(let reason): return "offline(\(reason.prefix(80)))"
+        }
+    }
+
+    /// One line of connection diagnostics for the host's log (restart.log), at most one a
+    /// second; skipped lines are counted into the next one. Only in live mode.
+    func clientLog(_ message: String) {
+        guard connectionMode == .live, !needsPairing else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastClientLogAt) >= 1 else {
+            clientLogSuppressed += 1
+            return
+        }
+        lastClientLogAt = now
+        let skipped = clientLogSuppressed
+        clientLogSuppressed = 0
+        let scene = isSceneActive ? "active" : "bg"
+        let line = "\(message) scene=\(scene)\(skipped > 0 ? " (+\(skipped) skipped)" : "")"
+        let activeClient = client
+        Task.detached { await activeClient.postClientLog(line) }
+    }
+
     private func startAutoReconnectLoop() {
         guard connectionMode == .live, isSceneActive, connectionHealth != .connected else { return }
         guard autoReconnectTask == nil else { return }
 
         let interval = reconnectIntervalNs
+        clientLog("reconnect loop start")
+        let loopId = UUID()
+        autoReconnectLoopId = loopId
         autoReconnectTask = Task { [weak self] in
-            defer { self?.autoReconnectTask = nil }
+            defer {
+                // Only clear the reference if it is still this loop, not a newer one.
+                if let self, self.autoReconnectLoopId == loopId {
+                    self.autoReconnectTask = nil
+                    self.autoReconnectLoopId = nil
+                }
+            }
             while !Task.isCancelled {
                 guard let self else { break }
                 guard self.connectionMode == .live,
@@ -987,6 +1088,7 @@ public final class AppStore {
     private func stopAutoReconnectLoop() {
         autoReconnectTask?.cancel()
         autoReconnectTask = nil
+        autoReconnectLoopId = nil
     }
 
     private func attemptAutoReconnect() async {
@@ -1276,8 +1378,12 @@ public final class AppStore {
                 return false
             }()
             let nextHealth: ConnectionHealth = mode == .demo ? .demo : .connected
+            streamConnectedAt = Date()
             if connectionHealth != nextHealth {
+                healthChangeSource = "sse-connected"
                 connectionHealth = nextHealth
+            } else {
+                clientLog("sse connected")
             }
             if lastError != nil {
                 lastError = nil
@@ -1301,8 +1407,20 @@ public final class AppStore {
             }
         case .disconnected(let reason):
             if mode == .live {
-                connectionHealth = .offline(reason ?? "Disconnected")
-                startAutoReconnectLoop()
+                // The event stream retries on its own. A drop only means the host is unreachable
+                // when no fetch has succeeded lately, or the stream keeps dropping right after it
+                // connects; otherwise the app stays connected while the stream reconnects.
+                let livedSeconds = streamConnectedAt.map { Date().timeIntervalSince($0) } ?? 0
+                streamConnectedAt = nil
+                quickStreamDrops = livedSeconds < 5 ? quickStreamDrops + 1 : 0
+                let fetchFresh = lastHostFetchOkAt.map { Date().timeIntervalSince($0) < hostFetchFreshness } ?? false
+                if connectionHealth == .connected, fetchFresh || quickStreamDrops < 3 {
+                    clientLog("sse dropped after \(Int(livedSeconds))s: \(reason ?? "?") (staying connected, drops=\(quickStreamDrops))")
+                } else {
+                    healthChangeSource = "sse-disconnected: \(reason ?? "?")"
+                    connectionHealth = .offline(reason ?? "Disconnected")
+                    startAutoReconnectLoop()
+                }
             }
         case .resyncRequired:
             Task { [weak self] in

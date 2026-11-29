@@ -290,6 +290,7 @@ public struct SessionListView: View {
                 ConnectionStatusPill(
                     health: store.connectionHealth,
                     isSyncing: store.isSyncing,
+                    offlineConfirmed: store.isOfflineConfirmed,
                     machines: store.machines,
                     activeMachineId: store.activeMachineId,
                     onSwitchMachine: { id in Task { await store.switchMachine(to: id) } },

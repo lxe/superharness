@@ -173,7 +173,12 @@ public final class SSEClient: Sendable {
                             )
                         }
 
-                        backoffNs = 1_000_000_000
+                        // The retry delay resets only once a stream has stayed up a while, so a
+                        // stream that connects and drops at once backs off instead of cycling.
+                        let connectedAt = Date()
+                        defer {
+                            if Date().timeIntervalSince(connectedAt) >= 5 { backoffNs = 1_000_000_000 }
+                        }
                         onStateChange?(true, nil)
 
                         var parser = SSEParser()

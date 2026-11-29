@@ -209,6 +209,9 @@ public struct RootView: View {
 public struct ConnectionStatusPill: View {
     public let health: ConnectionHealth
     public var isSyncing: Bool = false
+    /// The host has stayed unreachable for `problemGrace` (tracked by the store, so a view
+    /// rebuild or a brief reconnect cannot restart the grace period).
+    public var offlineConfirmed: Bool = false
     /// With two or more machines the button opens a menu: the machines, then Settings.
     public var machines: [PairedMachine] = []
     public var activeMachineId: String = ""
@@ -219,6 +222,7 @@ public struct ConnectionStatusPill: View {
     public init(
         health: ConnectionHealth,
         isSyncing: Bool = false,
+        offlineConfirmed: Bool = false,
         machines: [PairedMachine] = [],
         activeMachineId: String = "",
         onSwitchMachine: @escaping (String) -> Void = { _ in },
@@ -227,6 +231,7 @@ public struct ConnectionStatusPill: View {
     ) {
         self.health = health
         self.isSyncing = isSyncing
+        self.offlineConfirmed = offlineConfirmed
         self.machines = machines
         self.activeMachineId = activeMachineId
         self.onSwitchMachine = onSwitchMachine
@@ -251,9 +256,6 @@ public struct ConnectionStatusPill: View {
     /// two; the sync arrows cover that, so the warning does not flash.
     public static let problemGrace: Duration = .seconds(4)
 
-    /// Set once the host has been unreachable for `problemGrace`.
-    @State private var offlineConfirmed = false
-
     /// A confirmed problem outranks syncing: while the host is unreachable the app keeps
     /// retrying, and the warning should stay put instead of alternating with the sync arrows.
     /// Until the problem is confirmed, the app is reconnecting, which reads as syncing.
@@ -261,11 +263,6 @@ public struct ConnectionStatusPill: View {
         if case .offline = health { return offlineConfirmed ? .problem : .syncing }
         if isSyncing || health == .connecting { return .syncing }
         return .settings
-    }
-
-    private var isOffline: Bool {
-        if case .offline = health { return true }
-        return false
     }
 
     public var body: some View {
@@ -304,14 +301,6 @@ public struct ConnectionStatusPill: View {
         .accessibilityLabel("Settings · \(accessibilityStatus(glyph))")
         .accessibilityIdentifier("header.status")
         .accessibilityValue(String(describing: glyph))
-        .task(id: isOffline) {
-            guard isOffline else {
-                offlineConfirmed = false
-                return
-            }
-            try? await Task.sleep(for: Self.problemGrace)
-            if !Task.isCancelled { offlineConfirmed = true }
-        }
     }
 
     private func glyphView(_ glyph: Glyph) -> some View {

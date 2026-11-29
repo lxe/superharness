@@ -89,12 +89,15 @@ public protocol SuperHarnessClientProtocol: Sendable {
     /// URL and headers for streaming a host file (a video) straight into a player, which fetches
     /// byte ranges itself. Nil when the client has no host to stream from.
     func mediaStreamRequest(path: String) -> (url: URL, headers: [String: String])?
+    /// Sends one line of the phone's connection diagnostics to the host's log. Fire and forget.
+    func postClientLog(_ line: String) async
     /// Reads a host file or directory preview (`GET /api/files/preview`).
     func fetchFilePreview(path: String, startLine: Int?, endLine: Int?) async throws -> FilePreviewData
 }
 
 public extension SuperHarnessClientProtocol {
     func mediaStreamRequest(path: String) -> (url: URL, headers: [String: String])? { nil }
+    func postClientLog(_ line: String) async {}
     func fetchFilePreview(path: String, startLine: Int?, endLine: Int?) async throws -> FilePreviewData {
         FilePreviewData(
             path: path,
@@ -377,6 +380,19 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
               let url = makeURL(path: "/api/media", queryItems: [URLQueryItem(name: "path", value: path), URLQueryItem(name: "raw", value: "1")])
         else { return nil }
         return (url, token.isEmpty ? [:] : ["Authorization": "Bearer \(token)"])
+    }
+
+    public func postClientLog(_ line: String) async {
+        guard let url = makeURL(path: "/api/client-log") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 8
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["line": line])
+        _ = try? await session.data(for: req)
     }
 
     public func fetchDictationStatus() async -> DictationStatusResponse? {
