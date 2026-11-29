@@ -610,16 +610,37 @@ public struct SessionDetailView: View {
                 Menu {
                     sessionActionMenuItems(for: currentSession)
                 } label: {
-                    if isBusy {
-                        SHActivityPulse(tint: store.gaugeTint(for: currentSession.harness), size: 11)
-                            .frame(width: 22, height: 22)
-                    } else {
-                        Image(systemName: "ellipsis")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(SHColor.inkPrimary)
+                    // While the app is still syncing with the desktop (connecting, resyncing, or
+                    // loading this thread), the button shows the same turning sync arrows as the
+                    // list's status button; the busy pulse and the menu glyph wait until it's done.
+                    let isSyncingThread = store.isSyncing
+                        || store.loadingTranscriptSessionIds.contains(currentSession.id)
+                    ZStack {
+                        if isSyncingThread {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(SHColor.porcelain)
+                                .symbolEffect(.rotate, options: .repeat(.continuous), isActive: true)
+                                .transition(.scale(scale: 0.6).combined(with: .opacity))
+                        } else if isBusy {
+                            SHActivityPulse(tint: store.gaugeTint(for: currentSession.harness), size: 11)
+                                .frame(width: 22, height: 22)
+                                .transition(.scale(scale: 0.6).combined(with: .opacity))
+                        } else {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(SHColor.inkPrimary)
+                                .transition(.scale(scale: 0.6).combined(with: .opacity))
+                        }
                     }
+                    .frame(width: 22, height: 22)
+                    .animation(.spring(response: 0.32, dampingFraction: 0.8), value: isSyncingThread)
                 }
                 .accessibilityLabel("Session actions")
+                .accessibilityValue(
+                    store.isSyncing || store.loadingTranscriptSessionIds.contains(currentSession.id)
+                        ? "Syncing with desktop" : ""
+                )
             }
         }
         .alert(
