@@ -299,7 +299,7 @@ public struct UsageSheetView: View {
             VStack(spacing: SHSpacing.md) {
                 ForEach(summaries) { h in
                     let hero = UsageMetrics.pickHeroWindow(h.windows).hero
-                    let pace = hero.flatMap { UsageMetrics.computeWindowPace($0, readingAtMs: info.updatedAt) }
+                    let pace = hero.flatMap { UsageMetrics.computeWindowPace($0, readingAtMs: h.updatedAt) }
                     let resetStr = hero.flatMap { UsageMetrics.formatResetLabel($0.resetsAt) }
                     let brand = SHColor.harness(h.harness)
 
