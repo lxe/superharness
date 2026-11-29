@@ -227,7 +227,6 @@ public struct SessionDetailView: View {
                     .defaultScrollAnchor(.bottom, for: .initialOffset)
                     .defaultScrollAnchor((isPinnedToBottom && !isInteractivePopActive) ? .bottom : nil, for: .sizeChanges)
                     .scrollDismissesKeyboard(.never)
-                    .modifier(SHSoftTopScrollEdgeModifier())
                     .background { SHColor.surfaceCanvas.ignoresSafeArea(.all) }
                     .onScrollPhaseChange { _, newPhase in
                         userIsDragging = (newPhase == .interacting || newPhase == .decelerating)
@@ -524,19 +523,6 @@ public struct SessionDetailView: View {
             }
         }
         .environment(\.shChatMetrics, store.chatMetrics)
-        .overlay(alignment: .top) {
-            // Canvas darkening veil on top of iOS 26's native soft variable blur so margins
-            // match SHColor.surfaceCanvas cleanly without an Aero Glass frosted pane.
-            Color.clear
-                .frame(height: 28)
-                .frame(maxWidth: .infinity)
-                .background(alignment: .top) {
-                    SHTopCanvasVeilOverlay()
-                        .ignoresSafeArea(.container, edges: .top)
-                }
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-        }
         .overlay(alignment: .top) {
             // Before iOS 26 the card drops in below the bar. On iOS 26 it is a Liquid Glass
             // popover that grows out of the title pill (see the toolbar below).
@@ -1170,36 +1156,6 @@ struct SessionNoticeRow: View {
         .background(SHColor.statusDanger.opacity(0.09), in: RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("session.notice")
-    }
-}
-
-private struct SHSoftTopScrollEdgeModifier: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            content
-                .scrollEdgeEffectStyle(.soft, for: .top)
-                .scrollEdgeEffectHidden(true, for: .bottom)
-        } else {
-            content
-        }
-    }
-}
-
-/// Smooth canvas-colored fade over the top progressive blur so margins match
-/// `SHColor.surfaceCanvas` cleanly with no milky Aero Glass tint or hard bar cutoff.
-private struct SHTopCanvasVeilOverlay: View {
-    var body: some View {
-        LinearGradient(
-            stops: [
-                .init(color: SHColor.surfaceCanvas.opacity(0.58), location: 0.00),
-                .init(color: SHColor.surfaceCanvas.opacity(0.36), location: 0.36),
-                .init(color: SHColor.surfaceCanvas.opacity(0.12), location: 0.66),
-                .init(color: SHColor.surfaceCanvas.opacity(0.00), location: 1.00),
-            ],
-            startPoint: .top,
-            endPoint: .bottom
-        )
-        .allowsHitTesting(false)
     }
 }
 
