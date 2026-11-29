@@ -118,7 +118,7 @@ public struct DraftChatView: View {
             .defaultScrollAnchor(.bottom)
         }
         .scrollDismissesKeyboard(.interactively)
-        .background(SHColor.surfaceCanvas.ignoresSafeArea())
+        .background { SHColor.surfaceCanvas.ignoresSafeArea(.all) }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: SHSpacing.sm) {
                 // Why the new session did not start, shown where it was being started.

@@ -117,7 +117,7 @@ public struct SessionDetailView: View {
                                 .padding(.bottom, max(composerHeight + 12, 108))
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(SHColor.surfaceCanvas)
+                        .background { SHColor.surfaceCanvas.ignoresSafeArea(.all) }
                     } else {
                     ScrollView {
                         // Use eager VStack (not LazyVStack): initial transcripts are tail-capped (15 messages),
@@ -201,7 +201,7 @@ public struct SessionDetailView: View {
                     .defaultScrollAnchor(.bottom, for: .initialOffset)
                     .defaultScrollAnchor(isPinnedToBottom ? .bottom : nil, for: .sizeChanges)
                     .scrollDismissesKeyboard(.never)
-                    .background(SHColor.surfaceCanvas)
+                    .background { SHColor.surfaceCanvas.ignoresSafeArea(.all) }
                     .onScrollPhaseChange { _, newPhase in
                         userIsDragging = (newPhase == .interacting || newPhase == .decelerating)
                     }
@@ -420,14 +420,14 @@ public struct SessionDetailView: View {
                 LinearGradient(
                     stops: [
                         .init(color: SHColor.surfaceCanvas.opacity(0.0), location: 0.0),
-                        .init(color: SHColor.surfaceCanvas.opacity(0.68), location: 0.42),
-                        .init(color: SHColor.surfaceCanvas.opacity(0.95), location: 1.0),
+                        .init(color: SHColor.surfaceCanvas.opacity(0.75), location: 0.42),
+                        .init(color: SHColor.surfaceCanvas, location: 1.0),
                     ],
                     startPoint: .top,
                     endPoint: .bottom
                 )
                 .padding(.top, -18)
-                .ignoresSafeArea(edges: .bottom)
+                .ignoresSafeArea(.container, edges: .bottom)
                 .allowsHitTesting(false)
             }
             .onGeometryChange(for: CGFloat.self) { geo in
@@ -438,7 +438,7 @@ public struct SessionDetailView: View {
                 }
             }
         }
-        .background(SHColor.surfaceCanvas)
+        .background { SHColor.surfaceCanvas.ignoresSafeArea(.all) }
         .environment(\.shChatMetrics, store.chatMetrics)
         .overlay(alignment: .top) {
             // Before iOS 26 the card drops in below the bar. On iOS 26 it is a Liquid Glass

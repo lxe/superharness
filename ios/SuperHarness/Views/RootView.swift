@@ -24,7 +24,17 @@ public struct RootView: View {
                 compactLayout
             }
         }
-        .background(SHColor.surfaceCanvas.ignoresSafeArea())
+        .background { SHColor.surfaceCanvas.ignoresSafeArea(.all) }
+        .onAppear {
+            #if canImport(UIKit)
+            let canvas = UIColor(SHColor.surfaceCanvas)
+            for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
+                for window in scene.windows {
+                    window.backgroundColor = canvas
+                }
+            }
+            #endif
+        }
         .onChange(of: scenePhase) { oldPhase, newPhase in
             if newPhase == .background {
                 Task { await store.handleScenePhaseChanged(.background) }
