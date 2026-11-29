@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildRemoteAgyPrintCommand,
+  buildRemoteAntigravityTailCommand,
   toUnifiedRemoteAntigravitySession,
 } from '../src/main/adapters/remoteAntigravity';
 
@@ -78,5 +79,20 @@ describe('remote Antigravity mirror', () => {
     });
     expect(s.liveOwner).toBe('desktop');
     expect(s.tags).toContain('desktop');
+  });
+
+  it('prefers transcript_full.jsonl with fallback to transcript.jsonl when tailing remote transcripts', () => {
+    const cmd = buildRemoteAntigravityTailCommand(
+      '/Users/dev/.gemini/antigravity/brain/abc/.system_generated/logs/transcript.jsonl',
+      4194304
+    );
+    expect(cmd).toContain(
+      "f='/Users/dev/.gemini/antigravity/brain/abc/.system_generated/logs/transcript_full.jsonl'"
+    );
+    expect(cmd).toContain(
+      `[ -s "$f" ] || f='/Users/dev/.gemini/antigravity/brain/abc/.system_generated/logs/transcript.jsonl'`
+    );
+    expect(cmd).toContain('wc -c < "$f"');
+    expect(cmd).toContain('tail -c 4194304 "$f"');
   });
 });

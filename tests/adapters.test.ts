@@ -759,6 +759,49 @@ describe('Codex SQLite paginated loading & fingerprinting', () => {
     ]);
   });
 
+  it('prefers sibling transcript_full.jsonl over truncated compact transcript.jsonl', async () => {
+    const logsDir = path.join(tmpDir, 'agy-full-conv', '.system_generated', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+
+    const compactFile = path.join(logsDir, 'transcript.jsonl');
+    const fullFile = path.join(logsDir, 'transcript_full.jsonl');
+
+    const fullMarkdown = [
+      '- **`distanceFromBottom` in [SessionDetailView.swift](file:///tmp/SessionDetailView.swift):**',
+      '  - `.onScrollGeometryChange` updates `@State var distanceFromBottom`.',
+      '- **`ShimmerText` ([SHPrimitives.swift](file:///tmp/SHPrimitives.swift)):**',
+      '  - ' + 'detailed prose '.repeat(350),
+    ].join('\n');
+
+    fs.writeFileSync(
+      compactFile,
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: 2000,
+        content: '- **`distanceFromBottom`**:\n  - `.o\n<truncated 2336 bytes>\nimmerText` (SHPrimitives.swift)**:',
+        truncated_fields: ['content'],
+      }) + '\n'
+    );
+    fs.writeFileSync(
+      fullFile,
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: 2000,
+        content: fullMarkdown,
+      }) + '\n'
+    );
+
+    const loaded = await loadAntigravityTranscript('agy-full-conv', compactFile, 40);
+    const textBlock = loaded.messages[0]?.blocks.find((b) => b.type === 'text');
+    expect(textBlock?.type).toBe('text');
+    if (textBlock?.type === 'text') {
+      expect(textBlock.text).not.toContain('<truncated ');
+      expect(textBlock.text).toBe(fullMarkdown.trim());
+    }
+  });
+
   it('parses Codex native UserInput queue payloads including images', () => {
     const parsed = parseCodexQueuedPayload(
       JSON.stringify({

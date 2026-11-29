@@ -516,6 +516,38 @@ export function resolveAntigravityTranscriptPath(
   return candidates.find((c) => fs.existsSync(c));
 }
 
+/**
+ * Antigravity writes two sibling JSONL logs per conversation:
+ *   - `transcript.jsonl` (compact): truncates string fields over ~4 KB in the
+ *     middle with `<truncated N bytes>`, slicing through backticks/markdown.
+ *   - `transcript_full.jsonl` (full): identical schema and line order with full
+ *     untruncated assistant/user text.
+ * Prefer `transcript_full.jsonl` whenever it exists, is non-empty, and is not
+ * stale relative to `transcript.jsonl`; otherwise fall back to `transcript.jsonl`.
+ */
+export function resolveFullAntigravityTranscriptPath(
+  transcriptPath: string | undefined
+): string | undefined {
+  if (!transcriptPath) return undefined;
+  if (path.basename(transcriptPath) !== 'transcript.jsonl') return transcriptPath;
+  const fullPath = path.join(path.dirname(transcriptPath), 'transcript_full.jsonl');
+  try {
+    const fullStat = fs.statSync(fullPath);
+    if (fullStat.size <= 0) return transcriptPath;
+    try {
+      const compactStat = fs.statSync(transcriptPath);
+      if (fullStat.mtimeMs + 5_000 < compactStat.mtimeMs) {
+        return transcriptPath;
+      }
+    } catch {
+      // Compact log absent; use full log.
+    }
+    return fullPath;
+  } catch {
+    return transcriptPath;
+  }
+}
+
 export function parseAntigravityJsonlLines(
   lines: string[],
   sessionId: string,
@@ -1211,9 +1243,10 @@ export async function loadAntigravityTranscript(
     };
   }
 
+  const readablePath = resolveFullAntigravityTranscriptPath(resolved) ?? resolved;
   const initialBytes = Math.max(1024 * 1024, limit * 24 * 1024);
   const outcome = readProgressiveJsonlTail(
-    resolved,
+    readablePath,
     (lines, chunkMeta) =>
       parseAntigravityJsonlLines(lines, sessionId, chunkMeta.mtimeMs, limit, {
         truncated: chunkMeta.truncated,
@@ -1319,8 +1352,9 @@ export function createAntigravityDriver(): HarnessDriver {
       const remoteFp = remote.fingerprint(session.id);
       if (remoteFp) return remoteFp;
       const resolved = resolveAntigravityTranscriptPath(session.nativeId, session.transcriptPath);
+      const readable = resolveFullAntigravityTranscriptPath(resolved) ?? resolved;
       const messagesDir = resolveAntigravityMessagesDir(session.nativeId, resolved);
-      return `${computeFileFingerprint(resolved)}|${computeAntigravityMessagesFingerprint(messagesDir)}`;
+      return `${computeFileFingerprint(readable)}|${computeAntigravityMessagesFingerprint(messagesDir)}`;
     },
 
     async loadTranscript(session, limit) {
@@ -1381,8 +1415,17 @@ export function createAntigravityDriver(): HarnessDriver {
           'logs',
           'transcript.jsonl'
         );
+      const fullTr =
+        path.basename(tr) === 'transcript.jsonl'
+          ? path.join(path.dirname(tr), 'transcript_full.jsonl')
+          : undefined;
       const messagesDir = resolveAntigravityMessagesDir(session.nativeId, tr);
-      return [tr, messagesDir, path.join(messagesDir, 'read.json')];
+      return [
+        tr,
+        ...(fullTr ? [fullTr] : []),
+        messagesDir,
+        path.join(messagesDir, 'read.json'),
+      ];
     },
 
     async sendMessage(

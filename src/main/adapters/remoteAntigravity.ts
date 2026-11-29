@@ -367,6 +367,19 @@ function extractRemoteCwd(workspaceUris?: string): string {
   return '~';
 }
 
+export function buildRemoteAntigravityTailCommand(
+  transcriptPath: string,
+  tailBytes = TRANSCRIPT_TAIL_BYTES
+): string {
+  const fullPath = transcriptPath.endsWith('/transcript.jsonl')
+    ? `${transcriptPath.slice(0, -'transcript.jsonl'.length)}transcript_full.jsonl`
+    : transcriptPath;
+  if (fullPath !== transcriptPath) {
+    return `f=${shQuote(fullPath)}; [ -s "$f" ] || f=${shQuote(transcriptPath)}; wc -c < "$f"; tail -c ${tailBytes} "$f"`;
+  }
+  return `wc -c < ${shQuote(transcriptPath)}; tail -c ${tailBytes} ${shQuote(transcriptPath)}`;
+}
+
 export function buildRemoteAgyPrintCommand(opts: {
   sessionId: string;
   prompt: string;
@@ -553,17 +566,21 @@ export class RemoteAntigravityMirror {
   async loadTranscript(sessionId: string, limit: number): Promise<SessionTranscriptResult | null> {
     const e = this.entries.get(sessionId);
     if (!e?.transcriptPath) return null;
-    const out = await ssh(e.host, `tail -c ${TRANSCRIPT_TAIL_BYTES} ${shQuote(e.transcriptPath)}`, {
+    const out = await ssh(e.host, buildRemoteAntigravityTailCommand(e.transcriptPath), {
       timeout: 15000,
       maxBuffer: TRANSCRIPT_TAIL_BYTES * 2,
     });
-    const truncated = e.size > TRANSCRIPT_TAIL_BYTES;
-    const lines = out.split('\n');
+    const firstNl = out.indexOf('\n');
+    const parsedSize = firstNl !== -1 ? Number(out.slice(0, firstNl).trim()) : NaN;
+    const fileSize = Number.isFinite(parsedSize) && parsedSize >= 0 ? parsedSize : e.size;
+    const body = firstNl !== -1 ? out.slice(firstNl + 1) : out;
+    const truncated = fileSize > TRANSCRIPT_TAIL_BYTES;
+    const lines = body.split('\n');
     if (truncated) lines.shift();
     const res = parseAntigravityJsonlLines(lines, sessionId, e.mtimeMs || Date.now(), limit, {
       truncated,
-      fileSize: e.size,
-      bytesRead: Math.min(e.size, TRANSCRIPT_TAIL_BYTES),
+      fileSize,
+      bytesRead: Math.min(fileSize, TRANSCRIPT_TAIL_BYTES),
     });
     const isWorking =
       e.status === 'CASCADE_RUN_STATUS_RUNNING' ||
