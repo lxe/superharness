@@ -254,7 +254,16 @@ pre code { font-size: 0.86rem; }
   main > section { padding: 0 16px; }
   .hero-art { grid-template-columns: minmax(0, 1fr); }
   .hero-art .window { display: none; }
-  .hero-art .phone { width: 78%; justify-self: center; border-radius: 26px; }
+  /* On phones the app screenshot runs edge to edge, without a frame, starting below its
+     status bar and fading into the page. */
+  .hero-art { margin-top: 36px; }
+  .hero-art .phone {
+    width: auto; margin: 0 -16px; border: 0; border-radius: 0; box-shadow: none; background: none;
+    max-height: 118vw;
+    -webkit-mask-image: linear-gradient(#000 55%, transparent); mask-image: linear-gradient(#000 55%, transparent);
+  }
+  .hero-art .phone img { margin-top: -11%; }
+  .harnesses { margin-top: 8px !important; }
   .downloads { width: 100%; flex-direction: column; align-items: stretch; gap: 12px; }
   .store { height: 52px; }
   .desktop-dl { width: 100%; gap: 8px; }
