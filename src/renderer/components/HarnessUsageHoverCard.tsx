@@ -104,11 +104,17 @@ export interface WindowPaceInfo {
  * Computes how far through a quota window we are (0..100) and the projected
  * end-of-window utilization when both `resetsAt` and `windowMinutes` are known.
  */
+/** Readings older than this no longer say where usage is now, so no pace is shown for them. */
+export const PACE_MAX_READING_AGE_MS = 2 * 60 * 60_000;
+
 export function computeWindowPace(
   w: UsageQuotaWindow,
-  now = Date.now()
+  now = Date.now(),
+  readingAt?: number
 ): WindowPaceInfo | null {
   if (!w.resetsAt || !w.windowMinutes || w.windowMinutes <= 0) return null;
+  if (w.stale) return null;
+  if (readingAt !== undefined && now - readingAt > PACE_MAX_READING_AGE_MS) return null;
   const windowMs = w.windowMinutes * 60_000;
   const remainingMs = w.resetsAt - now;
   if (remainingMs <= 0 || remainingMs > windowMs) return null;
@@ -424,7 +430,7 @@ export const HarnessUsageHoverCard: React.FC<Props> = ({
         <div className="space-y-3">
           {list.map((h) => {
             const { hero } = pickHeroWindow(h.windows);
-            const pace = hero ? computeWindowPace(hero) : null;
+            const pace = hero ? computeWindowPace(hero, Date.now(), h.updatedAt) : null;
             const resetStr = hero ? formatResetLabel(hero.resetsAt) : null;
             const primaryLink = HARNESS_ACCOUNT_LINKS[h.harness]?.[0];
             const pct = hero ? Math.round(hero.usedPercent) : null;
@@ -458,8 +464,11 @@ export const HarnessUsageHoverCard: React.FC<Props> = ({
                           {hero?.label}
                         </span>
                       )}
-                      <span className={`text-caption font-semibold tabular-nums text-right ${pctToneClass(pct)}`}>
-                        {pct}%
+                      <span
+                        title={hero?.stale ? `No reading since this limit reset · updated ${formatUpdatedAgo(h.updatedAt)}` : undefined}
+                        className={`text-caption font-semibold tabular-nums text-right ${hero?.stale ? 'text-ink-faint' : pctToneClass(pct)}`}
+                      >
+                        {hero?.stale ? '—' : `${pct}%`}
                       </span>
                     </>
                   ) : (
@@ -495,7 +504,8 @@ export const HarnessUsageHoverCard: React.FC<Props> = ({
   const info = usage[target];
   if (!info) return null;
   const { hero, secondary } = pickHeroWindow(info.windows);
-  const heroPace = hero ? computeWindowPace(hero) : null;
+  const heroPace = hero ? computeWindowPace(hero, Date.now(), info.updatedAt) : null;
+  const readingIsOld = Date.now() - info.updatedAt > PACE_MAX_READING_AGE_MS;
   const heroReset = hero ? formatResetLabel(hero.resetsAt) : null;
   const heroPct = hero ? Math.round(hero.usedPercent) : null;
 
@@ -567,20 +577,27 @@ export const HarnessUsageHoverCard: React.FC<Props> = ({
 
             <div className="flex items-baseline gap-2.5 flex-wrap">
               <span
-                className={`text-[28px] font-semibold leading-none tracking-tight tabular-nums ${pctToneClass(heroPct)}`}
+                className={`text-[28px] font-semibold leading-none tracking-tight tabular-nums ${hero.stale ? 'text-ink-faint' : pctToneClass(heroPct)}`}
               >
-                {heroPct}%
+                {hero.stale ? '—' : `${heroPct}%`}
               </span>
-              {(deltaToday || paceLabel) && (
-                <span className="text-caption text-ink-muted tabular-nums">
-                  {deltaToday}
-                  {deltaToday && paceLabel ? ' · ' : ''}
-                  {paceLabel && (
-                    <span className={paceIsOver ? 'text-status-warning' : undefined}>
-                      {paceLabel}
-                    </span>
-                  )}
+              {hero.stale ? (
+                <span className="text-caption text-ink-muted">
+                  no reading since it reset · updated {formatUpdatedAgo(info.updatedAt)}
                 </span>
+              ) : (
+                (deltaToday || paceLabel || readingIsOld) && (
+                  <span className="text-caption text-ink-muted tabular-nums">
+                    {deltaToday}
+                    {deltaToday && (paceLabel || readingIsOld) ? ' · ' : ''}
+                    {paceLabel && (
+                      <span className={paceIsOver ? 'text-status-warning' : undefined}>
+                        {paceLabel}
+                      </span>
+                    )}
+                    {readingIsOld && `updated ${formatUpdatedAgo(info.updatedAt)}`}
+                  </span>
+                )
               )}
             </div>
 

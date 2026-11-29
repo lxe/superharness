@@ -1613,6 +1613,8 @@ public struct UsageQuotaWindow: Codable, Identifiable, Sendable, Equatable {
     public var resetsAt: Double?
     public var delta24h: Double?
     public var windowMinutes: Double?
+    /// The last reading predates this window's latest reset, so the real figure is unknown.
+    public var stale: Bool?
 
     public init(
         id: String,
@@ -1620,7 +1622,8 @@ public struct UsageQuotaWindow: Codable, Identifiable, Sendable, Equatable {
         usedPercent: Double,
         resetsAt: Double? = nil,
         delta24h: Double? = nil,
-        windowMinutes: Double? = nil
+        windowMinutes: Double? = nil,
+        stale: Bool? = nil
     ) {
         self.id = id
         self.label = label
@@ -1628,6 +1631,7 @@ public struct UsageQuotaWindow: Codable, Identifiable, Sendable, Equatable {
         self.resetsAt = resetsAt
         self.delta24h = delta24h
         self.windowMinutes = windowMinutes
+        self.stale = stale
     }
 }
 
@@ -1818,12 +1822,21 @@ public enum UsageMetrics {
         return (hero, windows.filter { $0.id != hero.id })
     }
 
-    public static func computeWindowPace(_ window: UsageQuotaWindow, nowMs: Double = Date().timeIntervalSince1970 * 1000.0) -> WindowPaceInfo? {
+    /// Readings older than this no longer say where usage is now, so no pace is shown for them.
+    public static let paceMaxReadingAgeMs: Double = 2 * 60 * 60_000
+
+    public static func computeWindowPace(
+        _ window: UsageQuotaWindow,
+        nowMs: Double = Date().timeIntervalSince1970 * 1000.0,
+        readingAtMs: Double? = nil
+    ) -> WindowPaceInfo? {
         guard let resetsAt = window.resetsAt,
               let windowMinutes = window.windowMinutes,
-              windowMinutes > 0 else {
+              windowMinutes > 0,
+              window.stale != true else {
             return nil
         }
+        if let readingAtMs, nowMs - readingAtMs > paceMaxReadingAgeMs { return nil }
         let windowMs = windowMinutes * 60_000.0
         let remainingMs = resetsAt - nowMs
         guard remainingMs > 0, remainingMs <= windowMs else { return nil }

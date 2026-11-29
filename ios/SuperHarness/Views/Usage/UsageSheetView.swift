@@ -130,7 +130,7 @@ public struct UsageSheetView: View {
         let picked = UsageMetrics.pickHeroWindow(info.windows)
         let hero = picked.hero
         let secondary = picked.secondary
-        let pace = hero.flatMap { UsageMetrics.computeWindowPace($0) }
+        let pace = hero.flatMap { UsageMetrics.computeWindowPace($0, readingAtMs: info.updatedAt) }
         let resetStr = hero.flatMap { UsageMetrics.formatResetLabel($0.resetsAt) }
         let brand = SHColor.harness(info.harness)
         let updateInfo = store.harnesses.first { $0.id == info.harness }?.update
@@ -180,11 +180,15 @@ public struct UsageSheetView: View {
 
                     // 28pt Hero Percentage + "+X% today · on pace for Y%"
                     HStack(alignment: .firstTextBaseline, spacing: SHSpacing.sm) {
-                        Text("\(heroPct)%")
+                        Text(hero.stale == true ? "—" : "\(heroPct)%")
                             .font(SHTypography.heroNumber.monospacedDigit())
-                            .foregroundStyle(SHColor.percentageTone(hero.usedPercent))
+                            .foregroundStyle(hero.stale == true ? SHColor.inkFaint : SHColor.percentageTone(hero.usedPercent))
 
-                        if deltaText != nil || paceText != nil {
+                        if hero.stale == true {
+                            Text("no reading since it reset")
+                                .font(SHTypography.caption)
+                                .foregroundStyle(SHColor.inkMuted)
+                        } else if deltaText != nil || paceText != nil {
                             HStack(spacing: SHSpacing.xs) {
                                 if let deltaText {
                                     Text(deltaText)
@@ -295,7 +299,7 @@ public struct UsageSheetView: View {
             VStack(spacing: SHSpacing.md) {
                 ForEach(summaries) { h in
                     let hero = UsageMetrics.pickHeroWindow(h.windows).hero
-                    let pace = hero.flatMap { UsageMetrics.computeWindowPace($0) }
+                    let pace = hero.flatMap { UsageMetrics.computeWindowPace($0, readingAtMs: info.updatedAt) }
                     let resetStr = hero.flatMap { UsageMetrics.formatResetLabel($0.resetsAt) }
                     let brand = SHColor.harness(h.harness)
 
@@ -315,9 +319,9 @@ public struct UsageSheetView: View {
                                 Spacer()
                                 if let hero {
                                     let pct = Int(hero.usedPercent.rounded())
-                                    Text("\(pct)%")
+                                    Text(hero.stale == true ? "—" : "\(pct)%")
                                         .font(SHTypography.label.weight(.semibold).monospacedDigit())
-                                        .foregroundStyle(SHColor.percentageTone(hero.usedPercent))
+                                        .foregroundStyle(hero.stale == true ? SHColor.inkFaint : SHColor.percentageTone(hero.usedPercent))
                                     if let label = resetStr ?? hero.label as String? {
                                         Text(label)
                                             .font(SHTypography.micro)
