@@ -24,6 +24,27 @@ public struct SessionDetailView: View {
     @State private var isNewFolderAlertPresented: Bool = false
     @State private var newFolderDraft: String = ""
     @State private var isThreadInfoExpanded: Bool = false
+    /// Resolves the inline activity row shown at the bottom of the transcript.
+    /// Invariant: whenever the thread is busy (top-right spinner / Stop button active) or
+    /// awaiting a reply after send, the bottom of the transcript always shows a live working row.
+    static func resolvedActivity(
+        liveActivity: LiveActivityState?,
+        isBusy: Bool,
+        isAwaitingReply: Bool
+    ) -> LiveActivityState? {
+        let working = isBusy || isAwaitingReply
+        guard var activity = liveActivity else {
+            return working ? LiveActivityState(isWorking: true) : nil
+        }
+        if working {
+            if !activity.isWorking { activity.focus = nil }
+            activity.isWorking = true
+            return activity
+        }
+        let hasDetails = !(activity.steps?.isEmpty ?? true) || !(activity.runningTasks?.isEmpty ?? true)
+        return activity.isWorking || hasDetails ? activity : nil
+    }
+
     /// Adaptive block budget for the initial eager VStack render window so opening heavy
     /// multi-hundred-block coding threads stays fast while always keeping a full screen of
     /// recent history visible (at least 6 messages).
@@ -52,21 +73,14 @@ public struct SessionDetailView: View {
         let hasBufferedEarlier = visibleMessages.count < messages.count
         let isLoadingInitialTranscript = (transcript == nil && messages.isEmpty)
         let liveActivity = transcript?.liveActivity
-        // The working row appears as soon as a message is sent, before the host reports activity.
-        let shownActivity: LiveActivityState? = {
-            let awaitingReply = store.isAwaitingReply(session.id)
-            guard var activity = liveActivity else {
-                return awaitingReply ? LiveActivityState(isWorking: true) : nil
-            }
-            if awaitingReply {
-                if !activity.isWorking { activity.focus = nil }
-                activity.isWorking = true
-                return activity
-            }
-            let hasDetails = !(activity.steps?.isEmpty ?? true) || !(activity.runningTasks?.isEmpty ?? true)
-            return activity.isWorking || hasDetails ? activity : nil
-        }()
         let isBusy = store.isSessionBusy(session.id)
+        // Always show the bottom working row whenever the session is busy (matching the top-right
+        // spinner and Stop button) or immediately after sending before the host reports activity.
+        let shownActivity = Self.resolvedActivity(
+            liveActivity: liveActivity,
+            isBusy: isBusy,
+            isAwaitingReply: store.isAwaitingReply(session.id)
+        )
         let isStreaming = store.streamingMessagesBySessionId[session.id] != nil
         let availableModels: [HarnessModelOption] = {
             guard !currentSession.isMaster, let group = currentSession.harness.harnessGroup else { return [] }

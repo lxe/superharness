@@ -11,6 +11,7 @@ import type {
   LiveActivityState,
   LiveStepItem,
   QueuedMessageItem,
+  RunningTaskItem,
   SendMessageResult,
   SessionTranscriptResult,
   StartSessionRequest,
@@ -243,6 +244,142 @@ interface ClaudeActivityResult {
   /** Timestamp (ms) of the newest actual user/assistant conversation record in the JSONL. */
   lastMessageMs?: number;
   activeTool?: string;
+}
+
+const CLAUDE_BG_TASK_MAX_AGE_MS = 20 * 60 * 1000;
+
+export function claudeSubagentsDir(transcriptPath?: string): string | null {
+  if (!transcriptPath || !transcriptPath.endsWith('.jsonl')) return null;
+  return path.join(
+    path.dirname(transcriptPath),
+    path.basename(transcriptPath, '.jsonl'),
+    'subagents'
+  );
+}
+
+/**
+ * Reads `~/.claude/sessions/<pid>.json` for a live Claude PID to check whether Claude Code
+ * itself currently marks the session as `busy` (which remains true even after an interim
+ * `end_turn` while background subagents or commands are still running) or `idle`.
+ */
+export function readClaudeSessionPidStatus(
+  pid?: number,
+  sessionsDir: string = CLAUDE_SESSIONS_DIR
+): 'busy' | 'idle' | null {
+  if (!pid || !Number.isFinite(pid) || pid <= 0) return null;
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ESRCH') return null;
+  }
+  try {
+    const raw = fs.readFileSync(path.join(sessionsDir, `${pid}.json`), 'utf8');
+    const data = JSON.parse(raw) as { status?: string };
+    if (data.status === 'busy' || data.status === 'running') return 'busy';
+    if (data.status === 'idle') return 'idle';
+  } catch {
+    // ignore missing/mid-write file
+  }
+  return null;
+}
+
+/**
+ * Scans `<sessionDir>/subagents/agent-*.meta.json` for active background subagents.
+ * Claude writes `"requestShape": "background"` on spawn and adds `"finished": true`
+ * the moment the subagent completes.
+ */
+export function inspectClaudeBackgroundSubagents(
+  transcriptPath?: string,
+  now = Date.now()
+): { active: RunningTaskItem[]; finishedIds: Set<string> } {
+  const activeWithOrder: Array<{ item: RunningTaskItem; sortKey: number }> = [];
+  const finishedIds = new Set<string>();
+  const subDir = claudeSubagentsDir(transcriptPath);
+  if (!subDir) return { active: [], finishedIds };
+
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(subDir);
+  } catch {
+    return { active: [], finishedIds };
+  }
+
+  for (const file of entries) {
+    if (!file.startsWith('agent-') || !file.endsWith('.meta.json')) continue;
+    const agentId = file.slice('agent-'.length, -'.meta.json'.length);
+    if (!agentId) continue;
+    const metaPath = path.join(subDir, file);
+    try {
+      const metaStat = fs.statSync(metaPath);
+      const raw = fs.readFileSync(metaPath, 'utf8');
+      const meta = JSON.parse(raw) as {
+        description?: unknown;
+        agentType?: unknown;
+        requestShape?: unknown;
+        finished?: unknown;
+      };
+      if (meta.finished === true) {
+        finishedIds.add(agentId);
+        continue;
+      }
+      if (meta.requestShape !== 'background') continue;
+
+      const jsonlPath = path.join(subDir, `agent-${agentId}.jsonl`);
+      let jsonlStat: fs.Stats | null = null;
+      try {
+        jsonlStat = fs.statSync(jsonlPath);
+      } catch {
+        jsonlStat = null;
+      }
+      const latestMtimeMs = Math.max(metaStat.mtimeMs, jsonlStat?.mtimeMs ?? 0);
+      if (now - latestMtimeMs > CLAUDE_BG_TASK_MAX_AGE_MS) continue;
+
+      const rawSummary =
+        (typeof meta.description === 'string' && meta.description.trim()) ||
+        (typeof meta.agentType === 'string' && meta.agentType.trim()) ||
+        `Agent ${agentId.slice(0, 7)}`;
+      activeWithOrder.push({
+        item: {
+          id: agentId,
+          summary: cleanTextPreview(rawSummary, 90),
+          logPath: jsonlStat ? jsonlPath : undefined,
+        },
+        sortKey: metaStat.birthtimeMs || metaStat.ctimeMs || metaStat.mtimeMs,
+      });
+    } catch {
+      // ignore mid-write or malformed metadata
+    }
+  }
+
+  activeWithOrder.sort((a, b) => a.sortKey - b.sortKey || a.item.id.localeCompare(b.item.id));
+  return {
+    active: activeWithOrder.map((x) => x.item),
+    finishedIds,
+  };
+}
+
+function computeClaudeSubagentsFingerprint(transcriptPath?: string): string {
+  const subDir = claudeSubagentsDir(transcriptPath);
+  if (!subDir) return '';
+  try {
+    const files = fs
+      .readdirSync(subDir)
+      .filter((f) => f.startsWith('agent-') && f.endsWith('.meta.json'))
+      .sort();
+    if (files.length === 0) return '';
+    return files
+      .map((f) => {
+        try {
+          const st = fs.statSync(path.join(subDir, f));
+          return `${f}:${st.size}:${Math.floor(st.mtimeMs)}`;
+        } catch {
+          return `${f}:0:0`;
+        }
+      })
+      .join(',');
+  } catch {
+    return '';
+  }
 }
 
 const lastMsgTsCache = new Map<string, { size: number; mtimeMs: number; lastMessageMs: number }>();
@@ -830,11 +967,13 @@ export async function detectClaude(
           ? desktopMatch.data.gitAnchors[0]?.branch
           : undefined;
         const activity = inspectClaudeTranscriptActivity(transcriptPath, true);
+        const bgSubagents = inspectClaudeBackgroundSubagents(transcriptPath);
         const isRunning =
           data.status === 'running' ||
           data.status === 'busy' ||
           busySessionIds.has(data.sessionId) ||
-          activity.working;
+          activity.working ||
+          bgSubagents.active.length > 0;
         const updatedAt =
           (activity.lastMessageMs ?? 0) > 0
             ? activity.lastMessageMs!
@@ -1239,6 +1378,10 @@ export function parseClaudeJsonlLines(
     fileSize?: number;
     bytesRead?: number;
     tailActivity?: ClaudeActivityResult;
+    isLive?: boolean;
+    pidStatus?: 'busy' | 'idle' | null;
+    diskRunningSubagents?: RunningTaskItem[];
+    finishedSubagentIds?: Set<string>;
   }
 ): SessionTranscriptResult {
   const messages: UnifiedMessage[] = [];
@@ -1261,6 +1404,26 @@ export function parseClaudeJsonlLines(
   const toolReadPathById = new Map<string, string>();
   let lastUserImagePaths = new Set<string>();
   const pendingToolNames = new Map<string, string>();
+  const bgToolMetaById = new Map<string, { summary: string; command?: string; launchedAt: number }>();
+  const jsonlBgTasks = new Map<string, RunningTaskItem & { launchedAt: number }>();
+  const bgTaskIdByToolUseId = new Map<string, string>();
+  const completedTaskIds = new Set<string>();
+  const recordTaskNotification = (text: string): void => {
+    if (!/<task-notification\b/i.test(text)) return;
+    const tid = extractTagContent(text, 'task-id');
+    if (tid) {
+      completedTaskIds.add(tid);
+      jsonlBgTasks.delete(tid);
+    }
+    const tuid = extractTagContent(text, 'tool-use-id');
+    if (tuid) {
+      const mapped = bgTaskIdByToolUseId.get(tuid);
+      if (mapped) {
+        completedTaskIds.add(mapped);
+        jsonlBgTasks.delete(mapped);
+      }
+    }
+  };
   const rawNativeQueue: Array<{ item: QueuedMessageItem; isInternal: boolean }> = [];
   let latestSteps: LiveStepItem[] | undefined;
   let currentAssistant: UnifiedMessage | null = null;
@@ -1312,6 +1475,7 @@ export function parseClaudeJsonlLines(
       const op = String(obj.operation || '');
       if (op === 'enqueue' && typeof obj.content === 'string' && obj.content.trim()) {
         const trimmed = obj.content.trim();
+        recordTaskNotification(trimmed);
         rawNativeQueue.push({
           item: {
             id: `claude-q-${seq++}`,
@@ -1445,6 +1609,7 @@ export function parseClaudeJsonlLines(
 
         const trimmed = extracted.text.trim();
         if (!trimmed && allImages.length === 0 && extracted.videos.length === 0) return;
+        if (trimmed) recordTaskNotification(trimmed);
 
         // Hide Claude Code's internal local-command-caveat and image coordinate-scaling meta notes
         if (
@@ -1571,7 +1736,31 @@ export function parseClaudeJsonlLines(
             if (target && (target.type === 'tool_call' || target.type === 'command')) {
               target.output = resultText.slice(0, 10000);
               target.status = b.is_error ? 'error' : 'completed';
-            } else if (target && target.type === 'question') {
+            }
+            if (!b.is_error) {
+              const bgMeta = bgToolMetaById.get(b.tool_use_id);
+              if (bgMeta) {
+                const bgCmdMatch = resultText.match(/Command running in background with ID:\s*([^\s.,;]+)/i);
+                const bgAgentMatch = /Async agent launched/i.test(resultText)
+                  ? resultText.match(/\bagentId:\s*([A-Za-z0-9_-]+)/)
+                  : null;
+                const taskId = bgCmdMatch?.[1] || bgAgentMatch?.[1];
+                if (taskId && !completedTaskIds.has(taskId)) {
+                  const outPathMatch = resultText.match(
+                    /Output is being written to:\s*([^\s,;]+?)(?:\.(?:\s|$)|$)/i
+                  );
+                  jsonlBgTasks.set(taskId, {
+                    id: taskId,
+                    summary: bgMeta.summary,
+                    command: bgMeta.command,
+                    logPath: outPathMatch?.[1],
+                    launchedAt: bgMeta.launchedAt,
+                  });
+                  bgTaskIdByToolUseId.set(b.tool_use_id, taskId);
+                }
+              }
+            }
+            if (target && target.type === 'question') {
               target.answered = true;
               // Prefer structured `toolUseResult.answers` when present (handles quotes & long custom text).
               const structuredAnswers =
@@ -1660,6 +1849,21 @@ export function parseClaudeJsonlLines(
             pendingToolNames.set(toolUseId, name);
             if (name === 'Read' && typeof input.file_path === 'string') {
               toolReadPathById.set(toolUseId, input.file_path.trim());
+            }
+            if (input.run_in_background === true) {
+              const rawSummary =
+                (typeof input.description === 'string' && input.description.trim()) ||
+                (name === 'Bash' && typeof input.command === 'string' && input.command.trim()) ||
+                (typeof input.subagent_type === 'string' && input.subagent_type.trim()) ||
+                name;
+              bgToolMetaById.set(toolUseId, {
+                summary: cleanTextPreview(rawSummary, 90),
+                command:
+                  name === 'Bash' && typeof input.command === 'string'
+                    ? cleanTextPreview(input.command, 140)
+                    : undefined,
+                launchedAt: ts,
+              });
             }
           }
 
@@ -1768,9 +1972,43 @@ export function parseClaudeJsonlLines(
 
   const tailActivity = meta?.tailActivity ?? { working: false, mtimeMs: sourceMtimeMs };
   const activeTool = Array.from(pendingToolNames.values()).pop() || tailActivity.activeTool;
+
+  // Merge active background subagents discovered on disk with background Bash/Agent tasks
+  // parsed from the JSONL window, filtering out any that finished on disk or via task-notification.
+  const nowMs = Date.now();
+  const mergedTasks: RunningTaskItem[] = [];
+  const seenTaskIds = new Set<string>();
+  const finishedOnDisk = meta?.finishedSubagentIds;
+  if (meta?.isLive !== false && meta?.diskRunningSubagents?.length) {
+    for (const task of meta.diskRunningSubagents) {
+      if (completedTaskIds.has(task.id) || seenTaskIds.has(task.id)) continue;
+      seenTaskIds.add(task.id);
+      mergedTasks.push(task);
+    }
+  }
+  if (meta?.isLive !== false && meta?.pidStatus !== 'idle' && jsonlBgTasks.size > 0) {
+    for (const task of jsonlBgTasks.values()) {
+      if (completedTaskIds.has(task.id) || finishedOnDisk?.has(task.id) || seenTaskIds.has(task.id)) {
+        continue;
+      }
+      const freshest = Math.max(task.launchedAt, sourceMtimeMs);
+      if (nowMs - freshest > CLAUDE_BG_TASK_MAX_AGE_MS) continue;
+      seenTaskIds.add(task.id);
+      mergedTasks.push({
+        id: task.id,
+        summary: task.summary,
+        command: task.command,
+        logPath: task.logPath,
+      });
+    }
+  }
+  const runningTasks = mergedTasks.length > 0 ? mergedTasks : undefined;
+
   const isWorking =
     tailActivity.working ||
-    (Date.now() - sourceMtimeMs < 30_000 &&
+    meta?.pidStatus === 'busy' ||
+    Boolean(runningTasks?.length) ||
+    (nowMs - sourceMtimeMs < 30_000 &&
       (pendingToolNames.size > 0 || Boolean(latestSteps?.some((s) => s.status === 'in_progress'))));
   // Claude delivers every message typed during a turn into that same turn at the next tool
   // call, which is steering, so show those messages in the chat at once instead of in a
@@ -1793,6 +2031,7 @@ export function parseClaudeJsonlLines(
     isWorking,
     focus: isWorking && activeTool ? `Running ${activeTool}` : undefined,
     steps: latestSteps,
+    runningTasks,
     queuedMessages: visibleNativeQueue.length > 0 ? visibleNativeQueue : undefined,
     lastEventAt: sourceMtimeMs,
   };
@@ -1824,7 +2063,8 @@ export async function loadClaudeTranscript(
   nativeId: string,
   transcriptPath: string | undefined,
   cwd: string | undefined,
-  limit = 120
+  limit = 120,
+  opts?: { isLive?: boolean; pid?: number }
 ): Promise<SessionTranscriptResult> {
   const resolved = transcriptPath || findClaudeTranscriptPath(nativeId, cwd);
   if (!resolved || !fs.existsSync(resolved)) {
@@ -1837,7 +2077,12 @@ export async function loadClaudeTranscript(
     };
   }
 
-  const tailActivity = inspectClaudeTranscriptActivity(resolved, true);
+  const isLive = opts?.isLive !== false;
+  const tailActivity = inspectClaudeTranscriptActivity(resolved, isLive);
+  const pidStatus = isLive ? readClaudeSessionPidStatus(opts?.pid) : null;
+  const subagentScan = isLive
+    ? inspectClaudeBackgroundSubagents(resolved)
+    : { active: [], finishedIds: new Set<string>() };
   const initialBytes = Math.max(768 * 1024, limit * 24 * 1024);
 
   const outcome = readProgressiveJsonlTail(
@@ -1848,6 +2093,10 @@ export async function loadClaudeTranscript(
         fileSize: chunkMeta.fileSize,
         bytesRead: lines.reduce((sum, l) => sum + l.length + 1, 0),
         tailActivity,
+        isLive,
+        pidStatus,
+        diskRunningSubagents: subagentScan.active,
+        finishedSubagentIds: subagentScan.finishedIds,
       }),
     (parsed) => parsed.messages.length >= limit,
     { initialBytes }
@@ -2579,7 +2828,12 @@ export function createClaudeDriver(): HarnessDriver {
       if (remoteFp) return remoteFp;
       const resolved =
         session.transcriptPath || resolveClaudeTranscriptPath(session.nativeId, session.cwd);
-      return computeFileFingerprint(resolved);
+      const mainFp = computeFileFingerprint(resolved);
+      const pidFp = session.pid
+        ? computeFileFingerprint(path.join(CLAUDE_SESSIONS_DIR, `${session.pid}.json`))
+        : '';
+      const subFp = computeClaudeSubagentsFingerprint(resolved);
+      return `${mainFp}|${pidFp}|${subFp}`;
     },
 
     async loadTranscript(session, limit) {
@@ -2595,7 +2849,15 @@ export function createClaudeDriver(): HarnessDriver {
         session.transcriptPath || resolveClaudeTranscriptPath(session.nativeId, session.cwd);
       // Reading and JSON-parsing a multi-MB tail runs on a worker thread so it never stalls
       // the main (browser UI) thread.
-      return offloadPool.run('loadClaudeTranscript', session.id, session.nativeId, resolved, session.cwd, limit);
+      return offloadPool.run(
+        'loadClaudeTranscript',
+        session.id,
+        session.nativeId,
+        resolved,
+        session.cwd,
+        limit,
+        { isLive: session.isLive, pid: session.pid }
+      );
     },
 
     getGlobalWatchDirs(): HarnessWatchSpec[] {
@@ -2625,7 +2887,13 @@ export function createClaudeDriver(): HarnessDriver {
     getSessionWatchFiles(session: UnifiedSession): string[] {
       const files: string[] = [];
       if (remote.isRemote(session.id)) return files; // polled over SSH instead
-      if (session.transcriptPath) files.push(session.transcriptPath);
+      if (session.transcriptPath) {
+        files.push(session.transcriptPath);
+        const subDir = claudeSubagentsDir(session.transcriptPath);
+        if (subDir && fs.existsSync(subDir)) {
+          files.push(subDir);
+        }
+      }
       if (session.pid) {
         files.push(path.join(CLAUDE_SESSIONS_DIR, `${session.pid}.json`));
       }

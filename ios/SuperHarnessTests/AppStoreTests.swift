@@ -1798,4 +1798,72 @@ final class AppStoreTests: XCTestCase {
         XCTAssertEqual(store.pendingOutgoingBySessionId[sid]?.map(\.id), ["p-second"])
         XCTAssertEqual(store.messages(for: sid).map(\.id), ["a-q", "u-next", "u-first", "pending-p-second"])
     }
+
+    @MainActor
+    func testBottomWorkingRowAlwaysMatchesBusyStateAndFormatsRunningTasks() {
+        // 1. Even when liveActivity.isWorking is false (or nil) after an interim assistant message,
+        //    isBusy == true (top-right spinner / Stop button active) MUST show a working bottom row.
+        let fromNil = SessionDetailView.resolvedActivity(
+            liveActivity: nil,
+            isBusy: true,
+            isAwaitingReply: false
+        )
+        XCTAssertEqual(fromNil?.isWorking, true)
+
+        let staleIdle = LiveActivityState(isWorking: false, focus: "Stale focus")
+        let upgraded = SessionDetailView.resolvedActivity(
+            liveActivity: staleIdle,
+            isBusy: true,
+            isAwaitingReply: false
+        )
+        XCTAssertEqual(upgraded?.isWorking, true)
+        XCTAssertNil(upgraded?.focus, "Upgrading an idle activity to working must not revive a stale focus")
+
+        // When neither busy nor awaiting reply and no steps/tasks remain, the row hides.
+        XCTAssertNil(
+            SessionDetailView.resolvedActivity(
+                liveActivity: LiveActivityState(isWorking: false),
+                isBusy: false,
+                isAwaitingReply: false
+            )
+        )
+
+        // 2. LiveStepsBarView title, badge, and expandability for multi-task background work.
+        let fourAgents = LiveActivityState(
+            isWorking: true,
+            runningTasks: [
+                RunningTaskItem(id: "a1", summary: "Design system review"),
+                RunningTaskItem(id: "a2", summary: "Mobile/desktop parity review"),
+                RunningTaskItem(id: "a3", summary: "Harness abstraction review"),
+                RunningTaskItem(id: "a4", summary: "Client performance review"),
+            ]
+        )
+        XCTAssertEqual(LiveStepsBarView.resolvedTitle(for: fourAgents), "4 tasks running")
+        XCTAssertNil(LiveStepsBarView.resolvedBadge(for: fourAgents))
+        XCTAssertTrue(LiveStepsBarView.canExpand(for: fourAgents))
+
+        // Single background agent with no extra command shows its name directly without a redundant chevron.
+        let oneAgent = LiveActivityState(
+            isWorking: true,
+            runningTasks: [RunningTaskItem(id: "a3", summary: "Harness abstraction review")]
+        )
+        XCTAssertEqual(LiveStepsBarView.resolvedTitle(for: oneAgent), "Harness abstraction review")
+        XCTAssertNil(LiveStepsBarView.resolvedBadge(for: oneAgent))
+        XCTAssertFalse(LiveStepsBarView.canExpand(for: oneAgent))
+
+        // Foreground focus plus background tasks shows focus + task count badge and stays expandable.
+        let focusPlusTasks = LiveActivityState(
+            isWorking: true,
+            focus: "Running Bash",
+            runningTasks: fourAgents.runningTasks
+        )
+        XCTAssertEqual(LiveStepsBarView.resolvedTitle(for: focusPlusTasks), "Running Bash")
+        XCTAssertEqual(LiveStepsBarView.resolvedBadge(for: focusPlusTasks), "4 tasks")
+        XCTAssertTrue(LiveStepsBarView.canExpand(for: focusPlusTasks))
+
+        // Plain busy state with no details shows "Running" without an empty chevron.
+        let plainBusy = LiveActivityState(isWorking: true)
+        XCTAssertEqual(LiveStepsBarView.resolvedTitle(for: plainBusy), "Running")
+        XCTAssertFalse(LiveStepsBarView.canExpand(for: plainBusy))
+    }
 }

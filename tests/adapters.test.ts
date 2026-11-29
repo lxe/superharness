@@ -10,9 +10,11 @@ import {
 } from '../src/main/adapters/antigravityAdapter';
 import {
   createClaudeDriver,
+  inspectClaudeBackgroundSubagents,
   loadClaudeTranscript,
   parseClaudeJsonlLines,
   parseClaudeStreamLine,
+  readClaudeSessionPidStatus,
   resolveClaudeDispatchGuard,
 } from '../src/main/adapters/claudeAdapter';
 import {
@@ -1502,5 +1504,197 @@ describe('headless Claude never owns a terminal', () => {
     expect(env.TMUX).toBeUndefined();
     expect(env.TMUX_PANE).toBeUndefined();
     expect(env.PATH).toBe('/bin');
+  });
+});
+
+describe('Claude background tasks and live PID working state', () => {
+  it('inspects active background subagents on disk while excluding finished, foreground, and stale entries', () => {
+    const sessionDir = path.join(tmpDir, 'bg-subagents-test');
+    const transcriptFile = path.join(sessionDir, 'sess-bg.jsonl');
+    const subDir = path.join(sessionDir, 'sess-bg', 'subagents');
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.writeFileSync(transcriptFile, '');
+
+    const now = Date.now();
+    // Active background subagent
+    fs.writeFileSync(
+      path.join(subDir, 'agent-active1.meta.json'),
+      JSON.stringify({ description: 'Design system review', requestShape: 'background' })
+    );
+    fs.writeFileSync(path.join(subDir, 'agent-active1.jsonl'), '{}\n');
+
+    // Finished background subagent
+    fs.writeFileSync(
+      path.join(subDir, 'agent-done1.meta.json'),
+      JSON.stringify({ description: 'Perf review', requestShape: 'background', finished: true })
+    );
+
+    // Foreground workflow subagent (no finished flag, must NOT be treated as background)
+    fs.writeFileSync(
+      path.join(subDir, 'agent-fg1.meta.json'),
+      JSON.stringify({ description: 'Workflow step', requestShape: 'foreground' })
+    );
+
+    // Stale background subagent (>20 min old)
+    const staleMeta = path.join(subDir, 'agent-stale1.meta.json');
+    fs.writeFileSync(
+      staleMeta,
+      JSON.stringify({ description: 'Old crashed agent', requestShape: 'background' })
+    );
+    const oldTime = new Date(now - 45 * 60 * 1000);
+    fs.utimesSync(staleMeta, oldTime, oldTime);
+
+    const scan = inspectClaudeBackgroundSubagents(transcriptFile, now);
+    expect(scan.active).toHaveLength(1);
+    expect(scan.active[0]).toMatchObject({
+      id: 'active1',
+      summary: 'Design system review',
+      logPath: path.join(subDir, 'agent-active1.jsonl'),
+    });
+    expect(scan.finishedIds.has('done1')).toBe(true);
+  });
+
+  it('keeps liveActivity working and populates runningTasks while background agents/commands run after end_turn', () => {
+    const now = Date.now();
+    const lines = [
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'a-launch',
+        timestamp: now - 10_000,
+        message: {
+          role: 'assistant',
+          stop_reason: 'tool_use',
+          content: [
+            {
+              type: 'tool_use',
+              id: 'toolu_agent_1',
+              name: 'Agent',
+              input: { description: 'Harness abstraction review', run_in_background: true },
+            },
+            {
+              type: 'tool_use',
+              id: 'toolu_bash_1',
+              name: 'Bash',
+              input: { command: 'npm test', description: 'Run test suite', run_in_background: true },
+            },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'user',
+        uuid: 'u-acks',
+        timestamp: now - 9_500,
+        message: {
+          role: 'user',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 'toolu_agent_1',
+              content: [{ type: 'text', text: 'Async agent launched successfully.\nagentId: af3ca8e1' }],
+            },
+            {
+              type: 'tool_result',
+              tool_use_id: 'toolu_bash_1',
+              content:
+                'Command running in background with ID: bgcmd99. Output is being written to: /tmp/bgcmd99.output. You will be notified.',
+            },
+          ],
+        },
+      }),
+      // Main Claude concludes its interim status turn while background tasks continue
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'a-interim',
+        timestamp: now - 8_000,
+        message: {
+          role: 'assistant',
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: 'Still waiting on the background agents.' }],
+        },
+      }),
+      JSON.stringify({ type: 'system', subtype: 'turn_duration', timestamp: now - 7_900 }),
+    ];
+
+    const whileRunning = parseClaudeJsonlLines(lines, 'claude:bg-test', now - 7_900, 40, {
+      tailActivity: { working: false, mtimeMs: now - 7_900 },
+      isLive: true,
+      pidStatus: 'busy',
+    });
+    expect(whileRunning.liveActivity?.isWorking).toBe(true);
+    expect(whileRunning.liveActivity?.runningTasks?.map((t) => ({ id: t.id, summary: t.summary }))).toEqual([
+      { id: 'af3ca8e1', summary: 'Harness abstraction review' },
+      { id: 'bgcmd99', summary: 'Run test suite' },
+    ]);
+    expect(whileRunning.liveActivity?.runningTasks?.[1]?.logPath).toBe('/tmp/bgcmd99.output');
+
+    // Once a task-notification arrives for the bash command, only the agent remains
+    const afterBashDone = parseClaudeJsonlLines(
+      [
+        ...lines,
+        JSON.stringify({
+          type: 'queue-operation',
+          operation: 'enqueue',
+          timestamp: now - 4_000,
+          content:
+            '<task-notification>\n<task-id>bgcmd99</task-id>\n<tool-use-id>toolu_bash_1</tool-use-id>\n<status>completed</status>\n</task-notification>',
+        }),
+      ],
+      'claude:bg-test',
+      now - 4_000,
+      40,
+      {
+        tailActivity: { working: false, mtimeMs: now - 4_000 },
+        isLive: true,
+        pidStatus: 'busy',
+      }
+    );
+    expect(afterBashDone.liveActivity?.isWorking).toBe(true);
+    expect(afterBashDone.liveActivity?.runningTasks?.map((t) => t.id)).toEqual(['af3ca8e1']);
+
+    // When the live PID flips to idle, JSONL background tasks are cleared and isWorking becomes false
+    const whenIdle = parseClaudeJsonlLines(lines, 'claude:bg-test', now - 7_900, 40, {
+      tailActivity: { working: false, mtimeMs: now - 7_900 },
+      isLive: true,
+      pidStatus: 'idle',
+    });
+    expect(whenIdle.liveActivity?.isWorking).toBe(false);
+    expect(whenIdle.liveActivity?.runningTasks).toBeUndefined();
+
+    // Even with no background tasks, a live PID reporting busy keeps liveActivity.isWorking = true
+    const busyOnly = parseClaudeJsonlLines(
+      [lines[2], lines[3]],
+      'claude:bg-test',
+      now - 7_900,
+      40,
+      {
+        tailActivity: { working: false, mtimeMs: now - 7_900 },
+        isLive: true,
+        pidStatus: 'busy',
+      }
+    );
+    expect(busyOnly.liveActivity?.isWorking).toBe(true);
+  });
+
+  it('reads live Claude PID busy/idle status and ignores dead PIDs', () => {
+    const sessDir = path.join(tmpDir, 'claude-pid-status');
+    fs.mkdirSync(sessDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(sessDir, `${process.pid}.json`),
+      JSON.stringify({ pid: process.pid, status: 'busy' })
+    );
+    expect(readClaudeSessionPidStatus(process.pid, sessDir)).toBe('busy');
+
+    fs.writeFileSync(
+      path.join(sessDir, `${process.pid}.json`),
+      JSON.stringify({ pid: process.pid, status: 'idle' })
+    );
+    expect(readClaudeSessionPidStatus(process.pid, sessDir)).toBe('idle');
+
+    // Non-existent PID returns null even if a stale session file exists
+    fs.writeFileSync(
+      path.join(sessDir, '99999999.json'),
+      JSON.stringify({ pid: 99999999, status: 'busy' })
+    );
+    expect(readClaudeSessionPidStatus(99999999, sessDir)).toBeNull();
   });
 });

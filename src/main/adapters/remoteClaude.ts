@@ -439,6 +439,8 @@ export class RemoteClaudeMirror {
         fileSize,
         bytesRead: fileSize,
         tailActivity: { working: running, mtimeMs: e.mtimeMs ?? Date.now() },
+        isLive: true,
+        pidStatus: running ? 'busy' : 'idle',
       });
     }
 
@@ -466,6 +468,8 @@ export class RemoteClaudeMirror {
         fileSize: totalKept,
         bytesRead: returnedKept,
         tailActivity: { working: running, mtimeMs: e.mtimeMs ?? Date.now() },
+        isLive: true,
+        pidStatus: running ? 'busy' : 'idle',
       });
     } catch {
       // Fallback if python3 is unavailable on the remote host: scale tail bytes with limit
@@ -482,6 +486,8 @@ export class RemoteClaudeMirror {
         fileSize,
         bytesRead: Math.min(fileSize, tailBytes),
         tailActivity: { working: running, mtimeMs: e.mtimeMs ?? Date.now() },
+        isLive: true,
+        pidStatus: running ? 'busy' : 'idle',
       });
     }
   }

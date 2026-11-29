@@ -25,26 +25,61 @@ public struct LiveStepsBarView: View {
         activity.isWorking || runningTasks.contains(where: { $0.isDaemon != true })
     }
 
-    /// Steps or tasks to list under the row. Without any, the row has nothing to open.
-    private var hasDetails: Bool { !steps.isEmpty || !runningTasks.isEmpty }
+    /// Steps or tasks to list under the row. Without extra details, the row has nothing to open.
+    private var hasDetails: Bool { Self.canExpand(for: activity) }
 
-    private var titleText: String {
-        if let focus = activity.focus, !focus.isEmpty {
+    private var titleText: String { Self.resolvedTitle(for: activity) }
+
+    private var progressBadge: String? { Self.resolvedBadge(for: activity) }
+
+    static func canExpand(for activity: LiveActivityState) -> Bool {
+        let steps = activity.steps ?? []
+        if !steps.isEmpty { return true }
+        let tasks = activity.runningTasks ?? []
+        if tasks.count > 1 { return true }
+        if let only = tasks.first {
+            let hasFocus = !(activity.focus?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            let hasCommand = !(only.command?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            return hasFocus || hasCommand
+        }
+        return false
+    }
+
+    static func resolvedTitle(for activity: LiveActivityState) -> String {
+        if let focus = activity.focus?.trimmingCharacters(in: .whitespacesAndNewlines), !focus.isEmpty {
             return focus
         }
+        let steps = activity.steps ?? []
         if let active = steps.first(where: { $0.status == .inProgress }) {
             return active.title
         }
-        if let task = runningTasks.first {
-            return task.summary
+        let tasks = activity.runningTasks ?? []
+        if tasks.count > 1 {
+            return "\(tasks.count) tasks running"
         }
-        return isActivelyWorking ? "Running" : "Activity"
+        if let task = tasks.first {
+            let summary = task.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !summary.isEmpty { return summary }
+            if let cmd = task.command?.trimmingCharacters(in: .whitespacesAndNewlines), !cmd.isEmpty {
+                return cmd
+            }
+        }
+        let activelyWorking = activity.isWorking || tasks.contains(where: { $0.isDaemon != true })
+        return activelyWorking ? "Running" : "Activity"
     }
 
-    private var progressBadge: String? {
-        guard !steps.isEmpty else { return nil }
-        let done = steps.filter { $0.status == .done }.count
-        return "\(done)/\(steps.count)"
+    static func resolvedBadge(for activity: LiveActivityState) -> String? {
+        let steps = activity.steps ?? []
+        if !steps.isEmpty {
+            let done = steps.filter { $0.status == .done }.count
+            return "\(done)/\(steps.count)"
+        }
+        let tasks = activity.runningTasks ?? []
+        let hasFocus = !(activity.focus?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        if hasFocus && !tasks.isEmpty {
+            return tasks.count == 1 ? "1 task" : "\(tasks.count) tasks"
+        }
+        return nil
     }
 
     public var body: some View {

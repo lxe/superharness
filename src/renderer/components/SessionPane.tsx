@@ -1100,7 +1100,11 @@ export const SessionPane: React.FC<Props> = ({
 
           {/* Working indicator + running background tasks (stacked cleanly) */}
           {!isMaster && (() => {
-            const showWorking = isStreaming || effectiveStreaming || Boolean(liveActivity?.isWorking);
+            const showWorking =
+              isStreaming ||
+              effectiveStreaming ||
+              Boolean(liveActivity?.isWorking) ||
+              session?.status === 'running';
             const tasks = liveActivity?.runningTasks ?? [];
             const hasTasks = tasks.length > 0;
             if (!showWorking && !hasTasks) return null;
