@@ -24,6 +24,18 @@ public struct SessionDetailView: View {
     @State private var isNewFolderAlertPresented: Bool = false
     @State private var newFolderDraft: String = ""
     @State private var isThreadInfoExpanded: Bool = false
+    @State private var isInteractivePopActive: Bool = false
+    @State private var currentBottomSafeArea: CGFloat = 0
+    @State private var homeIndicatorInset: CGFloat = 0
+    @State private var frozenKeyboardInset: CGFloat = 0
+
+    static func capturedKeyboardInset(totalBottomSafeArea: CGFloat, homeIndicatorInset: CGFloat) -> CGFloat {
+        max(0, totalBottomSafeArea - homeIndicatorInset)
+    }
+
+    static func interactivePopBottomPadding(isInteractivePopActive: Bool, frozenKeyboardInset: CGFloat) -> CGFloat {
+        isInteractivePopActive ? max(0, frozenKeyboardInset) : 0
+    }
     /// Resolves the inline activity row shown at the bottom of the transcript.
     /// Invariant: whenever the thread is busy (top-right spinner / Stop button active) or
     /// awaiting a reply after send, the bottom of the transcript always shows a live working row.
@@ -213,8 +225,9 @@ public struct SessionDetailView: View {
                     .accessibilityIdentifier("transcript.scroll")
                     .scrollPosition($scrollPosition)
                     .defaultScrollAnchor(.bottom, for: .initialOffset)
-                    .defaultScrollAnchor(isPinnedToBottom ? .bottom : nil, for: .sizeChanges)
+                    .defaultScrollAnchor((isPinnedToBottom && !isInteractivePopActive) ? .bottom : nil, for: .sizeChanges)
                     .scrollDismissesKeyboard(.never)
+                    .modifier(SHSoftTopScrollEdgeModifier())
                     .background { SHColor.surfaceCanvas.ignoresSafeArea(.all) }
                     .onScrollPhaseChange { _, newPhase in
                         userIsDragging = (newPhase == .interacting || newPhase == .decelerating)
@@ -234,6 +247,7 @@ public struct SessionDetailView: View {
                             needsOvershootSnap: m.overshootPastBottom > 2
                         )
                     } action: { _, zone in
+                        guard !isInteractivePopActive else { return }
                         if isPastLatestThreshold != zone.isPastLatestThreshold {
                             isPastLatestThreshold = zone.isPastLatestThreshold
                         }
@@ -460,8 +474,69 @@ public struct SessionDetailView: View {
                 }
             }
         }
-        .background { SHColor.surfaceCanvas.ignoresSafeArea(.all) }
+        .padding(.bottom, Self.interactivePopBottomPadding(
+            isInteractivePopActive: isInteractivePopActive,
+            frozenKeyboardInset: frozenKeyboardInset
+        ))
+        .ignoresSafeArea(isInteractivePopActive ? .keyboard : [], edges: .bottom)
+        .background {
+            ZStack {
+                SHColor.surfaceCanvas.ignoresSafeArea(.all)
+                // Passively tracks the live keyboard-inclusive bottom safe area without
+                // running during scroll, so interactive swipe-back can freeze vertical
+                // layout at the exact pre-swipe height instead of scrolling content down.
+                Color.clear
+                    .allowsHitTesting(false)
+                    .onGeometryChange(for: CGFloat.self) { geo in
+                        geo.safeAreaInsets.bottom
+                    } action: { newBottom in
+                        guard !isInteractivePopActive else { return }
+                        if abs(newBottom - currentBottomSafeArea) > 0.5 {
+                            currentBottomSafeArea = newBottom
+                        }
+                    }
+                #if canImport(UIKit)
+                SHInteractivePopObserver(
+                    onHomeIndicatorInset: { inset in
+                        if abs(inset - homeIndicatorInset) > 0.5 {
+                            homeIndicatorInset = inset
+                        }
+                    },
+                    onInteractivePopChanged: { active in
+                        var tx = Transaction()
+                        tx.disablesAnimations = true
+                        withTransaction(tx) {
+                            if active {
+                                frozenKeyboardInset = Self.capturedKeyboardInset(
+                                    totalBottomSafeArea: currentBottomSafeArea,
+                                    homeIndicatorInset: homeIndicatorInset
+                                )
+                                isInteractivePopActive = true
+                            } else {
+                                isInteractivePopActive = false
+                                frozenKeyboardInset = 0
+                            }
+                        }
+                    }
+                )
+                .allowsHitTesting(false)
+                #endif
+            }
+        }
         .environment(\.shChatMetrics, store.chatMetrics)
+        .overlay(alignment: .top) {
+            // Canvas darkening veil on top of iOS 26's native soft variable blur so margins
+            // match SHColor.surfaceCanvas cleanly without an Aero Glass frosted pane.
+            Color.clear
+                .frame(height: 28)
+                .frame(maxWidth: .infinity)
+                .background(alignment: .top) {
+                    SHTopCanvasVeilOverlay()
+                        .ignoresSafeArea(.container, edges: .top)
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
         .overlay(alignment: .top) {
             // Before iOS 26 the card drops in below the bar. On iOS 26 it is a Liquid Glass
             // popover that grows out of the title pill (see the toolbar below).
@@ -1097,6 +1172,186 @@ struct SessionNoticeRow: View {
         .accessibilityIdentifier("session.notice")
     }
 }
+
+private struct SHSoftTopScrollEdgeModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content
+                .scrollEdgeEffectStyle(.soft, for: .top)
+                .scrollEdgeEffectHidden(true, for: .bottom)
+        } else {
+            content
+        }
+    }
+}
+
+/// Smooth canvas-colored fade over the top progressive blur so margins match
+/// `SHColor.surfaceCanvas` cleanly with no milky Aero Glass tint or hard bar cutoff.
+private struct SHTopCanvasVeilOverlay: View {
+    var body: some View {
+        LinearGradient(
+            stops: [
+                .init(color: SHColor.surfaceCanvas.opacity(0.58), location: 0.00),
+                .init(color: SHColor.surfaceCanvas.opacity(0.36), location: 0.36),
+                .init(color: SHColor.surfaceCanvas.opacity(0.12), location: 0.66),
+                .init(color: SHColor.surfaceCanvas.opacity(0.00), location: 1.00),
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+        .allowsHitTesting(false)
+    }
+}
+
+#if canImport(UIKit)
+/// Passively observes UINavigationController's interactive pop gestures (both edge-swipe and
+/// iOS 26 full-width content-swipe) so `SessionDetailView` can freeze its vertical keyboard
+/// safe-area layout while sliding away instead of tumbling/scrolling messages downward.
+private struct SHInteractivePopObserver: UIViewRepresentable {
+    let onHomeIndicatorInset: @MainActor (CGFloat) -> Void
+    let onInteractivePopChanged: @MainActor (Bool) -> Void
+
+    func makeUIView(context: Context) -> SHInteractivePopObserverView {
+        SHInteractivePopObserverView(
+            onHomeIndicatorInset: onHomeIndicatorInset,
+            onInteractivePopChanged: onInteractivePopChanged
+        )
+    }
+
+    func updateUIView(_ uiView: SHInteractivePopObserverView, context: Context) {
+        uiView.onHomeIndicatorInset = onHomeIndicatorInset
+        uiView.onInteractivePopChanged = onInteractivePopChanged
+        uiView.attachIfNeeded()
+    }
+
+    static func dismantleUIView(_ uiView: SHInteractivePopObserverView, coordinator: ()) {
+        uiView.detach()
+    }
+}
+
+@MainActor
+private final class SHInteractivePopObserverView: UIView {
+    var onHomeIndicatorInset: @MainActor (CGFloat) -> Void
+    var onInteractivePopChanged: @MainActor (Bool) -> Void
+
+    private weak var observedNavController: UINavigationController?
+    private weak var edgeGesture: UIGestureRecognizer?
+    private weak var contentGesture: UIGestureRecognizer?
+    private var isPopActive: Bool = false
+    private var hasCoordinatorCompletion: Bool = false
+
+    init(
+        onHomeIndicatorInset: @escaping @MainActor (CGFloat) -> Void,
+        onInteractivePopChanged: @escaping @MainActor (Bool) -> Void
+    ) {
+        self.onHomeIndicatorInset = onHomeIndicatorInset
+        self.onInteractivePopChanged = onInteractivePopChanged
+        super.init(frame: .zero)
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            reportHomeIndicatorInset()
+            attachIfNeeded()
+        } else {
+            detach()
+        }
+    }
+
+    override func safeAreaInsetsDidChange() {
+        super.safeAreaInsetsDidChange()
+        reportHomeIndicatorInset()
+    }
+
+    private func reportHomeIndicatorInset() {
+        guard let window else { return }
+        onHomeIndicatorInset(window.safeAreaInsets.bottom)
+    }
+
+    func attachIfNeeded() {
+        guard let nav = findNavigationController() else { return }
+        if observedNavController === nav { return }
+        detach()
+        observedNavController = nav
+        if let edge = nav.interactivePopGestureRecognizer {
+            edge.addTarget(self, action: #selector(handlePopGesture(_:)))
+            edgeGesture = edge
+        }
+        if #available(iOS 26.0, *) {
+            if let content = nav.interactiveContentPopGestureRecognizer {
+                content.addTarget(self, action: #selector(handlePopGesture(_:)))
+                contentGesture = content
+            }
+        }
+    }
+
+    func detach() {
+        edgeGesture?.removeTarget(self, action: #selector(handlePopGesture(_:)))
+        contentGesture?.removeTarget(self, action: #selector(handlePopGesture(_:)))
+        edgeGesture = nil
+        contentGesture = nil
+        observedNavController = nil
+        isPopActive = false
+        hasCoordinatorCompletion = false
+    }
+
+    private func findNavigationController() -> UINavigationController? {
+        var current: UIResponder? = self
+        while let next = current?.next {
+            if let nav = next as? UINavigationController { return nav }
+            if let vc = next as? UIViewController, let nav = vc.navigationController { return nav }
+            current = next
+        }
+        return nil
+    }
+
+    private func attachCoordinatorCompletionIfNeeded() {
+        guard isPopActive, !hasCoordinatorCompletion,
+              let coordinator = observedNavController?.transitionCoordinator else { return }
+        hasCoordinatorCompletion = true
+        coordinator.animate(alongsideTransition: nil) { [weak self] context in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.hasCoordinatorCompletion = false
+                if context.isCancelled {
+                    self.isPopActive = false
+                    self.onInteractivePopChanged(false)
+                }
+            }
+        }
+    }
+
+    @objc private func handlePopGesture(_ recognizer: UIGestureRecognizer) {
+        switch recognizer.state {
+        case .began:
+            if !isPopActive {
+                isPopActive = true
+                hasCoordinatorCompletion = false
+                onInteractivePopChanged(true)
+            }
+            attachCoordinatorCompletionIfNeeded()
+        case .changed:
+            attachCoordinatorCompletionIfNeeded()
+        case .ended, .cancelled, .failed:
+            attachCoordinatorCompletionIfNeeded()
+            if isPopActive, !hasCoordinatorCompletion {
+                isPopActive = false
+                onInteractivePopChanged(false)
+            }
+        default:
+            break
+        }
+    }
+}
+#endif
 
 /// Renders a user/steering bubble cleanly, collapsing very long messages to 6 lines with
 /// a crisp "Show more" / "Show less" toggle so massive prompts don't hijack the screen.

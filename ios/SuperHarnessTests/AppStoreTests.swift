@@ -1866,4 +1866,26 @@ final class AppStoreTests: XCTestCase {
         XCTAssertEqual(LiveStepsBarView.resolvedTitle(for: plainBusy), "Running")
         XCTAssertFalse(LiveStepsBarView.canExpand(for: plainBusy))
     }
+
+    @MainActor
+    func testInteractivePopKeyboardInsetFreezePreventsDownwardScroll() {
+        // Keyboard open (336pt) above 34pt home indicator -> captures 336pt keyboard inset.
+        let captured = SessionDetailView.capturedKeyboardInset(totalBottomSafeArea: 370, homeIndicatorInset: 34)
+        XCTAssertEqual(captured, 336, accuracy: 0.01)
+
+        // Keyboard closed -> never negative even if safeArea lags slightly below home indicator.
+        XCTAssertEqual(SessionDetailView.capturedKeyboardInset(totalBottomSafeArea: 34, homeIndicatorInset: 34), 0)
+        XCTAssertEqual(SessionDetailView.capturedKeyboardInset(totalBottomSafeArea: 0, homeIndicatorInset: 34), 0)
+
+        // Padding is applied only while an interactive pop gesture is active.
+        XCTAssertEqual(
+            SessionDetailView.interactivePopBottomPadding(isInteractivePopActive: false, frozenKeyboardInset: 336),
+            0
+        )
+        XCTAssertEqual(
+            SessionDetailView.interactivePopBottomPadding(isInteractivePopActive: true, frozenKeyboardInset: 336),
+            336,
+            accuracy: 0.01
+        )
+    }
 }
