@@ -38,6 +38,7 @@ export class HarnessDispatcher {
     idleChecks: number;
   }> = [];
   private holdTimer: ReturnType<typeof setInterval> | null = null;
+  private flushingHeld = false;
   /** How often held messages are checked, and how long one may wait. */
   static holdPollMs = 2000;
   static holdMaxMs = 45 * 60_000;
@@ -153,13 +154,26 @@ export class HarnessDispatcher {
   private hold(sessionId: string, prompt: string, attachments?: ImageAttachment[]): void {
     this.held.push({ sessionId, prompt, attachments, heldAt: Date.now(), idleChecks: 0 });
     if (!this.holdTimer) {
-      this.holdTimer = setInterval(() => void this.flushHeld(), HarnessDispatcher.holdPollMs);
+      this.holdTimer = setInterval(() => {
+        this.flushHeld().catch((err) => console.error('[dispatcher] flushHeld failed:', err));
+      }, HarnessDispatcher.holdPollMs);
       this.holdTimer.unref?.();
     }
   }
 
   /** Sends held messages whose session has been idle for two checks in a row, oldest first. */
   async flushHeld(): Promise<void> {
+    // The 2 s timer can fire while a slow send (tmux typing) is still awaiting; one pass at a time.
+    if (this.flushingHeld) return;
+    this.flushingHeld = true;
+    try {
+      await this.flushHeldOnce();
+    } finally {
+      this.flushingHeld = false;
+    }
+  }
+
+  private async flushHeldOnce(): Promise<void> {
     const pending = this.held;
     this.held = [];
     const sentThisRound = new Set<string>();
@@ -177,9 +191,18 @@ export class HarnessDispatcher {
       }
       const driver = this.registry.getDriver(session!.harnessGroup as HarnessGroup);
       if (!driver) continue;
-      const res = await driver.sendMessage(session!, item.prompt, item.attachments, this.createContext(), {
-        force: false,
-      });
+      let res: SendMessageResult;
+      try {
+        res = await driver.sendMessage(session!, item.prompt, item.attachments, this.createContext(), {
+          force: false,
+        });
+      } catch (err) {
+        // One driver throwing must not drop the rest of this round; retry this item next tick.
+        console.error(`[dispatcher] held message send threw session=${item.sessionId}:`, err);
+        item.idleChecks = 0;
+        this.held.push(item);
+        continue;
+      }
       if (!res.ok && res.holdUntilIdle) {
         item.idleChecks = 0;
         this.held.push(item);
