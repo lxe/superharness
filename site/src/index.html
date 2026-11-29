@@ -2,17 +2,18 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Superharness · All your coding agents in one superapp</title>
-<meta name="description" content="Effortlessly drive your existing Codex, Claude, Antigravity, Muse and Pi sessions from one beautiful workspace. On the go? Private dictation and a fully featured iOS App paired securely through Tailscale.">
+<meta name="description" content="Drive the Codex, Claude, Antigravity, Muse and Pi sessions you already run from one desktop app and a native iPhone app. Local dictation, every machine, no new sessions.">
 <link rel="canonical" href="{{SITE}}/">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Superharness">
-<meta property="og:description" content="Effortlessly drive your existing Codex, Claude, Antigravity, Muse and Pi sessions from one beautiful workspace. On the go? Private dictation and a fully featured iOS App paired securely through Tailscale.">
+<meta property="og:description" content="Drive the Codex, Claude, Antigravity, Muse and Pi sessions you already run from one desktop app and a native iPhone app.">
 <meta property="og:url" content="{{SITE}}/">
 <meta property="og:image" content="{{SITE}}/og.png">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="theme-color" content="#15171D">
+<meta name="theme-color" content="#101218">
+<meta name="apple-itunes-app" content="app-id=6839728222">
 <link rel="icon" href="/favicon.ico" sizes="48x48">
 <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
@@ -23,143 +24,146 @@
 
 <main>
 <section class="hero">
-  <div class="hero-copy">
-    <h1>All your coding agents in one superapp.</h1>
-    <div class="cta" aria-label="Download the desktop app">
-      <a class="button" href="{{RELEASES}}"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M16.37 12.6c-.02-2.2 1.8-3.26 1.88-3.31-1.02-1.5-2.62-1.7-3.19-1.73-1.36-.14-2.65.8-3.34.8-.69 0-1.75-.78-2.88-.76-1.48.02-2.85.86-3.61 2.19-1.54 2.67-.39 6.62 1.11 8.79.73 1.06 1.6 2.25 2.75 2.21 1.1-.04 1.52-.71 2.85-.71 1.33 0 1.71.71 2.88.69 1.19-.02 1.94-1.08 2.67-2.15.84-1.23 1.19-2.42 1.21-2.48-.03-.01-2.32-.89-2.33-3.54ZM14.2 6.13c.61-.74 1.02-1.76.91-2.78-.88.04-1.94.59-2.57 1.32-.56.65-1.06 1.7-.93 2.7.98.08 1.98-.5 2.59-1.24Z"/></svg>macOS</a>
-      <a class="button" href="{{RELEASES}}"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Zm3 5 3 2.5L7 15m6 0h4"/></svg>Linux</a>
-      <a class="button" href="{{RELEASES}}"><svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path fill="currentColor" d="M3 4.5 11 3.4v8.1H3V4.5Zm9-1.24L21 2v9.5h-9V3.26ZM3 12.5h8v8.1l-8-1.1v-7Zm9 0h9V22l-9-1.26V12.5Z"/></svg>Windows</a>
-      {{APP_STORE_BADGE}}
-    </div>
-  </div>
+  <h1>All your coding agents in one superapp.</h1>
+  <p class="lede">Drive the Codex, Claude, Antigravity, Muse and Pi sessions you already run, from your desk or your phone.</p>
+  {{DOWNLOADS}}
   <div class="hero-art">
-    <figure class="window">
-      <img src="/img/desktop.webp" width="1715" height="1315" alt="The Superharness desktop app with two agent sessions open side by side and the session list on the left.">
+    <figure class="shot window">
+      <img src="/img/desktop.webp" width="1627" height="1227" alt="The Superharness desktop app: the session list grouped by harness on the left, a Codex thread in the middle and the Master Orchestrator on the right.">
     </figure>
-    <figure class="phone">
-      <img src="/img/ios-list.webp" width="660" height="1434" alt="The Superharness iOS app showing pinned and grouped agent sessions, with usage gauges for each harness at the bottom.">
+    <figure class="shot phone">
+      <img src="/img/shots/list.webp" width="804" height="1748" alt="The Superharness iPhone app: pinned and grouped sessions with one-line summaries, and a gauge for each harness in the tab bar.">
     </figure>
-  </div>
-  <div class="hero-lede">
-    <p class="lede">Effortlessly drive your existing Codex, Claude, Antigravity, Muse and Pi sessions from one beautiful workspace.</p>
-    <p class="lede">On the go? Private dictation and a fully featured iOS App paired securely through Tailscale.</p>
-  </div>
-  <p class="note">Alpha software, built for one person's Linux, macOS and iOS workflow. Expect rough edges and breaking changes.</p>
-</section>
-
-<section class="harnesses" aria-label="Supported harnesses">
-  <p>Works with the agents you already run</p>
-  <ul>
-    <li><b>OpenAI Codex</b><span>Desktop, app-server daemon and CLI</span></li>
-    <li><b>Claude</b><span>Desktop, Claude Code CLI, tmux and remote SSH hosts</span></li>
-    <li><b>Google Antigravity</b><span>Desktop, CLI and remote SSH hosts</span></li>
-    <li><b>Meta Muse</b><span>Local sessions and usage quotas</span></li>
-    <li><b>Pi</b><span>Local pi-coding-agent sessions</span></li>
-  </ul>
-  <p class="fine">Superharness changes nothing in these tools. Each harness keeps its own transcripts, sign-in and sandboxes, and Superharness reads them into one interface.</p>
-</section>
-
-<section id="features" class="features">
-  <h2>One place to watch and steer the work</h2>
-  <div class="grid">
-    <article class="card">
-      <h3>Unified transcripts</h3>
-      <p>Thinking traces, shell commands, file changes, tool calls, questions and attachments look the same in every harness, so you read the work instead of relearning each tool's layout.</p>
-    </article>
-    <article class="card">
-      <h3>Split view and live tmux</h3>
-      <p>Keep two sessions open side by side, or switch any tmux-backed Claude thread to a live view of its terminal.</p>
-    </article>
-    <article class="card">
-      <h3>Master Orchestrator</h3>
-      <p>A built-in thread that can inspect your active sessions, send prompts to any harness and organize the workspace for you.</p>
-    </article>
-    <article class="card">
-      <h3>Message queueing</h3>
-      <p>Queue follow-up prompts while an agent is busy. Edit them, reorder them, or send one right away.</p>
-    </article>
-    <article class="card">
-      <h3>Live quota gauges</h3>
-      <p>A ring for every enabled harness shows how much of your quota is used, with spend history and a pace marker that tells you whether you will run out early.</p>
-    </article>
-    <article class="card">
-      <h3>Summaries and session telemetry</h3>
-      <p>Every thread gets a one-line summary, plus its context usage, token count and estimated cost.</p>
-    </article>
-    <article class="card">
-      <h3>Shared organization</h3>
-      <p>Drag harnesses into the order you like, drag any chat to pin it, and group by harness, project or folder. The pin order stays in sync between desktop and phone.</p>
-    </article>
-    <article class="card">
-      <h3>Remote SSH mirroring</h3>
-      <p>Claude and Antigravity sessions running on another machine appear in the same sidebar, and on your phone, marked with the machine they run on.</p>
-    </article>
   </div>
 </section>
 
-<section id="ios" class="ios">
-  <div class="section-head">
-    <h2>The same sessions, on your phone</h2>
-    <p>The native iOS app connects to Superharness on your own desktop. It is a full client: you can read transcripts, reply, answer questions and start new threads while you are away from your desk.</p>
-  </div>
-  <div class="phones">
-    <figure>
-      <div class="phone"><img loading="lazy" src="/img/ios-working.webp" width="660" height="1434" alt="An Antigravity thread in the iOS app with a status card, a code block, a live step counter and a queued follow-up message."></div>
-      <figcaption><b>Follow the work.</b> Commands, file changes and live steps appear as they happen.</figcaption>
-    </figure>
-    <figure>
-      <div class="phone"><img loading="lazy" src="/img/ios-question.webp" width="660" height="1434" alt="A Codex thread asking which network interface to bind to, with three options to choose from."></div>
-      <figcaption><b>Unblock an agent.</b> A notification tells you when a thread needs a decision, and you answer it in the app.</figcaption>
-    </figure>
-    <figure>
-      <div class="phone"><img loading="lazy" src="/img/ios-newchat.webp" width="660" height="1434" alt="The New Chat screen with a card for each harness and a project picker."></div>
-      <figcaption><b>Start a thread.</b> Pick a harness, a project and a model, then send the first message.</figcaption>
-    </figure>
-    <figure>
-      <div class="phone"><img loading="lazy" src="/img/ios-usage.webp" width="660" height="1434" alt="The usage sheet listing each harness with the share of its quota used and when it resets."></div>
-      <figcaption><b>Check your quotas.</b> See what is used, when it resets and whether you are ahead of pace.</figcaption>
-    </figure>
-  </div>
-  <ul class="points">
-    <li><b>Pair in seconds.</b> Scan the QR code on your desktop, pick it from the list of nearby desktops, or type its address. It works on your local network and over Tailscale.</li>
-    <li><b>Push notifications.</b> Your phone tells you when a task finishes or an agent needs input.</li>
-    <li><b>Voice dictation.</b> Speak a prompt; your desktop transcribes it with the dictation server you chose.</li>
-    <li><b>Attachments.</b> Send photos and files to a thread from the phone.</li>
-    <li><b>Demo mode.</b> Try the app with sample chats before you set up a desktop.</li>
-    <li><b>iPad too.</b> The session list and the open thread sit side by side.</li>
+<section class="harnesses" aria-labelledby="h-harnesses">
+  <h2 id="h-harnesses" class="quiet">Works with the agents you already run</h2>
+  <ul class="rings">
+    <li style="--c:#D97757"><span class="ring"><img src="/img/h/claude.svg" alt="" width="30" height="30"></span><b>Claude</b></li>
+    <li style="--c:#10A37F"><span class="ring"><img src="/img/h/codex.svg" alt="" width="30" height="30"></span><b>Codex</b></li>
+    <li style="--c:#60A5FA"><span class="ring"><img src="/img/h/antigravity.svg" alt="" width="30" height="30"></span><b>Antigravity</b></li>
+    <li style="--c:#A855F7"><span class="ring"><img src="/img/h/muse.svg" alt="" width="30" height="30"></span><b>Muse</b></li>
+    <li style="--c:#22D3EE"><span class="ring"><img src="/img/h/pi.svg" alt="" width="30" height="30"></span><b>Pi</b></li>
+    <li class="soon"><span class="ring"><svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M5 19 19 5M8.5 5.6A7.5 7.5 0 0 1 18.4 15.5M15.5 18.4A7.5 7.5 0 0 1 5.6 8.5"/></svg></span><b>Grok</b><small>Soon</small></li>
+    <li class="soon"><span class="ring"><svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M6 4h12v16H6z M9.5 8h5v8h-5z"/></svg></span><b>OpenCode</b><small>Soon</small></li>
   </ul>
 </section>
 
-<section class="own">
-  <div class="own-copy">
-    <h2>Your agents stay on your machines</h2>
-    <p>Superharness has no accounts, analytics, ads or tracking. The desktop app reads the harnesses installed on your computer, and the phone talks only to the desktop you paired it with.</p>
-    <p>One small service sits in between: push notifications reach your iPhone through Apple, so the desktop hands them to a relay that passes them on. The <a href="/privacy/">privacy page</a> says exactly what that relay sees and keeps.</p>
+<section id="features" class="feature takeover">
+  <div class="copy">
+    <h2>Keep the sessions you already have.</h2>
+    <p>No new agent, no migration. Superharness picks up the threads in your terminals, desktop apps and SSH hosts, and leaves each harness exactly as it was.</p>
   </div>
-  <figure class="phone">
-    <img loading="lazy" src="/img/ios-pairing.webp" width="660" height="1434" alt="The pairing screen of the iOS app with a Scan QR Code button, a list of nearby desktops and a manual entry option.">
+  <figure class="art" aria-label="Sessions from tmux, the Codex app, an SSH host and the Pi CLI flowing into one Superharness session list.">
+    <ul class="sources" aria-hidden="true">
+      <li><img src="/img/h/claude.svg" alt="" width="18" height="18"><span><b>claude</b><code>tmux · %2</code></span></li>
+      <li><img src="/img/h/codex.svg" alt="" width="18" height="18"><span><b>Codex app</b><code>desktop</code></span></li>
+      <li><img src="/img/h/antigravity.svg" alt="" width="18" height="18"><span><b>antigravity</b><code>ssh gpu-box</code></span></li>
+      <li><img src="/img/h/pi.svg" alt="" width="18" height="18"><span><b>pi</b><code>~/orble</code></span></li>
+    </ul>
+    <svg class="flow" viewBox="0 0 120 240" preserveAspectRatio="none" aria-hidden="true">
+      <path d="M0 30 C60 30 60 120 120 120"/><path d="M0 90 C60 90 60 120 120 120"/>
+      <path d="M0 150 C60 150 60 120 120 120"/><path d="M0 210 C60 210 60 120 120 120"/>
+    </svg>
+    <div class="panel" aria-hidden="true">
+      <div class="panel-head"><img src="/img/logo.svg" alt="" width="16" height="16"><b>Superharness</b></div>
+      <ul>
+        <li class="working"><img src="/img/h/claude.svg" alt="" width="18" height="18"><span><b>Tab bar gauges</b><i>Rebuilding the dock on UITabBar</i></span></li>
+        <li><img src="/img/h/codex.svg" alt="" width="18" height="18"><span><b>Reasoning effort fix</b><i>Done · tests pass</i></span></li>
+        <li class="working"><img src="/img/h/antigravity.svg" alt="" width="18" height="18"><span><b>Transcript tail reader</b><i>Profiling 500 MB logs</i></span></li>
+        <li><img src="/img/h/pi.svg" alt="" width="18" height="18"><span><b>Catalog sync</b><i>Waiting for your answer</i></span></li>
+      </ul>
+    </div>
   </figure>
 </section>
 
+<section class="feature dictation flip">
+  <div class="copy">
+    <h2>Talk to your agents.</h2>
+    <p>Dictation runs on your own machine through <a href="https://github.com/lxe/whisperd">whisperd</a>, the native Whisper server we built for Superharness. Text lands in the composer about as fast as you stop talking.</p>
+    <p class="stat"><b>50–80 ms</b> end to end on an RTX 5090. <a href="https://github.com/lxe/whisperd#benchmarks">Benchmarks</a></p>
+  </div>
+  <figure class="art" aria-label="A Superharness composer receiving dictated text, with a live audio meter on the microphone button.">
+    <div class="composer" aria-hidden="true">
+      <p class="typed">Rename the tab bar items and rerun the iOS tests<span class="caret"></span></p>
+      <div class="composer-row">
+        <span class="chip"><img src="/img/h/claude.svg" alt="" width="14" height="14">Opus 5.5 <em>Medium</em></span>
+        <span class="mic"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
+      </div>
+    </div>
+    <div class="timeline" aria-hidden="true">
+      <div class="wave"><i style="--h:.3"></i><i style="--h:.6"></i><i style="--h:.9"></i><i style="--h:.5"></i><i style="--h:.75"></i><i style="--h:1"></i><i style="--h:.55"></i><i style="--h:.8"></i><i style="--h:.4"></i><i style="--h:.65"></i><i style="--h:.9"></i><i style="--h:.35"></i><i style="--h:.7"></i><i style="--h:.5"></i><i style="--h:.25"></i><i style="--h:.12"></i></div>
+      <div class="gap"><span>50–80 ms</span></div>
+      <div class="out">text</div>
+    </div>
+  </figure>
+</section>
+
+<section class="feature machines">
+  <div class="copy">
+    <h2>Every machine, one phone.</h2>
+    <p>Pair the iPhone app with each desktop you run agents on, over your local network or Tailscale, and switch between them in a swipe.</p>
+  </div>
+  <figure class="art" aria-label="Three machines connected to one phone, and the machine switcher in the iPhone app.">
+    <ul class="hosts" aria-hidden="true">
+      <li><svg viewBox="0 0 24 24" width="22" height="22"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" d="M7 3h10v18H7zM10 7h4M10 10h4M12 17.5h.01"/></svg><span><b>Studio Mac</b><i>12 sessions</i></span><em class="dot live"></em></li>
+      <li><svg viewBox="0 0 24 24" width="22" height="22"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" d="M5 6h14v10H5zM3 18.5h18"/></svg><span><b>MacBook Pro</b><i>4 sessions</i></span><em class="dot live"></em></li>
+      <li><svg viewBox="0 0 24 24" width="22" height="22"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" d="M4 5h16v6H4zM4 13h16v6H4zM7.5 8h.01M7.5 16h.01"/></svg><span><b>Linux Workstation</b><i>3 sessions</i></span><em class="dot"></em></li>
+    </ul>
+    <div class="link" aria-hidden="true"><span>LAN or Tailscale</span></div>
+    <div class="shot crop device-shot"><img loading="lazy" src="/img/shots/machines-crop.webp" width="1206" height="900" alt="The machine switcher in the iPhone app listing a Studio Mac, a MacBook Pro and a Linux workstation."></div>
+  </figure>
+</section>
+
+<section id="iphone" class="iphone">
+  <div class="section-head">
+    <h2>A real app, not a remote viewer.</h2>
+    <p>Read, reply, answer questions and start new threads. Push notifications tell you when an agent finishes or needs you.</p>
+  </div>
+  <div class="phones" role="list">
+    <figure role="listitem"><div class="shot phone"><img loading="lazy" src="/img/shots/chat.webp" width="804" height="1748" alt="A chat in the iPhone app with commands, file changes and a live step counter."></div><figcaption>Follow every step</figcaption></figure>
+    <figure role="listitem"><div class="shot phone"><img loading="lazy" src="/img/shots/question.webp" width="804" height="1748" alt="An agent asking a question with options to choose from."></div><figcaption>Unblock an agent</figcaption></figure>
+    <figure role="listitem"><div class="shot phone"><img loading="lazy" src="/img/shots/usage.webp" width="804" height="1748" alt="The usage sheet with quota gauges for each harness and when they reset."></div><figcaption>Know your quotas</figcaption></figure>
+  </div>
+  <div class="details">
+    <figure><div class="shot crop"><img loading="lazy" src="/img/shots/model-picker-crop.webp" width="1206" height="860" alt="The composer's model and thinking-effort picker."></div><figcaption>Pick the model and how hard it thinks</figcaption></figure>
+    <figure><div class="shot crop"><img loading="lazy" src="/img/shots/harness-bar-crop.webp" width="1206" height="1000" alt="The harness tab bar with a quota gauge for each harness, and the shortcuts menu opened from the Codex gauge."></div><figcaption>Every harness one tap away; hold for shortcuts</figcaption></figure>
+  </div>
+</section>
+
+<section class="more-features" aria-labelledby="h-more">
+  <h2 id="h-more">And the rest of the toolkit</h2>
+  <dl>
+    <div><dt>Split view and live tmux</dt><dd>Two threads side by side, or the real terminal.</dd></div>
+    <div><dt>Master Orchestrator</dt><dd>A thread that steers all the others.</dd></div>
+    <div><dt>Message queue</dt><dd>Line up follow-ups while an agent works.</dd></div>
+    <div><dt>Quota gauges</dt><dd>Usage, reset time and pace per harness.</dd></div>
+    <div><dt>Summaries and cost</dt><dd>One line per thread, with tokens and spend.</dd></div>
+    <div><dt>Remote SSH</dt><dd>Sessions on other machines, in the same list.</dd></div>
+    <div><dt>Pins and folders</dt><dd>One order, synced between desktop and phone.</dd></div>
+    <div><dt>Photos, videos, files</dt><dd>Attach from the phone; play them back.</dd></div>
+  </dl>
+</section>
+
+<section class="private">
+  <h2>Your agents stay on your machines.</h2>
+  <p>No accounts, analytics or tracking. The phone talks only to the desktops you pair it with; push notifications pass through one small relay, and the <a href="/privacy/">privacy page</a> says exactly what it sees.</p>
+</section>
+
 <section id="start" class="start">
-  <h2>Get started</h2>
-  <div class="steps">
-    <article class="card">
-      <h3>Desktop</h3>
-      <p>You need Node.js 20 or later and at least one supported harness installed.</p>
-<pre><code>git clone https://github.com/lxe/super-harness.git
-cd super-harness
+  <h2>Get Superharness</h2>
+  <p class="start-lede">Free and open source. Alpha software: expect rough edges.</p>
+  {{DOWNLOADS}}
+  <details class="source">
+    <summary>Run from source</summary>
+    <p>Needs Node.js 20 or later and at least one supported harness.</p>
+<pre><code>git clone https://github.com/lxe/superharness.git
+cd superharness
 npm install
 npm start</code></pre>
-    </article>
-    <article class="card">
-      <h3>iPhone and iPad</h3>
-      <p>The iOS app is on its way to the App Store. Until then you can build it from the same repository with Xcode: open <code>ios/SuperHarness.xcodeproj</code>, choose your signing team and run it.</p>
-      <p>To pair, open Settings → Mobile in the desktop app, choose Pair a phone, and scan the QR code.</p>
-      <div class="cta">{{APP_STORE_BADGE}}</div>
-    </article>
-  </div>
-  <p class="more">Module boundaries, protocols and developer scripts are described in <a href="{{GITHUB}}/blob/main/ARCHITECTURE.md">ARCHITECTURE.md</a>.</p>
+    <p>To pair a phone, open Settings → Mobile in the desktop app and scan the QR code.</p>
+  </details>
 </section>
 </main>
 
