@@ -2097,6 +2097,12 @@ public struct PendingOutgoingMessage: Identifiable, Sendable, Equatable {
     /// ID of the last real persisted message in the transcript when this pending bubble was enqueued.
     /// Used for clock-skew-proof deduplication when the host echoes the persisted user message back.
     public let baselineLastPersistedId: String?
+    /// True when the baseline message at send time had an unanswered `.question` block
+    /// (e.g. Claude `AskUserQuestion`), so answering/dismissing it reconciles this bubble cleanly.
+    public let baselineHadUnansweredQuestion: Bool
+    /// True when the host explicitly reported dispatching this message through a question picker
+    /// (so Claude records it as a tool_result inside the question card rather than a user turn).
+    public var handledByQuestionPicker: Bool
 
     public init(
         id: String = UUID().uuidString,
@@ -2105,7 +2111,9 @@ public struct PendingOutgoingMessage: Identifiable, Sendable, Equatable {
         createdAt: Double = Date().timeIntervalSince1970 * 1000.0,
         mode: SendMode = .steer,
         state: DeliveryState = .sending,
-        baselineLastPersistedId: String? = nil
+        baselineLastPersistedId: String? = nil,
+        baselineHadUnansweredQuestion: Bool = false,
+        handledByQuestionPicker: Bool = false
     ) {
         self.id = id
         self.text = text
@@ -2114,6 +2122,8 @@ public struct PendingOutgoingMessage: Identifiable, Sendable, Equatable {
         self.mode = mode
         self.state = state
         self.baselineLastPersistedId = baselineLastPersistedId
+        self.baselineHadUnansweredQuestion = baselineHadUnansweredQuestion
+        self.handledByQuestionPicker = handledByQuestionPicker
     }
 
     public var messageId: String { "pending-\(id)" }

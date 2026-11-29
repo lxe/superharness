@@ -2509,8 +2509,14 @@ public final class AppStore {
                 let norm = Self.normalizeForDedup(Self.extractPlainText(from: msg))
                 return pendingNorms.contains(norm)
             }
-            let visiblePending = pending.filter { item in
-                !Self.pendingMatchesPersistedTranscript(item, messages: persisted)
+            let visiblePending = pending.enumerated().compactMap { idx, item -> PendingOutgoingMessage? in
+                let suppressed = Self.shouldReconcilePending(
+                    item,
+                    at: idx,
+                    in: pending,
+                    messages: persisted
+                )
+                return suppressed ? nil : item
             }
             list.append(contentsOf: visiblePending.map { $0.asUnifiedMessage() })
         }
@@ -2716,15 +2722,18 @@ public final class AppStore {
             draftAttachments[sessionId] = []
         }
 
-        let baselineId = transcriptsBySessionId[sessionId]?.messages
-            .last(where: { !$0.id.hasPrefix("mobile-opt-") && !$0.id.hasPrefix("pending-") })?.id
+        let baselineMessage = transcriptsBySessionId[sessionId]?.messages
+            .last(where: { !$0.id.hasPrefix("mobile-opt-") && !$0.id.hasPrefix("pending-") })
+        let baselineId = baselineMessage?.id
+        let hadUnansweredQuestion = baselineMessage.map(Self.messageHasUnansweredQuestion) ?? false
         let pending = PendingOutgoingMessage(
             text: messageText,
             attachments: media,
             createdAt: Date().timeIntervalSince1970 * 1000.0,
             mode: mode,
             state: .sending,
-            baselineLastPersistedId: baselineId
+            baselineLastPersistedId: baselineId,
+            baselineHadUnansweredQuestion: hadUnansweredQuestion
         )
         PerfLogger.markSendTapped(sessionId: sessionId)
         var list = pendingOutgoingBySessionId[sessionId] ?? []
@@ -2756,7 +2765,13 @@ public final class AppStore {
                 mode: pending.mode
             )
             if result.ok {
-                updatePendingState(sessionId: sessionId, pendingId: pending.id, to: .sent)
+                let viaQuestionPicker = result.dispatchedVia?.localizedCaseInsensitiveContains("question picker") == true
+                updatePendingState(
+                    sessionId: sessionId,
+                    pendingId: pending.id,
+                    to: .sent,
+                    handledByQuestionPicker: viaQuestionPicker
+                )
                 if connectionMode == .live && (transcriptRevisionBySessionId[sessionId] ?? 0) == revisionBeforeSend {
                     scheduleFallbackTranscriptLoad(for: sessionId, baselineRevision: revisionBeforeSend)
                 }
@@ -2774,13 +2789,17 @@ public final class AppStore {
     private func updatePendingState(
         sessionId: String,
         pendingId: String,
-        to newState: PendingOutgoingMessage.DeliveryState
+        to newState: PendingOutgoingMessage.DeliveryState,
+        handledByQuestionPicker: Bool? = nil
     ) {
         guard var list = pendingOutgoingBySessionId[sessionId],
               let idx = list.firstIndex(where: { $0.id == pendingId }) else {
             return
         }
         list[idx].state = newState
+        if let handledByQuestionPicker {
+            list[idx].handledByQuestionPicker = handledByQuestionPicker
+        }
         pendingOutgoingBySessionId[sessionId] = list
     }
 
@@ -2846,11 +2865,151 @@ public final class AppStore {
         }
     }
 
+    private static func messageHasUnansweredQuestion(_ message: UnifiedMessage) -> Bool {
+        guard message.role == .assistant else { return false }
+        for block in message.blocks.reversed() {
+            if case .question(let questions, let answered) = block {
+                let isAnswered = (answered == true) || questions.contains { !($0.answer ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                return !isAnswered
+            }
+        }
+        return false
+    }
+
+    /// True when the pending reply was consumed by an `AskUserQuestion` block that has now
+    /// transitioned to answered (Claude records question answers inside the assistant's
+    /// `tool_result` rather than as a separate `role == .user` message).
+    private static func pendingAnsweredQuestion(
+        _ pending: PendingOutgoingMessage,
+        in messages: [UnifiedMessage]
+    ) -> Bool {
+        let normPending = normalizeForDedup(pending.text)
+        let candidateAssistants: [UnifiedMessage]
+        if let baselineId = pending.baselineLastPersistedId,
+           let baselineIdx = messages.lastIndex(where: { $0.id == baselineId }) {
+            candidateAssistants = Array(messages[baselineIdx...]).filter { $0.role == .assistant }
+        } else {
+            candidateAssistants = Array(messages.suffix(4)).filter { $0.role == .assistant }
+        }
+
+        for msg in candidateAssistants {
+            for block in msg.blocks {
+                guard case .question(let questions, let answered) = block else { continue }
+                let hasAnyAnswer = questions.contains { !($0.answer ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                let isAnswered = (answered == true) || hasAnyAnswer
+                guard isAnswered else { continue }
+
+                if pending.handledByQuestionPicker {
+                    return true
+                }
+                if !normPending.isEmpty {
+                    let answerMatches = questions.contains { q in
+                        let normQ = normalizeForDedup(q.question)
+                        let normA = normalizeForDedup(q.answer ?? "")
+                        if !normA.isEmpty && (normPending == normA || normPending.contains(normA) || normA.contains(normPending)) {
+                            return true
+                        }
+                        if !normQ.isEmpty && normPending.contains(normQ) {
+                            return true
+                        }
+                        return false
+                    }
+                    if answerMatches {
+                        return true
+                    }
+                }
+                // If this pending item was sent while that exact baseline question was unanswered
+                // and Claude has already answered the question and continued working past it,
+                // never leave an orphaned pending bubble sitting below subsequent turns.
+                let lastQuestionIdx = msg.blocks.lastIndex(where: {
+                    if case .question = $0 { return true }
+                    return false
+                })
+                let assistantMovedPastQuestion = (lastQuestionIdx.map { $0 + 1 < msg.blocks.count } ?? false)
+                    || candidateAssistants.count > 1
+                if pending.state == .sent
+                    && pending.baselineHadUnansweredQuestion
+                    && msg.id == pending.baselineLastPersistedId
+                    && assistantMovedPastQuestion {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// True when an older `.sent` pending bubble has been superseded by a newer persisted user
+    /// turn (either a later pending item in the queue already landed in the transcript, or a
+    /// distinct persisted user message with a strictly newer timestamp arrived after baseline).
+    /// Prevents a stale optimistic bubble from ever rendering below a newer real turn.
+    private static func pendingSupersededByNewerUserTurn(
+        _ pending: PendingOutgoingMessage,
+        at index: Int,
+        in allPending: [PendingOutgoingMessage],
+        messages: [UnifiedMessage]
+    ) -> Bool {
+        guard pending.state == .sent else { return false }
+
+        // If a later pending message (sent after `pending`) has already persisted, `pending`
+        // must not remain pinned below it.
+        if index + 1 < allPending.count {
+            for later in allPending[(index + 1)...] {
+                if matchedPersistedMessage(for: later, in: messages) != nil {
+                    return true
+                }
+            }
+        }
+
+        guard let baselineId = pending.baselineLastPersistedId,
+              let baselineIdx = messages.lastIndex(where: { $0.id == baselineId }),
+              baselineIdx + 1 < messages.count else {
+            return false
+        }
+
+        let normPending = normalizeForDedup(pending.text)
+        let earlierNorms: Set<String> = Set(
+            allPending[..<index].map { normalizeForDedup($0.text) }.filter { !$0.isEmpty }
+        )
+
+        for msg in messages[(baselineIdx + 1)...] where msg.role == .user && !msg.id.hasPrefix("mobile-opt-") {
+            let normMsg = normalizeForDedup(extractPlainText(from: msg))
+            if !normPending.isEmpty && (normMsg == normPending || normMsg.contains(normPending)) {
+                continue
+            }
+            if earlierNorms.contains(normMsg) {
+                continue
+            }
+            if msg.timestamp >= pending.createdAt + 1_000 {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func shouldReconcilePending(
+        _ pending: PendingOutgoingMessage,
+        at index: Int,
+        in allPending: [PendingOutgoingMessage],
+        messages: [UnifiedMessage]
+    ) -> Bool {
+        if matchedPersistedMessage(for: pending, in: messages) != nil {
+            return true
+        }
+        if pendingAnsweredQuestion(pending, in: messages) {
+            return true
+        }
+        if pendingSupersededByNewerUserTurn(pending, at: index, in: allPending, messages: messages) {
+            return true
+        }
+        return false
+    }
+
     private static func pendingMatchesPersistedTranscript(
         _ pending: PendingOutgoingMessage,
         messages: [UnifiedMessage]
     ) -> Bool {
         matchedPersistedMessage(for: pending, in: messages) != nil
+            || pendingAnsweredQuestion(pending, in: messages)
     }
 
     /// Aliases locally attached image bytes onto the host's persisted image paths (e.g. when a
@@ -2892,10 +3051,10 @@ public final class AppStore {
     ) {
         guard let current = pendingOutgoingBySessionId[sessionId], !current.isEmpty else { return }
 
-        let remaining = current.filter { pending in
+        let remaining = current.enumerated().compactMap { idx, pending -> PendingOutgoingMessage? in
             // Expire sent pending messages after 90s even if host never echoed them back
             if pending.state == .sent && (nowMs - pending.createdAt) >= 90_000 {
-                return false
+                return nil
             }
 
             if let matchedMsg = Self.matchedPersistedMessage(
@@ -2904,9 +3063,14 @@ public final class AppStore {
             ) {
                 aliasLocalAttachments(from: pending, to: matchedMsg)
                 PerfLogger.markFirstTranscriptPushWithUserMessage(sessionId: sessionId, pendingId: pending.id)
-                return false
+                return nil
             }
-            return true
+
+            if Self.pendingAnsweredQuestion(pending, in: transcript.messages)
+                || Self.pendingSupersededByNewerUserTurn(pending, at: idx, in: current, messages: transcript.messages) {
+                return nil
+            }
+            return pending
         }
 
         if remaining != current {

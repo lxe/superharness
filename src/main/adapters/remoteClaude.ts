@@ -7,6 +7,7 @@ import { formatPromptWithImagePaths } from './types';
 import { cleanUserPreview } from '../utils/lastUserText';
 import { claudeTmuxTypingSteps, parseClaudeJsonlLines, pickClaudeTitle } from './claudeAdapter';
 import {
+  buildRemoteClaudeQuestionDismissScript,
   buildRemoteClaudeQuestionTmuxScript,
   extractPendingQuestionBlock,
   resolveClaudeQuestionAnswers,
@@ -501,12 +502,16 @@ export class RemoteClaudeMirror {
     try {
       // If Claude is waiting on an interactive AskUserQuestion TUI picker, drive the
       // arrow/Enter wizard directly instead of typing raw text into the option list.
-      if (!attachments?.length) {
-        try {
-          const recent = await this.loadTranscript(sessionId, 10);
-          const pendingQ = extractPendingQuestionBlock(recent);
-          const choices = pendingQ ? resolveClaudeQuestionAnswers(pendingQ.questions, prompt) : null;
-          if (pendingQ && choices) {
+      // When the turn doesn't map onto a multi-question picker (or carries attachments),
+      // dismiss the picker with Escape first so the turn lands cleanly in Claude's input.
+      try {
+        const recent = await this.loadTranscript(sessionId, 10);
+        const pendingQ = extractPendingQuestionBlock(recent);
+        if (pendingQ) {
+          const choices = !attachments?.length
+            ? resolveClaudeQuestionAnswers(pendingQ.questions, prompt)
+            : null;
+          if (choices) {
             const qScript = buildRemoteClaudeQuestionTmuxScript(e.tmux, pendingQ.questions, choices);
             try {
               await ssh(e.host, 'sh -s', { input: qScript, timeout: 30000 });
@@ -517,10 +522,13 @@ export class RemoteClaudeMirror {
               if (code !== 42) throw qErr;
               // Exit 42: pane is no longer showing AskUserQuestion — fall through to normal typing.
             }
+          } else {
+            const dismissScript = buildRemoteClaudeQuestionDismissScript(e.tmux, pendingQ.questions);
+            await ssh(e.host, 'sh -s', { input: dismissScript, timeout: 15000 }).catch(() => {});
           }
-        } catch {
-          // Non-fatal: fall through to standard typing if transcript inspection fails.
         }
+      } catch {
+        // Non-fatal: fall through to standard typing if transcript inspection fails.
       }
 
       // Attachments live on this machine; copy them to the host so Claude there can read them.

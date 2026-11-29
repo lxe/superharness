@@ -1661,6 +1661,25 @@ private struct QuestionBlockView: View {
                             .buttonStyle(.plain)
                             .disabled(answered)
                         }
+                        if answered,
+                           let customAnswer = item.answer?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !customAnswer.isEmpty,
+                           !item.options.contains(customAnswer) {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(SHColor.statusSuccess)
+                                Text(customAnswer)
+                                    .font(SHTypography.caption.weight(.medium))
+                                    .foregroundStyle(SHColor.inkPrimary)
+                                    .multilineTextAlignment(.leading)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 10)
+                            .background(SHColor.statusSuccess.opacity(0.14))
+                            .clipShape(RoundedRectangle(cornerRadius: SHRadius.concentric(SHRadius.lg, inset: 14), style: .continuous))
+                        }
                     }
                 }
             }

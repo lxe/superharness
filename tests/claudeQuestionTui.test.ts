@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildRemoteClaudeQuestionDismissScript,
   buildRemoteClaudeQuestionTmuxScript,
   detectClaudeQuestionPaneState,
   extractPendingQuestionBlock,
@@ -46,10 +47,32 @@ describe('claudeQuestionTui', () => {
     ]);
   });
 
-  it('detects picker vs review vs normal pane states', () => {
+  it('detects picker vs review vs normal pane states including Claude 2.1 single-question layouts', () => {
     expect(detectClaudeQuestionPaneState('Review your answers\n❯ 1. Submit answers\n  2. Cancel')).toBe('review');
     expect(detectClaudeQuestionPaneState('←  ☐ Name  ☐ Scope  ✔ Submit  →\n❯ 1. Superharness\n  4. Type something.')).toBe('picker');
+    expect(detectClaudeQuestionPaneState('❯ 1. Refine look\n  2. Bolder look\n  3. Chat about this')).toBe('picker');
+    expect(
+      detectClaudeQuestionPaneState(
+        '❯ 1. Superharness\n  2. SuperHarness',
+        TWO_QUESTIONS
+      )
+    ).toBe('picker');
     expect(detectClaudeQuestionPaneState('❯ \n  bypass permissions on')).toBe('none');
+  });
+
+  it('cancels tmux copy-mode, chunks long custom answers without newlines, and generates Escape dismiss scripts', () => {
+    const longCustom = `${'word '.repeat(35)}\nsecond line`;
+    const choices = resolveClaudeQuestionAnswers([TWO_QUESTIONS[0]], longCustom)!;
+    expect(choices).toEqual([{ kind: 'custom', text: longCustom }]);
+    const script = buildRemoteClaudeQuestionTmuxScript('sh-ios-rows:0.0', [TWO_QUESTIONS[0]], choices);
+    expect(script).toContain('#{pane_in_mode}');
+    const literalSends = script.match(/tmux send-keys -t 'sh-ios-rows:0\.0' -l --/g) || [];
+    expect(literalSends.length).toBeGreaterThanOrEqual(2);
+    expect(script).not.toContain('word \nsecond');
+
+    const dismiss = buildRemoteClaudeQuestionDismissScript('sh-ios-rows:0.0', TWO_QUESTIONS);
+    expect(dismiss).toContain('#{pane_in_mode}');
+    expect(dismiss).toContain("tmux send-keys -t 'sh-ios-rows:0.0' Escape");
   });
 
   it('generates Down presses for option indices and confirms Submit answers on remote tmux', () => {

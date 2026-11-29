@@ -1674,4 +1674,128 @@ final class AppStoreTests: XCTestCase {
         XCTAssertEqual(preview.startLine, 10)
         XCTAssertEqual(preview.endLine, 20)
     }
+
+    func testPendingQuestionReplyReconcilesAndNeverRendersBelowNewerTurns() {
+        let store = AppStore(client: MockSuperHarnessClient())
+        let sid = "claude:test-question-order"
+        let questionText = "Should I keep the current look or go bolder?"
+        let baseTs: Double = 1_795_971_900_000
+
+        // 1. Assistant asks an unanswered question.
+        let unansweredAssistant = UnifiedMessage(
+            id: "a-q",
+            role: .assistant,
+            timestamp: baseTs,
+            blocks: [
+                .text(text: "One quick question:"),
+                .question(
+                    questions: [QuestionItem(question: questionText, options: ["Refine app's look", "New bolder look"], answer: nil)],
+                    answered: false
+                )
+            ]
+        )
+        store.transcriptsBySessionId[sid] = SessionTranscriptResult(
+            sessionId: sid,
+            messages: [unansweredAssistant],
+            totalCount: 1,
+            hasMore: false
+        )
+
+        // User sends a dictated reply while the question is open.
+        store.pendingOutgoingBySessionId[sid] = [
+            PendingOutgoingMessage(
+                id: "p1",
+                text: "Refine the look, or bolder is fine too.",
+                createdAt: baseTs + 5_000,
+                state: .sent,
+                baselineLastPersistedId: "a-q",
+                baselineHadUnansweredQuestion: true,
+                handledByQuestionPicker: false
+            )
+        ]
+        XCTAssertEqual(store.messages(for: sid).count, 2)
+
+        // 2. Question transitions to answered with matching custom text: pending reconciles cleanly.
+        let answeredCustom = UnifiedMessage(
+            id: "a-q",
+            role: .assistant,
+            timestamp: baseTs + 6_000,
+            blocks: [
+                .text(text: "One quick question:"),
+                .question(
+                    questions: [QuestionItem(question: questionText, options: ["Refine app's look", "New bolder look"], answer: "Refine the look, or bolder is fine too.")],
+                    answered: true
+                )
+            ]
+        )
+        let trCustom = SessionTranscriptResult(sessionId: sid, messages: [answeredCustom], totalCount: 1, hasMore: false)
+        store.transcriptsBySessionId[sid] = trCustom
+        store.reconcilePendingOutgoing(for: sid, transcript: trCustom, nowMs: baseTs + 7_000)
+        XCTAssertNil(store.pendingOutgoingBySessionId[sid])
+        XCTAssertEqual(store.messages(for: sid).map(\.id), ["a-q"])
+
+        // 3. Even if an older `.sent` pending turn never matched (e.g. swallowed by picker),
+        // a subsequent persisted user turn MUST NEVER appear above it.
+        store.pendingOutgoingBySessionId[sid] = [
+            PendingOutgoingMessage(
+                id: "p-older",
+                text: "Regenerate screenshots with smaller text density",
+                createdAt: baseTs + 10_000,
+                state: .sent,
+                baselineLastPersistedId: "a-q",
+                baselineHadUnansweredQuestion: true
+            )
+        ]
+        let nextTurn = UnifiedMessage(
+            id: "u-next",
+            role: .user,
+            timestamp: baseTs + 25_000,
+            blocks: [.text(text: "Oh yeah, refine the look.")]
+        )
+        let trAfterNext = SessionTranscriptResult(
+            sessionId: sid,
+            messages: [answeredCustom, nextTurn],
+            totalCount: 2,
+            hasMore: false
+        )
+        store.transcriptsBySessionId[sid] = trAfterNext
+        // Even before explicit reconciliation, messages(for:) must never place p-older below u-next.
+        XCTAssertEqual(store.messages(for: sid).map(\.id), ["a-q", "u-next"])
+        store.reconcilePendingOutgoing(for: sid, transcript: trAfterNext, nowMs: baseTs + 26_000)
+        XCTAssertNil(store.pendingOutgoingBySessionId[sid])
+
+        // 4. Rapid double-send (P1 then P2 on same baseline): when P1 lands first, P2 stays visible!
+        store.pendingOutgoingBySessionId[sid] = [
+            PendingOutgoingMessage(
+                id: "p-first",
+                text: "First rapid message",
+                createdAt: baseTs + 30_000,
+                state: .sent,
+                baselineLastPersistedId: "u-next"
+            ),
+            PendingOutgoingMessage(
+                id: "p-second",
+                text: "Second rapid message",
+                createdAt: baseTs + 31_000,
+                state: .sent,
+                baselineLastPersistedId: "u-next"
+            )
+        ]
+        let persistedFirst = UnifiedMessage(
+            id: "u-first",
+            role: .user,
+            timestamp: baseTs + 30_500,
+            blocks: [.text(text: "First rapid message")]
+        )
+        let trFirstLanded = SessionTranscriptResult(
+            sessionId: sid,
+            messages: [answeredCustom, nextTurn, persistedFirst],
+            totalCount: 3,
+            hasMore: false
+        )
+        store.transcriptsBySessionId[sid] = trFirstLanded
+        store.reconcilePendingOutgoing(for: sid, transcript: trFirstLanded, nowMs: baseTs + 31_500)
+        XCTAssertEqual(store.pendingOutgoingBySessionId[sid]?.map(\.id), ["p-second"])
+        XCTAssertEqual(store.messages(for: sid).map(\.id), ["a-q", "u-next", "u-first", "pending-p-second"])
+    }
 }

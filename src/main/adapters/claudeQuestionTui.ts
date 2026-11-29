@@ -117,21 +117,54 @@ export function resolveClaudeQuestionAnswers(
   return null;
 }
 
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function sanitizeCustomAnswer(text: string): string {
+  return text.replace(/\r?\n+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function chunkText(text: string, maxLen = 100): string[] {
+  const chunks: string[] = [];
+  for (let i = 0; i < text.length; i += maxLen) {
+    chunks.push(text.slice(i, i + maxLen));
+  }
+  return chunks;
+}
+
 /** Checks whether captured tmux pane text is currently showing Claude Code's AskUserQuestion TUI. */
-export function detectClaudeQuestionPaneState(paneText: string): 'review' | 'picker' | 'none' {
+export function detectClaudeQuestionPaneState(
+  paneText: string,
+  questions?: QuestionItem[]
+): 'review' | 'picker' | 'none' {
   if (/Review your answers/i.test(paneText) && /Submit answers/i.test(paneText)) {
     return 'review';
   }
   if (
-    /Enter to select/i.test(paneText) ||
+    /(?:Enter|↵)\s+(?:to\s+)?select/i.test(paneText) ||
     /Type something/i.test(paneText) ||
+    /Chat about this/i.test(paneText) ||
+    /Tab\/Arrow keys to navigate/i.test(paneText) ||
     /←\s+[☐☒✔]/.test(paneText) ||
     /Submit\s+→/.test(paneText)
   ) {
     return 'picker';
   }
+  // Fallback for narrow/short panes (e.g. 80x24) where the bottom footer scrolled off-screen:
+  // match the active question's first numbered option label directly.
+  const firstOpt = questions?.[0]?.options?.[0]?.trim();
+  if (firstOpt) {
+    const snippet = firstOpt.slice(0, 24).trim();
+    if (snippet.length >= 4 && new RegExp(`1\\.\\s+${escapeRegExp(snippet)}`, 'i').test(paneText)) {
+      return 'picker';
+    }
+  }
   return 'none';
 }
+
+const REMOTE_PICKER_GREP =
+  'Enter to select|↵ select|Type something|Chat about this|Tab/Arrow keys to navigate|Submit  →|←  [☐☒✔]';
 
 /**
  * Generates a POSIX shell script that drives Claude Code's interactive AskUserQuestion
@@ -146,14 +179,21 @@ export function buildRemoteClaudeQuestionTmuxScript(
   choices: ResolvedQuestionChoice[]
 ): string {
   const t = shQuote(target);
+  const firstOpt = questions[0]?.options?.[0]?.trim().slice(0, 24).trim() ?? '';
+  const optPattern = firstOpt.length >= 4 ? `|1\\. ${firstOpt.replace(/([.^$*+?()[\]{}|\\])/g, '\\$1')}` : '';
+  const grepPattern = shQuote(`${REMOTE_PICKER_GREP}${optPattern}`);
   const lines: string[] = [
     REMOTE_PATH,
+    `if [ "$(tmux display-message -p -t ${t} '#{pane_in_mode}' 2>/dev/null || true)" = "1" ]; then`,
+    `  tmux send-keys -t ${t} -X cancel 2>/dev/null || true`,
+    '  sleep 0.06',
+    'fi',
     `PANE=$(tmux capture-pane -p -t ${t} 2>/dev/null || true)`,
     'if printf "%s" "$PANE" | grep -q "Review your answers" && printf "%s" "$PANE" | grep -q "Submit answers"; then',
     `  tmux send-keys -t ${t} C-m`,
     '  exit 0',
     'fi',
-    'if ! printf "%s" "$PANE" | grep -Eq "Enter to select|Type something|Submit  →|←  [☐☒✔]"; then',
+    `if ! printf "%s" "$PANE" | grep -Eq ${grepPattern}; then`,
     '  exit 42',
     'fi',
   ];
@@ -171,9 +211,12 @@ export function buildRemoteClaudeQuestionTmuxScript(
       for (let step = 0; step < q.options.length; step++) {
         lines.push(`tmux send-keys -t ${t} Down`, 'sleep 0.08');
       }
+      lines.push('sleep 0.1');
+      const cleaned = sanitizeCustomAnswer(choice.text);
+      for (const chunk of chunkText(cleaned)) {
+        lines.push(`tmux send-keys -t ${t} -l -- ${shQuote(chunk)}`, 'sleep 0.04');
+      }
       lines.push(
-        'sleep 0.1',
-        `tmux send-keys -t ${t} -l -- ${shQuote(choice.text)}`,
         'sleep 0.12',
         `tmux send-keys -t ${t} C-m`,
         'sleep 0.28'
@@ -196,18 +239,65 @@ export function buildRemoteClaudeQuestionTmuxScript(
   return lines.join('\n') + '\n';
 }
 
+/**
+ * Generates a POSIX shell script that dismisses an active AskUserQuestion TUI with Escape
+ * so a free-form follow-up turn (e.g. on a multi-question prompt or with attachments) can be
+ * typed cleanly into the normal Claude prompt instead of getting swallowed by the picker.
+ */
+export function buildRemoteClaudeQuestionDismissScript(
+  target: string,
+  questions?: QuestionItem[]
+): string {
+  const t = shQuote(target);
+  const firstOpt = questions?.[0]?.options?.[0]?.trim().slice(0, 24).trim() ?? '';
+  const optPattern = firstOpt.length >= 4 ? `|1\\. ${firstOpt.replace(/([.^$*+?()[\]{}|\\])/g, '\\$1')}` : '';
+  const grepPattern = shQuote(`${REMOTE_PICKER_GREP}|Review your answers|Submit answers${optPattern}`);
+  return [
+    REMOTE_PATH,
+    `if [ "$(tmux display-message -p -t ${t} '#{pane_in_mode}' 2>/dev/null || true)" = "1" ]; then`,
+    `  tmux send-keys -t ${t} -X cancel 2>/dev/null || true`,
+    '  sleep 0.06',
+    'fi',
+    'for _try in 1 2 3; do',
+    `  PANE=$(tmux capture-pane -p -t ${t} 2>/dev/null || true)`,
+    `  if ! printf "%s" "$PANE" | grep -Eq ${grepPattern}; then`,
+    '    break',
+    '  fi',
+    `  tmux send-keys -t ${t} Escape`,
+    '  sleep 0.25',
+    'done',
+    '',
+  ].join('\n');
+}
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+async function cancelCopyModeIfActive(target: string): Promise<void> {
+  try {
+    const { stdout } = await execFileAsync(
+      'tmux',
+      ['display-message', '-p', '-t', target, '#{pane_in_mode}'],
+      { timeout: 2000 }
+    );
+    if (stdout.trim() === '1') {
+      await execFileAsync('tmux', ['send-keys', '-t', target, '-X', 'cancel'], { timeout: 2000 });
+      await sleep(60);
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
 /**
- * Drives Claude Code's interactive AskUserQuestion TUI inside a local tmux pane.
- * Returns `true` if the picker was detected and answered, or `false` if the pane
- * is not showing AskUserQuestion (caller should fall back to normal chat typing).
+ * Dismisses an active AskUserQuestion picker in a local tmux pane using Escape so a
+ * subsequent free-form composer turn is typed into the normal prompt instead of eaten
+ * by the option list. Returns `true` if a picker was active and dismissed.
  */
-export async function driveLocalClaudeQuestionTmux(
+export async function dismissLocalClaudeQuestionTmux(
   target: string,
-  questions: QuestionItem[],
-  choices: ResolvedQuestionChoice[]
+  questions?: QuestionItem[]
 ): Promise<boolean> {
+  await cancelCopyModeIfActive(target);
   const capture = async (): Promise<string> => {
     try {
       const { stdout } = await execFileAsync('tmux', ['capture-pane', '-p', '-t', target], {
@@ -219,7 +309,44 @@ export async function driveLocalClaudeQuestionTmux(
     }
   };
 
-  const state = detectClaudeQuestionPaneState(await capture());
+  if (detectClaudeQuestionPaneState(await capture(), questions) === 'none') {
+    return false;
+  }
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await execFileAsync('tmux', ['send-keys', '-t', target, 'Escape'], { timeout: 3000 });
+    await sleep(250);
+    if (detectClaudeQuestionPaneState(await capture(), questions) === 'none') {
+      break;
+    }
+  }
+  await sleep(150);
+  return true;
+}
+
+/**
+ * Drives Claude Code's interactive AskUserQuestion TUI inside a local tmux pane.
+ * Returns `true` if the picker was detected and answered, or `false` if the pane
+ * is not showing AskUserQuestion (caller should fall back to normal chat typing).
+ */
+export async function driveLocalClaudeQuestionTmux(
+  target: string,
+  questions: QuestionItem[],
+  choices: ResolvedQuestionChoice[]
+): Promise<boolean> {
+  await cancelCopyModeIfActive(target);
+  const capture = async (): Promise<string> => {
+    try {
+      const { stdout } = await execFileAsync('tmux', ['capture-pane', '-p', '-t', target], {
+        timeout: 2500,
+      });
+      return stdout;
+    } catch {
+      return '';
+    }
+  };
+
+  const state = detectClaudeQuestionPaneState(await capture(), questions);
   if (state === 'none') return false;
   if (state === 'review') {
     await execFileAsync('tmux', ['send-keys', '-t', target, 'C-m'], { timeout: 4000 });
@@ -243,7 +370,11 @@ export async function driveLocalClaudeQuestionTmux(
         await sleep(80);
       }
       await sleep(100);
-      await execFileAsync('tmux', ['send-keys', '-t', target, '-l', '--', choice.text], { timeout: 4000 });
+      const cleaned = sanitizeCustomAnswer(choice.text);
+      for (const chunk of chunkText(cleaned)) {
+        await execFileAsync('tmux', ['send-keys', '-t', target, '-l', '--', chunk], { timeout: 4000 });
+        await sleep(40);
+      }
       await sleep(120);
       await execFileAsync('tmux', ['send-keys', '-t', target, 'C-m'], { timeout: 4000 });
       await sleep(280);

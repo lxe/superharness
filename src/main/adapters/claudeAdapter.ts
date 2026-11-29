@@ -31,6 +31,7 @@ import {
   SUMMARIZER_CWD_BASENAME,
 } from '../services/sessionSummarizer';
 import {
+  dismissLocalClaudeQuestionTmux,
   driveLocalClaudeQuestionTmux,
   extractPendingQuestionBlock,
   resolveClaudeQuestionAnswers,
@@ -1347,11 +1348,13 @@ export function parseClaudeJsonlLines(
           if (extracted.text.trim()) blocks.push({ type: 'text', text: extracted.text });
           if (blocks.length > 0) {
             currentAssistant = null;
-            dropSteerInterrupt(normalizeTimestamp(obj.timestamp));
+            const rawTs = normalizeTimestamp(obj.timestamp);
+            dropSteerInterrupt(rawTs);
+            const prevTs = messages.length > 0 ? messages[messages.length - 1].timestamp : 0;
             messages.push({
               id: uniqueId(String(obj.uuid || `cq-${seq++}`)),
               role: 'user',
-              timestamp: normalizeTimestamp(obj.timestamp),
+              timestamp: Math.max(rawTs, prevTs),
               blocks,
             });
           }
@@ -1570,19 +1573,43 @@ export function parseClaudeJsonlLines(
               target.status = b.is_error ? 'error' : 'completed';
             } else if (target && target.type === 'question') {
               target.answered = true;
-              // Parse Claude AskUserQuestion tool_result: `User has answered your questions: "Q"="A", ...`
-              const pairs = Array.from(resultText.matchAll(/"([^"]+)"="([^"]*)"/g));
-              if (pairs.length > 0) {
-                for (const [, qKey, ans] of pairs) {
+              // Prefer structured `toolUseResult.answers` when present (handles quotes & long custom text).
+              const structuredAnswers =
+                obj.toolUseResult &&
+                typeof obj.toolUseResult === 'object' &&
+                !Array.isArray(obj.toolUseResult) &&
+                (obj.toolUseResult as Record<string, unknown>).answers &&
+                typeof (obj.toolUseResult as Record<string, unknown>).answers === 'object'
+                  ? ((obj.toolUseResult as Record<string, unknown>).answers as Record<string, unknown>)
+                  : null;
+              let filledAny = false;
+              if (structuredAnswers) {
+                for (const [qKey, rawAns] of Object.entries(structuredAnswers)) {
+                  if (typeof rawAns !== 'string') continue;
                   const matchQ = target.questions.find(
                     (q) => q.question.trim() === qKey.trim() || q.question.includes(qKey.trim())
                   );
-                  if (matchQ) matchQ.answer = ans;
+                  if (matchQ) {
+                    matchQ.answer = rawAns;
+                    filledAny = true;
+                  }
                 }
-              } else if (target.questions.length === 1 && resultText.trim()) {
-                target.questions[0].answer = resultText
-                  .replace(/^User has answered your questions?:\s*/i, '')
-                  .trim();
+              }
+              if (!filledAny) {
+                // Parse Claude AskUserQuestion tool_result: `User has answered your questions: "Q"="A", ...`
+                const pairs = Array.from(resultText.matchAll(/"([^"]+)"="([^"]*)"/g));
+                if (pairs.length > 0) {
+                  for (const [, qKey, ans] of pairs) {
+                    const matchQ = target.questions.find(
+                      (q) => q.question.trim() === qKey.trim() || q.question.includes(qKey.trim())
+                    );
+                    if (matchQ) matchQ.answer = ans;
+                  }
+                } else if (target.questions.length === 1 && resultText.trim()) {
+                  target.questions[0].answer = resultText
+                    .replace(/^(?:User has answered your questions?|Your questions have been answered):\s*/i, '')
+                    .trim();
+                }
               }
             }
             // Surface screenshots / read images returned by tool_result inline in the assistant turn
@@ -2651,7 +2678,10 @@ export function createClaudeDriver(): HarnessDriver {
 
           // If Claude is waiting on an interactive AskUserQuestion TUI picker, drive the
           // arrow/Enter wizard directly instead of typing raw text into the option list.
-          if (!attachments?.length && transcriptPath) {
+          // When a free-form message can't map onto a multi-question picker (or carries
+          // attachments), dismiss the picker with Escape first so the turn lands cleanly
+          // in Claude's normal input instead of getting swallowed by Option 1.
+          if (transcriptPath) {
             try {
               const recent = await loadClaudeTranscript(
                 session.id,
@@ -2661,22 +2691,26 @@ export function createClaudeDriver(): HarnessDriver {
                 10
               );
               const pendingQ = extractPendingQuestionBlock(recent);
-              const choices = pendingQ
-                ? resolveClaudeQuestionAnswers(pendingQ.questions, prompt)
-                : null;
-              if (pendingQ && choices) {
-                const handled = await driveLocalClaudeQuestionTmux(
-                  target,
-                  pendingQ.questions,
-                  choices
-                );
-                if (handled) {
-                  ctx.triggerRefresh(800);
-                  ctx.triggerRefresh(2200);
-                  return {
-                    ok: true,
-                    dispatchedVia: `tmux question picker → ${target}`,
-                  };
+              if (pendingQ) {
+                const choices = !attachments?.length
+                  ? resolveClaudeQuestionAnswers(pendingQ.questions, prompt)
+                  : null;
+                if (choices) {
+                  const handled = await driveLocalClaudeQuestionTmux(
+                    target,
+                    pendingQ.questions,
+                    choices
+                  );
+                  if (handled) {
+                    ctx.triggerRefresh(800);
+                    ctx.triggerRefresh(2200);
+                    return {
+                      ok: true,
+                      dispatchedVia: `tmux question picker → ${target}`,
+                    };
+                  }
+                } else {
+                  await dismissLocalClaudeQuestionTmux(target, pendingQ.questions);
                 }
               }
             } catch {

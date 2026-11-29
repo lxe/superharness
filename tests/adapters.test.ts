@@ -1114,6 +1114,90 @@ describe('Codex SQLite paginated loading & fingerprinting', () => {
     ]);
   });
 
+  it('parses Claude structured toolUseResult.answers and clamps queued_command timestamps monotonically', () => {
+    const lines = [
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'a1',
+        timestamp: '2026-11-29T17:04:11.546Z',
+        message: {
+          role: 'assistant',
+          content: [
+            {
+              type: 'tool_use',
+              id: 'toolu_q1',
+              name: 'AskUserQuestion',
+              input: {
+                questions: [
+                  { question: 'Keep the look?', options: [{ label: 'Refine' }, { label: 'Bolder' }] },
+                ],
+              },
+            },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'user',
+        uuid: 'u1',
+        timestamp: '2026-11-29T17:05:48.041Z',
+        message: {
+          role: 'user',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 'toolu_q1',
+              content: 'Your questions have been answered: "Keep the look?"="Use a "bolder" look".',
+            },
+          ],
+        },
+        toolUseResult: {
+          answers: { 'Keep the look?': 'Use a "bolder" look' },
+        },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'a2',
+        timestamp: '2026-11-29T17:06:17.446Z',
+        message: {
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: 'toolu_b1', name: 'Bash', input: { command: 'ls' } }],
+        },
+      }),
+      JSON.stringify({
+        type: 'user',
+        uuid: 'u2',
+        timestamp: '2026-11-29T17:06:17.478Z',
+        message: {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'toolu_b1', content: 'ok' }],
+        },
+      }),
+      // Claude stamps queued_command with its earlier enqueue time (17:06:13.403Z) even though
+      // it was delivered after the 17:06:17.446Z tool call finished.
+      JSON.stringify({
+        type: 'attachment',
+        uuid: 'att_q1',
+        timestamp: '2026-11-29T17:06:13.403Z',
+        attachment: {
+          type: 'queued_command',
+          commandMode: 'prompt',
+          prompt: 'Mid-turn steered message',
+        },
+      }),
+    ];
+
+    const parsed = parseClaudeJsonlLines(lines, 'claude:test-q', Date.now(), 20);
+    expect(parsed.messages).toHaveLength(2);
+    const qBlock = parsed.messages[0].blocks.find((b) => b.type === 'question');
+    expect(qBlock?.type).toBe('question');
+    if (qBlock?.type === 'question') {
+      expect(qBlock.answered).toBe(true);
+      expect(qBlock.questions[0].answer).toBe('Use a "bolder" look');
+    }
+    expect(parsed.messages[1].role).toBe('user');
+    expect(parsed.messages[1].timestamp).toBeGreaterThanOrEqual(parsed.messages[0].timestamp);
+  });
+
   it('renders Claude base64 user images, [Attached image] text paths, and tool_result screenshots', () => {
     const lines = [
       JSON.stringify({
