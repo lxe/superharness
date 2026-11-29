@@ -74,18 +74,14 @@ main > section { max-width: var(--wrap); margin: 0 auto; padding: 0 24px; }
 .store:hover { border-color: rgba(255, 255, 255, 0.55); }
 .store:active { transform: scale(0.98); }
 .store.soon { background: var(--subtle); color: var(--ink-3); border-color: var(--line-2); cursor: default; }
-.desktop-dl {
-  display: inline-flex; align-items: stretch; height: 54px; padding: 4px; gap: 2px; border-radius: 16px;
-  background: var(--subtle); box-shadow: var(--raise-hi);
-}
-.desktop-label { display: grid; place-items: center; padding: 0 12px 0 14px; color: var(--ink-3); font-size: 0.86rem; font-weight: 560; }
+.desktop-dl { display: flex; gap: 10px; }
 .desktop-dl a {
-  display: inline-flex; align-items: center; gap: 8px; padding: 0 16px; border-radius: 12px;
-  color: var(--ink); text-decoration: none; font-weight: 600; font-size: 0.97rem;
-  background: var(--raised); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  display: inline-flex; align-items: center; justify-content: center; gap: 9px; height: 54px; padding: 0 20px; border-radius: 14px;
+  color: var(--ink); text-decoration: none; font-weight: 600; font-size: 1rem;
+  background: var(--raised); box-shadow: var(--raise-hi);
   transition: background 0.2s, transform 0.2s var(--ease);
 }
-.desktop-dl a svg { color: var(--ink-2); }
+.desktop-dl a svg { flex: none; }
 .desktop-dl a:hover { background: var(--bubble); }
 .desktop-dl a:active { transform: scale(0.97); }
 
@@ -265,11 +261,10 @@ pre code { font-size: 0.86rem; }
   .hero-art { grid-template-columns: minmax(0, 1fr); }
   .hero-art .window { display: none; }
   .hero-art .phone { width: 78%; justify-self: center; border-radius: 26px; }
-  .downloads { width: 100%; flex-direction: column; align-items: stretch; gap: 10px; }
+  .downloads { width: 100%; flex-direction: column; align-items: stretch; gap: 12px; }
   .store { justify-content: center; height: 56px; }
-  .desktop-dl { height: auto; flex-wrap: wrap; padding: 4px; }
-  .desktop-label { width: 100%; padding: 6px 0 8px; font-size: 0.8rem; }
-  .desktop-dl a { flex: 1 1 0; justify-content: center; height: 46px; padding: 0 8px; gap: 6px; font-size: 0.92rem; }
+  .desktop-dl { width: 100%; gap: 8px; }
+  .desktop-dl a { flex: 1 1 0; height: 52px; padding: 0 6px; gap: 7px; font-size: 0.95rem; }
   .harnesses { margin-top: 80px !important; }
   .rings { gap: 18px 10px; }
   .rings li { min-width: 72px; }
