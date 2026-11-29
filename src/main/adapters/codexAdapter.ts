@@ -1196,13 +1196,11 @@ export function isCodexActiveWriterError(text: string): boolean {
  */
 export function createCodexDriver(): HarnessDriver {
   let activitySink: ((sessionId: string) => void) | null = null;
-  const activityCounters = new Map<string, number>();
   const startedEfforts = new Map<string, StartedCodexEffort>();
   const appServer = new CodexAppServerClient(
     undefined,
     (itemType, raw) => parseCodexItemToBlocks(itemType, raw),
     (threadId) => {
-      activityCounters.set(threadId, (activityCounters.get(threadId) ?? 0) + 1);
       activitySink?.(`codex:${threadId}`);
     }
   );
@@ -1260,10 +1258,9 @@ export function createCodexDriver(): HarnessDriver {
     },
 
     async getTranscriptFingerprint(session) {
-      const base = await getCodexTranscriptFingerprint(session.nativeId, session.transcriptPath);
-      // Daemon push notifications advance the fingerprint even when the
-      // SQLite projection has not caught up yet.
-      return `${base}|a:${activityCounters.get(session.nativeId) ?? 0}`;
+      // Daemon push notifications advance the registry's activity generation, which is part of
+      // the cache key, so a push is seen even before the SQLite projection catches up.
+      return getCodexTranscriptFingerprint(session.nativeId, session.transcriptPath);
     },
 
     async loadTranscript(session, limit) {

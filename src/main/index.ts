@@ -861,7 +861,10 @@ registry.setReadingLookup(() => {
   );
 });
 for (const driver of registry.getDrivers()) {
-  driver.setActivitySink?.((sessionId) => liveSync.notifyExternalActivity(sessionId));
+  driver.setActivitySink?.((sessionId) => {
+    registry.noteActivity(sessionId);
+    liveSync.notifyExternalActivity(sessionId);
+  });
 }
 
 const masterEngine = new MasterEngine(

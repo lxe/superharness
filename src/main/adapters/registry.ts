@@ -18,6 +18,8 @@ import { createDefaultDrivers, createDisabledDetection, type HarnessDriver } fro
  * Central harness-agnostic registry coordinating session discovery, metadata
  * overrides, and cached transcript loading across all registered HarnessDrivers.
  */
+type DiscoverResult = { harnesses: HarnessDetection[]; sessions: UnifiedSession[] };
+
 export class HarnessRegistry {
   private readonly drivers: HarnessDriver[];
   private readonly driverMap: Map<HarnessGroup, HarnessDriver>;
@@ -69,10 +71,34 @@ export class HarnessRegistry {
     return this.driverMap.get(group);
   }
 
-  async discover(): Promise<{
-    harnesses: HarnessDetection[];
-    sessions: UnifiedSession[];
-  }> {
+  private activityGen = new Map<string, number>();
+  private discoverInFlight: Promise<DiscoverResult> | null = null;
+  private discoverQueued: Promise<DiscoverResult> | null = null;
+
+  /**
+   * One discovery pass at a time. A caller arriving while a pass runs joins a single follow-up
+   * pass that starts when the current one ends, so it still sees state from after its call,
+   * and an older sweep can never overwrite a newer session map.
+   */
+  discover(): Promise<DiscoverResult> {
+    if (!this.discoverInFlight) {
+      this.discoverInFlight = this.discoverOnce().finally(() => {
+        this.discoverInFlight = null;
+      });
+      return this.discoverInFlight;
+    }
+    if (!this.discoverQueued) {
+      this.discoverQueued = this.discoverInFlight
+        .catch(() => undefined)
+        .then(() => {
+          this.discoverQueued = null;
+          return this.discover();
+        });
+    }
+    return this.discoverQueued;
+  }
+
+  private async discoverOnce(): Promise<DiscoverResult> {
     const state = this.store.getState();
     const { maxSessionsPerHarness, showArchived, enabledHarnesses, showHidden } = state.settings;
     const processes = await listProcesses();
@@ -272,10 +298,17 @@ export class HarnessRegistry {
     }
 
     const target = session;
-    const fp = await driver.getTranscriptFingerprint(target);
+    // Drivers' live activity pushes (daemon or LS streams, remote polls) change what a load returns
+    // before any watched file does, so they advance the cache key too.
+    const fp = `${await driver.getTranscriptFingerprint(target)}|g:${this.activityGen.get(sessionId) ?? 0}`;
     return this.transcriptCache.getOrLoad(sessionId, fp, limit, () =>
       driver.loadTranscript(target, limit)
     );
+  }
+
+  /** Records a driver's live activity push for a session; the next transcript load misses the cache. */
+  noteActivity(sessionId: string): void {
+    this.activityGen.set(sessionId, (this.activityGen.get(sessionId) ?? 0) + 1);
   }
 
   invalidateTranscriptCache(sessionId?: string): void {
