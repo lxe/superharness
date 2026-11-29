@@ -32,7 +32,7 @@ public struct RootView: View {
                 Task { await store.handleScenePhaseChanged(.active) }
             }
         }
-        .onChange(of: store.sessions.map(\.id)) { _, _ in
+        .onChange(of: store.sessions.count) { _, _ in
             applyPendingInitialRouteIfNeeded()
         }
         .onChange(of: store.pendingInitialSessionId, initial: true) { _, _ in

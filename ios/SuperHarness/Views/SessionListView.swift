@@ -167,7 +167,9 @@ public struct SessionListView: View {
     /// A chat being dragged toward the pinned area: which one, and where the finger is.
     @State private var pinDrag: PinDragState?
     /// Where each pinned row is on screen, for working out the drop position.
-    @State private var pinnedRowFrames: [String: CGRect] = [:]
+    /// Stored in a non-Observable box so global frame shifts during scrolling and interactive
+    /// swipe-back never invalidate `SessionListView.body` at 120Hz.
+    @State private var pinnedRowFrameBox = PinnedRowFrameBox()
     @State private var renamingSession: UnifiedSession? = nil
     @State private var renameDraft: String = ""
     @State private var isNewFolderAlertPresented: Bool = false
@@ -443,7 +445,7 @@ public struct SessionListView: View {
 
     /// The pinned rows on screen, top to bottom.
     private var orderedPinnedFrames: [CGRect] {
-        store.pinnedToTopSessions.compactMap { pinnedRowFrames[$0.id] }
+        store.pinnedToTopSessions.compactMap { pinnedRowFrameBox.frames[$0.id] }
     }
 
     /// Where the dragged chat would land, or nil when the finger is not over the pinned area.
@@ -780,6 +782,7 @@ public struct SessionListView: View {
                 // With one harness selected every row is that harness, so the logo adds nothing.
                 showsHarnessLogo: store.selectedHarnessFilter == nil
             )
+            .equatable()
             .environment(\.shListTextScale, store.listTextSize.scale)
             .padding(.horizontal, 8)
             .padding(.vertical, 9)
@@ -801,7 +804,7 @@ public struct SessionListView: View {
         // before the list-row modifiers: applied after them it cancels the row's clear
         // background and hidden separator.
         .modifier(PinnedRowFrameReporter(sessionId: isPinned ? session.id : nil) { frame in
-            pinnedRowFrames[session.id] = frame
+            pinnedRowFrameBox.frames[session.id] = frame
         })
         .opacity(pinDrag?.sessionId == session.id ? 0.35 : 1)
         .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
@@ -1316,8 +1319,8 @@ private struct SHNativeHarnessTabBar: UIViewRepresentable {
             let item: UITabBarItem
             if !orderChanged, let existing = tabBar.items, index < existing.count {
                 item = existing[index]
-                item.image = normalImg
-                item.selectedImage = selectedImg
+                if item.image !== normalImg { item.image = normalImg }
+                if item.selectedImage !== selectedImg { item.selectedImage = selectedImg }
             } else {
                 item = UITabBarItem(title: nil, image: normalImg, selectedImage: selectedImg)
                 item.tag = index
@@ -1773,12 +1776,19 @@ private struct HarnessSwitcherStrip: View {
 
 // MARK: - Session Row
 
-struct SessionListRow: View {
+struct SessionListRow: View, Equatable {
     let session: UnifiedSession
     let isBusy: Bool
     var isPinned: Bool = false
     var showsHarnessLogo: Bool = true
     @Environment(\.shListTextScale) private var scale
+
+    nonisolated static func == (lhs: SessionListRow, rhs: SessionListRow) -> Bool {
+        lhs.session == rhs.session
+            && lhs.isBusy == rhs.isBusy
+            && lhs.isPinned == rhs.isPinned
+            && lhs.showsHarnessLogo == rhs.showsHarnessLogo
+    }
     /// Height of the right slot in every state (time, question mark).
     private var trailingSlotHeight: CGFloat { 18 * scale }
 
@@ -2143,6 +2153,11 @@ struct PinDragState: Equatable {
 }
 
 /// Reports a pinned row's frame in screen coordinates.
+@MainActor
+private final class PinnedRowFrameBox {
+    var frames: [String: CGRect] = [:]
+}
+
 private struct PinnedRowFrameReporter: ViewModifier {
     let sessionId: String?
     let onFrame: (CGRect) -> Void

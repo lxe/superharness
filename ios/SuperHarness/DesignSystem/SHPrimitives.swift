@@ -470,7 +470,8 @@ public struct SHRadialGauge<Center: View>: View {
 
     public var body: some View {
         if isWorking && !reduceMotion {
-            TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+            let interval = ProcessInfo.processInfo.isLowPowerModeEnabled ? (1.0 / 20.0) : (1.0 / 30.0)
+            TimelineView(.animation(minimumInterval: interval)) { context in
                 let t = context.date.timeIntervalSinceReferenceDate
                 let sweepDeg = (t / 2.6).truncatingRemainder(dividingBy: 1.0) * 360.0
                 gaugeContent(sweepDeg: sweepDeg)
@@ -544,14 +545,14 @@ public struct SHRadialGauge<Center: View>: View {
 
                     if displayFraction > 0 {
                         let bright = Self.brightened(stroke)
-                        // Soft halo in the same hue: reads as the arc emitting light.
+                        // Soft halo in the same hue without live offscreen Gaussian blur passes
+                        // so compositing over iOS 26 Liquid Glass stays 120Hz during swipes.
                         Circle()
                             .inset(by: ringInset)
-                            .stroke(Self.pulseGradient(color: bright), lineWidth: lineWidth * 1.5)
+                            .stroke(Self.pulseGradient(color: bright.opacity(0.45)), lineWidth: lineWidth * 1.9)
                             .rotationEffect(.degrees(sweepDeg))
-                            .blur(radius: size * 0.055)
                             .blendMode(.plusLighter)
-                            .mask(arcShape(lineWidth: lineWidth * 2.2).blur(radius: size * 0.045))
+                            .mask(arcShape(lineWidth: lineWidth * 2.0))
                         // The brightened arc itself.
                         Circle()
                             .inset(by: ringInset)
@@ -666,15 +667,6 @@ struct SHShimmerText: View {
         .init(color: dim, location: 0.88),
         .init(color: dim, location: 1),
     ])
-    /// The glow: white only under the band's core. Drawn blurred and added on top of the
-    /// text, it gives the white letters a soft halo, which reads as brighter than white.
-    private static let glow = Gradient(stops: [
-        .init(color: .clear, location: 0),
-        .init(color: .clear, location: 0.3),
-        .init(color: .white, location: 0.5),
-        .init(color: .clear, location: 0.7),
-        .init(color: .clear, location: 1),
-    ])
     /// Half the band's width, in units of the text width.
     private static let bandHalfWidth = 0.6
 
@@ -689,21 +681,15 @@ struct SHShimmerText: View {
 
     var body: some View {
         if isActive && !reduceMotion {
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+            let interval = ProcessInfo.processInfo.isLowPowerModeEnabled ? (1.0 / 20.0) : (1.0 / 30.0)
+            TimelineView(.animation(minimumInterval: interval)) { context in
                 let center = Self.bandCenter(at: context.date.timeIntervalSinceReferenceDate, period: period)
                 let start = UnitPoint(x: center - Self.bandHalfWidth, y: 0.5)
                 let end = UnitPoint(x: center + Self.bandHalfWidth, y: 0.5)
+                // Single-pass gradient sweep (avoids double-rendering text + offscreen Gaussian
+                // blur on every working row and section header while scrolling/swiping).
                 label
                     .foregroundStyle(LinearGradient(gradient: Self.band, startPoint: start, endPoint: end))
-                    .overlay {
-                        label
-                            .foregroundStyle(LinearGradient(gradient: Self.glow, startPoint: start, endPoint: end))
-                            .blur(radius: 3.5)
-                            .opacity(0.6)
-                            .blendMode(.plusLighter)
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
-                    }
             }
             .accessibilityLabel("\(text), working")
         } else {

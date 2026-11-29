@@ -1892,8 +1892,22 @@ public final class AppStore {
         if lowered == "home (~)" || lowered == "~ (home)" || lowered == "~" || lowered == "home" {
             return "home"
         }
-        let dashed = lowered.replacingOccurrences(of: "[\\s_]+", with: "-", options: .regularExpression)
-        return dashed.replacingOccurrences(of: "-+", with: "-", options: .regularExpression)
+        // Single-pass character fold (avoids compiling/running two NSRegularExpressions per session).
+        var out = ""
+        out.reserveCapacity(lowered.count)
+        var prevDash = false
+        for ch in lowered {
+            if ch == "-" || ch == "_" || ch.isWhitespace {
+                if !prevDash {
+                    out.append("-")
+                    prevDash = true
+                }
+            } else {
+                out.append(ch)
+                prevDash = false
+            }
+        }
+        return out
     }
 
     private func buildNativeSections(for group: HarnessGroup, items: [UnifiedSession], isAllView: Bool) -> [SessionListSection] {

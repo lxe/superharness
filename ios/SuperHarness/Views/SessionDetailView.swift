@@ -9,7 +9,7 @@ public struct SessionDetailView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var isPinnedToBottom: Bool = true
-    @State private var distanceFromBottom: CGFloat = 0
+    @State private var isPastLatestThreshold: Bool = false
     @State private var userIsDragging: Bool = false
     @State private var sendTrigger: Int = 0
     @State private var isLoadingEarlier: Bool = false
@@ -205,8 +205,8 @@ public struct SessionDetailView: View {
                     .onScrollPhaseChange { _, newPhase in
                         userIsDragging = (newPhase == .interacting || newPhase == .decelerating)
                     }
-                    .onScrollGeometryChange(for: ScrollBottomMetrics.self) { geo in
-                        Self.scrollBottomMetrics(
+                    .onScrollGeometryChange(for: ScrollBottomZone.self) { geo in
+                        let m = Self.scrollBottomMetrics(
                             contentHeight: geo.contentSize.height,
                             containerHeight: geo.containerSize.height,
                             contentOffsetY: geo.contentOffset.y,
@@ -214,19 +214,26 @@ public struct SessionDetailView: View {
                             topInset: geo.contentInsets.top,
                             bottomInset: geo.contentInsets.bottom
                         )
-                    } action: { _, metrics in
-                        distanceFromBottom = metrics.distanceFromBottom
-                        if !userIsDragging && metrics.overshootPastBottom > 2 {
+                        return ScrollBottomZone(
+                            isNearBottom: m.distanceFromBottom <= 80,
+                            isPastLatestThreshold: m.distanceFromBottom > 180,
+                            needsOvershootSnap: m.overshootPastBottom > 2
+                        )
+                    } action: { _, zone in
+                        if isPastLatestThreshold != zone.isPastLatestThreshold {
+                            isPastLatestThreshold = zone.isPastLatestThreshold
+                        }
+                        if !userIsDragging && zone.needsOvershootSnap {
                             // Self-heal if contentSize ever shrinks beneath the current bottom offset
                             // (e.g. collapsed card or async text/media sizing), preventing blank void below content.
                             isPinnedToBottom = true
-                            distanceFromBottom = 0
+                            isPastLatestThreshold = false
                             snapToBottomWithoutAnimation()
                             return
                         }
-                        if metrics.distanceFromBottom <= 80 {
+                        if zone.isNearBottom {
                             if !isPinnedToBottom { isPinnedToBottom = true }
-                        } else if metrics.distanceFromBottom > 180 && userIsDragging && Date() >= suppressUnpinUntil {
+                        } else if zone.isPastLatestThreshold && userIsDragging && Date() >= suppressUnpinUntil {
                             if isPinnedToBottom { isPinnedToBottom = false }
                         }
                     }
@@ -236,7 +243,7 @@ public struct SessionDetailView: View {
                     .onChange(of: session.id) { _, newId in
                         anchoredSessionId = nil
                         isPinnedToBottom = true
-                        distanceFromBottom = 0
+                        isPastLatestThreshold = false
                         userIsDragging = false
                         stableQueuedMessages = []
                         visibleBlockBudget = Self.initialRenderBlockBudget
@@ -255,14 +262,14 @@ public struct SessionDetailView: View {
                         suppressUnpinUntil = Date().addingTimeInterval(0.8)
                         userIsDragging = false
                         isPinnedToBottom = true
-                        distanceFromBottom = 0
+                        isPastLatestThreshold = false
                         snapToBottomWithoutAnimation()
                     }
                     .onChange(of: scrollToBottomTrigger) { _, _ in
                         suppressUnpinUntil = Date().addingTimeInterval(0.8)
                         userIsDragging = false
                         isPinnedToBottom = true
-                        distanceFromBottom = 0
+                        isPastLatestThreshold = false
                         withAnimation(.easeOut(duration: 0.22)) {
                             scrollPosition.scrollTo(edge: .bottom)
                         }
@@ -274,7 +281,7 @@ public struct SessionDetailView: View {
                     }
                     .task(id: session.id) {
                         isPinnedToBottom = true
-                        distanceFromBottom = 0
+                        isPastLatestThreshold = false
                         userIsDragging = false
                         if let group = currentSession.harness.harnessGroup {
                             Task { await store.refreshCatalogIfNeeded(for: group) }
@@ -288,7 +295,7 @@ public struct SessionDetailView: View {
                     // Floating scroll-to-bottom button, centered above the composer. It depends on
                     // the pinned flag as well as the distance: while the transcript follows new
                     // output it stays hidden, so growing content at the bottom cannot flash it.
-                    let showLatestButton = !isPinnedToBottom && distanceFromBottom > 180 && !messages.isEmpty
+                    let showLatestButton = !isPinnedToBottom && isPastLatestThreshold && !messages.isEmpty
                     Group {
                         if showLatestButton {
                             Button {
@@ -661,6 +668,14 @@ public struct SessionDetailView: View {
         let overshootPastBottom: CGFloat
     }
 
+    /// Coarse boolean zones emitted by `onScrollGeometryChange` so scrolling does not mutate
+    /// `@State` on every pixel (only when crossing the 80pt/180pt thresholds).
+    private struct ScrollBottomZone: Equatable, Sendable {
+        let isNearBottom: Bool
+        let isPastLatestThreshold: Bool
+        let needsOvershootSnap: Bool
+    }
+
     /// Computes both how far the viewport is above the bottom of the transcript and whether
     /// `contentOffsetY` has overshot past the maximum valid scroll offset (leaving blank space
     /// below the last message).
@@ -686,7 +701,7 @@ public struct SessionDetailView: View {
         anchoredSessionId = sessionId
         suppressUnpinUntil = Date().addingTimeInterval(0.6)
         isPinnedToBottom = true
-        distanceFromBottom = 0
+        isPastLatestThreshold = false
         snapToBottomWithoutAnimation()
         Task { @MainActor in
             await Task.yield()
