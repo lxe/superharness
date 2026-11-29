@@ -237,6 +237,7 @@ export class ControlServer {
   private eventBuffer: BufferedEvent[] = [];
   private readonly maxBufferedEvents = 200;
   private readonly startedAt = Date.now();
+  private lastClientLogAt = 0;
   public port = 0;
   public mobilePort = 0;
   public readonly token = crypto.randomBytes(24).toString('hex');
@@ -595,6 +596,21 @@ export class ControlServer {
       };
 
       try {
+        // The phone's connection diagnostics: one line per state change, written to the host
+        // log (restart.log) so a phone-side stuck or flapping connection can be read here.
+        if (req.method === 'POST' && url.pathname === '/api/client-log') {
+          const body = await readBody();
+          const line = String(body.line ?? '').replace(/[\r\n]+/g, ' ').slice(0, 300);
+          const now = Date.now();
+          if (line && now - this.lastClientLogAt >= 200) {
+            this.lastClientLogAt = now;
+            const who = (req.socket.remoteAddress || '?').replace(/^::ffff:/, '');
+            console.log(`[phone ${who}] ${line}`);
+          }
+          sendJson({ ok: true });
+          return;
+        }
+
         if (req.method === 'GET' && url.pathname === '/api/health') {
           sendJson({
             ok: true,
