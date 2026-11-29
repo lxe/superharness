@@ -267,7 +267,7 @@ pre code { font-size: 0.86rem; }
      inset from the page edges, and fades into the page partway down. */
   .hero-art { margin-top: 40px; }
   .hero-art .phone {
-    position: relative; width: 84%; justify-self: center; padding: 9px; border-radius: 52px 52px 0 0;
+    position: relative; width: 94%; justify-self: center; padding: 9px; border-radius: 52px 52px 0 0;
     background: #050608; border: 0; border-bottom: 0;
     box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.16), inset 0 0 0 3px #050608, inset 0 0 0 4px rgba(255, 255, 255, 0.06);
     max-height: 128vw; overflow: hidden;
