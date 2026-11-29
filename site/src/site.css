@@ -62,28 +62,22 @@ main > section { max-width: var(--wrap); margin: 0 auto; padding: 0 24px; }
 
 /* downloads: the App Store badge, then one segmented control for the desktop builds */
 .downloads { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 12px; margin-top: 34px; }
-.store {
-  display: inline-flex; align-items: center; gap: 10px; height: 54px; padding: 0 20px 0 16px; border-radius: 14px;
-  background: #000; color: #fff; text-decoration: none; border: 1px solid rgba(255, 255, 255, 0.28);
-  font-weight: 600; font-size: 1.18rem; line-height: 1.05; letter-spacing: -0.01em;
-  box-shadow: 0 10px 24px -12px rgba(0, 0, 0, 0.8); transition: border-color 0.2s, transform 0.2s var(--ease);
-}
-.store svg { width: 26px; height: 26px; margin-top: -3px; }
-.store span { display: flex; flex-direction: column; }
-.store small { font-size: 0.62rem; font-weight: 500; letter-spacing: 0.01em; opacity: 0.9; }
-.store:hover { border-color: rgba(255, 255, 255, 0.55); }
-.store:active { transform: scale(0.98); }
-.store.soon { background: var(--subtle); color: var(--ink-3); border-color: var(--line-2); cursor: default; }
-.desktop-dl { display: flex; gap: 10px; }
-.desktop-dl a {
+/* Every download button shares one shape; the App Store one is a lighter, cooler raised
+   surface so the phone app reads first without leaving the system. */
+.store, .desktop-dl a {
   display: inline-flex; align-items: center; justify-content: center; gap: 9px; height: 54px; padding: 0 20px; border-radius: 14px;
   color: var(--ink); text-decoration: none; font-weight: 600; font-size: 1rem;
   background: var(--raised); box-shadow: var(--raise-hi);
   transition: background 0.2s, transform 0.2s var(--ease);
 }
-.desktop-dl a svg { flex: none; }
+.store svg, .desktop-dl a svg { flex: none; }
+.store { background: #2b3242; box-shadow: var(--raise-hi), inset 0 0 0 1px rgba(147, 180, 255, 0.12); }
+.store svg { width: 19px; height: 19px; margin-top: -2px; }
+.store:hover { background: #333b4e; }
 .desktop-dl a:hover { background: var(--bubble); }
-.desktop-dl a:active { transform: scale(0.97); }
+.store:active, .desktop-dl a:active { transform: scale(0.97); }
+.store.soon { background: var(--subtle); color: var(--ink-3); cursor: default; }
+.desktop-dl { display: flex; gap: 10px; }
 
 /* hero */
 .hero { padding-top: 64px !important; display: flex; flex-direction: column; align-items: center; text-align: center; }
@@ -262,9 +256,9 @@ pre code { font-size: 0.86rem; }
   .hero-art .window { display: none; }
   .hero-art .phone { width: 78%; justify-self: center; border-radius: 26px; }
   .downloads { width: 100%; flex-direction: column; align-items: stretch; gap: 12px; }
-  .store { justify-content: center; height: 56px; }
+  .store { height: 52px; }
   .desktop-dl { width: 100%; gap: 8px; }
-  .desktop-dl a { flex: 1 1 0; height: 52px; padding: 0 6px; gap: 7px; font-size: 0.95rem; }
+  .desktop-dl a { flex: 1 1 0; height: 52px; padding: 0 6px; gap: 7px; }
   .harnesses { margin-top: 80px !important; }
   .rings { gap: 18px 10px; }
   .rings li { min-width: 72px; }
