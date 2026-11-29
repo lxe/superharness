@@ -77,8 +77,9 @@ final class LiveE2ETests: XCTestCase {
         sendButton.tap()
 
         // 1. Optimistic bubble containing marker must exist within 0.5s
-        let markerPredicate = NSPredicate(format: "label CONTAINS %@", marker)
-        let bubbleQuery = scroll.staticTexts.matching(markerPredicate)
+        // Message prose renders in selectable text views (value), short text in labels.
+        let markerPredicate = NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", marker, marker)
+        let bubbleQuery = scroll.descendants(matching: .any).matching(markerPredicate)
         let afterTap = CFAbsoluteTimeGetCurrent()
         let optimisticDeadline = max(sendStart + 1.5, afterTap + 1.0)
         var bubbleAppearedAt: CFAbsoluteTime?
@@ -110,8 +111,12 @@ final class LiveE2ETests: XCTestCase {
 
         // 2. Wait up to 60s for an assistant reply containing "12", polling every 250ms,
         //    and fail if transcript.latest ever appears while pinned at bottom.
-        let replyPredicate = NSPredicate(format: "label CONTAINS %@ AND NOT (label CONTAINS 'suffix')", "\(marker)-ack")
-        let replyQuery = scroll.staticTexts.matching(replyPredicate)
+        let ack = "\(marker)-ack"
+        let replyPredicate = NSPredicate(
+            format: "(label CONTAINS %@ AND NOT (label CONTAINS 'suffix')) OR (value CONTAINS %@ AND NOT (value CONTAINS 'suffix'))",
+            ack, ack
+        )
+        let replyQuery = scroll.descendants(matching: .any).matching(replyPredicate)
         let replyDeadline = sendStart + 60.0
         var replyReceivedAt: CFAbsoluteTime?
 
