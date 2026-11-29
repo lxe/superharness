@@ -861,11 +861,12 @@ export class MuseMspConnection {
     }
   }
 
+  /** Steers the running turn; returns the steer's command id, or null when there is no turn. */
   async steerTurn(
     nativeSessionId: string,
     prompt: string,
     attachments?: ImageAttachment[]
-  ): Promise<boolean> {
+  ): Promise<string | null> {
     try {
       await this.initialize();
       let expectedTurnId = this.activeRuns.get(nativeSessionId)?.turnId;
@@ -876,20 +877,42 @@ export class MuseMspConnection {
           expectedTurnId = session.activeTurnId;
         }
       }
-      if (!expectedTurnId) return false;
+      if (!expectedTurnId) return null;
+      const commandId = uuidv7();
       await this.request(
         'turn/steer',
         {
-          commandId: uuidv7(),
+          commandId,
           sessionId: nativeSessionId,
           expectedTurnId,
           input: buildMuseTurnInputs(prompt, attachments),
         },
         10_000
       );
-      return true;
+      return commandId;
     } catch {
-      return false;
+      return null;
+    }
+  }
+
+  /**
+   * Muse can accept a steer and then reject it when the turn ends first (`turn_submit_rejected:
+   * already_terminal`), without telling the client. Waits for the session's turn to end, then
+   * reports whether the steer's input made it into the session. True when unknown.
+   */
+  async steerLanded(nativeSessionId: string, commandId: string, timeoutMs = 15 * 60_000): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    try {
+      while (Date.now() < deadline) {
+        const read = await this.readSession(nativeSessionId, true);
+        const session = read.session as Record<string, unknown> | undefined;
+        if (!(typeof session?.activeTurnId === 'string' && session.activeTurnId)) break;
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+      const full = await this.readSession(nativeSessionId, false);
+      return JSON.stringify(full).includes(commandId);
+    } catch {
+      return true;
     }
   }
 
@@ -1054,12 +1077,21 @@ export class MuseMspClient {
     nativeSessionId: string,
     prompt: string,
     attachments?: ImageAttachment[]
-  ): Promise<boolean> {
+  ): Promise<string | null> {
     try {
       const conn = await this.ensureConnected();
       return conn.steerTurn(nativeSessionId, prompt, attachments);
     } catch {
-      return false;
+      return null;
+    }
+  }
+
+  async steerLanded(nativeSessionId: string, commandId: string, timeoutMs?: number): Promise<boolean> {
+    try {
+      const conn = await this.ensureConnected();
+      return conn.steerLanded(nativeSessionId, commandId, timeoutMs);
+    } catch {
+      return true;
     }
   }
 

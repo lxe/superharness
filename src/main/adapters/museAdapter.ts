@@ -1472,9 +1472,32 @@ export function createMuseDriver(): HarnessDriver {
 
       try {
         if (opts?.force) {
-          const steered = await client.steerTurn(session.nativeId, prompt, attachments);
-          if (steered) {
+          const steerId = await client.steerTurn(session.nativeId, prompt, attachments);
+          if (steerId) {
             ctx.triggerRefresh(300);
+            // If the turn ended just before the steer reached it, Muse drops the steer
+            // silently; send the message as a new turn then, so it is never lost.
+            void client.steerLanded(session.nativeId, steerId).then(async (landed) => {
+              if (landed) return;
+              console.warn(`[muse] steer ${steerId} for ${session.id} arrived after its turn ended; sending it as a new turn`);
+              try {
+                await client.sendTurn({
+                  shSessionId: session.id,
+                  nativeSessionId: session.nativeId,
+                  prompt,
+                  attachments,
+                  reasoningEffort: session.reasoningEffort,
+                  runId: `${runId}-resend`,
+                  onEvent: ctx.emitStream,
+                  onComplete: () => {
+                    ctx.triggerRefresh(400);
+                    ctx.triggerRefresh(1800);
+                  },
+                });
+              } catch (err) {
+                console.error(`[muse] resending steer ${steerId} for ${session.id} failed:`, err);
+              }
+            });
             return { ok: true, runId, dispatchedVia: 'Muse MSP turn/steer' };
           }
           // A steer never stops the running turn: hold the message until it ends.

@@ -52,6 +52,8 @@ describe('a steer never stops a running turn', () => {
     expect(src('adapters/claudeAdapter.ts')).not.toContain('opts?.force && streamPool.hasActiveTurn(session.id)');
     expect(src('adapters/codexAdapter.ts')).not.toMatch(/steerTurn[\s\S]{0,200}interruptTurn/);
     expect(src('adapters/museAdapter.ts')).not.toMatch(/steerTurn[\s\S]{0,300}interruptSession/);
+    // A steer Muse accepts but drops because the turn already ended is resent as a new turn.
+    expect(src('adapters/museAdapter.ts')).toMatch(/steerLanded\([\s\S]{0,400}sendTurn/);
     expect(src('services/agyAcpClient.ts')).not.toMatch(/if \(force\) \{\s*await this\.cancel/);
   });
 });
