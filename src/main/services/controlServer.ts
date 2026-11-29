@@ -1047,23 +1047,10 @@ export class ControlServer {
             : undefined;
           const mode = body.mode === 'queue' ? 'queue' : 'steer';
 
-          // Pass images through native attachment slots and append file/video paths to prompt so all harnesses can access them.
-          const imageAttachments: ImageAttachment[] = [];
-          const fileNotes: string[] = [];
-          for (const att of rawAttachments ?? []) {
-            const mime = String(att.mimeType || '').toLowerCase();
-            if (mime.startsWith('image/')) {
-              imageAttachments.push(att);
-            } else if (att.path) {
-              const label = mime.startsWith('video/') ? 'Attached video' : 'Attached file';
-              fileNotes.push(`[${label}: ${att.path}]`);
-            }
-          }
-          const message =
-            fileNotes.length > 0
-              ? [rawMessage.trim(), ...fileNotes].filter(Boolean).join('\n\n')
-              : rawMessage;
-          const attachments = imageAttachments.length > 0 ? imageAttachments : undefined;
+          // Attachments go through the dispatcher unchanged, exactly like desktop sends: it moves
+          // non-image files into the prompt for local sessions, and remote-host drivers copy them.
+          const message = rawMessage;
+          const attachments = rawAttachments && rawAttachments.length > 0 ? rawAttachments : undefined;
 
           // Default to immediate steer (force: true); long-press Queue sends mode: 'queue'.
           const result =

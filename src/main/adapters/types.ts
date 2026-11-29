@@ -221,9 +221,11 @@ export function isImageAttachment(a: Pick<ImageAttachment, 'mimeType'>): boolean
   return (a.mimeType || '').toLowerCase().startsWith('image/');
 }
 
-/** `[Attached image: …]` for images, `[Attached file: …]` for anything else. */
+/** `[Attached image: …]` for images, `[Attached video: …]` for videos, `[Attached file: …]` otherwise. */
 function attachmentRef(a: ImageAttachment): string {
-  return isImageAttachment(a) ? `[Attached image: ${a.path}]` : `[Attached file: ${a.path}]`;
+  if (isImageAttachment(a)) return `[Attached image: ${a.path}]`;
+  if ((a.mimeType || '').toLowerCase().startsWith('video/')) return `[Attached video: ${a.path}]`;
+  return `[Attached file: ${a.path}]`;
 }
 
 export function formatPromptWithImagePaths(
@@ -267,7 +269,7 @@ const ATTACHED_VIDEO_MIME_BY_EXT: Record<string, string> = {
 
 /**
  * Extracts `[Attached image: /abs/path.png]` and `[Attached video: /abs/path.mp4]` lines (written
- * by `formatPromptWithImagePaths` and by the mobile send endpoint) into structured `image` and
+ * by `formatPromptWithImagePaths`) into structured `image` and
  * `video` blocks, and returns the remaining prompt text.
  */
 export function extractAttachedImagesFromText(rawText: string): {
