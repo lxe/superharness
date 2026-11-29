@@ -1238,6 +1238,9 @@ function mspSessionTimestamp(raw: unknown, fallback: number): number {
   return fallback;
 }
 
+/** How long an attach client may sit with no turn and no use before its process is closed. */
+const MUSE_ATTACH_IDLE_MS = 10 * 60_000;
+
 /**
  * Cohesive HarnessDriver encapsulating all Muse (Meta) integration:
  * session-index.db discovery plus an exact bi-directional MSP mirror —
@@ -1254,12 +1257,36 @@ export function createMuseDriver(): HarnessDriver {
   const resolveBin = (): Promise<string | null> => whichBinary('muse');
   const pooled = new MuseMspClient({ resolveBin, lane: 'serve' });
   const attachClients = new Map<string, MuseMspClient>();
+  const attachLastUsed = new Map<string, number>();
+  let attachSweep: ReturnType<typeof setInterval> | null = null;
+
+  // Each attach client owns a `muse attach --stdio` process; close the ones with no turn running
+  // that nothing has used for a while, like the Pi and Claude pools do. The next send reattaches.
+  const sweepIdleAttachClients = (): void => {
+    const now = Date.now();
+    for (const [nativeId, client] of attachClients) {
+      if (client.activeTurnCount() > 0) continue;
+      if (now - (attachLastUsed.get(nativeId) ?? 0) < MUSE_ATTACH_IDLE_MS) continue;
+      client.close();
+      attachClients.delete(nativeId);
+      attachLastUsed.delete(nativeId);
+    }
+    if (attachClients.size === 0 && attachSweep) {
+      clearInterval(attachSweep);
+      attachSweep = null;
+    }
+  };
 
   const attachClientFor = (nativeId: string): MuseMspClient => {
     let client = attachClients.get(nativeId);
     if (!client) {
       client = new MuseMspClient({ resolveBin, lane: 'attach', attachSessionId: nativeId });
       attachClients.set(nativeId, client);
+    }
+    attachLastUsed.set(nativeId, Date.now());
+    if (!attachSweep) {
+      attachSweep = setInterval(sweepIdleAttachClients, 60_000);
+      attachSweep.unref?.();
     }
     return client;
   };
@@ -1557,6 +1584,11 @@ export function createMuseDriver(): HarnessDriver {
       pooled.close();
       for (const client of attachClients.values()) client.close();
       attachClients.clear();
+      attachLastUsed.clear();
+      if (attachSweep) {
+        clearInterval(attachSweep);
+        attachSweep = null;
+      }
     },
 
     activeHostTurns(): number {

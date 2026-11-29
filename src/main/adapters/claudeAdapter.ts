@@ -2867,15 +2867,24 @@ export function createClaudeDriver(): HarnessDriver {
       // Watch recent Claude project transcript dirs so background working spinners update live
       if (fs.existsSync(CLAUDE_PROJECTS_DIR)) {
         try {
-          for (const entry of fs
+          // The 40 most recently written project dirs (directory order is arbitrary).
+          const recent = fs
             .readdirSync(CLAUDE_PROJECTS_DIR, { withFileTypes: true })
-            .slice(0, 40)) {
-            if (entry.isDirectory()) {
-              specs.push({
-                dir: path.join(CLAUDE_PROJECTS_DIR, entry.name),
-                filter: (fn) => fn.endsWith('.jsonl'),
-              });
-            }
+            .filter((entry) => entry.isDirectory())
+            .map((entry) => {
+              const dir = path.join(CLAUDE_PROJECTS_DIR, entry.name);
+              let mtimeMs = 0;
+              try {
+                mtimeMs = fs.statSync(dir).mtimeMs;
+              } catch {
+                // vanished between readdir and stat
+              }
+              return { dir, mtimeMs };
+            })
+            .sort((a, b) => b.mtimeMs - a.mtimeMs)
+            .slice(0, 40);
+          for (const entry of recent) {
+            specs.push({ dir: entry.dir, filter: (fn) => fn.endsWith('.jsonl') });
           }
         } catch {
           // ignore

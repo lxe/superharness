@@ -25,7 +25,10 @@ export class LiveSyncService {
   private globalWatchers: fs.FSWatcher[] = [];
   private globalDebounce: NodeJS.Timeout | null = null;
   private paneWatches = new Map<string, PaneWatch>();
+  private paneWatchTokens = new Map<string, number>();
   private safetyTimer: NodeJS.Timeout | null = null;
+  private globalRescanTimer: NodeJS.Timeout | null = null;
+  private globalWatchedSig = '';
   private lastExternalGlobalAt = 0;
 
   constructor(
@@ -36,6 +39,12 @@ export class LiveSyncService {
 
   start(): void {
     this.setupGlobalWatchers();
+    // Drivers' watch dirs change over time (a harness's data dir appears after install, new Claude
+    // project dirs become the most recent); re-check once a minute and rebuild only on a change.
+    this.globalRescanTimer = setInterval(() => {
+      if (this.globalWatchSignature() !== this.globalWatchedSig) this.rebuildGlobalWatchers();
+    }, 60_000);
+    this.globalRescanTimer.unref?.();
     // Lightweight stat fallback every 1.2s for active panes (covers mmap/WAL writes)
     this.safetyTimer = setInterval(() => {
       for (const pw of this.paneWatches.values()) {
@@ -49,6 +58,10 @@ export class LiveSyncService {
   }
 
   stop(): void {
+    if (this.globalRescanTimer) {
+      clearInterval(this.globalRescanTimer);
+      this.globalRescanTimer = null;
+    }
     if (this.safetyTimer) {
       clearInterval(this.safetyTimer);
       this.safetyTimer = null;
@@ -70,8 +83,35 @@ export class LiveSyncService {
     }
   }
 
+  private globalWatchSignature(): string {
+    return this.registry
+      .getDrivers()
+      .flatMap((d) => d.getGlobalWatchDirs())
+      .filter((t) => fs.existsSync(t.dir))
+      .map((t) => t.dir)
+      .sort()
+      .join('\n');
+  }
+
+  private rebuildGlobalWatchers(): void {
+    for (const w of this.globalWatchers) {
+      try {
+        w.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.globalWatchers = [];
+    this.setupGlobalWatchers();
+  }
+
   private setupGlobalWatchers(): void {
     const targets = this.registry.getDrivers().flatMap((d) => d.getGlobalWatchDirs());
+    this.globalWatchedSig = targets
+      .filter((t) => fs.existsSync(t.dir))
+      .map((t) => t.dir)
+      .sort()
+      .join('\n');
 
     for (const t of targets) {
       if (!fs.existsSync(t.dir)) continue;
@@ -100,11 +140,15 @@ export class LiveSyncService {
 
   async watchPane(paneId: string, sessionId: string | null, limit = 60): Promise<void> {
     this.unwatchPane(paneId);
+    // A later watchPane/unwatchPane for the same pane supersedes this call, even mid-await.
+    const token = (this.paneWatchTokens.get(paneId) ?? 0) + 1;
+    this.paneWatchTokens.set(paneId, token);
     if (!sessionId || sessionId === 'master:root') return;
 
     let session = this.registry.getSession(sessionId);
     if (!session) {
       await this.registry.discover();
+      if (this.paneWatchTokens.get(paneId) !== token) return;
       session = this.registry.getSession(sessionId);
     }
     if (!session || session.harnessGroup === 'master') return;
@@ -184,6 +228,8 @@ export class LiveSyncService {
       }
     }
 
+    // Never orphan watchers: drop whatever this pane held before installing the new set.
+    this.unwatchPane(paneId, { keepToken: true });
     this.paneWatches.set(paneId, pw);
   }
 
@@ -211,7 +257,11 @@ export class LiveSyncService {
     return ids;
   }
 
-  unwatchPane(paneId: string): void {
+  unwatchPane(paneId: string, opts?: { keepToken?: boolean }): void {
+    // Cancels a watchPane for this pane that is still awaiting discovery.
+    if (!opts?.keepToken && this.paneWatchTokens.has(paneId)) {
+      this.paneWatchTokens.set(paneId, (this.paneWatchTokens.get(paneId) ?? 0) + 1);
+    }
     const existing = this.paneWatches.get(paneId);
     if (!existing) return;
     if (existing.debounceTimer) clearTimeout(existing.debounceTimer);
