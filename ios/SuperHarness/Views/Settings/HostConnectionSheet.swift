@@ -245,10 +245,11 @@ public struct HostConnectionSheet: View {
         id: "settings-list-sample",
         harness: .claudeCli,
         title: "Refactor the session store",
-        preview: "Done: the list reads from one source",
+        preview: "Move session caching into one store and remove duplicate lookups",
         cwd: "/",
         status: .idle,
         updatedAt: (Date().timeIntervalSince1970 - 540) * 1000,
+        lastUserText: "Move session caching into one store and remove duplicate lookups",
         summary: "Done: the list reads from one source",
         unread: false
     )
@@ -266,8 +267,25 @@ public struct HostConnectionSheet: View {
                     )
                     .accessibilityIdentifier("settings.listTextSize")
                 }
-                // Live sample row drawn at the chosen size.
-                SessionListRow(session: Self.listSampleSession, isBusy: false, isPinned: true)
+                Toggle(isOn: $store.showSummaryPreviews) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Summary Previews")
+                            .font(SHTypography.label)
+                            .foregroundStyle(SHColor.inkPrimary)
+                        Text("Show one-line AI summaries instead of your last message")
+                            .font(SHTypography.micro)
+                            .foregroundStyle(SHColor.inkMuted)
+                    }
+                }
+                .tint(SHColor.accentInfo)
+                .accessibilityIdentifier("settings.showSummaryPreviews")
+                // Live sample row drawn at the chosen size and summary preference.
+                SessionListRow(
+                    session: Self.listSampleSession,
+                    isBusy: false,
+                    isPinned: true,
+                    showSummaryPreviews: store.showSummaryPreviews
+                )
                     .environment(\.shListTextScale, store.listTextSize.scale)
                     .padding(14)
                     .frame(maxWidth: .infinity, alignment: .leading)

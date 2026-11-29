@@ -170,6 +170,7 @@ public final class AppStore {
         static let allowExtremeReasoning = "sh.allowExtremeReasoning"
         static let chatTextSize = "sh.chatTextSize"
         static let listTextSize = "sh.listTextSize"
+        static let showSummaryPreviews = "sh.showSummaryPreviews"
         static let chatDensity = "sh.chatDensity"
         static let harnessOrder = "sh.harnessOrder"
         static let pinnedOrder = "sh.pinnedOrder"
@@ -295,6 +296,10 @@ public final class AppStore {
     /// Text size of the session list, chosen in Settings and kept on this device.
     public var listTextSize: ChatTextSize = .standard {
         didSet { defaults.set(listTextSize.rawValue, forKey: StorageKey.listTextSize) }
+    }
+    /// Whether session list rows show the host's one-line AI summary preview (kept on this device).
+    public var showSummaryPreviews: Bool = true {
+        didSet { defaults.set(showSummaryPreviews, forKey: StorageKey.showSummaryPreviews) }
     }
     public var chatDensity: ChatDensity = .comfortable {
         didSet { defaults.set(chatDensity.rawValue, forKey: StorageKey.chatDensity) }
@@ -563,6 +568,9 @@ public final class AppStore {
         }
         if let raw = defaults.string(forKey: StorageKey.listTextSize), let size = ChatTextSize(rawValue: raw) {
             self.listTextSize = size
+        }
+        if defaults.object(forKey: StorageKey.showSummaryPreviews) != nil {
+            self.showSummaryPreviews = defaults.bool(forKey: StorageKey.showSummaryPreviews)
         }
         if let raw = defaults.string(forKey: StorageKey.chatDensity), let density = ChatDensity(rawValue: raw) {
             self.chatDensity = density
@@ -1339,6 +1347,11 @@ public final class AppStore {
             }
             if hostGroupChanged && groupBy != state.settings.sidebarGroupBy {
                 groupBy = state.settings.sidebarGroupBy
+            }
+            // MasterEngine writes masterMessages directly to host state; when Master Orchestrator
+            // is open and running, pull the latest transcript so tool calls and text stream live.
+            if selectedSessionId == "master:root" && isSessionBusy("master:root") {
+                Task { await loadTranscript(for: "master:root") }
             }
             if folders != state.folders {
                 folders = state.folders
@@ -2586,9 +2599,15 @@ public final class AppStore {
         if pendingOutgoingBySessionId[sessionId]?.contains(where: { $0.state == .sending || $0.state == .sent }) == true {
             return true
         }
-        // The host has the message and reports the session busy, but has not yet sent activity.
-        return isSessionBusy(sessionId)
-            && transcriptsBySessionId[sessionId]?.messages.last?.role == .user
+        guard isSessionBusy(sessionId) else { return false }
+        guard let lastMsg = transcriptsBySessionId[sessionId]?.messages.last else { return true }
+        if lastMsg.role == .user { return true }
+        // Master Orchestrator (and any harness that appends an empty/streaming assistant placeholder
+        // before emitting tool calls or text) stays in working state while busy.
+        if lastMsg.role == .assistant && (lastMsg.streaming == true || lastMsg.blocks.isEmpty || sessionId == "master:root") {
+            return true
+        }
+        return false
     }
 
     /// When each session's transcript last arrived saying it is working.

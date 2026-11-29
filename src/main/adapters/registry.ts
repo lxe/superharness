@@ -221,12 +221,27 @@ export class HarnessRegistry {
     if (sessionId === 'master:root') {
       const msgs = this.store.getState().masterMessages;
       const sliced = msgs.length > limit ? msgs.slice(msgs.length - limit) : msgs;
+      const last = msgs[msgs.length - 1];
+      const isMasterWorking = Boolean(last?.role === 'assistant' && last.streaming);
+      let focus: string | undefined;
+      if (isMasterWorking && last) {
+        for (let i = last.blocks.length - 1; i >= 0; i--) {
+          const b = last.blocks[i];
+          if (b.type === 'tool_call') {
+            focus = `Running ${b.name}`;
+            break;
+          }
+        }
+      }
       return {
         sessionId,
         messages: sliced,
         totalCount: msgs.length,
         hasMore: msgs.length > limit,
         sourceMtimeMs: Date.now(),
+        liveActivity: isMasterWorking
+          ? { isWorking: true, focus, lastEventAt: last?.timestamp ?? Date.now() }
+          : { isWorking: false },
       };
     }
 

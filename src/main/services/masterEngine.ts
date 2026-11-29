@@ -410,6 +410,12 @@ export class MasterEngine {
         error,
         timestamp: Date.now(),
       }));
+      // Push live transcript updates to mobile SSE clients watching master:root so tool
+      // calls and streaming replies appear immediately rather than waiting for turn end.
+      void this.registry
+        .getTranscript('master:root', 20)
+        .then((tr) => this.controlServer.broadcastEvent('transcript', tr))
+        .catch(() => {});
     };
 
     const parseLine = (line: string) => {

@@ -78,8 +78,8 @@ public enum SessionRowFormatting {
 
     /// Second line of a session row: the host's one-line "what this thread is doing / last did"
     /// summary when available, otherwise the start of the person's latest message, otherwise preview.
-    public static func subtitle(for session: UnifiedSession) -> String? {
-        if let summary = session.summary {
+    public static func subtitle(for session: UnifiedSession, showSummary: Bool = true) -> String? {
+        if showSummary, let summary = session.summary {
             let oneLine = normalizeWhitespace(summary)
             if !oneLine.isEmpty { return oneLine }
         }
@@ -97,9 +97,9 @@ public enum SessionRowFormatting {
 
     /// Splits a leading `Done:` marker from a host summary so rows can render a small checkmark
     /// icon instead of repeating "Done:" on every finished thread.
-    public static func formattedSubtitle(for session: UnifiedSession) -> FormattedSubtitle? {
-        guard let raw = subtitle(for: session) else { return nil }
-        if let summary = session.summary, !normalizeWhitespace(summary).isEmpty,
+    public static func formattedSubtitle(for session: UnifiedSession, showSummary: Bool = true) -> FormattedSubtitle? {
+        guard let raw = subtitle(for: session, showSummary: showSummary) else { return nil }
+        if showSummary, let summary = session.summary, !normalizeWhitespace(summary).isEmpty,
            raw.lowercased().hasPrefix("done:") {
             let rest = raw.dropFirst(5).trimmingCharacters(in: .whitespaces)
             if !rest.isEmpty {
@@ -780,7 +780,8 @@ public struct SessionListView: View {
                 isBusy: isBusy,
                 isPinned: isPinned || session.pinned || session.pinnedToTop,
                 // With one harness selected every row is that harness, so the logo adds nothing.
-                showsHarnessLogo: store.selectedHarnessFilter == nil
+                showsHarnessLogo: store.selectedHarnessFilter == nil,
+                showSummaryPreviews: store.showSummaryPreviews
             )
             .equatable()
             .environment(\.shListTextScale, store.listTextSize.scale)
@@ -1781,6 +1782,7 @@ struct SessionListRow: View, Equatable {
     let isBusy: Bool
     var isPinned: Bool = false
     var showsHarnessLogo: Bool = true
+    var showSummaryPreviews: Bool = true
     @Environment(\.shListTextScale) private var scale
 
     nonisolated static func == (lhs: SessionListRow, rhs: SessionListRow) -> Bool {
@@ -1788,13 +1790,14 @@ struct SessionListRow: View, Equatable {
             && lhs.isBusy == rhs.isBusy
             && lhs.isPinned == rhs.isPinned
             && lhs.showsHarnessLogo == rhs.showsHarnessLogo
+            && lhs.showSummaryPreviews == rhs.showSummaryPreviews
     }
     /// Height of the right slot in every state (time, question mark).
     private var trailingSlotHeight: CGFloat { 18 * scale }
 
     var body: some View {
         let hostBadge = SessionRowFormatting.hostBadgeLabel(session.hostAddress)
-        let subtitle = SessionRowFormatting.formattedSubtitle(for: session)
+        let subtitle = SessionRowFormatting.formattedSubtitle(for: session, showSummary: showSummaryPreviews)
 
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .center, spacing: 7) {
