@@ -1684,18 +1684,15 @@ export const Sidebar: React.FC<Props> = React.memo(({
       style={{ width }}
       className="relative shrink-0 h-full flex flex-col border-r border-line-hairline bg-surface-rail select-none"
     >
-      {/* Top Bar (draggable window region): Logo (Settings) | Master, Search, Filter, New */}
+      {/* Top Bar (draggable window region): Logo (Settings), Master | Phone, Search, Filter, New */}
       <div
         className="sh-drag-region h-12 px-3 flex items-center justify-between"
         style={IS_MAC ? { paddingLeft: MAC_WINDOW_BUTTONS_INSET } : undefined}
       >
-        <IconButton label="Settings" onClick={onOpenSettings}>
-          <SuperHarnessMark size={18} className="text-ink-primary" />
-        </IconButton>
-        <div className="flex items-center gap-0.5 relative">
-          {phoneAlerts && (
-            <PhoneAlertsToggle muted={phoneAlerts.muted} onChange={phoneAlerts.onChange} />
-          )}
+        <div className="flex items-center gap-0.5">
+          <IconButton label="Settings" onClick={onOpenSettings}>
+            <SuperHarnessMark size={18} className="text-ink-primary" />
+          </IconButton>
           {masterSession && (
             <IconButton
               label="Master Orchestrator"
@@ -1708,8 +1705,13 @@ export const Sidebar: React.FC<Props> = React.memo(({
                 }
               }}
             >
-              <HarnessLogo harness="master" size={16} />
+              <HarnessLogo harness="master" size={16} className="text-ink-primary" />
             </IconButton>
+          )}
+        </div>
+        <div className="flex items-center gap-0.5 relative">
+          {phoneAlerts && (
+            <PhoneAlertsToggle muted={phoneAlerts.muted} onChange={phoneAlerts.onChange} />
           )}
           <IconButton
             label="Search (Ctrl+K)"
