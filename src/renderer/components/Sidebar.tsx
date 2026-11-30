@@ -4,7 +4,6 @@ import {
   Columns2,
   FolderPlus,
   HelpCircle,
-  Clock3,
   Laptop,
   ListFilter,
   MoreHorizontal,
@@ -286,18 +285,12 @@ const SessionRow = React.memo(function SessionRow({
         s.hostAddress || (s.updatedAt && !isWorking) ? (
           <>
             {s.updatedAt && !isWorking ? (
-              (() => {
-                const age = formatRowAge(s.updatedAt);
-                return (
-                  <span
-                    className="inline-flex items-center gap-[3px] text-[11.5px] tabular-nums text-ink-faint"
-                    title={`Updated ${new Date(s.updatedAt).toLocaleString()}`}
-                  >
-                    {age.clock && <Clock3 className="w-[11px] h-[11px] shrink-0" strokeWidth={2} aria-hidden="true" />}
-                    {age.text}
-                  </span>
-                );
-              })()
+              <span
+                className="text-[11.5px] tabular-nums text-ink-faint"
+                title={`Updated ${new Date(s.updatedAt).toLocaleString()}`}
+              >
+                {formatRowAge(s.updatedAt)}
+              </span>
             ) : null}
             {s.hostAddress ? (
               <span

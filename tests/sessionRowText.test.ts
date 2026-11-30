@@ -19,11 +19,11 @@ describe('desktop thread rows, as on iPhone', () => {
 import { formatRowAge } from '../src/renderer/utils/sessionRowText';
 describe('desktop row age', () => {
   const now = Date.parse('2026-11-30T20:00:00Z');
-  it('is "now" under 10 minutes, else a compact age shown with a clock', () => {
-    expect(formatRowAge(now - 9 * 60_000, now)).toEqual({ text: 'now', clock: false });
-    expect(formatRowAge(now - 18 * 60_000, now)).toEqual({ text: '18m', clock: true });
-    expect(formatRowAge(now - 21 * 3_600_000, now)).toEqual({ text: '21h', clock: true });
-    expect(formatRowAge(now - 3 * 86_400_000, now)).toEqual({ text: '3d', clock: true });
-    expect(formatRowAge(now - 65 * 86_400_000, now)).toEqual({ text: '2mo', clock: true });
+  it('is "now" under 10 minutes, else a compact age', () => {
+    expect(formatRowAge(now - 9 * 60_000, now)).toBe('now');
+    expect(formatRowAge(now - 18 * 60_000, now)).toBe('18m');
+    expect(formatRowAge(now - 21 * 3_600_000, now)).toBe('21h');
+    expect(formatRowAge(now - 3 * 86_400_000, now)).toBe('3d');
+    expect(formatRowAge(now - 65 * 86_400_000, now)).toBe('2mo');
   });
 });
