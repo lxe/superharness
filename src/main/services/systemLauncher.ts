@@ -1,5 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { resolveOpencodeBinary } from './opencodeClient';
+import { resolveGrokBinary } from '../adapters/grokAdapter';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -633,6 +634,14 @@ export async function openSessionInHarness(
       const args = session.nativeId ? [ocBin, '--session', session.nativeId] : [ocBin];
       await launchTerminalWithCommand(args, cwd, apps);
       return { ok: true, via: 'OpenCode TUI' };
+    }
+
+    // 9. Grok Build
+    if (session.harness === 'grok') {
+      const grokBin = (await resolveGrokBinary()) || 'grok';
+      const args = session.nativeId ? [grokBin, '--resume', session.nativeId] : [grokBin];
+      await launchTerminalWithCommand(args, cwd, apps);
+      return { ok: true, via: 'Grok Build TUI' };
     }
 
     return { ok: false, error: `Opening external harness is not supported for ${session.harness}` };

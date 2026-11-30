@@ -16,12 +16,27 @@ import type { DaemonControlAction, DispatchContext } from '../adapters/types';
 import { moveFileAttachmentsIntoPrompt } from '../adapters/types';
 import type { ConfigStore } from '../store/configStore';
 
-function harnessGroupForStartRequest(harness: StartSessionRequest['harness']): HarnessGroup {
-  if (harness === 'codex') return 'codex';
-  if (harness === 'antigravity') return 'antigravity';
-  if (harness === 'muse') return 'muse';
-  if (harness === 'pi') return 'pi';
-  return 'claude';
+/**
+ * Which driver starts a new session. Exhaustive on purpose: a harness missing here is a type
+ * error, not a silent fall-through that starts a Claude session instead.
+ */
+export function harnessGroupForStartRequest(harness: StartSessionRequest['harness']): HarnessGroup {
+  switch (harness) {
+    case 'codex':
+    case 'antigravity':
+    case 'muse':
+    case 'pi':
+    case 'opencode':
+    case 'grok':
+      return harness;
+    case 'claude-tmux':
+    case 'claude-cli':
+      return 'claude';
+    default: {
+      const unknown: never = harness;
+      return unknown;
+    }
+  }
 }
 
 /**
