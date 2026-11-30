@@ -684,6 +684,20 @@ export const App: React.FC = () => {
     [activeSessionId, splitSessionId, sessions, showToast]
   );
 
+  const handleForkSession = useCallback(
+    async (session: UnifiedSession) => {
+      showToast(`Forking "${session.title}"…`);
+      const res = await window.superHarness.forkSession(session.id);
+      if (res.ok && res.sessionId) {
+        setActiveSessionId(res.sessionId);
+        showToast(`Forked "${session.title}"`);
+      } else {
+        showToast(`Fork failed: ${res.error || 'unknown error'}`);
+      }
+    },
+    [showToast]
+  );
+
   const handleArchiveMany = useCallback(
     async (targets: UnifiedSession[], killTmux = false) => {
       if (targets.length === 0) return;
@@ -949,6 +963,7 @@ export const App: React.FC = () => {
         onOrganize={handleOrganize}
         onArchiveSession={handleArchiveSession}
         onArchiveMany={handleArchiveMany}
+        onForkSession={handleForkSession}
       />
 
       {/* Draggable sidebar resize handle */}

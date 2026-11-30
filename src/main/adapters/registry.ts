@@ -1,12 +1,15 @@
 import { readLastUserText } from '../utils/lastUserText';
 import { isInternalSummarizerCwd, isSummarizerPid } from '../services/sessionSummarizer';
 import type {
+  ForkOrigin,
   HarnessDetection,
   HarnessGroup,
   SessionTranscriptResult,
   TmuxCaptureResult,
+  UnifiedMessage,
   UnifiedSession,
 } from '../../shared/types';
+import { canForkSession } from '../../shared/forking';
 import { TranscriptCache } from '../services/transcriptCache';
 import { canonicalClaudeModelId } from '../services/catalogService';
 import type { ConfigStore } from '../store/configStore';
@@ -171,7 +174,7 @@ export class HarnessRegistry {
           withText.harnessGroup === 'claude' ? canonicalClaudeModelId(withText.model) : withText.model;
         const s = canonModel !== withText.model ? { ...withText, model: canonModel } : withText;
         const ov = state.overrides[s.id];
-        if (!ov) return s;
+        if (!ov) return canForkSession(s) ? { ...s, canFork: true } : s;
         // A live terminal Claude runs what it was launched with. A stored pick only counts
         // while it is waiting to be applied; otherwise it may be stale.
         const trustRunning = s.harness === 'claude-tmux' && s.isLive && !this.livePickPending(s.id);
@@ -201,6 +204,8 @@ export class HarnessRegistry {
           pinnedToTop: Boolean(ov.pinnedToTop),
           tags: ov.tags !== undefined ? ov.tags : s.tags,
           hidden: ov.hidden !== undefined ? ov.hidden : s.hidden,
+          canFork: canForkSession(s) || undefined,
+          forkedFrom: ov.forkedFrom ?? s.forkedFrom,
         };
       })
       .filter((s) => showHidden || !s.hidden)
@@ -298,12 +303,67 @@ export class HarnessRegistry {
     }
 
     const target = session;
+    // Forks made in Superharness are recorded in its state; forks made in the harness itself
+    // (Claude --fork-session or /branch, Codex, Muse, Pi) come from the driver.
+    const forkedFrom = this.store.getState().overrides[sessionId]?.forkedFrom ?? target.forkedFrom;
+    if (forkedFrom) return this.withForkMarker(target, driver, limit, forkedFrom);
     // Drivers' live activity pushes (daemon or LS streams, remote polls) change what a load returns
     // before any watched file does, so they advance the cache key too.
     const fp = `${await driver.getTranscriptFingerprint(target)}|g:${this.activityGen.get(sessionId) ?? 0}`;
     return this.transcriptCache.getOrLoad(sessionId, fp, limit, () =>
       driver.loadTranscript(target, limit)
     );
+  }
+
+  /**
+   * A forked thread: its own transcript with a "Forked from" divider where the fork began.
+   * Claude writes a fork's transcript only with its first new message, so until then the
+   * source's history stands in for it.
+   */
+  private async withForkMarker(
+    session: UnifiedSession,
+    driver: HarnessDriver,
+    limit: number,
+    origin: ForkOrigin
+  ): Promise<SessionTranscriptResult> {
+    const fp = `${await driver.getTranscriptFingerprint(session)}|g:${this.activityGen.get(session.id) ?? 0}`;
+    let res = await this.transcriptCache.getOrLoad(session.id, fp, limit, () => driver.loadTranscript(session, limit));
+    const source = this.sessionMap.get(origin.sessionId);
+    const parent =
+      source && source.harnessGroup === session.harnessGroup && origin.sessionId !== session.id
+        ? await this.getTranscript(origin.sessionId, limit)
+        : undefined;
+    if (res.messages.length === 0 && parent) {
+      res = { ...res, messages: parent.messages, totalCount: parent.totalCount, hasMore: parent.hasMore };
+    }
+    // A fork keeps its copied messages' ids, so the divider goes after the last message it
+    // shares with its source; without the source, after the last message older than the fork.
+    const sourceIds = parent ? new Set(parent.messages.map((m) => m.id)) : undefined;
+    const sourceTitle = this.sessionMap.get(origin.sessionId)?.title || origin.title || 'another chat';
+    const marker: UnifiedMessage = {
+      id: `sh-fork-${session.id}`,
+      role: 'system',
+      timestamp: origin.at,
+      blocks: [{ type: 'notice', title: `Forked from ${sourceTitle}`, detail: origin.sessionId }],
+    };
+    const messages = res.messages.filter((m) => m.id !== marker.id);
+    let at = -1;
+    if (sourceIds) {
+      for (let i = messages.length - 1; i >= 0; i--) {
+        if (sourceIds.has(messages[i].id)) {
+          at = i + 1;
+          break;
+        }
+      }
+    }
+    if (at < 0) {
+      at = messages.length;
+      while (at > 0 && messages[at - 1].timestamp > origin.at) at--;
+    }
+    // Only show the divider once the window reaches back to the fork point.
+    if (at === 0 && res.hasMore) return { ...res, messages };
+    messages.splice(at, 0, marker);
+    return { ...res, messages };
   }
 
   /** Records a driver's live activity push for a session; the next transcript load misses the cache. */

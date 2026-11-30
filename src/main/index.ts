@@ -1197,7 +1197,13 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('sh:promote-tmux', async (_ev, sessionId: string) => {
+  ipcMain.handle('sh:fork-session', async (_ev, sessionId: string) => {
+    const res = await dispatcher.forkSession(sessionId);
+    void refreshAndBroadcast();
+    return res;
+  });
+
+    ipcMain.handle('sh:promote-tmux', async (_ev, sessionId: string) => {
     const res = await dispatcher.promoteToTmux(sessionId);
     if (res.ok) {
       setTimeout(() => void refreshAndBroadcast(), 1500);

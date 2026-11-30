@@ -142,6 +142,10 @@ export interface UnifiedSession {
   liveOwner?: 'daemon' | 'tmux' | 'desktop' | 'super-harness';
   /** Held by a plain terminal with no programmatic attach endpoint (Muse or Pi TUI outside tmux). */
   isTerminalHeld?: boolean;
+  /** Superharness can fork this session with its harness's native fork (see shared/forking). */
+  canFork?: boolean;
+  /** Set when Superharness forked this session from another one. */
+  forkedFrom?: ForkOrigin;
   /** Subagent / hierarchy metadata */
   isSubagent?: boolean;
   parentSessionId?: string;
@@ -335,6 +339,23 @@ export interface SessionOverride {
   pinnedToTop?: boolean;
   tags?: string[];
   hidden?: boolean;
+  /** Set when Superharness forked this session from another one (the thread shows a marker). */
+  forkedFrom?: ForkOrigin;
+}
+
+/** Where a forked session came from: the source session, its title then, and when it was forked. */
+export interface ForkOrigin {
+  sessionId: string;
+  title: string;
+  at: number;
+}
+
+export interface ForkSessionResult {
+  ok: boolean;
+  /** The new session's Superharness id. */
+  sessionId?: string;
+  method?: string;
+  error?: string;
 }
 
 /**
@@ -859,6 +880,7 @@ export interface SuperHarnessApi {
     sessionId: string,
     opts?: { killTmux?: boolean }
   ) => Promise<{ ok: boolean; method?: string; error?: string }>;
+  forkSession: (sessionId: string) => Promise<ForkSessionResult>;
   promoteToTmux: (
     sessionId: string
   ) => Promise<{ ok: boolean; tmuxSession?: string; error?: string }>;

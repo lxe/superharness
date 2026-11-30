@@ -97,6 +97,7 @@ interface Props {
   onOrganize: (actions: OrganizeAction[]) => void;
   onArchiveSession: (session: UnifiedSession, killTmux?: boolean) => void;
   onArchiveMany: (sessions: UnifiedSession[], killTmux?: boolean) => void;
+  onForkSession?: (session: UnifiedSession) => void;
 }
 
 interface ContextMenuState {
@@ -358,6 +359,7 @@ export const Sidebar: React.FC<Props> = React.memo(({
   onOrganize,
   onArchiveSession,
   onArchiveMany,
+  onForkSession,
 }) => {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<FilterTab>(() => {
@@ -2346,6 +2348,7 @@ export const Sidebar: React.FC<Props> = React.memo(({
           }}
           onOrganize={onOrganize}
           onArchiveMany={onArchiveMany}
+          onFork={onForkSession}
         />
       )}
     </aside>

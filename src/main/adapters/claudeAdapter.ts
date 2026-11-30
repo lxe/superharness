@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type {
+  ForkOrigin,
   SessionConfigFieldResult,
   HarnessDetection,
   ImageAttachment,
@@ -739,6 +740,8 @@ function readJsonlHeadMeta(filePath: string): {
   preview?: string;
   cwd?: string;
   model?: string;
+  /** Set when Claude forked this session (`--fork-session`, /branch): the source and when. */
+  forkedFrom?: ForkOrigin;
 } {
   try {
     const st = fs.statSync(filePath);
@@ -755,6 +758,7 @@ function readJsonlHeadMeta(filePath: string): {
     let preview: string | undefined;
     let cwd: string | undefined;
     let model: string | undefined;
+    let forkedFrom: ForkOrigin | undefined;
 
     for (const line of chunk.split('\n')) {
       if (!line.trim()) continue;
@@ -765,6 +769,14 @@ function readJsonlHeadMeta(filePath: string): {
         continue;
       }
       if (!cwd && typeof obj.cwd === 'string') cwd = obj.cwd;
+      // Claude records a fork's source in a derived-from entry ({ via: 'fork', id }). The fork's
+      // file is created at the fork, so its birth time marks where the new part begins.
+      if (obj.type === 'derived-from' && !forkedFrom && Array.isArray(obj.sessions)) {
+        const src = (obj.sessions as Array<Record<string, unknown>>).find((x) => x?.via === 'fork' && typeof x.id === 'string');
+        if (src) {
+          forkedFrom = { sessionId: `claude:${src.id as string}`, title: '', at: st.birthtimeMs || st.ctimeMs };
+        }
+      }
       if (obj.type === 'custom-title' && typeof obj.customTitle === 'string') {
         title = obj.customTitle;
       }
@@ -786,7 +798,7 @@ function readJsonlHeadMeta(filePath: string): {
         if (typeof msg?.model === 'string') model = msg.model;
       }
     }
-    const meta = { title, preview, cwd, model };
+    const meta = { title, preview, cwd, model, forkedFrom };
     headMetaCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, meta });
     return meta;
   } catch {
@@ -1125,6 +1137,7 @@ export async function detectClaude(
           permissionMode: desktopMatch?.data.permissionMode,
           gitBranch: branch,
           model: launchFlags.model || desktopMatch?.data.model || headMeta.model,
+          forkedFrom: 'forkedFrom' in headMeta ? headMeta.forkedFrom : undefined,
           reasoningEffort: launchFlags.effort,
           runningModel: launchFlags.model,
           runningReasoningEffort: launchFlags.effort,
@@ -1279,6 +1292,7 @@ export async function detectClaude(
         nativeSection: 'Ungrouped',
         nativeSectionOrder: 9999,
         model: meta.model,
+        forkedFrom: meta.forkedFrom,
         status: activity.working ? 'running' : 'idle',
         isLive: activity.working,
         isRemote: false,
@@ -3381,6 +3395,45 @@ export function createClaudeDriver(): HarnessDriver {
     },
 
     startSession: startClaudeSession,
+
+    // Claude's native fork: a new terminal (tmux) Claude resumed from this session with
+    // --fork-session and an id Superharness picks, so the thread opens right away. Claude
+    // writes the fork's transcript with its first new message; until then Superharness shows
+    // the source's history under the fork marker.
+    async forkSession(session, ctx) {
+      if (remote.isRemote(session.id) || session.tags?.includes('remote-host')) {
+        return { ok: false, error: 'This Claude session runs on another machine; fork it there.' };
+      }
+      const claudeBin = await whichBinary('claude');
+      const tmuxBin = await whichBinary('tmux');
+      if (!claudeBin) return { ok: false, error: 'claude CLI not found' };
+      if (!tmuxBin) return { ok: false, error: 'tmux not found' };
+      const cwd = session.cwd && fs.existsSync(session.cwd) ? session.cwd : os.homedir();
+      const nativeId = crypto.randomUUID();
+      const title = `${session.title} (fork)`.slice(0, 120);
+      const tmuxName =
+        `${(session.title || 'claude')
+          .toLowerCase()
+          .replace(/[^a-z0-9_-]+/g, '-')
+          .replace(/^-+|-+$/g, '')
+          .slice(0, 22)}-fork-${nativeId.slice(0, 4)}`;
+      const flags = ['--resume', session.nativeId, '--fork-session', '--session-id', nativeId, '--name', title, '--remote-control'];
+      if (session.model) flags.push('--model', session.model);
+      if (session.reasoningEffort) flags.push('--effort', session.reasoningEffort);
+      if (session.permissionMode) flags.push('--permission-mode', session.permissionMode);
+      const quote = (a: string) => `'${a.replace(/'/g, `'\\''`)}'`;
+      const cmd = [claudeBin, ...flags].map(quote).join(' ');
+      try {
+        await execFileAsync(tmuxBin, ['new-session', '-d', '-s', tmuxName, '-c', cwd, cmd], { timeout: 5000 });
+      } catch (err) {
+        return { ok: false, error: `tmux could not start the fork: ${err instanceof Error ? err.message : String(err)}` };
+      }
+      registerPendingClaudeStart({ nativeId, cwd, title, tmuxSessionName: tmuxName, remoteControl: true, model: session.model });
+      ctx.triggerRefresh(0);
+      ctx.triggerRefresh(1500);
+      ctx.triggerRefresh(4000);
+      return { ok: true, sessionId: `claude:${nativeId}`, method: 'claude --fork-session (tmux)' };
+    },
 
     async controlDaemon(
       action: DaemonControlAction,

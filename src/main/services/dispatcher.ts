@@ -8,8 +8,10 @@ import type {
   SendMessageResult,
   StartSessionRequest,
   StreamEvent,
+  ForkSessionResult,
 } from '../../shared/types';
 import type { HarnessRegistry } from '../adapters/registry';
+import { canForkSession } from '../../shared/forking';
 import type { DaemonControlAction, DispatchContext } from '../adapters/types';
 import { moveFileAttachmentsIntoPrompt } from '../adapters/types';
 import type { ConfigStore } from '../store/configStore';
@@ -375,7 +377,39 @@ export class HarnessDispatcher {
     }
   }
 
-  async promoteToTmux(
+  /**
+   * Forks a session with its harness's native fork and records where it came from, so the
+   * new thread shows a "Forked from" marker. The new session's id comes back for opening.
+   */
+  async forkSession(sessionId: string): Promise<ForkSessionResult> {
+    const trimmedId = sessionId.trim();
+    let session = this.registry.getSession(trimmedId);
+    if (!session) {
+      await this.registry.discover();
+      session = this.registry.getSession(trimmedId);
+    }
+    if (!session) return { ok: false, error: 'Session not found' };
+    const driver =
+      session.harnessGroup !== 'master' ? this.registry.getDriver(session.harnessGroup) : undefined;
+    if (!driver?.forkSession || !canForkSession(session)) {
+      return { ok: false, error: `${session.harnessGroup} has no native fork for this session` };
+    }
+    try {
+      const res = await driver.forkSession(session, this.createContext());
+      if (!res.ok || !res.sessionId) return { ok: false, error: res.error || 'Fork failed' };
+      this.store.setForkOrigin(res.sessionId, { sessionId: session.id, title: session.title, at: Date.now() });
+      // Codex and Muse give a fork a generic or copied title; name it after its source.
+      this.store.applyOrganize([
+        { type: 'rename_session', sessionId: res.sessionId, title: `${session.title} (fork)`.slice(0, 120) },
+      ]);
+      this.triggerRefresh();
+      return { ok: true, sessionId: res.sessionId, method: res.method };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+    async promoteToTmux(
     sessionId: string
   ): Promise<{ ok: boolean; tmuxSession?: string; error?: string }> {
     let session = this.registry.getSession(sessionId);

@@ -53,6 +53,7 @@ const api: SuperHarnessApi = {
   organize: (actions: OrganizeAction[]) => ipcRenderer.invoke('sh:organize', actions),
   archiveSession: (sessionId: string, opts?: { killTmux?: boolean }) =>
     ipcRenderer.invoke('sh:archive-session', sessionId, opts),
+  forkSession: (sessionId: string) => ipcRenderer.invoke('sh:fork-session', sessionId),
   promoteToTmux: (sessionId: string) =>
     ipcRenderer.invoke('sh:promote-tmux', sessionId),
   updateSettings: (patch: Partial<SuperHarnessSettings>) =>

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { HARNESS_TITLES } from '../utils/harnessMeta';
-import { ArrowDown, ChevronDown, ChevronRight, FileText, SquareTerminal, Terminal } from 'lucide-react';
+import { ArrowDown, ChevronDown, ChevronRight, FileText, GitFork, SquareTerminal, Terminal } from 'lucide-react';
 import type {
   HarnessCatalog,
   HarnessGroup,
@@ -1054,6 +1054,36 @@ export const SessionPane: React.FC<Props> = ({
                     onRetryFailed={stableRetryFailed}
                     onDismissFailed={stableDismissFailed}
                   />
+                );
+              }
+
+              if (msg.role === 'system' && msg.id.startsWith('sh-fork-')) {
+                const notice = msg.blocks[0]?.type === 'notice' ? msg.blocks[0] : undefined;
+                const sourceId = notice?.detail;
+                const sourceTitle = notice?.title.replace(/^Forked from /, '') ?? '';
+                return (
+                  <div
+                    key={msg.id}
+                    className="flex items-center gap-3 py-1 text-caption text-ink-muted select-none"
+                  >
+                    <div className="h-px flex-1 bg-line-hairline" />
+                    <GitFork className="w-3.5 h-3.5 shrink-0 text-ink-faint" />
+                    <span className="min-w-0 truncate">
+                      Forked from{' '}
+                      {sourceId ? (
+                        <button
+                          type="button"
+                          onClick={() => stableOpenSessionLink(`session://${encodeURIComponent(sourceId)}`)}
+                          className="text-ink-secondary hover:text-ink-primary hover:underline cursor-pointer"
+                        >
+                          {sourceTitle}
+                        </button>
+                      ) : (
+                        sourceTitle
+                      )}
+                    </span>
+                    <div className="h-px flex-1 bg-line-hairline" />
+                  </div>
                 );
               }
 

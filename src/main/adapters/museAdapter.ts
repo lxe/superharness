@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type {
+  ForkOrigin,
   HarnessDetection,
   ImageAttachment,
   LiveActivityState,
@@ -90,6 +91,8 @@ interface MuseIndexRow {
   session_name: string | null;
   logged_session_name: string | null;
   latest_segment_terminated: number | null;
+  /** Set on sessions made by session/fork (newer Muse index schemas only). */
+  fork_source: string | null;
 }
 
 /**
@@ -746,6 +749,7 @@ export async function detectMuse(
     updatedAt: number;
     sessionName?: string;
     latestSegmentTerminated?: number | null;
+    forkedFrom?: ForkOrigin;
   }): UnifiedSession => {
     const live = liveSessions.get(row.nativeId);
     const isLive = Boolean(live) || now - row.updatedAt < 10 * 60 * 1000;
@@ -766,6 +770,7 @@ export async function detectMuse(
     const projName = projectNameFromCwd(row.cwd);
     const name = row.sessionName || live?.name;
     return {
+      forkedFrom: row.forkedFrom,
       id: `muse:${row.nativeId}`,
       nativeId: row.nativeId,
       harness: 'muse',
@@ -797,11 +802,13 @@ export async function detectMuse(
   const sessions: UnifiedSession[] = [];
 
   // Primary discovery: Muse's own session index (titles, workspaces, models, μs timestamps).
+  const forkColumn = (await museIndexHasForkColumn()) ? 'msp_fork_source_session_id' : 'NULL';
   const rows = await querySqliteReadOnly<MuseIndexRow>(
     MUSE_INDEX_DB,
     `SELECT session_id, session_log_path, workspace_root, model_id, git_branch,
             title, first_user_prompt, created_at_us, updated_at_us, prompt_count,
-            status, session_name, logged_session_name, latest_segment_terminated
+            status, session_name, logged_session_name, latest_segment_terminated,
+            ${forkColumn} AS fork_source
      FROM sessions
      WHERE prompt_count > 0
      ORDER BY updated_at_us DESC
@@ -825,8 +832,12 @@ export async function detectMuse(
         // keep index timestamp
       }
       const cwd = r.workspace_root || os.homedir();
+      const forkedFrom = r.fork_source
+        ? { sessionId: `muse:${r.fork_source}`, title: '', at: museUsToMs(r.created_at_us) }
+        : undefined;
       sessions.push(
         toSession({
+          forkedFrom,
           nativeId: r.session_id,
           transcriptPath,
           cwd,
@@ -1548,6 +1559,17 @@ export function createMuseDriver(): HarnessDriver {
       }
     },
 
+    async forkSession(session, ctx) {
+      try {
+        const nativeId = await pooled.forkSession(session.nativeId);
+        ctx.triggerRefresh(300);
+        ctx.triggerRefresh(1500);
+        return { ok: true, sessionId: `muse:${nativeId}`, method: 'Muse session/fork' };
+      } catch (err) {
+        return { ok: false, error: `Muse could not fork: ${err instanceof Error ? err.message : String(err)}` };
+      }
+    },
+
     async startSession(
       req: StartSessionRequest,
       ctx: DispatchContext
@@ -1808,3 +1830,14 @@ export function createMuseDriver(): HarnessDriver {
   };
 }
 
+
+let museForkColumn: boolean | undefined;
+
+/** Whether this Muse's session index records fork sources (older schemas do not). */
+async function museIndexHasForkColumn(): Promise<boolean> {
+  if (museForkColumn !== undefined) return museForkColumn;
+  const cols = await querySqliteReadOnly<{ name: string }>(MUSE_INDEX_DB, `SELECT name FROM pragma_table_info('sessions')`);
+  if (cols.length === 0) return false; // index missing or unreadable: check again next pass
+  museForkColumn = cols.some((c) => c.name === 'msp_fork_source_session_id');
+  return museForkColumn;
+}

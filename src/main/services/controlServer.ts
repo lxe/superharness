@@ -1213,7 +1213,19 @@ export class ControlServer {
           return;
         }
 
-        if (req.method === 'POST' && url.pathname === '/api/attachments') {
+        if (req.method === 'POST' && url.pathname === '/api/fork') {
+          const body = await readBody();
+          const sessionId = String(body.sessionId || '');
+          const result = await this.dispatcher.forkSession(sessionId);
+          console.log(
+            `[ControlServer] /api/fork session=${sessionId} ok=${result.ok} new=${result.sessionId ?? '-'}${result.error ? ` error=${result.error}` : ''}`
+          );
+          void this.triggerRefresh();
+          sendJson(result);
+          return;
+        }
+
+                if (req.method === 'POST' && url.pathname === '/api/attachments') {
           if (!this.hooks.saveAttachment && !this.hooks.saveRawAttachment) {
             sendJson({ error: 'Attachments endpoint not configured' }, 404);
             return;

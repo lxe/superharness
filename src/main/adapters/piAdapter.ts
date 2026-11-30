@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { toolCallFocus } from './toolFocus';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type {
+  ForkOrigin,
   HarnessDetection,
   ImageAttachment,
   LiveActivityState,
@@ -1138,6 +1139,7 @@ export function createPiDriver(): HarnessDriver {
           pinned: false,
           folderId: null,
           tags: m.parentSession ? ['fork'] : [],
+          forkedFrom: piForkOrigin(m.parentSession, m.createdAt),
           hidden: false,
           dispatchMode: tmuxTarget ? 'tmux-send' : 'pi-rpc',
           tmuxTarget: tmuxTarget || undefined,
@@ -1216,6 +1218,25 @@ export function createPiDriver(): HarnessDriver {
     async queueMessage(session, prompt, attachments, ctx) {
       // Explicit queue: Pi's native follow-up queue (runs after the current turn).
       return dispatch(session, prompt, attachments, ctx, true);
+    },
+
+    // Pi's native fork: `pi --fork <session file>` writes the forked session file at once and
+    // reports its id; Superharness then drives it like any other Pi session.
+    async forkSession(session, ctx) {
+      const bin = await whichBinary('pi');
+      if (!bin) return { ok: false, error: 'pi CLI not found' };
+      if (!session.transcriptPath || !fs.existsSync(session.transcriptPath)) {
+        return { ok: false, error: 'Pi has no session file for this chat yet' };
+      }
+      const cwd = session.cwd && fs.existsSync(session.cwd) ? session.cwd : os.homedir();
+      try {
+        const nativeId = await forkPiSessionFile(bin, session.transcriptPath, cwd);
+        ctx.triggerRefresh(300);
+        ctx.triggerRefresh(1500);
+        return { ok: true, sessionId: `pi:${nativeId}`, method: 'pi --fork' };
+      } catch (err) {
+        return { ok: false, error: `Pi could not fork: ${err instanceof Error ? err.message : String(err)}` };
+      }
     },
 
     async startSession(req: StartSessionRequest, ctx: DispatchContext) {
@@ -1333,4 +1354,54 @@ export function createPiDriver(): HarnessDriver {
       return n > 0 ? [`${n} Pi ${n === 1 ? 'worker' : 'workers'}`] : [];
     },
   };
+}
+
+/** Runs `pi --mode rpc --fork <file>` just long enough to read the new session's id. */
+export function forkPiSessionFile(bin: string, sessionFile: string, cwd: string, timeoutMs = 15_000): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(bin, ['--mode', 'rpc', '--fork', sessionFile], { cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+    let buf = '';
+    let done = false;
+    const finish = (err: Error | null, id?: string) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try {
+        proc.stdin.end();
+        proc.kill('SIGTERM');
+      } catch {
+        /* already gone */
+      }
+      if (err) reject(err);
+      else resolve(id!);
+    };
+    const timer = setTimeout(() => finish(new Error('pi did not answer within 15 s')), timeoutMs);
+    proc.on('error', (err) => finish(err));
+    proc.on('exit', (code) => finish(new Error(`pi exited (${code}) before reporting the fork`)));
+    proc.stdout.on('data', (chunk: Buffer) => {
+      buf += chunk.toString('utf8');
+      let nl: number;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        try {
+          const msg = JSON.parse(line) as { type?: string; command?: string; data?: { sessionId?: string } };
+          if (msg.type === 'response' && msg.command === 'get_state' && msg.data?.sessionId) {
+            finish(null, msg.data.sessionId);
+          }
+        } catch {
+          /* not JSON */
+        }
+      }
+    });
+    proc.stdin.write(JSON.stringify({ type: 'get_state', id: 'fork' }) + '\n');
+  });
+}
+
+/** Pi names a fork's source by session file path; its id is the file name's last part. */
+export function piForkOrigin(parentSession: string | undefined, createdAt: number): ForkOrigin | undefined {
+  if (!parentSession) return undefined;
+  const base = path.basename(parentSession, '.jsonl');
+  const id = base.includes('_') ? base.slice(base.lastIndexOf('_') + 1) : base;
+  return id ? { sessionId: `pi:${id}`, title: '', at: createdAt } : undefined;
 }

@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import type {
+  ForkOrigin,
   MasterThreadState,
   OrganizeAction,
   SuperHarnessSettings,
@@ -519,7 +520,14 @@ export class ConfigStore {
     return this.getState();
   }
 
-  getLinkedCliSession(sessionId: string): string | undefined {
+  /** Records that `sessionId` was forked from another session, so its thread shows a marker. */
+  setForkOrigin(sessionId: string, origin: ForkOrigin): void {
+    this.state.overrides[sessionId] = { ...(this.state.overrides[sessionId] ?? {}), forkedFrom: origin };
+    this.save();
+    this.emit();
+  }
+
+    getLinkedCliSession(sessionId: string): string | undefined {
     return this.state.linkedCliSessions?.[sessionId];
   }
 

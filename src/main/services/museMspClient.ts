@@ -805,6 +805,21 @@ export class MuseMspConnection {
     return sessionId;
   }
 
+  /** Muse's native fork (`session/fork`): a new session with this one's history. */
+  async forkSession(nativeSessionId: string): Promise<string> {
+    await this.initialize();
+    const res = await this.request(
+      'session/fork',
+      { commandId: uuidv7(), sessionId: nativeSessionId, excludeItems: true },
+      30_000
+    );
+    const session = res.session as Record<string, unknown> | undefined;
+    const sessionId = typeof session?.sessionId === 'string' ? session.sessionId : '';
+    if (!sessionId) throw new Error('Muse MSP session/fork did not return a session id');
+    this.resumedSessions.add(sessionId);
+    return sessionId;
+  }
+
   hasActiveTurn(nativeSessionId: string): boolean {
     return this.activeRuns.has(nativeSessionId);
   }
@@ -1063,6 +1078,11 @@ export class MuseMspClient {
   async startSession(opts: { cwd: string; model?: string }): Promise<string> {
     const conn = await this.ensureConnected();
     return conn.startSession(opts);
+  }
+
+  async forkSession(nativeSessionId: string): Promise<string> {
+    const conn = await this.ensureConnected();
+    return conn.forkSession(nativeSessionId);
   }
 
   async readSession(

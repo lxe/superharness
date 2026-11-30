@@ -391,6 +391,7 @@ export async function detectCodex(
 
     const parentId = childToParent.get(row.id);
     const isSubagent = Boolean(parentId);
+    const forkedFromId = isSubagent ? undefined : readCodexForkedFromId(row.rollout_path || undefined);
     const subCount = subCountByParent.get(row.id);
 
     return {
@@ -423,6 +424,7 @@ export async function detectCodex(
       isSubagent,
       parentSessionId: parentId ? `codex:${parentId}` : undefined,
       subagentCount: subCount,
+      forkedFrom: forkedFromId ? { sessionId: `codex:${forkedFromId}`, title: '', at: createdAt } : undefined,
     };
   });
 
@@ -1600,6 +1602,17 @@ export function createCodexDriver(): HarnessDriver {
       return { ok: false, error: `Action '${action}' not supported for codex` };
     },
 
+    async forkSession(session, ctx) {
+      try {
+        const threadId = await appServer.forkThread(session.nativeId);
+        ctx.triggerRefresh(300);
+        ctx.triggerRefresh(1500);
+        return { ok: true, sessionId: `codex:${threadId}`, method: 'Codex thread/fork' };
+      } catch (err) {
+        return { ok: false, error: `Codex could not fork: ${err instanceof Error ? err.message : String(err)}` };
+      }
+    },
+
     async archiveSession(
       session: UnifiedSession
     ): Promise<{ ok: boolean; method?: string; error?: string } | null> {
@@ -1611,4 +1624,36 @@ export function createCodexDriver(): HarnessDriver {
       return null;
     },
   };
+}
+
+const codexForkCache = new Map<string, string | null>();
+
+/**
+ * A Codex thread forked from another (thread/fork, the app's Fork, `codex fork`) names its
+ * source in the rollout's first line (session_meta.forked_from_id). Subagent threads carry the
+ * same field for their parent, so callers skip those. The header never changes: cached per file.
+ */
+export function readCodexForkedFromId(rolloutPath: string | undefined): string | undefined {
+  if (!rolloutPath) return undefined;
+  const cached = codexForkCache.get(rolloutPath);
+  if (cached !== undefined) return cached ?? undefined;
+  let found: string | null = null;
+  try {
+    const fd = fs.openSync(rolloutPath, 'r');
+    try {
+      const buf = Buffer.alloc(65536);
+      const n = fs.readSync(fd, buf, 0, buf.length, 0);
+      const head = buf.subarray(0, n).toString('utf8');
+      const firstLine = head.split('\n')[0];
+      if (firstLine.includes('"session_meta"') && !/"thread_source"\s*:\s*"subagent"/.test(firstLine)) {
+        found = firstLine.match(/"forked_from_id"\s*:\s*"([^"]+)"/)?.[1] ?? null;
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return undefined; // not written yet: try again next pass
+  }
+  codexForkCache.set(rolloutPath, found);
+  return found ?? undefined;
 }

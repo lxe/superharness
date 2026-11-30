@@ -870,7 +870,18 @@ export class CodexAppServerClient {
     }
   }
 
-  async archiveThread(nativeThreadId: string): Promise<boolean> {
+  /** Codex's native fork: a new thread that starts with this thread's history. */
+  async forkThread(nativeThreadId: string): Promise<string> {
+    await this.ensureConnected();
+    const res = await this.request('thread/fork', { threadId: nativeThreadId });
+    const thread = res.thread as Record<string, unknown> | undefined;
+    const threadId = typeof thread?.id === 'string' ? thread.id : '';
+    if (!threadId) throw new Error('Codex app-server thread/fork did not return a thread id');
+    this.resumedThreads.add(threadId);
+    return threadId;
+  }
+
+    async archiveThread(nativeThreadId: string): Promise<boolean> {
     try {
       await this.ensureConnected();
       await this.request('thread/archive', { threadId: nativeThreadId });

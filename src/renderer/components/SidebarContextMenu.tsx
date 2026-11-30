@@ -7,6 +7,7 @@ import {
   Columns2,
   ExternalLink,
   Folder,
+  GitFork,
   Inbox,
   Pin,
   PinOff,
@@ -290,6 +291,8 @@ export interface SidebarContextMenuProps {
   onStartRename: (session: UnifiedSession) => void;
   onOrganize: (actions: OrganizeAction[]) => void;
   onArchiveMany: (sessions: UnifiedSession[], killTmux?: boolean) => void;
+  /** Forks the session with its harness's native fork and opens the new thread. */
+  onFork?: (session: UnifiedSession) => void;
 }
 
 /**
@@ -309,6 +312,7 @@ export const SidebarContextMenu: React.FC<SidebarContextMenuProps> = ({
   onStartRename,
   onOrganize,
   onArchiveMany,
+  onFork,
 }) => {
   const [openSubmenu, setOpenSubmenu] = useState<SubmenuId | null>(null);
   const safeZoneRef = useRef<SafeTriangleZone | null>(null);
@@ -554,6 +558,18 @@ export const SidebarContextMenu: React.FC<SidebarContextMenuProps> = ({
           {isMulti
             ? `Unpin ${harnessPinnedTargets.length} harness pins`
             : `Unpin from ${harnessLabelForPin(single)}`}
+        </MenuItem>
+      )}
+
+      {!isMulti && onFork && single.canFork && (
+        <MenuItem
+          icon={<GitFork className="w-3.5 h-3.5" />}
+          onClick={() => {
+            onFork(single);
+            onClose();
+          }}
+        >
+          Fork
         </MenuItem>
       )}
 
