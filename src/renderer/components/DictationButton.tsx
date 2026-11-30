@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useId, useRef, useState } from 'react';
-import { Mic, Square } from 'lucide-react';
+import { Mic } from 'lucide-react';
 import type { DictationSettings } from '../../shared/types';
 import { Button, IconButton, PopoverSurface, WorkingOrb } from '../ui';
 import { DEFAULT_DICTATION_SHORTCUT, DEFAULT_PUSH_TO_TALK_KEY, matchesShortcut } from '../utils/shortcut';
@@ -348,6 +348,12 @@ type Phase =
   | { kind: 'notice'; message: string; setup?: boolean };
 
 const BAR_COUNT = 5;
+const BAR_MIN_HEIGHT = 3;
+const BAR_MAX_HEIGHT = 13;
+const BAR_VIEWBOX_HEIGHT = 14;
+const BAR_WIDTH = 2;
+const BAR_PITCH = 4;
+const BAR_OFFSET_X = 1;
 const MIN_RECORDING_MS = 250;
 
 function pickMimeType(): string {
@@ -386,7 +392,7 @@ export const DictationButton: React.FC<DictationButtonProps> = ({ textareaRef, v
   const id = useId();
 
   const [phase, setPhase] = useState<Phase>({ kind: 'idle' });
-  const [levels, setLevels] = useState<number[]>(() => Array(BAR_COUNT).fill(0));
+  const barRectRefs = useRef<Array<SVGRectElement | null>>([]);
   const phaseRef = useRef(phase);
   phaseRef.current = phase;
   const releaseRequestedRef = useRef(false);
@@ -424,7 +430,6 @@ export const DictationButton: React.FC<DictationButtonProps> = ({ textareaRef, v
     cancelAnimationFrame(rec.raf);
     rec.stream.getTracks().forEach((t) => t.stop());
     void rec.ctx.close().catch(() => {});
-    setLevels(Array(BAR_COUNT).fill(0));
   }, []);
 
   const insertText = useCallback(
@@ -479,19 +484,34 @@ export const DictationButton: React.FC<DictationButtonProps> = ({ textareaRef, v
     const rec = { stream, recorder, ctx, raf: 0, chunks: [] as Blob[], startedAt: Date.now(), cancelled: false };
     recRef.current = rec;
 
-    let lastPaint = 0;
+    const targetLevels = new Array<number>(BAR_COUNT).fill(0);
+    const displayLevels = new Array<number>(BAR_COUNT).fill(0);
+    let lastSample = 0;
     const tick = (now: number) => {
       rec.raf = requestAnimationFrame(tick);
-      if (now - lastPaint < 50) return;
-      lastPaint = now;
-      analyser.getByteTimeDomainData(buf);
-      let sum = 0;
-      for (let i = 0; i < buf.length; i++) {
-        const v = (buf[i] - 128) / 128;
-        sum += v * v;
+      if (now - lastSample >= 55) {
+        lastSample = now;
+        analyser.getByteTimeDomainData(buf);
+        let sum = 0;
+        for (let i = 0; i < buf.length; i++) {
+          const v = (buf[i] - 128) / 128;
+          sum += v * v;
+        }
+        const rms = Math.min(1, Math.pow(Math.sqrt(sum / buf.length) * 4.2, 0.85));
+        for (let i = 0; i < BAR_COUNT - 1; i++) {
+          targetLevels[i] = targetLevels[i + 1];
+        }
+        targetLevels[BAR_COUNT - 1] = rms;
       }
-      const rms = Math.min(1, Math.sqrt(sum / buf.length) * 4);
-      setLevels((prev) => [...prev.slice(1), rms]);
+      for (let i = 0; i < BAR_COUNT; i++) {
+        displayLevels[i] += (targetLevels[i] - displayLevels[i]) * 0.28;
+        const rect = barRectRefs.current[i];
+        if (!rect) continue;
+        const h = BAR_MIN_HEIGHT + displayLevels[i] * (BAR_MAX_HEIGHT - BAR_MIN_HEIGHT);
+        const y = (BAR_VIEWBOX_HEIGHT - h) / 2;
+        rect.setAttribute('height', h.toFixed(2));
+        rect.setAttribute('y', y.toFixed(2));
+      }
     };
     rec.raf = requestAnimationFrame(tick);
 
@@ -623,18 +643,39 @@ export const DictationButton: React.FC<DictationButtonProps> = ({ textareaRef, v
           onClick={() => stop(false)}
           title={`Stop and transcribe (${shortcut}) · Esc to cancel`}
           aria-label="Stop recording and transcribe"
-          className="h-7 px-2.5 rounded-full inline-flex items-center gap-1.5 text-ink-primary bg-white/[0.1] hover:bg-white/[0.14] transition-colors cursor-pointer"
+          className="h-7 px-2.5 rounded-full inline-flex items-center gap-2 text-ink-primary bg-white/[0.1] hover:bg-white/[0.14] transition-colors cursor-pointer"
         >
-          <span className="flex items-center gap-[2px] h-3.5" aria-hidden="true">
-            {levels.map((lv, i) => (
-              <span
+          <svg
+            width={BAR_OFFSET_X * 2 + BAR_COUNT * BAR_WIDTH + (BAR_COUNT - 1) * (BAR_PITCH - BAR_WIDTH)}
+            height={BAR_VIEWBOX_HEIGHT}
+            viewBox={`0 0 ${BAR_OFFSET_X * 2 + BAR_COUNT * BAR_WIDTH + (BAR_COUNT - 1) * (BAR_PITCH - BAR_WIDTH)} ${BAR_VIEWBOX_HEIGHT}`}
+            aria-hidden="true"
+            className="shrink-0"
+          >
+            {Array.from({ length: BAR_COUNT }, (_, i) => (
+              <rect
                 key={i}
-                className="w-[2px] rounded-full bg-current transition-[height] duration-75"
-                style={{ height: `${Math.max(3, Math.round(3 + lv * 11))}px` }}
+                ref={(el) => {
+                  barRectRefs.current[i] = el;
+                }}
+                x={BAR_OFFSET_X + i * BAR_PITCH}
+                y={(BAR_VIEWBOX_HEIGHT - BAR_MIN_HEIGHT) / 2}
+                width={BAR_WIDTH}
+                height={BAR_MIN_HEIGHT}
+                rx={BAR_WIDTH / 2}
+                fill="currentColor"
               />
             ))}
-          </span>
-          <Square className="w-2.5 h-2.5 fill-current" />
+          </svg>
+          <svg
+            width={10}
+            height={10}
+            viewBox="0 0 10 10"
+            aria-hidden="true"
+            className="shrink-0"
+          >
+            <rect x={1} y={1} width={8} height={8} rx={2} fill="currentColor" />
+          </svg>
         </button>
       ) : phase.kind === 'transcribing' || phase.kind === 'starting' ? (
         <IconButton
