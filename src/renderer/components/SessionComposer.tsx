@@ -449,24 +449,25 @@ export const SessionComposer: React.FC<SessionComposerProps> = React.memo(
                                 key={lvl}
                                 active={isSelected}
                                 onClick={() => handleSelectThinking(lvl)}
-                                rightSlot={
-                                  <span className="inline-flex items-center gap-1.5 shrink-0">
-                                    {isDefault && <Badge tone="neutral">Default</Badge>}
-                                    {isSelected && (
-                                      <Check
-                                        className="w-3.5 h-3.5 text-ink-primary"
-                                        strokeWidth={2}
-                                      />
-                                    )}
-                                  </span>
-                                }
                               >
                                 <div className="min-w-0 py-0.5">
-                                  <div className="font-medium leading-snug">
-                                    {formatEffortLabel(lvl)}
+                                  {/* Badge and check sit on the title line, not centered on the whole row. */}
+                                  <div className="flex items-center gap-2">
+                                    <span className="flex-1 min-w-0 truncate font-medium leading-snug">
+                                      {formatEffortLabel(lvl)}
+                                    </span>
+                                    <span className="inline-flex items-center gap-1.5 shrink-0 text-ink-faint">
+                                      {isDefault && <Badge tone="neutral">Default</Badge>}
+                                      {isSelected && (
+                                        <Check
+                                          className="w-3.5 h-3.5 text-ink-primary"
+                                          strokeWidth={2}
+                                        />
+                                      )}
+                                    </span>
                                   </div>
                                   {hint && (
-                                    <div className="text-micro text-ink-faint leading-tight mt-0.5">
+                                    <div className="text-micro text-ink-faint leading-tight mt-0.5 truncate">
                                       {hint}
                                     </div>
                                   )}

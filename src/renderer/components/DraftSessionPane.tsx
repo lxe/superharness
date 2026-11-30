@@ -685,7 +685,7 @@ export const DraftSessionPane: React.FC<Props> = ({
                                   onUpdateDraft({ cwd: proj.path });
                                   setProjectMenuOpen(false);
                                 }}
-                                className={`w-full text-left px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                                className={`w-full text-left px-2.5 py-2 rounded-lg flex items-start justify-between gap-2 transition-colors cursor-pointer ${
                                   active
                                     ? 'bg-white/[0.1] text-ink-primary'
                                     : 'text-ink-secondary hover:bg-white/[0.05]'
@@ -699,7 +699,7 @@ export const DraftSessionPane: React.FC<Props> = ({
                                     {shortenPath(proj.path)}
                                   </div>
                                 </div>
-                                <div className="flex items-center gap-1 shrink-0">
+                                <div className="h-[1lh] text-caption flex items-center gap-1 shrink-0">
                                   {proj.harnesses.map((h) => (
                                     <HarnessLogo key={h} harness={h} size={12} />
                                   ))}
@@ -818,7 +818,7 @@ export const DraftSessionPane: React.FC<Props> = ({
                             onClick={() => {
                               handleSelectModel('');
                             }}
-                            className={`w-full text-left px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                            className={`w-full text-left px-2.5 py-2 rounded-lg flex items-start justify-between gap-2 transition-colors cursor-pointer ${
                               !draft.model
                                 ? 'bg-white/[0.1] text-ink-primary'
                                 : 'text-ink-secondary hover:bg-white/[0.05]'
@@ -832,7 +832,11 @@ export const DraftSessionPane: React.FC<Props> = ({
                                 </div>
                               )}
                             </div>
-                            {!draft.model && <Check className="w-3.5 h-3.5 text-ink-primary shrink-0" />}
+                            {!draft.model && (
+                              <span className="h-[1lh] text-caption inline-flex items-center shrink-0">
+                                <Check className="w-3.5 h-3.5 text-ink-primary" />
+                              </span>
+                            )}
                           </button>
                         )}
 
@@ -845,7 +849,7 @@ export const DraftSessionPane: React.FC<Props> = ({
                               onClick={() => {
                                 handleSelectModel(m.id);
                               }}
-                              className={`w-full text-left px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                              className={`w-full text-left px-2.5 py-2 rounded-lg flex items-start justify-between gap-2 transition-colors cursor-pointer ${
                                 active
                                   ? 'bg-white/[0.1] text-ink-primary'
                                   : 'text-ink-secondary hover:bg-white/[0.05]'
@@ -860,7 +864,11 @@ export const DraftSessionPane: React.FC<Props> = ({
                                   {m.id}
                                 </div>
                               </div>
-                              {active && <Check className="w-3.5 h-3.5 text-ink-primary shrink-0" />}
+                              {active && (
+                                <span className="h-[1lh] text-caption inline-flex items-center shrink-0">
+                                  <Check className="w-3.5 h-3.5 text-ink-primary" />
+                                </span>
+                              )}
                             </button>
                           );
                         })}
@@ -925,7 +933,7 @@ export const DraftSessionPane: React.FC<Props> = ({
                       <button
                         type="button"
                         onClick={() => handleSelectThinking('')}
-                        className={`w-full text-left px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                        className={`w-full text-left px-2.5 py-2 rounded-lg flex items-start justify-between gap-2 transition-colors cursor-pointer ${
                           !draft.reasoningEffort
                             ? 'bg-white/[0.1] text-ink-primary'
                             : 'text-ink-secondary hover:bg-white/[0.05]'
@@ -940,7 +948,9 @@ export const DraftSessionPane: React.FC<Props> = ({
                           )}
                         </div>
                         {!draft.reasoningEffort && (
-                          <Check className="w-3.5 h-3.5 text-ink-primary shrink-0" />
+                          <span className="h-[1lh] text-caption inline-flex items-center shrink-0">
+                            <Check className="w-3.5 h-3.5 text-ink-primary" />
+                          </span>
                         )}
                       </button>
 
@@ -954,7 +964,7 @@ export const DraftSessionPane: React.FC<Props> = ({
                             key={lvl}
                             type="button"
                             onClick={() => handleSelectThinking(lvl)}
-                            className={`w-full text-left px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                            className={`w-full text-left px-2.5 py-2 rounded-lg flex items-start justify-between gap-2 transition-colors cursor-pointer ${
                               active
                                 ? 'bg-white/[0.1] text-ink-primary'
                                 : 'text-ink-secondary hover:bg-white/[0.05]'
@@ -973,7 +983,11 @@ export const DraftSessionPane: React.FC<Props> = ({
                                 </div>
                               )}
                             </div>
-                            {active && <Check className="w-3.5 h-3.5 text-ink-primary shrink-0" />}
+                            {active && (
+                              <span className="h-[1lh] text-caption inline-flex items-center shrink-0">
+                                <Check className="w-3.5 h-3.5 text-ink-primary" />
+                              </span>
+                            )}
                           </button>
                         );
                       })}
