@@ -308,12 +308,17 @@ public struct ConnectionStatusPill: View {
             if glyph == .settings {
                 SHToolbarLogo()
                     .transition(.scale(scale: 0.6).combined(with: .opacity))
-            } else {
+            } else if glyph == .syncing {
                 Image(systemName: glyph.symbolName)
                     .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(glyph == .problem ? SHColor.statusWarning : SHColor.porcelain)
-                    .contentTransition(.symbolEffect(.replace))
-                    .symbolEffect(.rotate, options: .repeat(.continuous), isActive: glyph == .syncing)
+                    .foregroundStyle(SHColor.porcelain)
+                    .symbolEffect(.rotate, options: .repeat(.continuous))
+                    .transition(.scale(scale: 0.6).combined(with: .opacity))
+            } else {
+                // Its own view, so the warning never inherits the sync arrows' rotation.
+                Image(systemName: glyph.symbolName)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(SHColor.statusWarning)
                     .transition(.scale(scale: 0.6).combined(with: .opacity))
             }
         }

@@ -869,7 +869,23 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
             do {
                 return try decoder.decode(Response.self, from: data)
             } catch {
-                throw SuperHarnessAPIError.decodingError(error.localizedDescription)
+                let first = Self.describeDecodeFailure(error, path: path, status: http.statusCode, data: data)
+                guard method == "GET" else { throw SuperHarnessAPIError.decodingError(first) }
+                // A body that does not decode may be a stale copy from the HTTP cache (a 304
+                // answered from URLCache). Drop it and ask the host once more for a fresh body.
+                session.configuration.urlCache?.removeCachedResponse(for: req)
+                var fresh = req
+                fresh.cachePolicy = .reloadIgnoringLocalCacheData
+                fresh.setValue(nil, forHTTPHeaderField: "If-None-Match")
+                let (data2, response2) = try await session.data(for: fresh)
+                let status2 = (response2 as? HTTPURLResponse)?.statusCode ?? 0
+                do {
+                    guard (200..<300).contains(status2) else { throw SuperHarnessAPIError.httpError(status2, "retry") }
+                    return try decoder.decode(Response.self, from: data2)
+                } catch {
+                    let second = Self.describeDecodeFailure(error, path: path, status: status2, data: data2)
+                    throw SuperHarnessAPIError.decodingError("\(first); retry without cache: \(second)")
+                }
             }
         case 401:
             throw SuperHarnessAPIError.unauthorized
@@ -879,6 +895,25 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
             let message = String(data: data, encoding: .utf8) ?? "Request failed"
             throw SuperHarnessAPIError.httpError(http.statusCode, message)
         }
+    }
+
+    /// Names the request, the field that failed and what came back, so a host log line is
+    /// enough to find the cause ("Response decoding error: the data isn't in the correct
+    /// format" alone says nothing).
+    static func describeDecodeFailure(_ error: Error, path: String, status: Int, data: Data) -> String {
+        func pathString(_ ctx: DecodingError.Context) -> String {
+            ctx.codingPath.map { $0.intValue.map { "[\($0)]" } ?? ".\($0.stringValue)" }.joined()
+        }
+        let what: String
+        switch error {
+        case DecodingError.keyNotFound(let key, let ctx): what = "missing \(pathString(ctx)).\(key.stringValue)"
+        case DecodingError.valueNotFound(_, let ctx): what = "null at \(pathString(ctx))"
+        case DecodingError.typeMismatch(let type, let ctx): what = "\(type) expected at \(pathString(ctx))"
+        case DecodingError.dataCorrupted(let ctx): what = "corrupt at \(pathString(ctx)): \(ctx.debugDescription)"
+        default: what = error.localizedDescription
+        }
+        let head = String(decoding: data.prefix(60), as: UTF8.self).replacingOccurrences(of: "\n", with: " ")
+        return "\(path) HTTP \(status) \(data.count) bytes: \(what) (starts \"\(head)\")"
     }
 
     private static func syntheticMasterSession() -> UnifiedSession {

@@ -613,8 +613,8 @@ public struct SessionDetailView: View {
                     // While the app is still syncing with the desktop (connecting, resyncing, or
                     // loading this thread), the button shows the same turning sync arrows as the
                     // list's status button; the busy pulse and the menu glyph wait until it's done.
-                    let isSyncingThread = store.isSyncing
-                        || store.loadingTranscriptSessionIds.contains(currentSession.id)
+                    let isSyncingThread = !store.isOfflineConfirmed && (store.isSyncing
+                        || store.loadingTranscriptSessionIds.contains(currentSession.id))
                     ZStack {
                         if isSyncingThread {
                             Image(systemName: "arrow.triangle.2.circlepath")

@@ -21,6 +21,9 @@ public actor MockSuperHarnessClient: SuperHarnessClientProtocol {
     /// Tests: the host rejects this phone's token, as it does after the desktop revokes it.
     public private(set) var simulateUnauthorized: Bool = false
     public func setSimulateUnauthorized(_ value: Bool) { simulateUnauthorized = value }
+    /// Tests: the host answers bootstrap with a body the app cannot decode.
+    public private(set) var simulateBadBootstrap: Bool = false
+    public func setSimulateBadBootstrap(_ value: Bool) { simulateBadBootstrap = value }
     public private(set) var simulateSendError: String? = nil
 
     public func setSimulateOffline(_ offline: Bool) {
@@ -717,6 +720,9 @@ public actor MockSuperHarnessClient: SuperHarnessClientProtocol {
         bootstrapCallCount += 1
         if simulateOffline {
             throw URLError(.cannotConnectToHost)
+        }
+        if simulateBadBootstrap {
+            throw SuperHarnessAPIError.decodingError("/api/bootstrap HTTP 200 10 bytes: test")
         }
         if simulateUnauthorized {
             throw SuperHarnessAPIError.unauthorized

@@ -410,6 +410,27 @@ final class AppStoreTests: XCTestCase {
         XCTAssertFalse(store.sessions.isEmpty)
     }
 
+    func testUndecodableReplyKeepsTheHostConnected() async {
+        let defaults = UserDefaults(suiteName: "AppStoreBadReply.\(UUID().uuidString)")!
+        defaults.set(ConnectionMode.live.rawValue, forKey: "sh.connectionMode")
+        let mock = MockSuperHarnessClient()
+        let store = AppStore(client: mock, keychain: InMemoryKeychainStore(), defaults: defaults, reconnectIntervalNs: 5_000_000_000)
+        defer { store.stopEventStream() }
+        await store.bootstrap()
+        XCTAssertEqual(store.connectionHealth, .connected)
+        // The host answered, so a body the app cannot read is an error, not Offline.
+        await mock.setSimulateBadBootstrap(true)
+        await store.resync()
+        XCTAssertEqual(store.connectionHealth, .connected)
+        await store.refresh()
+        XCTAssertEqual(store.connectionHealth, .connected)
+        XCTAssertFalse(store.isOfflineConfirmed)
+    }
+
+    func testWarningGlyphIsNotTheSyncGlyph() {
+        XCTAssertEqual(ConnectionStatusPill.glyph(health: .offline("x"), isSyncing: true, offlineConfirmed: true), .problem)
+    }
+
     func testMidSessionDisconnectThenConnectedClearsErrorAndResyncs() async {
         let defaults = UserDefaults(suiteName: "AppStoreReconnectMid.\(UUID().uuidString)")!
         defaults.set(ConnectionMode.live.rawValue, forKey: "sh.connectionMode")

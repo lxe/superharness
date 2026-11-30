@@ -831,7 +831,7 @@ public final class AppStore {
                 return
             }
             reportError(error)
-            if connectionMode == .live {
+            if connectionMode == .live, !hostAnsweredBadly(error, during: "bootstrap") {
                 healthChangeSource = "bootstrap-fail"
                 connectionHealth = .offline(error.localizedDescription)
                 if sseTask == nil {
@@ -871,7 +871,7 @@ public final class AppStore {
                 return
             }
             reportError(error)
-            if connectionMode == .live {
+            if connectionMode == .live, !hostAnsweredBadly(error, during: "refresh") {
                 healthChangeSource = "refresh-fail"
                 connectionHealth = .offline(error.localizedDescription)
                 startAutoReconnectLoop()
@@ -909,7 +909,7 @@ public final class AppStore {
         } catch {
             if handleAuthFailure(error) { return }
             if isSceneActive { thawList() }
-            if connectionMode == .live {
+            if connectionMode == .live, !hostAnsweredBadly(error, during: "resync") {
                 healthChangeSource = "resync-fail"
                 connectionHealth = .offline(error.localizedDescription)
                 startAutoReconnectLoop()
@@ -1031,10 +1031,10 @@ public final class AppStore {
 
     /// One line of connection diagnostics for the host's log (restart.log), at most one a
     /// second; skipped lines are counted into the next one. Only in live mode.
-    func clientLog(_ message: String) {
+    func clientLog(_ message: String, force: Bool = false) {
         guard connectionMode == .live, !needsPairing else { return }
         let now = Date()
-        guard now.timeIntervalSince(lastClientLogAt) >= 1 else {
+        guard force || now.timeIntervalSince(lastClientLogAt) >= 1 else {
             clientLogSuppressed += 1
             return
         }
@@ -1045,6 +1045,21 @@ public final class AppStore {
         let line = "\(message) scene=\(scene)\(skipped > 0 ? " (+\(skipped) skipped)" : "")"
         let activeClient = client
         Task.detached { await activeClient.postClientLog(line) }
+    }
+
+    /// A reply that did not decode still came from the host, so the host is reachable: report
+    /// the error and log it in full, but do not show the machine as Offline.
+    private func hostAnsweredBadly(_ error: Error, during op: String) -> Bool {
+        guard case SuperHarnessAPIError.decodingError(let detail) = error else { return false }
+        clientLog("\(op) decode failed: \(detail)", force: true)
+        lastHostFetchOkAt = Date()
+        if connectionHealth != .connected {
+            healthChangeSource = "\(op)-decode-fail"
+            connectionHealth = .connected
+        }
+        stopAutoReconnectLoop()
+        if sseTask == nil { startEventStream() }
+        return true
     }
 
     private func startAutoReconnectLoop() {
