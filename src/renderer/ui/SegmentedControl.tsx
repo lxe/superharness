@@ -174,6 +174,18 @@ export function balancedGaugeColumns(count: number, innerWidth: number, minCell:
   return Math.ceil(count / rows);
 }
 
+/**
+ * Grid placement that centres a short last row under the full ones (7 in 4 columns: 4 on top,
+ * 3 centred below). The grid has two tracks per column; every button spans two, and the first
+ * button of a short last row starts one track in per missing button, half a cell each.
+ */
+export function centredGaugePlacement(count: number, columns: number, index: number): string {
+  const inLastRow = count % columns;
+  const firstOfLastRow = count - inLastRow;
+  if (inLastRow === 0 || index !== firstOfLastRow) return 'span 2';
+  return `${columns - inLastRow + 1} / span 2`;
+}
+
 /** The pixel size of a gauge tab's logo when it is an SVG component with a numeric `size` prop
  * (HarnessLogo, BrandGlyph); null for anything else, which keeps the layout-centered path. */
 function gaugeIconSize(icon: React.ReactNode): number | null {
@@ -208,8 +220,10 @@ export function SegmentedControl<T extends string>({
     if (!el) return;
     const update = () => {
       const cs = getComputedStyle(el);
-      const inner = el.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
-      setGaugeColumns(balancedGaugeColumns(items.length, inner, GAUGE_CELL_MIN_PX, GAUGE_GAP_PX));
+      // The grid is one gap wider than the padded box (its negative margins), and each cell is a
+      // button plus its two half-gap margins, with no gap between cells.
+      const inner = el.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight) + GAUGE_GAP_PX;
+      setGaugeColumns(balancedGaugeColumns(items.length, inner, GAUGE_CELL_MIN_PX + GAUGE_GAP_PX, 0));
     };
     update();
     const ro = new ResizeObserver(update);
@@ -319,13 +333,23 @@ export function SegmentedControl<T extends string>({
       <div
         ref={gaugeContainerRef}
         role="tablist"
-        style={{ gridTemplateColumns: `repeat(${gaugeColumns}, minmax(${GAUGE_CELL_MIN_PX}px, 1fr))` }}
         className={cn(
-          'grid gap-1 p-1.5 rounded-2xl bg-surface-subtle shadow-[0_2px_8px_-3px_rgba(0,0,0,0.35),inset_0_1px_0_rgba(255,255,255,0.04)]',
+          'p-1.5 rounded-2xl bg-surface-subtle shadow-[0_2px_8px_-3px_rgba(0,0,0,0.35),inset_0_1px_0_rgba(255,255,255,0.04)]',
           className
         )}
       >
-        {items.map((item) => {
+        {/* Two tracks per column with no gap between tracks (a gap per track would double the
+            spacing): buttons are spaced by side margins of half the gap, and this grid's
+            negative side margins absorb the outer halves so the dock's own padding is unchanged. */}
+        <div
+          className="grid"
+          style={{
+            gridTemplateColumns: `repeat(${gaugeColumns * 2}, minmax(${(GAUGE_CELL_MIN_PX + GAUGE_GAP_PX) / 2}px, 1fr))`,
+            rowGap: GAUGE_GAP_PX,
+            marginInline: -GAUGE_GAP_PX / 2,
+          }}
+        >
+        {items.map((item, index) => {
           const active = item.id === value;
           const rawVal = item.progress?.value ?? null;
           const clamped =
@@ -344,6 +368,10 @@ export function SegmentedControl<T extends string>({
             <button
               key={item.id}
               data-gauge-id={item.id}
+              style={{
+                gridColumn: centredGaugePlacement(items.length, gaugeColumns, index),
+                marginInline: GAUGE_GAP_PX / 2,
+              }}
               role="tab"
               aria-selected={active}
               aria-label={item.notice ? `${item.label}, ${item.notice}` : item.label}
@@ -562,6 +590,7 @@ export function SegmentedControl<T extends string>({
             </button>
           );
         })}
+        </div>
       </div>
     );
   }

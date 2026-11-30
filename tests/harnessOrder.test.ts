@@ -33,7 +33,7 @@ describe('harness order', () => {
   });
 });
 
-import { balancedGaugeColumns } from '../src/renderer/ui/SegmentedControl';
+import { balancedGaugeColumns, centredGaugePlacement } from '../src/renderer/ui/SegmentedControl';
 describe('harness dock grid', () => {
   it('keeps one row when everything fits, else balances the rows', () => {
     expect(balancedGaugeColumns(7, 7 * 48, 44, 4)).toBe(7);
@@ -45,5 +45,16 @@ describe('harness dock grid', () => {
     expect(balancedGaugeColumns(7, 4 * 48, 44, 4)).toBe(4);
     expect(balancedGaugeColumns(7, 3 * 48, 44, 4)).toBe(3); // 3 + 3 + 1 → 3 columns
     expect(balancedGaugeColumns(5, 4 * 48, 44, 4)).toBe(3); // 3 + 2
+  });
+  it('centres a short last row of the gauge dock', () => {
+    // 7 in 4 columns (8 half-tracks): the first of the 3 on the bottom row starts half a cell in.
+    expect([0, 1, 2, 3, 4, 5, 6].map((i) => centredGaugePlacement(7, 4, i))).toEqual([
+      'span 2', 'span 2', 'span 2', 'span 2', '2 / span 2', 'span 2', 'span 2',
+    ]);
+    // Full rows and a single row need no offset.
+    expect(centredGaugePlacement(6, 3, 3)).toBe('span 2');
+    expect(centredGaugePlacement(7, 7, 0)).toBe('span 2');
+    // 5 in 3 columns: the bottom two start half a cell in.
+    expect(centredGaugePlacement(5, 3, 3)).toBe('2 / span 2');
   });
 });
