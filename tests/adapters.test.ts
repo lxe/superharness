@@ -1554,7 +1554,7 @@ describe('Claude background tasks and live PID working state', () => {
     expect(scan.finishedIds.has('done1')).toBe(true);
   });
 
-  it('keeps liveActivity working and populates runningTasks while background agents/commands run after end_turn', () => {
+  it('lists background agents/commands as runningTasks after end_turn without counting them as the turn working', () => {
     const now = Date.now();
     const lines = [
       JSON.stringify({
@@ -1620,7 +1620,8 @@ describe('Claude background tasks and live PID working state', () => {
       isLive: true,
       pidStatus: 'busy',
     });
-    expect(whileRunning.liveActivity?.isWorking).toBe(true);
+    // The turn ended; only background work remains: not working, but listed as running tasks.
+    expect(whileRunning.liveActivity?.isWorking).toBe(false);
     expect(whileRunning.liveActivity?.runningTasks?.map((t) => ({ id: t.id, summary: t.summary }))).toEqual([
       { id: 'af3ca8e1', summary: 'Harness abstraction review' },
       { id: 'bgcmd99', summary: 'Run test suite' },
@@ -1648,7 +1649,7 @@ describe('Claude background tasks and live PID working state', () => {
         pidStatus: 'busy',
       }
     );
-    expect(afterBashDone.liveActivity?.isWorking).toBe(true);
+    expect(afterBashDone.liveActivity?.isWorking).toBe(false);
     expect(afterBashDone.liveActivity?.runningTasks?.map((t) => t.id)).toEqual(['af3ca8e1']);
 
     // When the live PID flips to idle, JSONL background tasks are cleared and isWorking becomes false

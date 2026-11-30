@@ -1103,14 +1103,16 @@ export async function detectClaude(
           : undefined;
         const activity = inspectClaudeTranscriptActivity(transcriptPath, true);
         const bgSubagents = inspectClaudeBackgroundSubagents(transcriptPath);
-        const isRunning =
-          data.status === 'running' ||
-          data.status === 'busy' ||
-          busySessionIds.has(data.sessionId) ||
-          activity.working;
-        // Background commands and agents keep going after the turn ends; the chat is not
-        // working then, but the list marks it (a clock) from this count.
-        const backgroundTasks = bgSubagents.active.length + (activity.backgroundTasks ?? 0);
+        // Claude reports "busy" while a turn or any background command or agent runs, and
+        // "idle" once nothing does; a task Claude no longer counts is over, even if its
+        // completion notice never reached the transcript.
+        const claudeBusy =
+          data.status === 'running' || data.status === 'busy' || busySessionIds.has(data.sessionId);
+        const claudeIdle = data.status === 'idle' && !busySessionIds.has(data.sessionId);
+        // Background commands and agents keep going after the turn ends: busy with only those
+        // left is not the chat working; the list marks it with a clock from this count.
+        const backgroundTasks = claudeIdle ? 0 : bgSubagents.active.length + (activity.backgroundTasks ?? 0);
+        const isRunning = activity.working || (claudeBusy && backgroundTasks === 0);
         const updatedAt =
           (activity.lastMessageMs ?? 0) > 0
             ? activity.lastMessageMs!
@@ -2151,7 +2153,7 @@ export function parseClaudeJsonlLines(
   // runningTasks (the thread's "N tasks running" row, a clock in the list) instead.
   const isWorking =
     tailActivity.working ||
-    meta?.pidStatus === 'busy' ||
+    (meta?.pidStatus === 'busy' && !runningTasks?.length) ||
     (nowMs - sourceMtimeMs < 30_000 &&
       (pendingToolNames.size > 0 || Boolean(latestSteps?.some((s) => s.status === 'in_progress'))));
   // Claude delivers every message typed during a turn into that same turn at the next tool
