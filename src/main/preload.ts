@@ -115,6 +115,9 @@ const api: SuperHarnessApi = {
     ipcRenderer.on('sh:ptt-event', listener);
     return () => ipcRenderer.removeListener('sh:ptt-event', listener);
   },
+  setShortcutRecording: (active: boolean) => {
+    ipcRenderer.send('sh:set-shortcut-recording', Boolean(active));
+  },
   getMobileAccessInfo: () => ipcRenderer.invoke('sh:mobile-info'),
   openPairing: () => ipcRenderer.invoke('sh:pairing-open'),
   closePairing: () => ipcRenderer.invoke('sh:pairing-close'),

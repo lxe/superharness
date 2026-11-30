@@ -261,6 +261,23 @@ export function domCodeToEvdevKey(code: string): number | null {
 }
 
 /**
+ * Matches an Electron `before-input-event` payload against the configured push-to-talk key.
+ * Also matches XKB `Compose` (`Multi_key`) when Caps Lock is configured, since Linux setups
+ * with `compose:caps` map physical Caps Lock (`KEY_58`) to `Compose`.
+ */
+export function matchesPushToTalkBeforeInput(
+  input: { code?: string; key?: string },
+  pttKey: string
+): boolean {
+  if (!pttKey) return false;
+  if (input.code === pttKey) return true;
+  if (pttKey === 'CapsLock' && (input.key === 'Compose' || input.key === 'CapsLock')) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * Checks whether a Linux sysfs capability bitmask (space-separated hex `unsigned long` words,
  * most-significant word first) has `bit` set. Uses `BigInt` so bits >= 32 (such as
  * `KEY_CAPSLOCK = 58`) never wrap in JS 32-bit bitwise arithmetic.

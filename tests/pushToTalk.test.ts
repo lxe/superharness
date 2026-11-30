@@ -6,11 +6,17 @@ import {
   domCodeToEvdevKey,
   EVDEV_EVENT_SIZE,
   findReadableEvdevKeyboards,
+  matchesPushToTalkBeforeInput,
   parseEvdevKeyFrames,
   PushToTalkMonitor,
   sysfsBitmaskHasBit,
   type EvdevHelperHandle,
 } from '../src/main/services/pushToTalkMonitor';
+import {
+  captureEditableSnapshot,
+  isTextEditable,
+  restoreEditableSnapshot,
+} from '../src/renderer/utils/shortcutGuard';
 import { DEFAULT_PUSH_TO_TALK_KEY, pushToTalkKeyLabel } from '../src/renderer/utils/shortcut';
 import type { PushToTalkKeyEvent } from '../src/shared/types';
 
@@ -160,5 +166,56 @@ describe('push-to-talk key', () => {
       monitor.stop();
       expect(monitor.isNativeActive()).toBe(false);
     }
+  });
+
+  it('matches CapsLock and XKB Compose in before-input-event for suppression', () => {
+    expect(matchesPushToTalkBeforeInput({ code: 'CapsLock', key: 'CapsLock' }, 'CapsLock')).toBe(true);
+    expect(matchesPushToTalkBeforeInput({ code: '', key: 'Compose' }, 'CapsLock')).toBe(true);
+    expect(matchesPushToTalkBeforeInput({ code: 'Backquote', key: '`' }, 'Backquote')).toBe(true);
+    expect(matchesPushToTalkBeforeInput({ code: 'KeyA', key: 'a' }, 'CapsLock')).toBe(false);
+    expect(matchesPushToTalkBeforeInput({ code: 'KeyA', key: 'Compose' }, 'AltRight')).toBe(false);
+  });
+
+  it('snapshots and rolls back stray characters or Compose preedit in editable inputs', () => {
+    const fakeTextarea = {
+      tagName: 'TEXTAREA',
+      value: 'hello world',
+      selectionStart: 5,
+      selectionEnd: 5,
+      isConnected: true,
+      setSelectionRange(start: number, end: number) {
+        this.selectionStart = start;
+        this.selectionEnd = end;
+      },
+      dispatchEvent: () => true,
+    } as unknown as HTMLTextAreaElement;
+
+    expect(isTextEditable(fakeTextarea)).toBe(true);
+    expect(isTextEditable({ tagName: 'INPUT', type: 'checkbox' })).toBe(false);
+    expect(isTextEditable({ tagName: 'INPUT', type: 'text' })).toBe(true);
+
+    const snap = captureEditableSnapshot(fakeTextarea);
+    expect(snap).not.toBeNull();
+
+    // Simulate fcitx5/Compose inserting a stray `·` character mid-string
+    fakeTextarea.value = 'hello· world';
+    fakeTextarea.selectionStart = 6;
+    fakeTextarea.selectionEnd = 6;
+
+    let restoredViaReact = '';
+    const didRestore = restoreEditableSnapshot(snap!, (_el, val) => {
+      restoredViaReact = val;
+      fakeTextarea.value = val;
+      return true;
+    });
+
+    expect(didRestore).toBe(true);
+    expect(restoredViaReact).toBe('hello world');
+    expect(fakeTextarea.value).toBe('hello world');
+    expect(fakeTextarea.selectionStart).toBe(5);
+    expect(fakeTextarea.selectionEnd).toBe(5);
+
+    // No-op when value is already clean
+    expect(restoreEditableSnapshot(snap!)).toBe(false);
   });
 });

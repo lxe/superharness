@@ -26,7 +26,10 @@ import { ControlServer } from './services/controlServer';
 import { LiveModelApplier } from './services/liveModelApplier';
 import { checkDictationServer, transcribeAudio } from './services/dictation';
 import { LocalDictationService } from './services/localDictation';
-import { PushToTalkMonitor } from './services/pushToTalkMonitor';
+import {
+  matchesPushToTalkBeforeInput,
+  PushToTalkMonitor,
+} from './services/pushToTalkMonitor';
 import { PairingService } from './services/pairing';
 import { BonjourAdvertiser } from './services/bonjourAdvertiser';
 import { TailcatService } from './services/tailcatService';
@@ -376,6 +379,7 @@ void defaultDesktopName().then((name) => {
   void syncBonjour();
 });
 const bonjourAdvertiser = new BonjourAdvertiser();
+let shortcutRecordingActive = false;
 const pushToTalkMonitor = new PushToTalkMonitor({
   isWindowFocused: () => Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()),
   onEvent: (ev) => broadcastToRenderer('sh:ptt-event', ev),
@@ -986,16 +990,19 @@ function createWindow(): void {
     void refreshAndBroadcast();
   });
 
-  // Cross-platform push-to-talk fallback (macOS/Windows/Linux without evdev input-group access).
-  // Fires before Blink/IME swallows the key when evdev is not already delivering hardware events.
-  mainWindow.webContents.on('before-input-event', (_event, input) => {
-    if (!pushToTalkMonitor.isEnabled() || pushToTalkMonitor.isNativeActive()) return;
+  // Suppress the configured push-to-talk key in Chromium so it never types characters or
+  // triggers Compose/IME mutations in any input/textarea, and emit cross-platform fallback
+  // down/up events when Linux evdev is not active.
+  mainWindow.webContents.on('before-input-event', (event, input) => {
+    if (shortcutRecordingActive || !pushToTalkMonitor.isEnabled()) return;
     const pttKey = pushToTalkMonitor.getActiveKeyCode();
-    if (!pttKey || input.code !== pttKey) return;
+    if (!matchesPushToTalkBeforeInput(input, pttKey)) return;
+    event.preventDefault();
+    if (pushToTalkMonitor.isNativeActive()) return;
     if (input.type === 'keyDown' && !input.isAutoRepeat) {
-      broadcastToRenderer('sh:ptt-event', { kind: 'down', code: input.code, source: 'before-input' });
+      broadcastToRenderer('sh:ptt-event', { kind: 'down', code: pttKey, source: 'before-input' });
     } else if (input.type === 'keyUp') {
-      broadcastToRenderer('sh:ptt-event', { kind: 'up', code: input.code, source: 'before-input' });
+      broadcastToRenderer('sh:ptt-event', { kind: 'up', code: pttKey, source: 'before-input' });
     }
   });
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -1054,6 +1061,10 @@ function createWindow(): void {
 }
 
 function registerIpcHandlers(): void {
+  ipcMain.on('sh:set-shortcut-recording', (_ev, active: boolean) => {
+    shortcutRecordingActive = Boolean(active);
+  });
+
   ipcMain.handle('sh:bootstrap', async () => {
     const { harnesses, sessions } = await registry.discoverOrJoin();
     // Warm model/project catalog in the background so New Conversation opens instantaneously

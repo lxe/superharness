@@ -3,6 +3,13 @@ import { Mic, Square } from 'lucide-react';
 import type { DictationSettings } from '../../shared/types';
 import { Button, IconButton, PopoverSurface, WorkingOrb } from '../ui';
 import { DEFAULT_DICTATION_SHORTCUT, DEFAULT_PUSH_TO_TALK_KEY, matchesShortcut } from '../utils/shortcut';
+import {
+  captureEditableSnapshot,
+  isTextEditable,
+  restoreEditableSnapshot,
+  type EditableSnapshot,
+  type TextEditableElement,
+} from '../utils/shortcutGuard';
 
 /**
  * Desktop dictation: a mic button in each composer. Tap to record (live level bars and a stop
@@ -20,6 +27,7 @@ const DictationContext = createContext<DictationContextValue>({ openSetup: () =>
 interface RegisteredComposer {
   id: string;
   textarea: () => HTMLTextAreaElement | null;
+  setValue: (next: string) => void;
   isActive: () => boolean;
   toggle: () => void;
   beginHold: () => void;
@@ -29,6 +37,25 @@ interface RegisteredComposer {
 /** Mounted composers, so the shortcut can find the one to record into. */
 const composers = new Map<string, RegisteredComposer>();
 let lastFocusedComposerId: string | null = null;
+/** Bumped whenever real dictated text is inserted, cancelling any pending pre-hold rollbacks. */
+let dictationInsertGen = 0;
+
+function restoreRegisteredComposer(el: TextEditableElement, value: string): boolean {
+  for (const c of composers.values()) {
+    if (c.textarea() === el) {
+      c.setValue(value);
+      return true;
+    }
+  }
+  return false;
+}
+
+function matchesPushToTalkDomEvent(e: KeyboardEvent, pttKey: string): boolean {
+  if (!pttKey) return false;
+  if (e.code === pttKey) return true;
+  if (pttKey === 'CapsLock' && (e.key === 'Compose' || e.key === 'CapsLock')) return true;
+  return false;
+}
 
 function pickShortcutTarget(): RegisteredComposer | null {
   const all = [...composers.values()];
@@ -52,36 +79,100 @@ export const DictationProvider: React.FC<{
   const shortcut = settings?.shortcut || DEFAULT_DICTATION_SHORTCUT;
 
   useEffect(() => {
+    let suppressedCode: string | null = null;
+    let suppressUntil = 0;
+    let toggleSnap: EditableSnapshot | null = null;
+    const timers = new Set<number>();
+
+    const scheduleRollback = (snap: EditableSnapshot | null) => {
+      if (!snap) return;
+      for (const delay of [0, 32]) {
+        const t = window.setTimeout(() => {
+          timers.delete(t);
+          restoreEditableSnapshot(snap, restoreRegisteredComposer);
+        }, delay);
+        timers.add(t);
+      }
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.repeat || !matchesShortcut(e, shortcut)) return;
+      if (!matchesShortcut(e, shortcut)) return;
       // A shortcut field being recorded in Settings gets the keys instead.
       if ((e.target as HTMLElement | null)?.closest?.('[data-shortcut-recorder]')) return;
       const target = pickShortcutTarget();
       if (!target) return;
       e.preventDefault();
       e.stopPropagation();
+      e.stopImmediatePropagation();
+      suppressedCode = e.code;
+      suppressUntil = Date.now() + 300;
+      const snap = captureEditableSnapshot(document.activeElement);
+      toggleSnap = snap;
+      scheduleRollback(snap);
+      if (e.repeat) return;
       target.textarea()?.focus();
       target.toggle();
     };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (suppressedCode && e.code === suppressedCode) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        suppressedCode = null;
+      }
+    };
+    const onBlockMutation = (e: Event) => {
+      if (Date.now() >= suppressUntil) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      if (toggleSnap) restoreEditableSnapshot(toggleSnap, restoreRegisteredComposer);
+    };
+
     window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keyup', onKeyUp, true);
+    window.addEventListener('keypress', onBlockMutation, true);
+    window.addEventListener('beforeinput', onBlockMutation, true);
+    window.addEventListener('compositionstart', onBlockMutation, true);
+    window.addEventListener('compositionupdate', onBlockMutation, true);
+    return () => {
+      for (const t of timers) window.clearTimeout(t);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keyup', onKeyUp, true);
+      window.removeEventListener('keypress', onBlockMutation, true);
+      window.removeEventListener('beforeinput', onBlockMutation, true);
+      window.removeEventListener('compositionstart', onBlockMutation, true);
+      window.removeEventListener('compositionupdate', onBlockMutation, true);
+    };
   }, [shortcut]);
 
   // Push to talk: hold the key to record, release it to stop and transcribe.
   // Primary input on Electron comes from the main process (`evdev` on Linux when readable,
   // bypassing Wayland/fcitx5/compose:caps IME swallowing; `before-input-event` otherwise).
-  // DOM keydown/keyup stays wired as a fallback (e.g. browser/Storybook) and prevents default
-  // key behavior while holding, deduplicated against main-process events via `held`.
+  // Also actively shields every text input/textarea from stray characters or Wayland IME
+  // Compose sequences (e.g. `compose:caps` + `fcitx5` inserting `·` or dead-key chars).
   const pushToTalk = Boolean(settings?.pushToTalk);
   const pttKey = settings?.pushToTalkKey || DEFAULT_PUSH_TO_TALK_KEY;
   useEffect(() => {
     if (!pushToTalk) return;
     let held: RegisteredComposer | null = null;
     let heldByNative = false;
+    let holdSnapshot: EditableSnapshot | null = null;
+    let holdInsertGen = 0;
+    let preCompSnapshot: EditableSnapshot | null = null;
+    let suppressUntil = 0;
+    const timers = new Set<number>();
 
     const isRecordingShortcut = (target?: EventTarget | null) => {
       const el = (target as HTMLElement | null) ?? (document.activeElement as HTMLElement | null);
       return Boolean(el?.closest?.('[data-shortcut-recorder]'));
+    };
+
+    const isSuppressing = () => Boolean(held) || Date.now() < suppressUntil;
+
+    const rollbackSnapshot = (snap: EditableSnapshot | null, expectedInsertGen = holdInsertGen) => {
+      if (!snap || dictationInsertGen !== expectedInsertGen) return;
+      restoreEditableSnapshot(snap, restoreRegisteredComposer);
     };
 
     const triggerDown = (fromNative: boolean) => {
@@ -89,7 +180,37 @@ export const DictationProvider: React.FC<{
       if (held) return;
       const target = pickShortcutTarget();
       if (!target) return;
-      target.textarea()?.focus();
+
+      // Capture the clean pre-key text snapshot before blurring. If Wayland/fcitx5 already
+      // opened a Compose preedit (`·`) 1ms before evdev IPC landed, prefer `preCompSnapshot`
+      // captured at `compositionstart` before the preedit character entered the DOM.
+      const activeEl = document.activeElement;
+      const freshSnap = captureEditableSnapshot(activeEl);
+      const snap =
+        preCompSnapshot &&
+        freshSnap &&
+        preCompSnapshot.el === freshSnap.el &&
+        Date.now() - preCompSnapshot.capturedAt < 600
+          ? preCompSnapshot
+          : freshSnap;
+      holdSnapshot = snap;
+      holdInsertGen = dictationInsertGen;
+      const gen = holdInsertGen;
+
+      if (snap) {
+        // Blurring disables Wayland `text-input-v3` while the push-to-talk key is held,
+        // instructing fcitx5/IBus to discard any pending Compose sequence immediately.
+        snap.el.blur();
+        rollbackSnapshot(snap, gen);
+        for (const delay of [0, 36]) {
+          const t = window.setTimeout(() => {
+            timers.delete(t);
+            rollbackSnapshot(snap, gen);
+          }, delay);
+          timers.add(t);
+        }
+      }
+
       target.beginHold();
       held = target;
       heldByNative = fromNative;
@@ -97,10 +218,45 @@ export const DictationProvider: React.FC<{
 
     const triggerUp = () => {
       const target = held ?? pickShortcutTarget();
+      const snap = holdSnapshot;
+      const gen = holdInsertGen;
       held = null;
       heldByNative = false;
-      if (!target) return;
-      target.endHold();
+      suppressUntil = Date.now() + 80;
+
+      rollbackSnapshot(snap, gen);
+      target?.endHold();
+
+      if (snap) {
+        for (const delay of [0, 40]) {
+          const t = window.setTimeout(() => {
+            timers.delete(t);
+            rollbackSnapshot(snap, gen);
+          }, delay);
+          timers.add(t);
+        }
+        // Return focus & caret once key-release / IME settle has passed (if nothing else took focus
+        // and dictation hasn't already inserted text).
+        const restoreFocusTimer = window.setTimeout(() => {
+          timers.delete(restoreFocusTimer);
+          if (held || dictationInsertGen !== gen) return;
+          const cur = document.activeElement;
+          if (
+            snap.el.isConnected &&
+            (!cur || cur === document.body || cur === document.documentElement)
+          ) {
+            snap.el.focus();
+            if (snap.selectionStart !== null && snap.selectionEnd !== null) {
+              try {
+                snap.el.setSelectionRange(snap.selectionStart, snap.selectionEnd);
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }, 85);
+        timers.add(restoreFocusTimer);
+      }
     };
 
     const offNative = window.superHarness?.onPushToTalkEvent?.((ev) => {
@@ -113,18 +269,42 @@ export const DictationProvider: React.FC<{
     });
 
     const onDown = (e: KeyboardEvent) => {
-      if (e.code !== pttKey || isRecordingShortcut(e.target)) return;
+      if (!matchesPushToTalkDomEvent(e, pttKey) || isRecordingShortcut(e.target)) return;
       e.preventDefault();
       e.stopPropagation();
+      e.stopImmediatePropagation();
       if (e.repeat || heldByNative) return;
       triggerDown(false);
     };
     const onUp = (e: KeyboardEvent) => {
-      if (e.code !== pttKey || isRecordingShortcut(e.target)) return;
+      if (!matchesPushToTalkDomEvent(e, pttKey) || isRecordingShortcut(e.target)) return;
       e.preventDefault();
       e.stopPropagation();
+      e.stopImmediatePropagation();
       if (heldByNative) return;
       triggerUp();
+    };
+    const onCompositionStart = (e: Event) => {
+      if (isRecordingShortcut(e.target)) return;
+      if (isSuppressing()) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        if (isTextEditable(e.target)) e.target.blur();
+        rollbackSnapshot(holdSnapshot);
+        return;
+      }
+      // Record the clean pre-composition value so if this composition was triggered by
+      // CapsLock -> Compose right before evdev's `down` arrives, we can revert cleanly.
+      const snap = captureEditableSnapshot(e.target);
+      if (snap) preCompSnapshot = snap;
+    };
+    const onBlockWhileHeld = (e: Event) => {
+      if (!isSuppressing() || isRecordingShortcut(e.target)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      rollbackSnapshot(holdSnapshot);
     };
     // Releasing the key in another window would leave it recording; stop when focus leaves
     // (for evdev, the main monitor also delivers the real physical release).
@@ -135,11 +315,22 @@ export const DictationProvider: React.FC<{
     };
     window.addEventListener('keydown', onDown, true);
     window.addEventListener('keyup', onUp, true);
+    window.addEventListener('keypress', onBlockWhileHeld, true);
+    window.addEventListener('beforeinput', onBlockWhileHeld, true);
+    window.addEventListener('compositionstart', onCompositionStart, true);
+    window.addEventListener('compositionupdate', onBlockWhileHeld, true);
+    window.addEventListener('compositionend', onBlockWhileHeld, true);
     window.addEventListener('blur', onBlur);
     return () => {
+      for (const t of timers) window.clearTimeout(t);
       offNative?.();
       window.removeEventListener('keydown', onDown, true);
       window.removeEventListener('keyup', onUp, true);
+      window.removeEventListener('keypress', onBlockWhileHeld, true);
+      window.removeEventListener('beforeinput', onBlockWhileHeld, true);
+      window.removeEventListener('compositionstart', onCompositionStart, true);
+      window.removeEventListener('compositionupdate', onBlockWhileHeld, true);
+      window.removeEventListener('compositionend', onBlockWhileHeld, true);
       window.removeEventListener('blur', onBlur);
     };
   }, [pushToTalk, pttKey]);
@@ -238,6 +429,7 @@ export const DictationButton: React.FC<DictationButtonProps> = ({ textareaRef, v
 
   const insertText = useCallback(
     (text: string) => {
+      dictationInsertGen += 1;
       const el = textareaRef.current;
       const cur = valueRef.current;
       const start = el ? el.selectionStart : cur.length;
@@ -378,6 +570,7 @@ export const DictationButton: React.FC<DictationButtonProps> = ({ textareaRef, v
     composers.set(id, {
       id,
       textarea: () => textareaRef.current,
+      setValue: (next: string) => onChangeRef.current(next),
       isActive: () => phaseRef.current.kind === 'recording' || phaseRef.current.kind === 'starting',
       toggle,
       beginHold,

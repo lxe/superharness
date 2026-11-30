@@ -26,6 +26,7 @@ export const ShortcutRecorder: React.FC<Props> = ({ value, defaultValue, onChang
 
   useEffect(() => {
     if (!recording) return;
+    window.superHarness?.setShortcutRecording?.(true);
     const onKey = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopImmediatePropagation();
@@ -53,6 +54,7 @@ export const ShortcutRecorder: React.FC<Props> = ({ value, defaultValue, onChang
     window.addEventListener('keydown', onKey, true);
     document.addEventListener('mousedown', onDown, true);
     return () => {
+      window.superHarness?.setShortcutRecording?.(false);
       window.removeEventListener('keydown', onKey, true);
       document.removeEventListener('mousedown', onDown, true);
     };
@@ -105,6 +107,7 @@ export const SingleKeyRecorder: React.FC<SingleKeyRecorderProps> = ({
 
   useEffect(() => {
     if (!recording) return;
+    window.superHarness?.setShortcutRecording?.(true);
     const onKey = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopImmediatePropagation();
@@ -123,6 +126,7 @@ export const SingleKeyRecorder: React.FC<SingleKeyRecorderProps> = ({
     window.addEventListener('keydown', onKey, true);
     document.addEventListener('mousedown', onDown, true);
     return () => {
+      window.superHarness?.setShortcutRecording?.(false);
       window.removeEventListener('keydown', onKey, true);
       document.removeEventListener('mousedown', onDown, true);
     };

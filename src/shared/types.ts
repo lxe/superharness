@@ -986,6 +986,7 @@ export interface SuperHarnessApi {
   stopLocalDictationServer: () => Promise<{ ok: boolean }>;
   onLocalDictationState: (cb: (state: LocalDictationState) => void) => () => void;
   onPushToTalkEvent?: (cb: (ev: PushToTalkKeyEvent) => void) => () => void;
+  setShortcutRecording?: (active: boolean) => void;
   getMobileAccessInfo: () => Promise<MobileAccessInfo>;
   /** Starts pairing: a fresh one-time code plus the QR code that carries it. */
   openPairing: () => Promise<PairingSession | { error: string }>;
