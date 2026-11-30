@@ -29,26 +29,100 @@ public struct HostConnectionSheet: View {
     fileprivate static let rowInset = SHCardMetrics.rowInset
     private static var labelInset: CGFloat { SHCardMetrics.labelInset }
 
+    /// Settings opens on four categories, like the iOS Settings app; each opens its own page.
+    enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
+        case connections, harnesses, appearance, general
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .connections: return "Connections"
+            case .harnesses: return "Harnesses"
+            case .appearance: return "Appearance"
+            case .general: return "General"
+            }
+        }
+        var icon: String {
+            switch self {
+            case .connections: return "desktopcomputer"
+            case .harnesses: return "square.stack.3d.up"
+            case .appearance: return "textformat.size"
+            case .general: return "gearshape"
+            }
+        }
+        var summary: String {
+            switch self {
+            case .connections: return "Paired machines"
+            case .harnesses: return "Enable harnesses, updates, thinking effort"
+            case .appearance: return "Chat and list text size, spacing, previews"
+            case .general: return "Notifications, demo mode, developer"
+            }
+        }
+    }
+
+    private func pageLayout<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 26) { content() }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            .padding(.bottom, 32)
+            .frame(maxWidth: 640)
+            .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private func page(_ category: SettingsCategory) -> some View {
+        pageLayout {
+            switch category {
+            case .connections:
+                machinesSection
+            case .harnesses:
+                harnessSection
+                reasoningSection
+            case .appearance:
+                appearanceSection
+                listAppearanceSection
+            case .general:
+                notificationSection
+                developerSection
+            }
+        }
+    }
+
+    private var categoryList: some View {
+        VStack(spacing: 0) {
+            ForEach(Array(SettingsCategory.allCases.enumerated()), id: \.element) { index, category in
+                if index > 0 { divider }
+                NavigationLink(value: category) {
+                    row(icon: category.icon, title: category.title, detail: category.summary) {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(SHColor.inkFaint)
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("settings.category.\(category.rawValue)")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .shRaisedSurface(SHColor.surfaceSubtle, cornerRadius: SHRadius.lg, elevation: .card)
+    }
+
     public var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 26) {
+                pageLayout {
                     // Before pairing only the developer options are relevant.
-                    if !store.needsPairing {
-                        machinesSection
-                        appearanceSection
-                        listAppearanceSection
-                        harnessSection
-                        reasoningSection
-                        notificationSection
+                    if store.needsPairing {
+                        developerSection
+                    } else {
+                        categoryList
                     }
-                    developerSection
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
-                .padding(.bottom, 32)
-                .frame(maxWidth: 640)
-                .frame(maxWidth: .infinity)
+            }
+            .navigationDestination(for: SettingsCategory.self) { category in
+                ScrollView { page(category) }
+                    .background(SHColor.surfaceCanvas)
+                    .navigationTitle(category.title)
+                    .navigationBarTitleDisplayMode(.inline)
             }
             .background(SHColor.surfaceCanvas)
             .tint(SHColor.inkPrimary)
