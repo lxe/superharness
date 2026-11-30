@@ -201,15 +201,19 @@ export const WorkingIndicator: React.FC<WorkingIndicatorProps> = ({
     <span
       ref={hostRef}
       className={cn(
-        'inline-flex items-center gap-2 text-caption font-medium select-none',
+        // One line always: the focus text changes with every tool call, and a wrap would
+        // change the row's height and jolt the thread's scroll position.
+        'inline-flex max-w-full min-w-0 items-center gap-2 text-caption font-medium select-none whitespace-nowrap',
         className
       )}
     >
-      <WorkingOrb tone={tone} size={size} className="-translate-y-[1px]" />
-      <span className="inline-flex items-baseline gap-2">
-        <span className="sh-working-shimmer">{focus || label || 'Working'}</span>
+      <WorkingOrb tone={tone} size={size} className="shrink-0 -translate-y-[1px]" />
+      <span className="inline-flex min-w-0 items-baseline gap-2">
+        <span className="sh-working-shimmer min-w-0 truncate" title={focus || undefined}>
+          {focus || label || 'Working'}
+        </span>
         {showTimer && (
-          <span className="text-micro font-mono font-normal tabular-nums text-ink-faint">
+          <span className="shrink-0 text-micro font-mono font-normal tabular-nums text-ink-faint">
             {formatWorkingElapsed(elapsedSec)}
           </span>
         )}

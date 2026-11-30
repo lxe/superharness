@@ -118,13 +118,15 @@ export const DisclosureRow: React.FC<DisclosureRowProps> = ({
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        className="inline-flex items-center gap-1.5 text-caption text-ink-muted hover:text-ink-primary transition-colors py-0.5 px-1 -ml-1 rounded cursor-pointer focus:outline-none focus-visible:shadow-none"
+        // One line: the label grows as steps stream in ("Ran 3 commands · 2 files changed"),
+        // and a wrap would shift everything below it.
+        className="inline-flex max-w-full min-w-0 items-center gap-1.5 whitespace-nowrap text-caption text-ink-muted hover:text-ink-primary transition-colors py-0.5 px-1 -ml-1 rounded cursor-pointer focus:outline-none focus-visible:shadow-none"
       >
-        <span>{label}</span>
+        <span className="min-w-0 truncate">{label}</span>
         {open ? (
-          <ChevronDown className="w-3.5 h-3.5 text-ink-faint" />
+          <ChevronDown className="w-3.5 h-3.5 shrink-0 text-ink-faint" />
         ) : (
-          <ChevronRight className="w-3.5 h-3.5 text-ink-faint" />
+          <ChevronRight className="w-3.5 h-3.5 shrink-0 text-ink-faint" />
         )}
       </button>
       {open && (
