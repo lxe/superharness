@@ -745,17 +745,10 @@ public struct SessionListView: View {
                     .accessibilityLabel("Now showing \(notice)")
                     .accessibilityIdentifier("machine.notice")
                 }
-                #if canImport(UIKit)
-                if #available(iOS 26.0, *), store.dockHarnesses.count <= 5 {
-                    SHNativeHarnessTabBarHost(store: store)
-                } else {
-                    HarnessSwitcherStrip(store: store)
-                }
-                #else
-                HarnessSwitcherStrip(store: store)
-                #endif
+                // Every harness in one frosted-glass strip along the bottom edge, spread evenly
+                // across the width, for any number of harnesses.
+                HarnessSwitcherStrip(store: store, edgeToEdge: true)
             }
-            .padding(.horizontal, 12)
             .padding(.top, 6)
             .padding(.bottom, 0)
             .animation(.easeOut(duration: 0.2), value: store.machineSwitchNotice)
@@ -1578,8 +1571,19 @@ private struct SHNativeHarnessTabBar: UIViewRepresentable {
 
 // MARK: - Harness Switcher (fixed bottom Liquid Glass dock, matches desktop sidebar)
 
+private struct CapsuleGlassUnless: ViewModifier {
+    let disabled: Bool
+    func body(content: Content) -> some View {
+        if disabled { content } else { content.shGlassSurface(in: Capsule()) }
+    }
+}
+
 private struct HarnessSwitcherStrip: View {
     @Bindable var store: AppStore
+    /// Full-width glass along the bottom edge with the gauges spread evenly across it (the
+    /// list's dock); false keeps the capsule that hugs fixed-size gauges.
+    var edgeToEdge: Bool = false
+    @State private var stripWidth: CGFloat = 0
 
     /// A gauge being dragged: which harness, and where the finger is inside the strip.
     private struct DragState: Equatable {
@@ -1610,7 +1614,7 @@ private struct HarnessSwitcherStrip: View {
     }
 
     private var needsHorizontalScroll: Bool {
-        totalSlots > Self.maxFittedSlots
+        !edgeToEdge && totalSlots > Self.maxFittedSlots
     }
 
     private var canSwipeMachines: Bool {
@@ -1618,12 +1622,16 @@ private struct HarnessSwitcherStrip: View {
     }
 
     private var cellWidth: CGFloat {
-        Self.cellDiameter
+        guard edgeToEdge, stripWidth > 0 else { return Self.cellDiameter }
+        let spacing = Self.cellSpacing * CGFloat(max(totalSlots - 1, 0))
+        return max(Self.cellDiameter * 0.8, (stripWidth - 2 * Self.edgePadding - spacing) / CGFloat(totalSlots))
     }
+    private static let edgePadding: CGFloat = 10
+    private var rowPadding: CGFloat { edgeToEdge ? Self.edgePadding : Self.stripPadding }
 
     /// Centre of the cell at `slot` (the harness's index in the order), in strip coordinates.
     private func cellCenter(slot: Int) -> CGFloat {
-        Self.stripPadding + cellWidth / 2 + CGFloat(slot) * (cellWidth + Self.cellSpacing)
+        rowPadding + cellWidth / 2 + CGFloat(slot) * (cellWidth + Self.cellSpacing)
     }
 
     private var chipsRow: some View {
@@ -1631,6 +1639,7 @@ private struct HarnessSwitcherStrip: View {
             ForEach(Array(store.dockHarnesses.enumerated()), id: \.element) { index, group in
                 let isDragged = drag?.harness == group
                 harnessChip(group)
+                    .frame(width: edgeToEdge ? cellWidth : nil)
                     // The shortcuts are attached to the gauge itself, so their arrow points at
                     // the gauge that was held and not at the middle of the dock.
                     .confirmationDialog(
@@ -1682,6 +1691,14 @@ private struct HarnessSwitcherStrip: View {
                         .coordinateSpace(name: Self.stripSpace)
                 }
                 .frame(maxWidth: .infinity)
+            } else if edgeToEdge {
+                chipsRow
+                    .padding(.horizontal, Self.edgePadding)
+                    .padding(.top, 8)
+                    .padding(.bottom, 2)
+                    .frame(maxWidth: .infinity)
+                    .coordinateSpace(name: Self.stripSpace)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { stripWidth = $0 }
             } else {
                 chipsRow
                     .padding(.horizontal, Self.stripPadding)
@@ -1689,8 +1706,19 @@ private struct HarnessSwitcherStrip: View {
                     .coordinateSpace(name: Self.stripSpace)
             }
         }
-        // The same plain Liquid Glass capsule as the top bar's pills, hugging the circular gauges.
-        .shGlassSurface(in: Capsule())
+        .background {
+            if edgeToEdge {
+                // Frosted glass from edge to edge, running into the home-indicator area, with a
+                // hairline along its top like a system toolbar.
+                Rectangle()
+                    .fill(.clear)
+                    .shGlassSurface(in: Rectangle())
+                    .overlay(alignment: .top) { Rectangle().fill(SHColor.lineHairline).frame(height: 0.5) }
+                    .ignoresSafeArea(edges: .bottom)
+            }
+        }
+        // Otherwise the same plain Liquid Glass capsule as the top bar's pills, hugging the gauges.
+        .modifier(CapsuleGlassUnless(disabled: edgeToEdge))
         .offset(x: machineSwipeOffset)
         // With two or more machines, a sideways swipe on the dock shows the next or previous
         // machine. The dock follows the finger a little and springs back. A dock that scrolls
@@ -1718,7 +1746,7 @@ private struct HarnessSwitcherStrip: View {
             ignoreTapsUntil = Date().addingTimeInterval(0.5)
             guard let state else { return }
             // The harness slot under the finger takes the dragged gauge.
-            let raw = Int(((state.x - Self.stripPadding) / (cellWidth + Self.cellSpacing)).rounded(.down))
+            let raw = Int(((state.x - rowPadding) / (cellWidth + Self.cellSpacing)).rounded(.down))
             let docked = store.dockHarnesses
             guard !docked.isEmpty else { return }
             let targetIndex = min(max(raw, 0), docked.count - 1)
