@@ -75,3 +75,20 @@ describe('forks made in the harness itself', () => {
     expect(readCodexForkedFromId(sub)).toBeUndefined();
   });
 });
+
+describe('a fork taken mid-turn', () => {
+  it('is idle until it does something of its own, then reports its own activity', async () => {
+    const reg = setup({ 'codex:fork': [msg('a', 10), msg('b', 20)] }, 30);
+    const drv = reg.getDriver('codex')!;
+    const load = drv.loadTranscript.bind(drv);
+    drv.loadTranscript = async (s, l) => ({ ...(await load(s, l)), liveActivity: { isWorking: true, focus: 'copied turn' } });
+    await reg.discover();
+    expect((await reg.getTranscript('codex:fork', 50)).liveActivity).toEqual({ isWorking: false });
+    const reg2 = setup({ 'codex:fork': [msg('a', 10), msg('b', 20), msg('c', 40)] }, 30);
+    const drv2 = reg2.getDriver('codex')!;
+    const load2 = drv2.loadTranscript.bind(drv2);
+    drv2.loadTranscript = async (s, l) => ({ ...(await load2(s, l)), liveActivity: { isWorking: true } });
+    await reg2.discover();
+    expect((await reg2.getTranscript('codex:fork', 50)).liveActivity?.isWorking).toBe(true);
+  });
+});

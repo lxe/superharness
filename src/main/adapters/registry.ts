@@ -362,8 +362,11 @@ export class HarnessRegistry {
     }
     // Only show the divider once the window reaches back to the fork point.
     if (at === 0 && res.hasMore) return { ...res, messages };
+    // Nothing has happened in the fork yet. A fork taken mid-turn copies that unfinished turn,
+    // which is not running here, so the fork is idle until it does something of its own.
+    const nothingSinceFork = at === messages.length;
     messages.splice(at, 0, marker);
-    return { ...res, messages };
+    return nothingSinceFork ? { ...res, messages, liveActivity: { isWorking: false } } : { ...res, messages };
   }
 
   /** Records a driver's live activity push for a session; the next transcript load misses the cache. */

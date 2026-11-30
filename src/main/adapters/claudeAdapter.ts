@@ -893,6 +893,8 @@ export function registerPendingClaudeStart(p: {
   tmuxSessionName: string;
   remoteControl: boolean;
   model?: string;
+  /** A fork starts idle: it has no prompt of its own yet. */
+  status?: 'running' | 'idle';
 }): void {
   const now = Date.now();
   pendingClaudeStarts.set(p.nativeId, {
@@ -909,7 +911,7 @@ export function registerPendingClaudeStart(p: {
       nativeSection: 'Ungrouped',
       nativeSectionOrder: 9999,
       model: p.model || undefined,
-      status: 'running',
+      status: p.status ?? 'running',
       isLive: true,
       isRemote: false,
       tmuxTarget: p.tmuxSessionName,
@@ -3428,7 +3430,7 @@ export function createClaudeDriver(): HarnessDriver {
       } catch (err) {
         return { ok: false, error: `tmux could not start the fork: ${err instanceof Error ? err.message : String(err)}` };
       }
-      registerPendingClaudeStart({ nativeId, cwd, title, tmuxSessionName: tmuxName, remoteControl: true, model: session.model });
+      registerPendingClaudeStart({ nativeId, cwd, title, tmuxSessionName: tmuxName, remoteControl: true, model: session.model, status: 'idle' });
       ctx.triggerRefresh(0);
       ctx.triggerRefresh(1500);
       ctx.triggerRefresh(4000);
