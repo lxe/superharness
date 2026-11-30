@@ -36,6 +36,7 @@ import {
   ChoicePills,
   IconButton,
   Input,
+  Modal,
   Select,
   SettingsGroup,
   SettingsRow,
@@ -178,6 +179,9 @@ export const SettingsModal: React.FC<Props> = ({
   const [summaryRefreshNote, setSummaryRefreshNote] = useState<string | null>(null);
   const [summaryStats, setSummaryStats] = useState<SummarizerUsageStats | null>(null);
   const [busyHarness, setBusyHarness] = useState<string | null>(null);
+  /** Harness whose one-time config change (HarnessDetection.setup) is being confirmed. */
+  const [setupFor, setSetupFor] = useState<HarnessGroup | null>(null);
+  const [setupError, setSetupError] = useState<string | null>(null);
   const updates = useHarnessUpdateJobs();
   const [updateErrors, setUpdateErrors] = useState<Partial<Record<HarnessGroup, string>>>({});
   const startUpdate = (id: HarnessGroup) => {
@@ -212,6 +216,8 @@ export const SettingsModal: React.FC<Props> = ({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        // The setup dialog closes itself on Escape; Settings stays open behind it.
+        if (setupFor) return;
         if (renamingFolderId) {
           setRenamingFolderId(null);
         } else if (addingFolder) {
@@ -230,7 +236,7 @@ export const SettingsModal: React.FC<Props> = ({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, renamingFolderId, addingFolder]);
+  }, [onClose, renamingFolderId, addingFolder, setupFor]);
 
   const { settings, folders, overrides } = state;
   const updateApps = (patch: Partial<ExternalAppsSettings>) => {
@@ -876,9 +882,13 @@ export const SettingsModal: React.FC<Props> = ({
                     .filter(Boolean)
                     .join(' · ');
 
-                  const summaryLine = !h.installed
-                    ? 'Not found on PATH'
-                    : `${h.activeSessionCount} active · ${h.totalSessionCount} threads`;
+                  // A switched-off harness is not scanned, so it reads as not installed; say Off
+                  // instead and keep its switch usable so it can be turned back on.
+                  const summaryLine = !enabled
+                    ? 'Off'
+                    : !h.installed
+                      ? 'Not found on PATH'
+                      : `${h.activeSessionCount} active · ${h.totalSessionCount} threads`;
 
                   return (
                     <div
@@ -925,6 +935,18 @@ export const SettingsModal: React.FC<Props> = ({
 
                         {/* Compact inline right controls: remote state + single action + switch */}
                         <div className="flex items-center gap-3.5 shrink-0">
+                          {h.installed && enabled && h.setup && !h.setup.done && (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              onClick={() => {
+                                setSetupError(null);
+                                setSetupFor(h.id);
+                              }}
+                            >
+                              Configure
+                            </Button>
+                          )}
                           {h.installed && (
                             <HarnessUpdateAction
                               harness={h}
@@ -981,7 +1003,7 @@ export const SettingsModal: React.FC<Props> = ({
 
                           <Switch
                             checked={enabled}
-                            disabled={!h.installed}
+                            disabled={enabled && !h.installed}
                             label={`Enable ${displayName}`}
                             onChange={(next) =>
                               onUpdateSettings({
@@ -1366,6 +1388,63 @@ export const SettingsModal: React.FC<Props> = ({
           </div>
         </div>
       </div>
+      {(() => {
+        const target = setupFor ? harnesses.find((h) => h.id === setupFor) : undefined;
+        const offer = target?.setup;
+        if (!target || !offer) return null;
+        const apply = async () => {
+          setBusyHarness(`${target.id}:apply_setup`);
+          setSetupError(null);
+          try {
+            const res = await window.superHarness.controlHarness(target.id, 'apply_setup');
+            if (!res.ok) {
+              setSetupError(res.error || 'The change could not be made.');
+              return;
+            }
+            setActionMsg(res.output || `${HARNESS_DISPLAY_NAMES[target.id] || target.name} configured`);
+            setSetupFor(null);
+            onRefresh();
+          } finally {
+            setBusyHarness(null);
+          }
+        };
+        return (
+          <Modal
+            title={offer.title}
+            icon={<HarnessLogo harness={target.id} size={16} />}
+            onClose={() => setSetupFor(null)}
+            footer={
+              <>
+                <Button size="sm" variant="ghost" onClick={() => setSetupFor(null)}>
+                  Cancel
+                </Button>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  loading={busyHarness === `${target.id}:apply_setup`}
+                  onClick={() => void apply()}
+                >
+                  Make this change
+                </Button>
+              </>
+            }
+          >
+            <div className="space-y-4 text-caption text-ink-secondary leading-relaxed">
+              <p>{offer.description}</p>
+              <div className="space-y-1.5">
+                <div className="text-micro text-ink-faint">
+                  Superharness adds this to <span className="font-mono">{offer.file}</span> and keeps a copy of
+                  the old file beside it:
+                </div>
+                <pre className="rounded-lg bg-black/25 px-3 py-2.5 font-mono text-micro text-ink-primary whitespace-pre-wrap">
+                  {offer.change}
+                </pre>
+              </div>
+              {setupError && <p className="text-rose-300">{setupError}</p>}
+            </div>
+          </Modal>
+        );
+      })()}
     </div>
   );
 };
