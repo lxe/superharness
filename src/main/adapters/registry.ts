@@ -4,6 +4,7 @@ import type {
   ForkOrigin,
   HarnessDetection,
   HarnessGroup,
+  QueuedMessageItem,
   SessionTranscriptResult,
   TmuxCaptureResult,
   UnifiedMessage,
@@ -36,10 +37,16 @@ export class HarnessRegistry {
 
   private summaryLookup: (sessionId: string) => string | undefined = () => undefined;
   private livePickPending: (sessionId: string) => boolean = () => false;
+  private heldMessagesLookup: (sessionId: string) => QueuedMessageItem[] = () => [];
 
   /** Tells the registry which sessions have a model/effort pick waiting to be applied. */
   setLivePickPendingLookup(fn: (sessionId: string) => boolean): void {
     this.livePickPending = fn;
+  }
+
+  /** Source of host-held queued messages merged into each session's transcript liveActivity. */
+  setHeldMessagesLookup(fn: (sessionId: string) => QueuedMessageItem[]): void {
+    this.heldMessagesLookup = fn;
   }
 
   constructor(private readonly store: ConfigStore, drivers: HarnessDriver[] = createDefaultDrivers()) {
@@ -321,13 +328,41 @@ export class HarnessRegistry {
     // Forks made in Superharness are recorded in its state; forks made in the harness itself
     // (Claude --fork-session or /branch, Codex, Muse, Pi) come from the driver.
     const forkedFrom = this.store.getState().overrides[sessionId]?.forkedFrom ?? target.forkedFrom;
-    if (forkedFrom) return this.withForkMarker(target, driver, limit, forkedFrom);
+    if (forkedFrom) {
+      return this.withHeldQueuedMessages(
+        sessionId,
+        await this.withForkMarker(target, driver, limit, forkedFrom)
+      );
+    }
     // Drivers' live activity pushes (daemon or LS streams, remote polls) change what a load returns
     // before any watched file does, so they advance the cache key too.
     const fp = `${await driver.getTranscriptFingerprint(target)}|g:${this.activityGen.get(sessionId) ?? 0}`;
-    return this.transcriptCache.getOrLoad(sessionId, fp, limit, () =>
+    const loaded = await this.transcriptCache.getOrLoad(sessionId, fp, limit, () =>
       driver.loadTranscript(target, limit)
     );
+    return this.withHeldQueuedMessages(sessionId, loaded);
+  }
+
+  private withHeldQueuedMessages(
+    sessionId: string,
+    result: SessionTranscriptResult
+  ): SessionTranscriptResult {
+    const held = this.heldMessagesLookup(sessionId);
+    if (!held || held.length === 0) return result;
+    const existing = result.liveActivity?.queuedMessages ?? [];
+    const existingIds = new Set(existing.map((q) => q.id));
+    const added = held.filter((q) => !existingIds.has(q.id));
+    if (added.length === 0) return result;
+    return {
+      ...result,
+      liveActivity: {
+        isWorking:
+          result.liveActivity?.isWorking ??
+          this.sessionMap.get(sessionId)?.status === 'running',
+        ...result.liveActivity,
+        queuedMessages: [...existing, ...added],
+      },
+    };
   }
 
   /**

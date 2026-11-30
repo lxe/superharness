@@ -391,8 +391,7 @@ public struct SessionListView: View {
                 Button {
                     store.openDraftChat(for: store.selectedHarnessFilter)
                 } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 16, weight: .semibold))
+                    Image(systemName: "square.and.pencil")
                         .foregroundStyle(SHColor.inkPrimary)
                 }
                 .accessibilityLabel("New Chat")

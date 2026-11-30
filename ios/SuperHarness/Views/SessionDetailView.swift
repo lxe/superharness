@@ -17,7 +17,6 @@ public struct SessionDetailView: View {
     @State private var scrollPosition = ScrollPosition(edge: .bottom)
     @State private var anchoredSessionId: String? = nil
     @State private var suppressUnpinUntil: Date = .distantPast
-    @State private var stableQueuedMessages: [QueuedMessageItem] = []
     @State private var composerHeight: CGFloat = 96
     @State private var isRenameAlertPresented: Bool = false
     @State private var renameDraft: String = ""
@@ -112,24 +111,8 @@ public struct SessionDetailView: View {
         )
         let harnessKind = currentSession.harness
 
-        // Strict invariant: never show harness-internal transient steering handoffs (source == "native")
-        // or items already in the main chat lane. Only explicitly queued messages (source != "native") appear.
-        let filteredQueued: [QueuedMessageItem] = {
-            guard let raw = liveActivity?.queuedMessages, !raw.isEmpty else { return [] }
-            let loadedUserTexts: Set<String> = Set(
-                messages.filter { $0.role == .user }.map { msg in
-                    msg.blocks.compactMap { if case .text(let t) = $0 { return t }; return nil }
-                        .joined(separator: "\n")
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                }
-            )
-            return raw.filter { item in
-                if item.source.lowercased() == "native" { return false }
-                let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                return !trimmed.isEmpty && !loadedUserTexts.contains(trimmed)
-            }
-        }()
-        let filteredQueuedKey = filteredQueued.map(\.id).joined(separator: "|")
+        // Explicitly queued messages ("Queue for Later") held until the active turn ends.
+        let filteredQueued = store.queuedMessages(for: session.id)
 
         ZStack(alignment: .bottom) {
             ZStack(alignment: .bottomTrailing) {
@@ -208,8 +191,8 @@ public struct SessionDetailView: View {
                             }
 
                             // Manually queued tray inside transcript (never native steering echoes).
-                            if !stableQueuedMessages.isEmpty {
-                                QueuedMessagesTrayView(items: stableQueuedMessages)
+                            if !filteredQueued.isEmpty {
+                                QueuedMessagesTrayView(items: filteredQueued)
                             }
 
                             // Dynamic bottom clearance so last message clears the floating composer
@@ -272,7 +255,6 @@ public struct SessionDetailView: View {
                         isPinnedToBottom = true
                         isPastLatestThreshold = false
                         userIsDragging = false
-                        stableQueuedMessages = []
                         visibleBlockBudget = Self.initialRenderBlockBudget
                         anchorBottomIfNeeded(sessionId: newId, hasMessages: !messages.isEmpty)
                     }
@@ -300,9 +282,6 @@ public struct SessionDetailView: View {
                         withAnimation(.easeOut(duration: 0.22)) {
                             scrollPosition.scrollTo(edge: .bottom)
                         }
-                    }
-                    .task(id: filteredQueuedKey) {
-                        stableQueuedMessages = filteredQueued
                     }
                     } // end else (!isLoadingInitialTranscript)
                     }

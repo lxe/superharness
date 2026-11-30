@@ -776,6 +776,8 @@ export interface SendMessageResult {
   error?: string;
   dispatchedVia?: string;
   runId?: string;
+  /** True when the message was placed in a queue / held until the running turn finishes. */
+  queued?: boolean;
   /**
    * The session is mid-turn and the harness cannot take a message without stopping it. The
    * dispatcher then holds the message and sends it when the turn ends; a steer never stops a turn.

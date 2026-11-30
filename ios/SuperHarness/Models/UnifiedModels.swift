@@ -1422,12 +1422,27 @@ public struct SendMessageResult: Codable, Sendable, Equatable {
     public var error: String?
     public var dispatchedVia: String?
     public var runId: String?
+    public var queued: Bool?
 
-    public init(ok: Bool, error: String? = nil, dispatchedVia: String? = nil, runId: String? = nil) {
+    public init(
+        ok: Bool,
+        error: String? = nil,
+        dispatchedVia: String? = nil,
+        runId: String? = nil,
+        queued: Bool? = nil
+    ) {
         self.ok = ok
         self.error = error
         self.dispatchedVia = dispatchedVia
         self.runId = runId
+        self.queued = queued
+    }
+
+    /// True when the host queued/held the message for after the active turn instead of dispatching immediately.
+    public var wasQueued: Bool {
+        if queued == true { return true }
+        guard let via = dispatchedVia?.lowercased() else { return false }
+        return via.contains("queue") || via.contains("held") || via.contains("follow_up")
     }
 }
 

@@ -33,18 +33,24 @@ public struct QueuedMessagesTrayView: View {
 
             if isExpanded {
                 ForEach(items) { item in
+                    let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let attachmentCount = item.attachments?.count ?? 0
                     HStack(alignment: .top, spacing: 8) {
                         Circle()
                             .fill(SHColor.statusWarning.opacity(0.8))
                             .frame(width: 5, height: 5)
                             .padding(.top, 6)
-                        Text(item.text)
+                        Text(
+                            trimmed.isEmpty
+                                ? (attachmentCount == 1 ? "Attachment" : "\(attachmentCount) attachments")
+                                : trimmed
+                        )
                             .font(SHTypography.caption)
-                            .foregroundStyle(SHColor.inkSecondary)
+                            .foregroundStyle(trimmed.isEmpty ? SHColor.inkFaint : SHColor.inkSecondary)
                             .lineLimit(2)
                         Spacer(minLength: 4)
-                        if let count = item.attachments?.count, count > 0 {
-                            Label("\(count)", systemImage: "photo")
+                        if attachmentCount > 0 {
+                            Label("\(attachmentCount)", systemImage: "photo")
                                 .font(SHTypography.micro)
                                 .foregroundStyle(SHColor.inkFaint)
                         }

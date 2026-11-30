@@ -123,6 +123,134 @@ describe('held messages', () => {
     await slow;
     expect(sendMessage).toHaveBeenCalledTimes(2); // the held attempt + one real send
   });
+
+  it('queueToSession holds messages while Antigravity or Claude is busy, surfaces them in transcripts, and drains FIFO after idle', async () => {
+    const sent: Array<{ id: string; prompt: string }> = [];
+    let agyWorking = true;
+    const agySession = session('antigravity:busy-1', 'idle'); // discovery lags behind live working
+    const claudeSession = session('claude:busy-2', 'running');
+
+    const agyDriver = mockDriver({
+      id: 'antigravity',
+      detect: vi.fn(async () => ({
+        detection: { ...createDisabledDetection('antigravity', 'Antigravity'), installed: true },
+        sessions: [agySession],
+      })),
+      loadTranscript: vi.fn(async () => ({
+        sessionId: agySession.id,
+        messages: [],
+        totalCount: 0,
+        hasMore: false,
+        sourceMtimeMs: 100,
+        liveActivity: { isWorking: agyWorking },
+      })),
+      sendMessage: vi.fn(async (s: UnifiedSession, p: string): Promise<SendMessageResult> => {
+        sent.push({ id: s.id, prompt: p });
+        return { ok: true, dispatchedVia: 'Antigravity Desktop' };
+      }),
+    });
+    const claudeQueueSpy = vi.fn(async () => ({ ok: true, dispatchedVia: 'tmux typing' }));
+    const claudeDriver = mockDriver({
+      id: 'claude',
+      detect: vi.fn(async () => ({
+        detection: { ...createDisabledDetection('claude', 'Claude'), installed: true },
+        sessions: [claudeSession],
+      })),
+      sendMessage: vi.fn(async (s: UnifiedSession, p: string): Promise<SendMessageResult> => {
+        sent.push({ id: s.id, prompt: p });
+        return { ok: true, dispatchedVia: 'tmux typing' };
+      }),
+      queueMessage: claudeQueueSpy,
+    });
+
+    const store = {
+      ...fakeStore,
+      getState: () => ({
+        ...fakeStore.getState(),
+        settings: {
+          ...fakeStore.getState().settings,
+          enabledHarnesses: { antigravity: true, claude: true },
+        },
+      }),
+    } as unknown as ConfigStore;
+
+    const registry = new HarnessRegistry(store, [agyDriver, claudeDriver]);
+    await registry.discover();
+
+    const changed: string[] = [];
+    const dispatched: string[] = [];
+    const d = new HarnessDispatcher(registry, store, () => {}, () => {});
+    d.setIsWorkingLookup((id) => id === agySession.id && agyWorking);
+    d.setOnHeldChanged((id) => changed.push(id));
+    d.setOnHeldDispatched((id) => {
+      dispatched.push(id);
+      if (id === agySession.id) agyWorking = true;
+    });
+    registry.setHeldMessagesLookup((id) => d.getHeldMessages(id));
+
+    try {
+      // 1. Busy Antigravity via liveWorkingLookup: queue holds without steering.
+      const q1 = await d.queueToSession(agySession.id, 'first queued');
+      const q2 = await d.queueToSession(agySession.id, 'second queued');
+      expect(q1.ok).toBe(true);
+      expect(q1.queued).toBe(true);
+      expect(q2.queued).toBe(true);
+      expect(sent).toEqual([]);
+      expect(d.getHeldMessages(agySession.id).map((m) => m.text)).toEqual([
+        'first queued',
+        'second queued',
+      ]);
+
+      // Transcript merges held items as source: 'super-harness' without mutating cached copy.
+      const tr = await registry.getTranscript(agySession.id, 20);
+      expect(tr.liveActivity?.queuedMessages?.map((m) => ({ text: m.text, source: m.source }))).toEqual([
+        { text: 'first queued', source: 'super-harness' },
+        { text: 'second queued', source: 'super-harness' },
+      ]);
+
+      // 2. Busy Claude: holds instead of calling claudeDriver.queueMessage (which steers mid-turn).
+      const qc = await d.queueToSession(claudeSession.id, 'after claude turn');
+      expect(qc.ok).toBe(true);
+      expect(qc.queued).toBe(true);
+      expect(claudeQueueSpy).not.toHaveBeenCalled();
+      expect(d.getHeldMessages(claudeSession.id).map((m) => m.text)).toEqual(['after claude turn']);
+
+      // 3. While still working, flushHeld sends nothing.
+      await d.flushHeld();
+      await d.flushHeld();
+      expect(sent).toEqual([]);
+
+      // 4. Antigravity finishes Turn 1 -> after 2 idle checks, ONLY 'first queued' dispatches
+      // and onHeldDispatched marks it working again so 'second queued' waits for Turn 2!
+      agyWorking = false;
+      await d.flushHeld();
+      expect(sent).toEqual([]);
+      await d.flushHeld();
+      expect(sent).toEqual([{ id: agySession.id, prompt: 'first queued' }]);
+      expect(dispatched).toEqual([agySession.id]);
+      expect(d.getHeldMessages(agySession.id).map((m) => m.text)).toEqual(['second queued']);
+
+      // 5. Turn 2 ends -> 'second queued' dispatches after 2 idle checks.
+      agyWorking = false;
+      await d.flushHeld();
+      await d.flushHeld();
+      expect(sent).toEqual([
+        { id: agySession.id, prompt: 'first queued' },
+        { id: agySession.id, prompt: 'second queued' },
+      ]);
+      expect(d.getHeldMessages(agySession.id)).toEqual([]);
+      expect(changed).toContain(agySession.id);
+
+      // 6. When Antigravity is idle with empty queue, queueToSession dispatches immediately.
+      agyWorking = false;
+      const immediate = await d.queueToSession(agySession.id, 'idle send');
+      expect(immediate.ok).toBe(true);
+      expect(immediate.queued).toBeFalsy();
+      expect(sent[sent.length - 1]).toEqual({ id: agySession.id, prompt: 'idle send' });
+    } finally {
+      d.shutdown();
+    }
+  });
 });
 
 describe('registry discovery', () => {

@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import type {
   HarnessGroup,
+  QueuedMessageItem,
   SessionConfigChange,
   SessionConfigFieldResult,
   SessionConfigResult,
@@ -9,6 +10,7 @@ import type {
   StartSessionRequest,
   StreamEvent,
   ForkSessionResult,
+  UnifiedSession,
 } from '../../shared/types';
 import type { HarnessRegistry } from '../adapters/registry';
 import { canForkSession } from '../../shared/forking';
@@ -39,6 +41,10 @@ export function harnessGroupForStartRequest(harness: StartSessionRequest['harnes
   }
 }
 
+function isQueuedDispatchVia(via?: string): boolean {
+  return typeof via === 'string' && /\b(queued|queue|held|follow_up)\b/i.test(via);
+}
+
 /**
  * Harness-agnostic execution & process lifecycle coordinator.
  * Owns child-process streaming, abort/shutdown cleanup, and local archive
@@ -48,14 +54,19 @@ export class HarnessDispatcher {
   private activeRuns = new Map<string, ChildProcess>();
   /** Messages waiting for their session's running turn to end (a steer never stops a turn). */
   private held: Array<{
+    id: string;
     sessionId: string;
     prompt: string;
     attachments?: ImageAttachment[];
     heldAt: number;
     idleChecks: number;
   }> = [];
+  private heldSeq = 0;
   private holdTimer: ReturnType<typeof setInterval> | null = null;
   private flushingHeld = false;
+  private isWorkingLookup?: (sessionId: string) => boolean;
+  private onHeldChanged?: (sessionId: string) => void;
+  private onHeldDispatched?: (sessionId: string) => void;
   /** How often held messages are checked, and how long one may wait. */
   static holdPollMs = 2000;
   static holdMaxMs = 45 * 60_000;
@@ -66,6 +77,42 @@ export class HarnessDispatcher {
     private readonly emitStream: (ev: StreamEvent) => void,
     private readonly triggerRefresh: () => void
   ) {}
+
+  /** Optional live-working lookup (streaming / LiveSync) so busy checks don't lag behind discovery. */
+  setIsWorkingLookup(fn: (sessionId: string) => boolean): void {
+    this.isWorkingLookup = fn;
+  }
+
+  /** Called whenever a session's held queue grows or shrinks so transcripts & clients update immediately. */
+  setOnHeldChanged(fn: (sessionId: string) => void): void {
+    this.onHeldChanged = fn;
+  }
+
+  /** Called when a held message is dispatched to its driver so host live-working tracking activates immediately. */
+  setOnHeldDispatched(fn: (sessionId: string) => void): void {
+    this.onHeldDispatched = fn;
+  }
+
+  /** Held messages currently waiting for a session's active turn to end. */
+  getHeldMessages(sessionId: string): QueuedMessageItem[] {
+    return this.held
+      .filter((item) => item.sessionId === sessionId)
+      .map((item) => ({
+        id: item.id,
+        text: item.prompt,
+        attachments: item.attachments,
+        createdAt: item.heldAt,
+        source: 'super-harness' as const,
+      }));
+  }
+
+  private isSessionBusy(session: UnifiedSession): boolean {
+    return (
+      session.status === 'running' ||
+      Boolean(this.isWorkingLookup?.(session.id)) ||
+      this.held.some((h) => h.sessionId === session.id)
+    );
+  }
 
   private createContext(): DispatchContext {
     return {
@@ -82,6 +129,10 @@ export class HarnessDispatcher {
   }
 
   shutdown(): void {
+    if (this.holdTimer) {
+      clearInterval(this.holdTimer);
+      this.holdTimer = null;
+    }
     for (const proc of this.activeRuns.values()) {
       try {
         proc.kill('SIGTERM');
@@ -163,9 +214,9 @@ export class HarnessDispatcher {
     }
     const res = await driver.sendMessage(session, prompt, attachments, this.createContext(), opts);
     if (!res.ok && res.holdUntilIdle) {
-      this.hold(sessionId, prompt, attachments);
-      console.log(`[dispatcher] held session=${sessionId} until its turn ends (${res.error || 'mid-turn'})`);
-      return { ok: true, dispatchedVia: 'held until the current turn ends' };
+      const item = this.hold(sessionId, prompt, attachments);
+      console.log(`[dispatcher] held session=${sessionId} id=${item.id} until its turn ends (${res.error || 'mid-turn'})`);
+      return { ok: true, runId: item.id, queued: true, dispatchedVia: 'held until the current turn ends' };
     }
     if (!res.ok) {
       console.error(
@@ -180,14 +231,24 @@ export class HarnessDispatcher {
   }
 
   /** Holds a message until its session is idle, then sends it as a normal message. */
-  private hold(sessionId: string, prompt: string, attachments?: ImageAttachment[]): void {
-    this.held.push({ sessionId, prompt, attachments, heldAt: Date.now(), idleChecks: 0 });
+  private hold(sessionId: string, prompt: string, attachments?: ImageAttachment[]) {
+    const item = {
+      id: `sh-held-${Date.now()}-${++this.heldSeq}`,
+      sessionId,
+      prompt,
+      attachments,
+      heldAt: Date.now(),
+      idleChecks: 0,
+    };
+    this.held.push(item);
     if (!this.holdTimer) {
       this.holdTimer = setInterval(() => {
         this.flushHeld().catch((err) => console.error('[dispatcher] flushHeld failed:', err));
       }, HarnessDispatcher.holdPollMs);
       this.holdTimer.unref?.();
     }
+    this.onHeldChanged?.(sessionId);
+    return item;
   }
 
   /** Sends held messages whose session has been idle for two checks in a row, oldest first. */
@@ -206,20 +267,29 @@ export class HarnessDispatcher {
     const pending = this.held;
     this.held = [];
     const sentThisRound = new Set<string>();
+    const changedSessions = new Set<string>();
     for (const item of pending) {
       if (Date.now() - item.heldAt > HarnessDispatcher.holdMaxMs) {
         console.error(`[dispatcher] dropped a held message for ${item.sessionId}: its turn never ended`);
+        changedSessions.add(item.sessionId);
         continue;
       }
       const session = this.registry.getSession(item.sessionId);
-      const busy = !session || session.status === 'running' || sentThisRound.has(item.sessionId);
+      const busy =
+        !session ||
+        session.status === 'running' ||
+        Boolean(this.isWorkingLookup?.(item.sessionId)) ||
+        sentThisRound.has(item.sessionId);
       item.idleChecks = busy ? 0 : item.idleChecks + 1;
       if (item.idleChecks < 2) {
         this.held.push(item);
         continue;
       }
       const driver = this.registry.getDriver(session!.harnessGroup as HarnessGroup);
-      if (!driver) continue;
+      if (!driver) {
+        changedSessions.add(item.sessionId);
+        continue;
+      }
       let res: SendMessageResult;
       try {
         res = await driver.sendMessage(session!, item.prompt, item.attachments, this.createContext(), {
@@ -238,11 +308,19 @@ export class HarnessDispatcher {
         continue;
       }
       sentThisRound.add(item.sessionId);
+      changedSessions.add(item.sessionId);
+      if (res.ok) {
+        this.onHeldDispatched?.(item.sessionId);
+        this.triggerRefresh();
+      }
       console.log(`[dispatcher] sent held message session=${item.sessionId} ok=${res.ok}${res.error ? ` error=${res.error}` : ''}`);
     }
     if (this.held.length === 0 && this.holdTimer) {
       clearInterval(this.holdTimer);
       this.holdTimer = null;
+    }
+    for (const sid of changedSessions) {
+      this.onHeldChanged?.(sid);
     }
   }
 
@@ -264,18 +342,46 @@ export class HarnessDispatcher {
     }
 
     const driver = this.registry.getDriver(session.harnessGroup);
-    if (!driver?.queueMessage) {
-      // Harnesses without a separate native queue endpoint (e.g. Antigravity) handle
-      // non-forced sends cleanly via their normal dispatch path.
+    // Only drivers with a true end-of-turn native queue (Codex, Pi, Grok, OpenCode) accept
+    // mid-turn queue calls directly. Antigravity, Claude, and Muse steer on non-forced sends,
+    // so explicit Queue-for-Later holds them in Superharness until the running turn finishes.
+    const hasTrueNativeQueue = Boolean(driver?.queueMessage) && session.harnessGroup !== 'claude';
+    if (!hasTrueNativeQueue) {
+      if (this.isSessionBusy(session)) {
+        if (!session.tags?.includes('remote-host')) {
+          ({ prompt, attachments } = moveFileAttachmentsIntoPrompt(prompt, attachments));
+        }
+        const item = this.hold(sessionId, prompt, attachments);
+        console.log(`[dispatcher] queued session=${sessionId} id=${item.id} until current turn ends`);
+        return {
+          ok: true,
+          runId: item.id,
+          queued: true,
+          dispatchedVia: 'queued until current turn ends',
+        };
+      }
       return this.sendToSession(sessionId, prompt, attachments, { force: false });
     }
 
     if (!session.tags?.includes('remote-host')) {
       ({ prompt, attachments } = moveFileAttachmentsIntoPrompt(prompt, attachments));
     }
-    const res = await driver.queueMessage(session, prompt, attachments, this.createContext());
-    if (!res) {
+    const res = await driver!.queueMessage!(session, prompt, attachments, this.createContext());
+    if (!res || (!res.ok && res.holdUntilIdle)) {
+      if (this.isSessionBusy(session) || res?.holdUntilIdle) {
+        const item = this.hold(sessionId, prompt, attachments);
+        console.log(`[dispatcher] queued session=${sessionId} id=${item.id} until current turn ends`);
+        return {
+          ok: true,
+          runId: item.id,
+          queued: true,
+          dispatchedVia: 'queued until current turn ends',
+        };
+      }
       return this.sendToSession(sessionId, prompt, attachments, { force: false });
+    }
+    if (res.ok && !res.queued && isQueuedDispatchVia(res.dispatchedVia)) {
+      return { ...res, queued: true };
     }
     return res;
   }

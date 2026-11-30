@@ -382,6 +382,7 @@ private struct FilePreviewSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var navStack: [FilePreviewTarget] = []
     @State private var preview: FilePreviewData? = nil
+    @State private var highlightedDoc: SHCodeSyntaxHighlighter.HighlightedDocument? = nil
     @State private var imageData: Data? = nil
     @State private var isLoading: Bool = true
     @State private var loadError: String? = nil
@@ -424,7 +425,8 @@ private struct FilePreviewSheet: View {
                             Image(systemName: showRawMarkdown ? "doc.richtext" : "chevron.left.forwardslash.chevron.right")
                         }
                         .accessibilityLabel(showRawMarkdown ? "Rendered Markdown" : "Raw Source")
-                    } else if preview?.kind == "code" {
+                    }
+                    if preview?.kind == "code" || (preview?.kind == "markdown" && showRawMarkdown) {
                         Button {
                             wrapLines.toggle()
                         } label: {
@@ -587,52 +589,80 @@ private struct FilePreviewSheet: View {
     }
 
     private func codePreviewView(content: String, highlightStart: Int?, highlightEnd: Int?) -> some View {
-        let lines = content.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        let gutterWidth = CGFloat(max(3, String(lines.count).count)) * 8.5 + 14
+        let doc = highlightedDoc ?? SHCodeSyntaxHighlighter.highlight(
+            content: content,
+            fileName: activeTarget.fileName
+        )
+        let lineCount = doc.lines.count
+        let gutterWidth = FilePreviewLayoutMetrics.gutterWidth(lineCount: lineCount)
         let effectiveEnd = highlightEnd ?? highlightStart
 
-        return ScrollViewReader { proxy in
-            ScrollView(wrapLines ? [.vertical] : [.vertical, .horizontal]) {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
-                        let lineNum = idx + 1
-                        let isHighlighted: Bool = {
-                            guard let s = highlightStart, let e = effectiveEnd else { return false }
-                            return lineNum >= s && lineNum <= e
-                        }()
-                        HStack(alignment: .top, spacing: 0) {
-                            Text("\(lineNum)")
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundStyle(isHighlighted ? SHColor.brandAntigravity : SHColor.inkFaint)
-                                .frame(width: gutterWidth, alignment: .trailing)
-                                .padding(.trailing, 10)
-                                .padding(.vertical, 1.5)
-                            Text(line.isEmpty ? " " : line)
-                                .font(.system(size: 12.5, design: .monospaced))
-                                .foregroundStyle(SHColor.inkPrimary)
-                                .fixedSize(horizontal: !wrapLines, vertical: true)
-                                .padding(.trailing, 16)
-                                .padding(.vertical, 1.5)
-                                .textSelection(.enabled)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(isHighlighted ? SHColor.brandAntigravity.opacity(0.16) : Color.clear)
-                        .overlay(alignment: .leading) {
-                            if isHighlighted {
+        return GeometryReader { geo in
+            let viewportWidth = max(1, geo.size.width)
+            let rowWidth = wrapLines
+                ? viewportWidth
+                : FilePreviewLayoutMetrics.unwrappedContentWidth(
+                    viewportWidth: viewportWidth,
+                    gutterWidth: gutterWidth,
+                    maxLineChars: doc.maxLineLength
+                )
+            let codeColumnWidth = max(1, rowWidth - gutterWidth - 9)
+
+            ScrollViewReader { proxy in
+                ScrollView(wrapLines ? [.vertical] : [.vertical, .horizontal]) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(0..<lineCount, id: \.self) { idx in
+                            let lineNum = idx + 1
+                            let isHighlighted: Bool = {
+                                guard let s = highlightStart, let e = effectiveEnd else { return false }
+                                return lineNum >= s && lineNum <= e
+                            }()
+                            HStack(alignment: .top, spacing: 0) {
+                                Text("\(lineNum)")
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundStyle(isHighlighted ? SHColor.brandAntigravity : SHColor.inkFaint)
+                                    .frame(width: gutterWidth, alignment: .trailing)
+                                    .padding(.trailing, 8)
+                                    .padding(.vertical, 1.5)
+
                                 Rectangle()
-                                    .fill(SHColor.brandAntigravity)
-                                    .frame(width: 2.5)
+                                    .fill(SHColor.lineHairline)
+                                    .frame(width: 1)
+
+                                Text(doc.attributedLine(at: idx))
+                                    .font(.system(size: 12.5, design: .monospaced))
+                                    .lineLimit(wrapLines ? nil : 1)
+                                    .fixedSize(horizontal: !wrapLines, vertical: true)
+                                    .padding(.leading, 10)
+                                    .padding(.trailing, 16)
+                                    .padding(.vertical, 1.5)
+                                    .frame(width: codeColumnWidth, alignment: .leading)
+                                    .textSelection(.enabled)
                             }
+                            .frame(width: rowWidth, alignment: .leading)
+                            .background(isHighlighted ? SHColor.brandAntigravity.opacity(0.16) : Color.clear)
+                            .overlay(alignment: .leading) {
+                                if isHighlighted {
+                                    Rectangle()
+                                        .fill(SHColor.brandAntigravity)
+                                        .frame(width: 2.5)
+                                }
+                            }
+                            .id(lineNum)
                         }
-                        .id(lineNum)
                     }
+                    .frame(width: rowWidth, alignment: .leading)
+                    .padding(.vertical, 10)
                 }
-                .padding(.vertical, 10)
-            }
-            .onAppear {
-                if let targetLine = highlightStart, targetLine > 1, targetLine <= lines.count {
-                    DispatchQueue.main.async {
-                        proxy.scrollTo(targetLine, anchor: .center)
+                .scrollBounceBehavior(.basedOnSize)
+                .background(SHColor.surfaceCode)
+                .onAppear {
+                    if let targetLine = highlightStart, targetLine > 1, targetLine <= lineCount {
+                        DispatchQueue.main.async {
+                            // Anchor X at leading (0) so 2D ScrollView never jumps horizontally
+                            // into the middle of long lines when jumping to #L<n>.
+                            proxy.scrollTo(targetLine, anchor: UnitPoint(x: 0, y: 0.5))
+                        }
                     }
                 }
             }
@@ -696,6 +726,7 @@ private struct FilePreviewSheet: View {
         isLoading = true
         loadError = nil
         preview = nil
+        highlightedDoc = nil
         imageData = nil
         let target = activeTarget
         do {
@@ -704,6 +735,15 @@ private struct FilePreviewSheet: View {
                 startLine: target.startLine,
                 endLine: target.endLine
             )
+            if (result.kind == "code" || result.kind == "markdown"), let content = result.content {
+                let fileName = target.fileName
+                highlightedDoc = await Task.detached(priority: .userInitiated) {
+                    SHCodeSyntaxHighlighter.highlight(
+                        content: content,
+                        fileName: fileName
+                    )
+                }.value
+            }
             preview = result
             isLoading = false
             if result.kind == "image" {
@@ -722,5 +762,35 @@ private struct FilePreviewSheet: View {
             try? await Task.sleep(for: .seconds(1.5))
             if copiedFeedback == label { copiedFeedback = nil }
         }
+    }
+}
+
+/// Deterministic layout sizing for `FilePreviewSheet` so 2D unwrapped scrolling stays flush-left
+/// and strictly bounded to the widest line in the file instead of drifting horizontally as rows load.
+enum FilePreviewLayoutMetrics {
+    static let monospacedCharWidth: CGFloat = {
+        #if canImport(UIKit)
+        let font = UIFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
+        return ("M" as NSString).size(withAttributes: [.font: font]).width
+        #else
+        return 7.6
+        #endif
+    }()
+
+    static func gutterWidth(lineCount: Int) -> CGFloat {
+        let digits = max(3, String(max(1, lineCount)).count)
+        return ceil(CGFloat(digits) * 7.4) + 12
+    }
+
+    static func unwrappedContentWidth(
+        viewportWidth: CGFloat,
+        gutterWidth: CGFloat,
+        maxLineChars: Int,
+        charWidth: CGFloat = monospacedCharWidth
+    ) -> CGFloat {
+        // Gutter + 8pt trailing padding + 1pt divider + 10pt code leading + code + 20pt trailing room
+        let codeWidth = ceil(CGFloat(max(0, maxLineChars)) * charWidth) + 30
+        let total = gutterWidth + 8 + 1 + codeWidth
+        return max(viewportWidth, total)
     }
 }

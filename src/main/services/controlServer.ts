@@ -1114,7 +1114,14 @@ export class ControlServer {
             // live working activity. Do NOT fabricate transient `mobile-opt-*` messages
             // that vanish on the next disk poll before the harness flushes.
             void this.hooks.watchSession?.('mobile-active', sessionId, 20).catch(() => {});
-            this.hooks.onMessageSent?.(sessionId);
+            const wasQueued =
+              result.queued === true ||
+              (mode === 'queue' &&
+                typeof result.dispatchedVia === 'string' &&
+                /\b(queued|queue|held|follow_up)\b/i.test(result.dispatchedVia));
+            if (!wasQueued) {
+              this.hooks.onMessageSent?.(sessionId);
+            }
           }
 
           sendJson(result);

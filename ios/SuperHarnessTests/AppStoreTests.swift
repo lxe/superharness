@@ -1957,4 +1957,150 @@ final class AppStoreTests: XCTestCase {
             accuracy: 0.01
         )
     }
+
+    func testCodeSyntaxHighlighterTokenizesAndHandlesMultilineAndUTF8() {
+        XCTAssertEqual(SHCodeSyntaxHighlighter.Language.detect(fileName: "SessionDetailView.swift"), .swift)
+        XCTAssertEqual(SHCodeSyntaxHighlighter.Language.detect(fileName: "dispatcher.ts"), .typescript)
+        XCTAssertEqual(SHCodeSyntaxHighlighter.Language.detect(fileName: "package.json"), .json)
+        XCTAssertEqual(SHCodeSyntaxHighlighter.Language.detect(fileName: "script.py"), .python)
+        XCTAssertEqual(SHCodeSyntaxHighlighter.Language.detect(fileName: "Makefile"), .shell)
+
+        let swiftSource = """
+        @MainActor
+        /* multi-line
+           block comment 🚀 */
+        public struct DemoView {
+            let count = 42
+            let title = "Hello 👋 \\(count)" // inline note
+        }
+        """
+        let doc = SHCodeSyntaxHighlighter.highlight(content: swiftSource, fileName: "DemoView.swift")
+        XCTAssertEqual(doc.language, .swift)
+        XCTAssertEqual(doc.lines.count, 7)
+
+        // Line 0: @MainActor attribute
+        XCTAssertTrue(doc.tokensByLine[0].contains(where: { $0.kind == .attribute }))
+        // Lines 1 and 2: multi-line block comment spans both lines cleanly with UTF-8 emoji
+        XCTAssertTrue(doc.tokensByLine[1].contains(where: { $0.kind == .comment }))
+        XCTAssertTrue(doc.tokensByLine[2].contains(where: { $0.kind == .comment }))
+        XCTAssertTrue(doc.lines[2].contains("🚀"))
+        // Line 3: keywords + PascalCase type
+        XCTAssertTrue(doc.tokensByLine[3].contains(where: { $0.kind == .keyword }))
+        XCTAssertTrue(doc.tokensByLine[3].contains(where: { $0.kind == .type }))
+        // Line 4: number literal
+        XCTAssertTrue(doc.tokensByLine[4].contains(where: { $0.kind == .number }))
+        // Line 5: string + inline comment
+        XCTAssertTrue(doc.tokensByLine[5].contains(where: { $0.kind == .string }))
+        XCTAssertTrue(doc.tokensByLine[5].contains(where: { $0.kind == .comment }))
+
+        // AttributedString materialization preserves exact line text including UTF-8 emoji & tabs.
+        for idx in doc.lines.indices {
+            let attr = doc.attributedLine(at: idx)
+            XCTAssertEqual(String(attr.characters), doc.lines[idx])
+        }
+
+        // Tab expansion + maxLineLength calculation
+        let tabbed = SHCodeSyntaxHighlighter.highlight(content: "\tlet x = 1\nshort", fileName: "a.swift")
+        XCTAssertEqual(tabbed.lines[0], "    let x = 1")
+        XCTAssertEqual(tabbed.maxLineLength, 13)
+    }
+
+    func testFilePreviewLayoutMetricsBoundsUnwrappedWidth() {
+        let narrowGutter = FilePreviewLayoutMetrics.gutterWidth(lineCount: 99)
+        let wideGutter = FilePreviewLayoutMetrics.gutterWidth(lineCount: 2500)
+        XCTAssertGreaterThan(wideGutter, narrowGutter)
+
+        // Short file fills at least viewportWidth so horizontal drag never collapses or drifts.
+        let shortWidth = FilePreviewLayoutMetrics.unwrappedContentWidth(
+            viewportWidth: 393,
+            gutterWidth: narrowGutter,
+            maxLineChars: 10
+        )
+        XCTAssertEqual(shortWidth, 393, accuracy: 0.01)
+
+        // Wide lines expand strictly beyond viewportWidth for smooth bounded horizontal scrolling.
+        let wideWidth = FilePreviewLayoutMetrics.unwrappedContentWidth(
+            viewportWidth: 393,
+            gutterWidth: wideGutter,
+            maxLineChars: 140
+        )
+        XCTAssertGreaterThan(wideWidth, 393)
+    }
+
+    @MainActor
+    func testMobileQueueForLaterHoldsInTrayWithoutChatBubbleAndReconciles() async {
+        let mock = MockSuperHarnessClient()
+        let store = AppStore(
+            client: mock,
+            keychain: InMemoryKeychainStore(),
+            defaults: UserDefaults(suiteName: "sh.test.queue.\(UUID().uuidString)")!,
+            environment: [:]
+        )
+        defer { store.stopEventStream() }
+
+        let sid = "antigravity:agy-ios-companion"
+        let oldTime = Date().timeIntervalSince1970 * 1000.0 - 60_000
+        let oldUser = UnifiedMessage(id: "u-old", role: .user, timestamp: oldTime, blocks: [.text(text: "continue")])
+        store.applyTranscriptUpdate(SessionTranscriptResult(
+            sessionId: sid,
+            messages: [oldUser],
+            totalCount: 1,
+            hasMore: false,
+            liveActivity: LiveActivityState(isWorking: true)
+        ))
+        XCTAssertTrue(store.isSessionBusy(sid))
+
+        // 1. Tapping Queue for Later while busy puts the item in queuedMessages(for:) — NOT as a user chat bubble!
+        // Even when the same text ("continue") appeared earlier in history, it must NOT be hidden.
+        await store.sendMessage(for: sid, text: "continue", attachments: [], mode: .queue)
+        XCTAssertEqual(store.messages(for: sid).count, 1, "Queued message must not render as a premature user bubble")
+        XCTAssertEqual(store.queuedMessages(for: sid).map(\.text), ["continue"])
+
+        // 2. Host echoes the held item with source: "super-harness" AND a transient source: "native" item.
+        // Only one "continue" appears (deduped), and the native steering echo stays hidden.
+        let now = Date().timeIntervalSince1970 * 1000.0
+        let hostHeld = QueuedMessageItem(id: "sh-held-1", text: "continue", createdAt: now, source: "super-harness")
+        let nativeEcho = QueuedMessageItem(id: "agy-q-1", text: "transient steer", createdAt: now, source: "native")
+        let imgOnly = QueuedMessageItem(
+            id: "sh-held-2",
+            text: "",
+            attachments: [ImageAttachment(name: "shot.jpg", path: "/tmp/shot.jpg", mimeType: "image/jpeg")],
+            createdAt: now + 10,
+            source: "super-harness"
+        )
+        store.applyTranscriptUpdate(SessionTranscriptResult(
+            sessionId: sid,
+            messages: [oldUser],
+            totalCount: 1,
+            hasMore: false,
+            liveActivity: LiveActivityState(isWorking: true, queuedMessages: [hostHeld, nativeEcho, imgOnly])
+        ))
+        XCTAssertEqual(store.queuedMessages(for: sid).map(\.id), ["sh-held-1", "sh-held-2"])
+        XCTAssertNil(store.optimisticQueuedBySessionId[sid], "Optimistic entry hands off cleanly to host super-harness queue")
+
+        // 3. Once the queued message is dequeued and persisted after createdAt, it disappears from the tray.
+        let delivered = UnifiedMessage(id: "u-new", role: .user, timestamp: now + 500, blocks: [.text(text: "continue")])
+        store.applyTranscriptUpdate(SessionTranscriptResult(
+            sessionId: sid,
+            messages: [oldUser, delivered],
+            totalCount: 2,
+            hasMore: false,
+            liveActivity: LiveActivityState(isWorking: true, queuedMessages: [imgOnly])
+        ))
+        XCTAssertEqual(store.queuedMessages(for: sid).map(\.id), ["sh-held-2"])
+
+        // 4. On an idle session, .queue sends immediately into the chat lane rather than holding in the tray.
+        let idleSid = "antigravity:idle-queue-test"
+        store.applyTranscriptUpdate(SessionTranscriptResult(
+            sessionId: idleSid,
+            messages: [],
+            totalCount: 0,
+            hasMore: false,
+            liveActivity: LiveActivityState(isWorking: false)
+        ))
+        let pendingIdle = store.submitMessage(for: idleSid, text: "immediate on idle", attachments: [], mode: .queue)
+        XCTAssertNotNil(pendingIdle)
+        XCTAssertTrue(store.queuedMessages(for: idleSid).isEmpty)
+        XCTAssertEqual(store.messages(for: idleSid).count, 1)
+    }
 }

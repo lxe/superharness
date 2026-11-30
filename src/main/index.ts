@@ -724,9 +724,36 @@ const harnessUpdates = new HarnessUpdateService({
 });
 registry.setUpdateLookup((detection) => harnessUpdates.infoFor(detection));
 
+const markSessionDispatched = (sessionId: string) => {
+  if (!sessionId.startsWith('master:')) {
+    const now = Date.now();
+    liveWorkingSessionIds.add(sessionId);
+    liveWorkingAddedAt.set(sessionId, now);
+    workingTracker.markWorking(sessionId, now);
+    sessionNotifiedInputIds.delete(sessionId);
+    broadcastActivityIfChanged();
+  }
+  if (liveSyncRef) {
+    setTimeout(() => liveSyncRef?.notifyExternalActivity(sessionId), 400);
+    setTimeout(() => liveSyncRef?.notifyExternalActivity(sessionId), 1500);
+  }
+};
+
 const dispatcher = new HarnessDispatcher(registry, store, emitStream, () => {
   void refreshAndBroadcast();
 });
+dispatcher.setIsWorkingLookup(
+  (id) => activeStreamingSessionIds.has(id) || liveWorkingSessionIds.has(id)
+);
+dispatcher.setOnHeldChanged((id) => {
+  registry.noteActivity(id);
+  registry.invalidateTranscriptCache(id);
+  liveSyncRef?.notifyExternalActivity(id);
+});
+dispatcher.setOnHeldDispatched((id) => {
+  markSessionDispatched(id);
+});
+registry.setHeldMessagesLookup((id) => dispatcher.getHeldMessages(id));
 
 // A model or effort picked for a terminal Claude takes effect by restarting it in place when idle.
 const liveModelApplier = new LiveModelApplier({
@@ -767,18 +794,7 @@ const controlServer = new ControlServer(
       return dispatcher.sendToSession(sessionId, prompt, attachments, opts);
     },
     onMessageSent: (sessionId) => {
-      if (!sessionId.startsWith('master:')) {
-        const now = Date.now();
-        liveWorkingSessionIds.add(sessionId);
-        liveWorkingAddedAt.set(sessionId, now);
-        workingTracker.markWorking(sessionId, now);
-        sessionNotifiedInputIds.delete(sessionId);
-        broadcastActivityIfChanged();
-      }
-      if (liveSyncRef) {
-        setTimeout(() => liveSyncRef?.notifyExternalActivity(sessionId), 400);
-        setTimeout(() => liveSyncRef?.notifyExternalActivity(sessionId), 1500);
-      }
+      markSessionDispatched(sessionId);
     },
     abortRun: async (sessionId) => {
       if (sessionId === 'master:root' && masterEngineRef) {

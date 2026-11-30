@@ -1412,3 +1412,792 @@ public struct SHCodeFenceCard: View {
         )
     }
 }
+
+// MARK: - Fast Single-Pass Code Syntax Highlighter
+
+/// Zero-dependency, O(n) UTF-8 lexical scanner for source files in `FilePreviewSheet`.
+/// Scans the full file once (preserving multi-line comments/strings across line boundaries)
+/// into lightweight byte-offset spans, then materializes `AttributedString` per visible line
+/// on demand so even 2,000+ line files open and scroll at 120Hz.
+public enum SHCodeSyntaxHighlighter {
+    public enum Language: String, Sendable, Equatable {
+        case swift
+        case typescript
+        case python
+        case rust
+        case go
+        case cFamily
+        case shell
+        case json
+        case yaml
+        case markup
+        case css
+        case sql
+        case markdown
+        case plain
+
+        public static func detect(fileName: String, hint: String? = nil) -> Language {
+            if let hint, !hint.isEmpty {
+                let h = hint.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+                if let matched = fromToken(h) { return matched }
+            }
+            let lower = fileName.lowercased()
+            if lower == "dockerfile" || lower == "makefile" || lower.hasSuffix(".mk") { return .shell }
+            if lower == "podfile" || lower == "gemfile" { return .python }
+            let ext = (lower as NSString).pathExtension
+            return fromToken(ext) ?? .plain
+        }
+
+        private static func fromToken(_ token: String) -> Language? {
+            switch token {
+            case "swift": return .swift
+            case "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "typescript", "javascript": return .typescript
+            case "py", "pyi", "python", "rb", "ruby": return .python
+            case "rs", "rust": return .rust
+            case "go", "golang": return .go
+            case "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "m", "mm", "java", "kt", "kts", "cs", "zig", "dart":
+                return .cFamily
+            case "sh", "bash", "zsh", "fish", "shell", "env", "conf", "ini": return .shell
+            case "json", "jsonc", "jsonl", "arb": return .json
+            case "yml", "yaml", "toml": return .yaml
+            case "html", "htm", "xml", "svg", "plist", "xcconfig", "entitlements", "storyboard", "xib":
+                return .markup
+            case "css", "scss", "sass", "less": return .css
+            case "sql": return .sql
+            case "md", "markdown", "mdx": return .markdown
+            default: return nil
+            }
+        }
+    }
+
+    public enum TokenKind: UInt8, Sendable, Equatable {
+        case keyword
+        case type
+        case string
+        case number
+        case comment
+        case attribute
+        case function
+        case property
+    }
+
+    public struct TokenSpan: Sendable, Equatable {
+        /// UTF-8 byte offset range within the line.
+        public let start: Int
+        public let end: Int
+        public let kind: TokenKind
+
+        public init(start: Int, end: Int, kind: TokenKind) {
+            self.start = start
+            self.end = end
+            self.kind = kind
+        }
+    }
+
+    public struct HighlightedDocument: Sendable {
+        public let lines: [String]
+        public let tokensByLine: [[TokenSpan]]
+        public let maxLineLength: Int
+        public let language: Language
+
+        public func attributedLine(at index: Int) -> AttributedString {
+            guard index >= 0 && index < lines.count else { return AttributedString(" ") }
+            let line = lines[index]
+            if line.isEmpty { return AttributedString(" ") }
+            let spans = tokensByLine[index]
+            if spans.isEmpty {
+                var plain = AttributedString(line)
+                plain.foregroundColor = SHColor.inkPrimary
+                return plain
+            }
+            return SHCodeSyntaxHighlighter.buildAttributedString(line: line, spans: spans)
+        }
+    }
+
+    // Obsidian-harmonized palette (high contrast on #0E1015, zero purple to match SHColor).
+    public static func color(for kind: TokenKind) -> Color {
+        switch kind {
+        case .keyword: return Color(hex: 0xF28B82)   // warm coral
+        case .type: return Color(hex: 0xFFAB70)      // soft amber
+        case .string: return Color(hex: 0x85E89D)    // crisp mint
+        case .number: return Color(hex: 0x7DD3FC)    // sky cyan
+        case .comment: return Color(hex: 0x6E7681)   // cool slate
+        case .attribute: return Color(hex: 0xFBBF24) // warm gold
+        case .function: return Color(hex: 0x79B8FF)  // bright blue
+        case .property: return Color(hex: 0xB9D4F5)  // soft ice
+        }
+    }
+
+    public static func highlight(
+        content: String,
+        fileName: String,
+        languageHint: String? = nil
+    ) -> HighlightedDocument {
+        let language = Language.detect(fileName: fileName, hint: languageHint)
+        let normalized = content
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let rawLines = normalized.split(separator: "\n", omittingEmptySubsequences: false)
+        var lines: [String] = []
+        lines.reserveCapacity(rawLines.count)
+        var maxLen = 0
+        for sub in rawLines {
+            let expanded = sub.contains("\t") ? sub.replacingOccurrences(of: "\t", with: "    ") : String(sub)
+            let count = expanded.count
+            if count > maxLen { maxLen = count }
+            lines.append(expanded)
+        }
+
+        var tokensByLine: [[TokenSpan]] = []
+        tokensByLine.reserveCapacity(lines.count)
+
+        if language == .plain {
+            tokensByLine = Array(repeating: [], count: lines.count)
+            return HighlightedDocument(lines: lines, tokensByLine: tokensByLine, maxLineLength: maxLen, language: language)
+        }
+
+        var state = ScannerState()
+        for line in lines {
+            if line.isEmpty {
+                tokensByLine.append([])
+                continue
+            }
+            tokensByLine.append(scanLine(line, language: language, state: &state))
+        }
+
+        return HighlightedDocument(lines: lines, tokensByLine: tokensByLine, maxLineLength: maxLen, language: language)
+    }
+
+    static func buildAttributedString(line: String, spans: [TokenSpan]) -> AttributedString {
+        var result = AttributedString()
+        let utf8 = line.utf8
+        let totalBytes = utf8.count
+        var cursorIdx = utf8.startIndex
+        var cursorByte = 0
+
+        @inline(__always)
+        func advance(to targetByte: Int) -> String.UTF8View.Index {
+            let clamped = min(max(targetByte, cursorByte), totalBytes)
+            let delta = clamped - cursorByte
+            if delta > 0 {
+                cursorIdx = utf8.index(cursorIdx, offsetBy: delta)
+                cursorByte = clamped
+            }
+            return cursorIdx
+        }
+
+        for span in spans {
+            let s = max(span.start, cursorByte)
+            let e = min(span.end, totalBytes)
+            if e <= s { continue }
+            if s > cursorByte {
+                let startIdx = cursorIdx
+                let endIdx = advance(to: s)
+                let sub = String(line[startIdx..<endIdx])
+                var part = AttributedString(sub)
+                part.foregroundColor = SHColor.inkPrimary
+                result.append(part)
+            }
+            let tokStart = advance(to: s)
+            let tokEnd = advance(to: e)
+            let chunk = String(line[tokStart..<tokEnd])
+            var part = AttributedString(chunk)
+            part.foregroundColor = color(for: span.kind)
+            result.append(part)
+        }
+
+        if cursorByte < totalBytes {
+            let tail = String(line[cursorIdx..<utf8.endIndex])
+            var part = AttributedString(tail)
+            part.foregroundColor = SHColor.inkPrimary
+            result.append(part)
+        }
+        return result
+    }
+
+    // MARK: - Stateful UTF-8 Scanner
+
+    private struct ScannerState {
+        var blockCommentDepth: Int = 0
+        var inHtmlComment: Bool = false
+        var multiQuoteChar: UInt8 = 0 // `"` or `'` for triple-quoted strings, `` ` `` for JS template
+    }
+
+    private static func scanLine(_ line: String, language: Language, state: inout ScannerState) -> [TokenSpan] {
+        switch language {
+        case .json:
+            return scanJSONLine(line)
+        case .yaml:
+            return scanYAMLLine(line)
+        case .markdown:
+            return scanMarkdownLine(line)
+        case .markup:
+            return scanMarkupLine(line, state: &state)
+        default:
+            return scanCodeLine(line, language: language, state: &state)
+        }
+    }
+
+    private static func scanCodeLine(_ line: String, language: Language, state: inout ScannerState) -> [TokenSpan] {
+        let bytes = Array(line.utf8)
+        let n = bytes.count
+        var i = 0
+        var spans: [TokenSpan] = []
+
+        let supportsSlashComments = language != .python && language != .shell && language != .sql
+        let supportsHashComments = language == .python || language == .shell
+        let supportsDashComments = language == .sql
+        let supportsNestedBlockComments = language == .swift || language == .rust
+        let supportsBacktickTemplates = language == .typescript || language == .go
+        let supportsSingleQuotedStrings = language == .typescript || language == .python || language == .shell || language == .sql || language == .css
+        let keywords = keywordSet(for: language)
+
+        while i < n {
+            // Continue multi-line block comment
+            if state.blockCommentDepth > 0 {
+                let start = i
+                while i < n && state.blockCommentDepth > 0 {
+                    if supportsNestedBlockComments && i + 1 < n && bytes[i] == 47 && bytes[i + 1] == 42 {
+                        state.blockCommentDepth += 1
+                        i += 2
+                    } else if i + 1 < n && bytes[i] == 42 && bytes[i + 1] == 47 {
+                        state.blockCommentDepth -= 1
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                }
+                spans.append(TokenSpan(start: start, end: i, kind: .comment))
+                continue
+            }
+
+            // Continue multi-line string (""" / ''' / `)
+            if state.multiQuoteChar != 0 {
+                let start = i
+                let q = state.multiQuoteChar
+                if q == 96 { // backtick template
+                    while i < n {
+                        if bytes[i] == 92 && i + 1 < n { i += 2; continue }
+                        if bytes[i] == 96 { i += 1; state.multiQuoteChar = 0; break }
+                        i += 1
+                    }
+                } else {
+                    while i < n {
+                        if bytes[i] == 92 && i + 1 < n { i += 2; continue }
+                        if i + 2 < n && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                            i += 3
+                            state.multiQuoteChar = 0
+                            break
+                        }
+                        i += 1
+                    }
+                }
+                spans.append(TokenSpan(start: start, end: i, kind: .string))
+                continue
+            }
+
+            let b = bytes[i]
+
+            // Whitespace skip
+            if b == 32 || b == 9 {
+                i += 1
+                continue
+            }
+
+            // Comments: // and /* */
+            if supportsSlashComments && b == 47 && i + 1 < n {
+                if bytes[i + 1] == 47 {
+                    spans.append(TokenSpan(start: i, end: n, kind: .comment))
+                    break
+                } else if bytes[i + 1] == 42 {
+                    let start = i
+                    i += 2
+                    state.blockCommentDepth = 1
+                    while i < n && state.blockCommentDepth > 0 {
+                        if supportsNestedBlockComments && i + 1 < n && bytes[i] == 47 && bytes[i + 1] == 42 {
+                            state.blockCommentDepth += 1
+                            i += 2
+                        } else if i + 1 < n && bytes[i] == 42 && bytes[i + 1] == 47 {
+                            state.blockCommentDepth -= 1
+                            i += 2
+                        } else {
+                            i += 1
+                        }
+                    }
+                    spans.append(TokenSpan(start: start, end: i, kind: .comment))
+                    continue
+                }
+            }
+
+            // Comments: # (Python, Shell) or directives (#if, #include)
+            if b == 35 { // '#'
+                if supportsHashComments {
+                    spans.append(TokenSpan(start: i, end: n, kind: .comment))
+                    break
+                } else if language == .css {
+                    // Hex color or ID selector
+                    let start = i
+                    i += 1
+                    while i < n && isIdentCont(bytes[i]) { i += 1 }
+                    spans.append(TokenSpan(start: start, end: i, kind: .number))
+                    continue
+                } else if language == .swift || language == .cFamily || language == .rust {
+                    let start = i
+                    i += 1
+                    while i < n && (isIdentCont(bytes[i]) || bytes[i] == 91) {
+                        if bytes[i] == 91 { break }
+                        i += 1
+                    }
+                    if i > start + 1 {
+                        spans.append(TokenSpan(start: start, end: i, kind: .attribute))
+                        continue
+                    }
+                }
+            }
+
+            // SQL -- line comment
+            if supportsDashComments && b == 45 && i + 1 < n && bytes[i + 1] == 45 {
+                spans.append(TokenSpan(start: i, end: n, kind: .comment))
+                break
+            }
+
+            // Attributes / decorators (@MainActor, @State, @media)
+            if b == 64 && i + 1 < n && isIdentStart(bytes[i + 1]) {
+                let start = i
+                i += 1
+                while i < n && isIdentCont(bytes[i]) { i += 1 }
+                spans.append(TokenSpan(start: start, end: i, kind: .attribute))
+                continue
+            }
+
+            // Shell variables ($FOO / ${FOO})
+            if language == .shell && b == 36 && i + 1 < n {
+                let start = i
+                i += 1
+                if bytes[i] == 123 { // '{'
+                    while i < n && bytes[i] != 125 { i += 1 }
+                    if i < n { i += 1 }
+                } else {
+                    while i < n && isIdentCont(bytes[i]) { i += 1 }
+                }
+                spans.append(TokenSpan(start: start, end: i, kind: .property))
+                continue
+            }
+
+            // Strings: "...", '...', `...`, """..."""
+            if b == 34 || (b == 39 && supportsSingleQuotedStrings) || (b == 96 && supportsBacktickTemplates) {
+                let start = i
+                let quote = b
+                if quote != 96 && i + 2 < n && bytes[i + 1] == quote && bytes[i + 2] == quote {
+                    i += 3
+                    state.multiQuoteChar = quote
+                    while i < n {
+                        if bytes[i] == 92 && i + 1 < n { i += 2; continue }
+                        if i + 2 < n && bytes[i] == quote && bytes[i + 1] == quote && bytes[i + 2] == quote {
+                            i += 3
+                            state.multiQuoteChar = 0
+                            break
+                        }
+                        i += 1
+                    }
+                    spans.append(TokenSpan(start: start, end: i, kind: .string))
+                    continue
+                }
+                i += 1
+                var closed = false
+                while i < n {
+                    if bytes[i] == 92 && i + 1 < n { i += 2; continue }
+                    if bytes[i] == quote {
+                        i += 1
+                        closed = true
+                        break
+                    }
+                    i += 1
+                }
+                if !closed && quote == 96 {
+                    state.multiQuoteChar = 96
+                }
+                spans.append(TokenSpan(start: start, end: i, kind: .string))
+                continue
+            }
+
+            // Numbers (0x..., 0b..., floats, underscore separators)
+            if isDigit(b) {
+                let start = i
+                if b == 48 && i + 1 < n && (bytes[i + 1] == 120 || bytes[i + 1] == 88 || bytes[i + 1] == 98 || bytes[i + 1] == 66) {
+                    i += 2
+                    while i < n && (isHexDigit(bytes[i]) || bytes[i] == 95) { i += 1 }
+                } else {
+                    while i < n && (isDigit(bytes[i]) || bytes[i] == 95) { i += 1 }
+                    if i + 1 < n && bytes[i] == 46 && isDigit(bytes[i + 1]) {
+                        i += 1
+                        while i < n && (isDigit(bytes[i]) || bytes[i] == 95) { i += 1 }
+                    }
+                    if i < n && (bytes[i] == 101 || bytes[i] == 69) {
+                        var j = i + 1
+                        if j < n && (bytes[j] == 43 || bytes[j] == 45) { j += 1 }
+                        if j < n && isDigit(bytes[j]) {
+                            i = j
+                            while i < n && (isDigit(bytes[i]) || bytes[i] == 95) { i += 1 }
+                        }
+                    }
+                }
+                // CSS unit suffix (px, rem, em, %, vh)
+                if language == .css {
+                    while i < n && (isAsciiLetter(bytes[i]) || bytes[i] == 37) { i += 1 }
+                }
+                spans.append(TokenSpan(start: start, end: i, kind: .number))
+                continue
+            }
+
+            // Identifiers, keywords, types, functions, member properties
+            if isIdentStart(bytes[i]) {
+                let start = i
+                let precededByDot = start > 0 && bytes[start - 1] == 46
+                while i < n && isIdentCont(bytes[i]) { i += 1 }
+                let word = String(decoding: bytes[start..<i], as: UTF8.self)
+                let lookup = language == .sql ? word.uppercased() : word
+
+                if !precededByDot && keywords.contains(lookup) {
+                    spans.append(TokenSpan(start: start, end: i, kind: .keyword))
+                } else if !precededByDot && (lookup == "true" || lookup == "false" || lookup == "nil" || lookup == "null" || lookup == "None" || lookup == "True" || lookup == "False" || lookup == "undefined" || lookup == "NaN") {
+                    spans.append(TokenSpan(start: start, end: i, kind: .number))
+                } else if language == .css && i < n && bytes[i] == 58 { // CSS property:
+                    spans.append(TokenSpan(start: start, end: i, kind: .property))
+                } else {
+                    // Peek past spaces to see if this is a function call `foo(`
+                    var peek = i
+                    while peek < n && bytes[peek] == 32 { peek += 1 }
+                    let isCall = peek < n && bytes[peek] == 40 // '('
+                    let first = bytes[start]
+                    if first >= 65 && first <= 90 && !isCall {
+                        spans.append(TokenSpan(start: start, end: i, kind: .type))
+                    } else if isCall {
+                        spans.append(TokenSpan(start: start, end: i, kind: .function))
+                    } else if precededByDot {
+                        spans.append(TokenSpan(start: start, end: i, kind: .property))
+                    }
+                }
+                continue
+            }
+
+            i += 1
+        }
+
+        return spans
+    }
+
+    private static func scanJSONLine(_ line: String) -> [TokenSpan] {
+        let bytes = Array(line.utf8)
+        let n = bytes.count
+        var i = 0
+        var spans: [TokenSpan] = []
+
+        while i < n {
+            let b = bytes[i]
+            if b == 47 && i + 1 < n && bytes[i + 1] == 47 {
+                spans.append(TokenSpan(start: i, end: n, kind: .comment))
+                break
+            }
+            if b == 34 { // '"'
+                let start = i
+                i += 1
+                while i < n {
+                    if bytes[i] == 92 && i + 1 < n { i += 2; continue }
+                    if bytes[i] == 34 { i += 1; break }
+                    i += 1
+                }
+                var peek = i
+                while peek < n && (bytes[peek] == 32 || bytes[peek] == 9) { peek += 1 }
+                let isKey = peek < n && bytes[peek] == 58 // ':'
+                spans.append(TokenSpan(start: start, end: i, kind: isKey ? .function : .string))
+                continue
+            }
+            if isDigit(b) || (b == 45 && i + 1 < n && isDigit(bytes[i + 1])) {
+                let start = i
+                i += 1
+                while i < n && (isDigit(bytes[i]) || bytes[i] == 46 || bytes[i] == 101 || bytes[i] == 69 || bytes[i] == 43 || bytes[i] == 45) {
+                    i += 1
+                }
+                spans.append(TokenSpan(start: start, end: i, kind: .number))
+                continue
+            }
+            if isAsciiLetter(b) {
+                let start = i
+                while i < n && isAsciiLetter(bytes[i]) { i += 1 }
+                let word = String(decoding: bytes[start..<i], as: UTF8.self)
+                if word == "true" || word == "false" || word == "null" {
+                    spans.append(TokenSpan(start: start, end: i, kind: .keyword))
+                }
+                continue
+            }
+            i += 1
+        }
+        return spans
+    }
+
+    private static func scanYAMLLine(_ line: String) -> [TokenSpan] {
+        let bytes = Array(line.utf8)
+        let n = bytes.count
+        var i = 0
+        var spans: [TokenSpan] = []
+
+        while i < n && (bytes[i] == 32 || bytes[i] == 9) { i += 1 }
+        if i >= n { return spans }
+
+        if bytes[i] == 35 { // '#'
+            return [TokenSpan(start: i, end: n, kind: .comment)]
+        }
+        // TOML [section]
+        if bytes[i] == 91 {
+            let start = i
+            while i < n && bytes[i] != 93 { i += 1 }
+            if i < n { i += 1 }
+            spans.append(TokenSpan(start: start, end: i, kind: .type))
+            return spans
+        }
+
+        // Skip leading list dash `- `
+        if bytes[i] == 45 && i + 1 < n && bytes[i + 1] == 32 {
+            i += 2
+            while i < n && bytes[i] == 32 { i += 1 }
+        }
+
+        // Check for key: or key =
+        let keyStart = i
+        var scan = i
+        while scan < n && bytes[scan] != 58 && bytes[scan] != 61 && bytes[scan] != 35 && bytes[scan] != 34 && bytes[scan] != 39 {
+            scan += 1
+        }
+        if scan > keyStart && scan < n && (bytes[scan] == 58 || bytes[scan] == 61) {
+            var keyEnd = scan
+            while keyEnd > keyStart && bytes[keyEnd - 1] == 32 { keyEnd -= 1 }
+            spans.append(TokenSpan(start: keyStart, end: keyEnd, kind: .function))
+            i = scan + 1
+        }
+
+        // Value portion
+        while i < n {
+            let b = bytes[i]
+            if b == 35 && (i == 0 || bytes[i - 1] == 32) {
+                spans.append(TokenSpan(start: i, end: n, kind: .comment))
+                break
+            }
+            if b == 34 || b == 39 {
+                let start = i
+                let q = b
+                i += 1
+                while i < n {
+                    if bytes[i] == 92 && i + 1 < n { i += 2; continue }
+                    if bytes[i] == q { i += 1; break }
+                    i += 1
+                }
+                spans.append(TokenSpan(start: start, end: i, kind: .string))
+                continue
+            }
+            if isDigit(b) {
+                let start = i
+                while i < n && (isDigit(bytes[i]) || bytes[i] == 46 || bytes[i] == 95) { i += 1 }
+                spans.append(TokenSpan(start: start, end: i, kind: .number))
+                continue
+            }
+            if isAsciiLetter(b) {
+                let start = i
+                while i < n && (isIdentCont(bytes[i]) || bytes[i] == 45) { i += 1 }
+                let word = String(decoding: bytes[start..<i], as: UTF8.self).lowercased()
+                if word == "true" || word == "false" || word == "null" || word == "yes" || word == "no" {
+                    spans.append(TokenSpan(start: start, end: i, kind: .keyword))
+                }
+                continue
+            }
+            i += 1
+        }
+        return spans
+    }
+
+    private static func scanMarkupLine(_ line: String, state: inout ScannerState) -> [TokenSpan] {
+        let bytes = Array(line.utf8)
+        let n = bytes.count
+        var i = 0
+        var spans: [TokenSpan] = []
+
+        while i < n {
+            if state.inHtmlComment {
+                let start = i
+                while i < n {
+                    if i + 2 < n && bytes[i] == 45 && bytes[i + 1] == 45 && bytes[i + 2] == 62 {
+                        i += 3
+                        state.inHtmlComment = false
+                        break
+                    }
+                    i += 1
+                }
+                spans.append(TokenSpan(start: start, end: i, kind: .comment))
+                continue
+            }
+            if bytes[i] == 60 { // '<'
+                if i + 3 < n && bytes[i + 1] == 33 && bytes[i + 2] == 45 && bytes[i + 3] == 45 {
+                    let start = i
+                    i += 4
+                    state.inHtmlComment = true
+                    while i < n {
+                        if i + 2 < n && bytes[i] == 45 && bytes[i + 1] == 45 && bytes[i + 2] == 62 {
+                            i += 3
+                            state.inHtmlComment = false
+                            break
+                        }
+                        i += 1
+                    }
+                    spans.append(TokenSpan(start: start, end: i, kind: .comment))
+                    continue
+                }
+                // Tag name
+                i += 1
+                if i < n && (bytes[i] == 47 || bytes[i] == 63 || bytes[i] == 33) { i += 1 }
+                let tagStart = i
+                while i < n && (isIdentCont(bytes[i]) || bytes[i] == 45 || bytes[i] == 58) { i += 1 }
+                if i > tagStart {
+                    spans.append(TokenSpan(start: tagStart, end: i, kind: .keyword))
+                }
+                // Attributes inside tag
+                while i < n && bytes[i] != 62 {
+                    if bytes[i] == 34 || bytes[i] == 39 {
+                        let s = i
+                        let q = bytes[i]
+                        i += 1
+                        while i < n && bytes[i] != q { i += 1 }
+                        if i < n { i += 1 }
+                        spans.append(TokenSpan(start: s, end: i, kind: .string))
+                    } else if isIdentStart(bytes[i]) {
+                        let s = i
+                        while i < n && (isIdentCont(bytes[i]) || bytes[i] == 45 || bytes[i] == 58) { i += 1 }
+                        spans.append(TokenSpan(start: s, end: i, kind: .attribute))
+                    } else {
+                        i += 1
+                    }
+                }
+                if i < n { i += 1 }
+                continue
+            }
+            i += 1
+        }
+        return spans
+    }
+
+    private static func scanMarkdownLine(_ line: String) -> [TokenSpan] {
+        let bytes = Array(line.utf8)
+        let n = bytes.count
+        var i = 0
+        while i < n && bytes[i] == 32 { i += 1 }
+        if i >= n { return [] }
+        if bytes[i] == 35 { // '#' heading
+            return [TokenSpan(start: i, end: n, kind: .function)]
+        }
+        if bytes[i] == 96 && i + 2 < n && bytes[i + 1] == 96 && bytes[i + 2] == 96 {
+            return [TokenSpan(start: i, end: n, kind: .attribute)]
+        }
+        if bytes[i] == 62 { // '>' blockquote
+            return [TokenSpan(start: i, end: n, kind: .comment)]
+        }
+        var spans: [TokenSpan] = []
+        while i < n {
+            if bytes[i] == 96 {
+                let s = i
+                i += 1
+                while i < n && bytes[i] != 96 { i += 1 }
+                if i < n { i += 1 }
+                spans.append(TokenSpan(start: s, end: i, kind: .string))
+            } else {
+                i += 1
+            }
+        }
+        return spans
+    }
+
+    @inline(__always) private static func isDigit(_ b: UInt8) -> Bool { b >= 48 && b <= 57 }
+    @inline(__always) private static func isAsciiLetter(_ b: UInt8) -> Bool {
+        (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+    }
+    @inline(__always) private static func isIdentStart(_ b: UInt8) -> Bool { isAsciiLetter(b) || b == 95 }
+    @inline(__always) private static func isIdentCont(_ b: UInt8) -> Bool { isIdentStart(b) || isDigit(b) }
+    @inline(__always) private static func isHexDigit(_ b: UInt8) -> Bool {
+        isDigit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+    }
+
+    private static func keywordSet(for language: Language) -> Set<String> {
+        switch language {
+        case .swift:
+            return [
+                "actor", "any", "as", "associatedtype", "async", "await", "break", "case", "catch",
+                "class", "continue", "default", "defer", "deinit", "do", "else", "enum", "extension",
+                "fallthrough", "fileprivate", "for", "func", "get", "guard", "if", "import", "in",
+                "indirect", "init", "inout", "internal", "is", "isolated", "let", "mutating",
+                "nonisolated", "open", "operator", "override", "package", "private", "protocol",
+                "public", "repeat", "required", "rethrows", "return", "self", "Self", "set", "some",
+                "static", "struct", "subscript", "super", "switch", "throw", "throws", "try",
+                "typealias", "unowned", "var", "weak", "where", "while",
+            ]
+        case .typescript:
+            return [
+                "abstract", "as", "async", "await", "break", "case", "catch", "class", "const",
+                "continue", "debugger", "declare", "default", "delete", "do", "else", "enum",
+                "export", "extends", "finally", "for", "from", "function", "get", "if", "implements",
+                "import", "in", "infer", "instanceof", "interface", "is", "keyof", "let", "module",
+                "namespace", "never", "new", "of", "override", "private", "protected", "public",
+                "readonly", "return", "satisfies", "set", "static", "super", "switch", "this",
+                "throw", "try", "type", "typeof", "unknown", "var", "void", "while", "with", "yield",
+            ]
+        case .python:
+            return [
+                "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del",
+                "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in",
+                "is", "lambda", "match", "nonlocal", "not", "or", "pass", "raise", "return", "self",
+                "try", "while", "with", "yield",
+            ]
+        case .rust:
+            return [
+                "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+                "extern", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move",
+                "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait",
+                "type", "unsafe", "use", "where", "while",
+            ]
+        case .go:
+            return [
+                "break", "case", "chan", "const", "continue", "default", "defer", "else",
+                "fallthrough", "for", "func", "go", "goto", "if", "import", "interface", "map",
+                "package", "range", "return", "select", "struct", "switch", "type", "var",
+            ]
+        case .cFamily:
+            return [
+                "abstract", "auto", "bool", "break", "case", "catch", "char", "class", "const",
+                "constexpr", "continue", "default", "delete", "do", "double", "else", "enum",
+                "explicit", "extern", "final", "float", "for", "friend", "fun", "goto", "if",
+                "implements", "import", "inline", "int", "interface", "internal", "long", "namespace",
+                "new", "noexcept", "nullptr", "object", "operator", "override", "package", "private",
+                "protected", "public", "return", "short", "signed", "sizeof", "static", "struct",
+                "super", "switch", "template", "this", "throw", "throws", "try", "typedef",
+                "typename", "union", "unsigned", "using", "val", "var", "virtual", "void", "volatile",
+                "when", "while",
+            ]
+        case .shell:
+            return [
+                "case", "do", "done", "elif", "else", "esac", "export", "fi", "for", "function",
+                "if", "in", "local", "readonly", "return", "set", "shift", "then", "unset", "until",
+                "while",
+            ]
+        case .sql:
+            return [
+                "ADD", "ALL", "ALTER", "AND", "AS", "ASC", "BEGIN", "BETWEEN", "BY", "CASE",
+                "COMMIT", "CREATE", "DELETE", "DESC", "DISTINCT", "DROP", "ELSE", "END", "EXISTS",
+                "FROM", "GROUP", "HAVING", "IN", "INDEX", "INNER", "INSERT", "INTO", "IS", "JOIN",
+                "LEFT", "LIMIT", "NOT", "NULL", "OFFSET", "ON", "OR", "ORDER", "OUTER", "PRIMARY",
+                "REFERENCES", "RIGHT", "ROLLBACK", "SELECT", "SET", "TABLE", "THEN", "UNION",
+                "UNIQUE", "UPDATE", "VALUES", "VIEW", "WHEN", "WHERE", "WITH",
+            ]
+        case .css:
+            return ["important", "from", "to", "and", "not", "only", "or"]
+        default:
+            return []
+        }
+    }
+}

@@ -377,6 +377,10 @@ public final class AppStore {
     /// The text item the last streamed delta belonged to, for sessions whose harness says.
     private var streamingItemIdBySessionId: [String: String] = [:]
     public var pendingOutgoingBySessionId: [String: [PendingOutgoingMessage]] = [:]
+    /// Explicitly queued messages ("Queue for Later") held until the current turn finishes.
+    /// Kept separate from `pendingOutgoingBySessionId` so they render in `QueuedMessagesTrayView`
+    /// rather than prematurely appearing as sent user chat bubbles.
+    public var optimisticQueuedBySessionId: [String: [QueuedMessageItem]] = [:]
     public var sendingSessionIds: Set<String> = []
     /// Unsent composer text per session id, plus `newThreadDraftKey` for the New Chat page.
     /// Kept until the message is sent or the user deletes it; saved to disk when persistence is enabled.
@@ -1648,6 +1652,7 @@ public final class AppStore {
     public func applyTranscriptUpdate(_ tr: SessionTranscriptResult) -> Bool {
         let previousAssistantId = transcriptsBySessionId[tr.sessionId]?.messages.last(where: { $0.role == .assistant })?.id
         reconcilePendingOutgoing(for: tr.sessionId, transcript: tr)
+        reconcileOptimisticQueued(for: tr.sessionId, transcript: tr)
         if let isWorking = tr.liveActivity?.isWorking {
             if isWorking {
                 lastWorkingTranscriptAt[tr.sessionId] = Date()
@@ -2706,6 +2711,93 @@ public final class AppStore {
         transcriptsBySessionId[sessionId]?.liveActivity
     }
 
+    /// Explicitly queued messages to render in `QueuedMessagesTrayView` for a session.
+    /// Excludes harness-internal transient steering handoffs (`source == "native"`),
+    /// active steer pending bubbles, and items already persisted into the transcript after they were queued.
+    public func queuedMessages(for sessionId: String) -> [QueuedMessageItem] {
+        let transcript = transcriptsBySessionId[sessionId]
+        return Self.resolveQueuedMessages(
+            hostQueued: transcript?.liveActivity?.queuedMessages ?? [],
+            optimisticQueued: optimisticQueuedBySessionId[sessionId] ?? [],
+            persistedMessages: transcript?.messages ?? [],
+            activePending: pendingOutgoingBySessionId[sessionId] ?? []
+        )
+    }
+
+    public static func resolveQueuedMessages(
+        hostQueued: [QueuedMessageItem],
+        optimisticQueued: [QueuedMessageItem],
+        persistedMessages: [UnifiedMessage],
+        activePending: [PendingOutgoingMessage] = []
+    ) -> [QueuedMessageItem] {
+        let recentUserMsgs = persistedMessages.filter {
+            $0.role == .user && !$0.id.hasPrefix("mobile-opt-") && !$0.id.hasPrefix("pending-")
+        }
+        let activeSteerNorms: Set<String> = Set(
+            activePending
+                .filter { $0.mode == .steer }
+                .map { normalizeForDedup($0.text) }
+                .filter { !$0.isEmpty }
+        )
+
+        func hasContent(_ item: QueuedMessageItem) -> Bool {
+            !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !(item.attachments ?? []).isEmpty
+        }
+
+        func matchesPersisted(_ item: QueuedMessageItem) -> Bool {
+            guard item.createdAt > 0 else { return false }
+            let itemNorm = normalizeForDedup(item.text)
+            let itemAttCount = item.attachments?.count ?? 0
+            return recentUserMsgs.contains { msg in
+                guard msg.timestamp >= item.createdAt - 5_000 else { return false }
+                let msgNorm = normalizeForDedup(extractPlainText(from: msg))
+                if !itemNorm.isEmpty {
+                    return msgNorm == itemNorm
+                }
+                if itemAttCount > 0 {
+                    let msgImgCount = msg.blocks.filter {
+                        if case .image = $0 { return true }
+                        return false
+                    }.count
+                    return msgNorm.isEmpty && msgImgCount >= itemAttCount
+                }
+                return false
+            }
+        }
+
+        func isSameQueuedItem(_ a: QueuedMessageItem, _ b: QueuedMessageItem) -> Bool {
+            if a.id == b.id { return true }
+            let aNorm = normalizeForDedup(a.text)
+            let bNorm = normalizeForDedup(b.text)
+            if !aNorm.isEmpty || !bNorm.isEmpty {
+                return aNorm == bNorm && (a.attachments?.count ?? 0) == (b.attachments?.count ?? 0)
+            }
+            return (a.attachments?.count ?? 0) == (b.attachments?.count ?? 0) && abs(a.createdAt - b.createdAt) < 10_000
+        }
+
+        var resolved: [QueuedMessageItem] = []
+        for item in hostQueued {
+            if item.source.lowercased() == "native" { continue }
+            guard hasContent(item) else { continue }
+            let norm = normalizeForDedup(item.text)
+            if !norm.isEmpty && activeSteerNorms.contains(norm) { continue }
+            if matchesPersisted(item) { continue }
+            if !resolved.contains(where: { isSameQueuedItem($0, item) }) {
+                resolved.append(item)
+            }
+        }
+
+        for opt in optimisticQueued {
+            guard hasContent(opt) else { continue }
+            if matchesPersisted(opt) { continue }
+            if !resolved.contains(where: { isSameQueuedItem($0, opt) }) {
+                resolved.append(opt)
+            }
+        }
+
+        return resolved
+    }
+
     /// Returns the exact active tint shown by the harness's radial gauge, including
     /// warning (>=80%) and danger (>=95%) overrides, so activity orbs always match the gauge.
     public func gaugeTint(for group: HarnessGroup) -> Color {
@@ -2797,8 +2889,9 @@ public final class AppStore {
         }
     }
 
-    /// Synchronously appends an optimistic user message, clears the draft, and dispatches
-    /// the network send in the background so the bubble appears on the exact tap frame.
+    /// Synchronously appends an optimistic user message (or queued tray item when `mode == .queue`
+    /// on a busy session), clears the draft, and dispatches the network send in the background so
+    /// the UI reflects the tap on the exact tap frame.
     @discardableResult
     public func submitMessage(
         for sessionId: String,
@@ -2806,27 +2899,35 @@ public final class AppStore {
         attachments: [ImageAttachment]? = nil,
         mode: SendMode = .steer
     ) -> PendingOutgoingMessage? {
-        guard let pending = enqueuePendingMessage(for: sessionId, text: text, attachments: attachments, mode: mode) else {
+        guard let enqueued = enqueuePendingMessage(for: sessionId, text: text, attachments: attachments, mode: mode) else {
             return nil
         }
         Task { [weak self] in
-            await self?.dispatchPendingMessage(sessionId: sessionId, pending: pending)
+            await self?.dispatchPendingMessage(
+                sessionId: sessionId,
+                pending: enqueued.pending,
+                queuedOptimistically: enqueued.queuedOptimistically
+            )
         }
-        return pending
+        return enqueued.pending
     }
 
-    /// Appends the optimistic pending user bubble synchronously before any `await`, clears the draft,
-    /// and dispatches the send without blocking on a redundant full transcript reload.
+    /// Appends the optimistic pending user bubble (or queued tray item) synchronously before any `await`,
+    /// clears the draft, and dispatches the send without blocking on a redundant full transcript reload.
     public func sendMessage(
         for sessionId: String,
         text: String? = nil,
         attachments: [ImageAttachment]? = nil,
         mode: SendMode = .steer
     ) async {
-        guard let pending = enqueuePendingMessage(for: sessionId, text: text, attachments: attachments, mode: mode) else {
+        guard let enqueued = enqueuePendingMessage(for: sessionId, text: text, attachments: attachments, mode: mode) else {
             return
         }
-        await dispatchPendingMessage(sessionId: sessionId, pending: pending)
+        await dispatchPendingMessage(
+            sessionId: sessionId,
+            pending: enqueued.pending,
+            queuedOptimistically: enqueued.queuedOptimistically
+        )
     }
 
     /// Drops a message that failed to send, removing its bubble without sending it.
@@ -2843,10 +2944,45 @@ public final class AppStore {
         }
         list[idx].state = .sending
         let pending = list[idx]
-        pendingOutgoingBySessionId[sessionId] = list
-        Task { [weak self] in
-            await self?.dispatchPendingMessage(sessionId: sessionId, pending: pending)
+        let queueNow = pending.mode == .queue && !sessionId.hasPrefix("master:") && isSessionBusy(sessionId)
+        if queueNow {
+            list.remove(at: idx)
+            pendingOutgoingBySessionId[sessionId] = list.isEmpty ? nil : list
+            appendOptimisticQueued(for: sessionId, from: pending)
+        } else {
+            pendingOutgoingBySessionId[sessionId] = list
         }
+        Task { [weak self] in
+            await self?.dispatchPendingMessage(
+                sessionId: sessionId,
+                pending: pending,
+                queuedOptimistically: queueNow
+            )
+        }
+    }
+
+    private func appendOptimisticQueued(
+        for sessionId: String,
+        from pending: PendingOutgoingMessage,
+        idOverride: String? = nil
+    ) {
+        let item = QueuedMessageItem(
+            id: idOverride ?? pending.id,
+            text: pending.text,
+            attachments: pending.attachments.isEmpty ? nil : pending.attachments,
+            createdAt: pending.createdAt,
+            source: "super-harness"
+        )
+        var list = optimisticQueuedBySessionId[sessionId] ?? []
+        list.removeAll { $0.id == item.id || $0.id == pending.id }
+        list.append(item)
+        optimisticQueuedBySessionId[sessionId] = list
+    }
+
+    private func removeOptimisticQueued(for sessionId: String, id: String) {
+        guard var list = optimisticQueuedBySessionId[sessionId] else { return }
+        list.removeAll { $0.id == id }
+        optimisticQueuedBySessionId[sessionId] = list.isEmpty ? nil : list
     }
 
     private func enqueuePendingMessage(
@@ -2854,7 +2990,7 @@ public final class AppStore {
         text: String?,
         attachments: [ImageAttachment]?,
         mode: SendMode = .steer
-    ) -> PendingOutgoingMessage? {
+    ) -> (pending: PendingOutgoingMessage, queuedOptimistically: Bool)? {
         let messageText = (text ?? draftInputs[sessionId] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let media = attachments ?? draftAttachments[sessionId] ?? []
         guard !messageText.isEmpty || !media.isEmpty else { return nil }
@@ -2880,13 +3016,23 @@ public final class AppStore {
             baselineHadUnansweredQuestion: hadUnansweredQuestion
         )
         PerfLogger.markSendTapped(sessionId: sessionId)
-        var list = pendingOutgoingBySessionId[sessionId] ?? []
-        list.append(pending)
-        pendingOutgoingBySessionId[sessionId] = list
-        return pending
+
+        let queueNow = mode == .queue && !sessionId.hasPrefix("master:") && isSessionBusy(sessionId)
+        if queueNow {
+            appendOptimisticQueued(for: sessionId, from: pending)
+        } else {
+            var list = pendingOutgoingBySessionId[sessionId] ?? []
+            list.append(pending)
+            pendingOutgoingBySessionId[sessionId] = list
+        }
+        return (pending, queueNow)
     }
 
-    private func dispatchPendingMessage(sessionId: String, pending: PendingOutgoingMessage) async {
+    private func dispatchPendingMessage(
+        sessionId: String,
+        pending: PendingOutgoingMessage,
+        queuedOptimistically: Bool = false
+    ) async {
         let revisionBeforeSend = transcriptRevisionBySessionId[sessionId] ?? 0
         var resolvedAttachments: [ImageAttachment] = []
         resolvedAttachments.reserveCapacity(pending.attachments.count)
@@ -2909,24 +3055,86 @@ public final class AppStore {
                 mode: pending.mode
             )
             if result.ok {
-                let viaQuestionPicker = result.dispatchedVia?.localizedCaseInsensitiveContains("question picker") == true
-                updatePendingState(
-                    sessionId: sessionId,
-                    pendingId: pending.id,
-                    to: .sent,
-                    handledByQuestionPicker: viaQuestionPicker
-                )
+                if queuedOptimistically {
+                    if result.wasQueued {
+                        // Adopt the host's held id if this optimistic entry is still pending handoff.
+                        if let runId = result.runId, !runId.isEmpty,
+                           var list = optimisticQueuedBySessionId[sessionId],
+                           let idx = list.firstIndex(where: { $0.id == pending.id }) {
+                            let hostAlreadyHasIt = transcriptsBySessionId[sessionId]?.liveActivity?.queuedMessages?
+                                .contains(where: { $0.source.lowercased() != "native" && $0.id == runId }) == true
+                            if hostAlreadyHasIt {
+                                list.remove(at: idx)
+                                optimisticQueuedBySessionId[sessionId] = list.isEmpty ? nil : list
+                            } else {
+                                list[idx].id = runId
+                                optimisticQueuedBySessionId[sessionId] = list
+                            }
+                        }
+                    } else {
+                        // Session went idle right before dispatch, so host sent immediately instead of queuing.
+                        removeOptimisticQueued(for: sessionId, id: pending.id)
+                        var sentPending = pending
+                        sentPending.state = .sent
+                        sentPending.handledByQuestionPicker = result.dispatchedVia?.localizedCaseInsensitiveContains("question picker") == true
+                        var list = pendingOutgoingBySessionId[sessionId] ?? []
+                        list.append(sentPending)
+                        pendingOutgoingBySessionId[sessionId] = list
+                    }
+                } else if result.wasQueued && (pending.mode == .queue || result.queued == true) {
+                    // Session became busy right before dispatch (or harness required holding until idle).
+                    if var list = pendingOutgoingBySessionId[sessionId] {
+                        list.removeAll { $0.id == pending.id }
+                        pendingOutgoingBySessionId[sessionId] = list.isEmpty ? nil : list
+                    }
+                    let idOverride = (result.runId?.isEmpty == false) ? result.runId : nil
+                    let hostAlreadyHasIt = transcriptsBySessionId[sessionId]?.liveActivity?.queuedMessages?
+                        .contains(where: {
+                            $0.source.lowercased() != "native" &&
+                            ((idOverride != nil && $0.id == idOverride) ||
+                             Self.normalizeForDedup($0.text) == Self.normalizeForDedup(pending.text))
+                        }) == true
+                    if !hostAlreadyHasIt {
+                        appendOptimisticQueued(for: sessionId, from: pending, idOverride: idOverride)
+                    }
+                } else {
+                    let viaQuestionPicker = result.dispatchedVia?.localizedCaseInsensitiveContains("question picker") == true
+                    updatePendingState(
+                        sessionId: sessionId,
+                        pendingId: pending.id,
+                        to: .sent,
+                        handledByQuestionPicker: viaQuestionPicker
+                    )
+                }
                 if connectionMode == .live && (transcriptRevisionBySessionId[sessionId] ?? 0) == revisionBeforeSend {
                     scheduleFallbackTranscriptLoad(for: sessionId, baselineRevision: revisionBeforeSend)
                 }
             } else {
                 // The reason shows under the message itself, with Retry and Dismiss.
                 let err = result.error ?? "Message not delivered"
-                updatePendingState(sessionId: sessionId, pendingId: pending.id, to: .failed(err))
+                if queuedOptimistically {
+                    removeOptimisticQueued(for: sessionId, id: pending.id)
+                    var failedPending = pending
+                    failedPending.state = .failed(err)
+                    var list = pendingOutgoingBySessionId[sessionId] ?? []
+                    list.append(failedPending)
+                    pendingOutgoingBySessionId[sessionId] = list
+                } else {
+                    updatePendingState(sessionId: sessionId, pendingId: pending.id, to: .failed(err))
+                }
             }
         } catch {
             let err = error.localizedDescription
-            updatePendingState(sessionId: sessionId, pendingId: pending.id, to: .failed(err))
+            if queuedOptimistically {
+                removeOptimisticQueued(for: sessionId, id: pending.id)
+                var failedPending = pending
+                failedPending.state = .failed(err)
+                var list = pendingOutgoingBySessionId[sessionId] ?? []
+                list.append(failedPending)
+                pendingOutgoingBySessionId[sessionId] = list
+            } else {
+                updatePendingState(sessionId: sessionId, pendingId: pending.id, to: .failed(err))
+            }
         }
     }
 
@@ -3222,6 +3430,70 @@ public final class AppStore {
                 pendingOutgoingBySessionId.removeValue(forKey: sessionId)
             } else {
                 pendingOutgoingBySessionId[sessionId] = remaining
+            }
+        }
+    }
+
+    public func reconcileOptimisticQueued(
+        for sessionId: String,
+        transcript: SessionTranscriptResult,
+        nowMs: Double = Date().timeIntervalSince1970 * 1000.0
+    ) {
+        guard let current = optimisticQueuedBySessionId[sessionId], !current.isEmpty else { return }
+        let hostQueued = transcript.liveActivity?.queuedMessages ?? []
+        let nonNativeHost = hostQueued.filter { $0.source.lowercased() != "native" }
+        let persistedUsers = transcript.messages.filter {
+            $0.role == .user && !$0.id.hasPrefix("mobile-opt-") && !$0.id.hasPrefix("pending-")
+        }
+
+        func sameItem(_ a: QueuedMessageItem, _ b: QueuedMessageItem) -> Bool {
+            if a.id == b.id { return true }
+            let aNorm = Self.normalizeForDedup(a.text)
+            let bNorm = Self.normalizeForDedup(b.text)
+            if !aNorm.isEmpty || !bNorm.isEmpty {
+                return aNorm == bNorm && (a.attachments?.count ?? 0) == (b.attachments?.count ?? 0)
+            }
+            return (a.attachments?.count ?? 0) == (b.attachments?.count ?? 0) && abs(a.createdAt - b.createdAt) < 10_000
+        }
+
+        func delivered(_ opt: QueuedMessageItem) -> Bool {
+            let norm = Self.normalizeForDedup(opt.text)
+            let attCount = opt.attachments?.count ?? 0
+            return persistedUsers.contains { msg in
+                guard msg.timestamp >= opt.createdAt - 5_000 else { return false }
+                let msgNorm = Self.normalizeForDedup(Self.extractPlainText(from: msg))
+                if !norm.isEmpty { return msgNorm == norm }
+                if attCount > 0 {
+                    let msgImgCount = msg.blocks.filter {
+                        if case .image = $0 { return true }
+                        return false
+                    }.count
+                    return msgNorm.isEmpty && msgImgCount >= attCount
+                }
+                return false
+            }
+        }
+
+        let remaining = current.filter { opt in
+            // 1. Host's authoritative super-harness queue now carries this item -> hand off cleanly.
+            if nonNativeHost.contains(where: { sameItem($0, opt) }) { return false }
+            // 2. The item was dequeued and persisted as a user message.
+            if delivered(opt) { return false }
+            // 3. Safety valve: session went idle with no matching queue item (native or super-harness)
+            // after enough time for any in-flight flush to settle.
+            if transcript.liveActivity?.isWorking == false,
+               !hostQueued.contains(where: { sameItem($0, opt) }),
+               (nowMs - opt.createdAt) > 15_000 {
+                return false
+            }
+            return true
+        }
+
+        if remaining != current {
+            if remaining.isEmpty {
+                optimisticQueuedBySessionId.removeValue(forKey: sessionId)
+            } else {
+                optimisticQueuedBySessionId[sessionId] = remaining
             }
         }
     }
@@ -4295,6 +4567,7 @@ public final class AppStore {
         transcriptLimitsBySessionId.removeAll()
         streamingMessagesBySessionId.removeAll()
         pendingOutgoingBySessionId.removeAll()
+        optimisticQueuedBySessionId.removeAll()
         pendingModelOverrides.removeAll()
         pendingArchivedSessionIds.removeAll()
         for task in pendingModelSyncTasks.values { task.cancel() }
@@ -4477,6 +4750,7 @@ public final class AppStore {
         transcriptLimitsBySessionId.removeAll()
         streamingMessagesBySessionId.removeAll()
         pendingOutgoingBySessionId.removeAll()
+        optimisticQueuedBySessionId.removeAll()
         pendingModelOverrides.removeAll()
         pendingArchivedSessionIds.removeAll()
         for task in pendingModelSyncTasks.values { task.cancel() }
