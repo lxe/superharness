@@ -105,7 +105,7 @@ describe('parsePiJsonlLines', () => {
   it('reports a run in progress when the tail ends on a tool call', () => {
     const lines = sampleSession().slice(0, 6);
     const res = parsePiJsonlLines(lines, 'pi:sess-1', Date.now());
-    expect(res.tail).toMatchObject({ midTurn: true, activeTool: 'bash' });
+    expect(res.tail).toMatchObject({ midTurn: true, activeTool: '$ sleep 4; echo hi' });
     expect(res.messages[1].blocks[1]).toMatchObject({ type: 'command', status: 'running' });
   });
 

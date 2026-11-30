@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { toolCallFocus } from './toolFocus';
 import { invalid, normalizeEffort, resultsFor } from './sessionConfig';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -562,10 +563,7 @@ export function parseMuseJsonlLines(
               cwd: typeof argsObj.workdir === 'string' ? argsObj.workdir : undefined,
               status: 'running',
             };
-            lastFocus =
-              typeof argsObj.description === 'string' && argsObj.description
-                ? argsObj.description
-                : 'Running command';
+            lastFocus = toolCallFocus(name, argsObj);
           } else if (name === 'request_user_input' && Array.isArray(argsObj.questions)) {
             block = {
               type: 'question',
@@ -595,7 +593,7 @@ export function parseMuseJsonlLines(
               args: formatToolArgsForDisplay(call.args),
               status: 'running',
             };
-            lastFocus = `Running ${name}`;
+            lastFocus = toolCallFocus(name, argsObj);
           }
           assistant.blocks.push(block);
           pendingByCallId.set(callId, block);

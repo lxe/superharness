@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { toolCallFocus } from './toolFocus';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -287,7 +288,11 @@ export function piTailState(lines: string[], fallbackTs: number): PiTailState {
       if (msg.stopReason === 'toolUse') {
         const calls = (Array.isArray(msg.content) ? msg.content : []).map(asRecord).filter((b) => b.type === 'toolCall');
         const last = calls[calls.length - 1];
-        return { midTurn: true, lastEventAt: ts, activeTool: typeof last?.name === 'string' ? last.name : undefined };
+        return {
+          midTurn: true,
+          lastEventAt: ts,
+          activeTool: typeof last?.name === 'string' ? toolCallFocus(last.name, last.arguments) : undefined,
+        };
       }
       return { midTurn: false, lastEventAt: ts };
     }
@@ -752,7 +757,7 @@ export function parsePiJsonlLines(
           const block = blockForToolCall(name, asRecord(b.arguments));
           a.blocks.push(block);
           if (typeof b.id === 'string') pending.set(b.id, block);
-          lastFocus = name === 'bash' ? 'Running command' : `Running ${name}`;
+          lastFocus = toolCallFocus(name, b.arguments);
         }
       }
       if (modelError) pushModelError(id, mts, modelError);
@@ -800,9 +805,7 @@ export function parsePiJsonlLines(
     focus: tail.midTurn
       ? tail.modelError?.retrying
         ? piRetryFocus(tail.modelError, tail.modelError.attempts)
-        : tail.activeTool
-          ? `Running ${tail.activeTool}`
-          : lastFocus
+        : tail.activeTool || lastFocus
       : undefined,
     lastEventAt: tail.lastEventAt,
   };

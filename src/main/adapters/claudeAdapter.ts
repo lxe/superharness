@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
+import { toolCallFocus } from './toolFocus';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -3312,45 +3313,6 @@ export function createClaudeDriver(): HarnessDriver {
   };
 }
 
-/**
- * The working row's line for a running Claude tool call, close to what Claude Code's own
- * terminal shows: the call's description when it has one ("Run the unit tests"), else the
- * command, file or pattern it acts on. Falls back to "Running <tool>".
- */
-export function claudeToolFocus(name: string, rawInput: unknown): string {
-  const input = rawInput && typeof rawInput === 'object' ? (rawInput as Record<string, unknown>) : {};
-  const str = (k: string) => (typeof input[k] === 'string' ? (input[k] as string).trim() : '');
-  const clip = (t: string) => {
-    const line = t.split('\n')[0].trim();
-    return line.length > 80 ? `${line.slice(0, 79)}…` : line;
-  };
-  const base = (p: string) => p.split('/').filter(Boolean).pop() || p;
-  const description = str('description');
-  switch (name) {
-    case 'Bash':
-      return clip(description || (str('command') ? `$ ${str('command')}` : 'Running command'));
-    case 'Read':
-      return str('file_path') ? `Reading ${base(str('file_path'))}` : 'Reading';
-    case 'Edit':
-    case 'MultiEdit':
-      return str('file_path') ? `Editing ${base(str('file_path'))}` : 'Editing';
-    case 'Write':
-      return str('file_path') ? `Writing ${base(str('file_path'))}` : 'Writing';
-    case 'Grep':
-      return str('pattern') ? clip(`Searching for ${str('pattern')}`) : 'Searching';
-    case 'Glob':
-      return str('pattern') ? clip(`Finding ${str('pattern')}`) : 'Finding files';
-    case 'WebFetch': {
-      const url = str('url');
-      try {
-        return `Fetching ${new URL(url).host}`;
-      } catch {
-        return 'Fetching a page';
-      }
-    }
-    case 'WebSearch':
-      return str('query') ? clip(`Searching the web: ${str('query')}`) : 'Searching the web';
-    default:
-      return clip(description || `Running ${name}`);
-  }
-}
+
+/** Kept for callers and tests that name the Claude case. */
+export const claudeToolFocus = toolCallFocus;

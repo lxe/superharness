@@ -14,3 +14,13 @@ describe("the working row's line for a running Claude tool", () => {
     expect(claudeToolFocus('Bash', { description: 'x'.repeat(120) }).length).toBe(80);
   });
 });
+
+describe('the same line for Pi and Muse tool names', () => {
+  it('reads lowercase names, path/cmd keys and JSON-string arguments', () => {
+    expect(claudeToolFocus('bash', { command: 'ls -la' })).toBe('$ ls -la');
+    expect(claudeToolFocus('read', { path: '/x/y/notes.md' })).toBe('Reading notes.md');
+    expect(claudeToolFocus('read_file', '{"path":"/a/b.ts"}')).toBe('Reading b.ts');
+    expect(claudeToolFocus('bash', { command: 'make', description: 'Build it' })).toBe('Build it');
+    expect(claudeToolFocus('apply_patch', {})).toBe('Editing');
+  });
+});
