@@ -84,8 +84,10 @@ export const CollapsibleCard: React.FC<CollapsibleCardProps> = ({
       {isOpen && (
         <div
           className={cn(
+            // Flat, like the iPhone app: the opened content (a shell box, a diff) lines up
+            // with the row's own highlight instead of nesting under its chevron.
             variant === 'plain'
-              ? 'pl-6 pr-2 py-1.5'
+              ? 'pt-1 pb-1.5'
               : 'border-t border-white/[0.04] px-3.5 py-2.5',
             bodyClassName
           )}
