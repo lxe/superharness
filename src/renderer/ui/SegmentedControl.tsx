@@ -154,6 +154,14 @@ function resolveGaugePalette(
 }
 
 const GAUGE_RADIUS = 15;
+
+/** The pixel size of a gauge tab's logo when it is an SVG component with a numeric `size` prop
+ * (HarnessLogo, BrandGlyph); null for anything else, which keeps the layout-centered path. */
+function gaugeIconSize(icon: React.ReactNode): number | null {
+  if (!React.isValidElement(icon)) return null;
+  const size = (icon.props as { size?: unknown }).size;
+  return typeof size === 'number' && size > 0 && size <= 32 ? size : null;
+}
 const GAUGE_CIRCUMFERENCE = 2 * Math.PI * GAUGE_RADIUS;
 
 export function SegmentedControl<T extends string>({
@@ -474,6 +482,24 @@ export function SegmentedControl<T extends string>({
                 })()}
 
                 {/* Centered icon (or compact 'All' glyph for the unified tab) */}
+                {gaugeIconSize(item.icon) !== null ? (
+                  // Drawn in the gauge's own 32x32 box rather than as a 16px box centered by
+                  // layout: at fractional display scales (1.333x) the layout box snaps to whole
+                  // pixels while the ring does not, which left the logo half a pixel off its
+                  // ring. Sharing the ring's box gives both the same snapping.
+                  <svg
+                    aria-hidden="true"
+                    viewBox="0 0 32 32"
+                    overflow="visible"
+                    className="absolute inset-0 z-10 w-full h-full pointer-events-none"
+                  >
+                    <g
+                      transform={`translate(${(32 - gaugeIconSize(item.icon)!) / 2} ${(32 - gaugeIconSize(item.icon)!) / 2})`}
+                    >
+                      {item.icon}
+                    </g>
+                  </svg>
+                ) : (
                 <span className="relative z-10 inline-flex items-center justify-center">
                   {item.icon ? (
                     item.icon
@@ -483,6 +509,7 @@ export function SegmentedControl<T extends string>({
                     </span>
                   )}
                 </span>
+                )}
                 {item.notice && (
                   <span
                     aria-hidden="true"
