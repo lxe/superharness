@@ -40,6 +40,24 @@ export interface HarnessDetection {
   notes?: string;
   /** Installed vs latest version and how to update (Superharness checks every few hours). */
   update?: HarnessUpdateInfo;
+  /**
+   * A one-time change to the harness's own config that Superharness offers to make
+   * (Settings shows Configure; `controlHarness(id, 'apply_setup')` makes it).
+   */
+  setup?: HarnessSetupOffer;
+}
+
+export interface HarnessSetupOffer {
+  /** Whether the change is already in place. */
+  done: boolean;
+  /** Dialog title, e.g. "Let Superharness steer Grok terminals". */
+  title: string;
+  /** What changes and why, in plain words. */
+  description: string;
+  /** The file Superharness edits. */
+  file: string;
+  /** The exact lines it writes there. */
+  change: string;
 }
 
 /** Update status for one harness, attached to its HarnessDetection. */
@@ -884,7 +902,7 @@ export interface SuperHarnessApi {
   }>;
   controlHarness: (
     harness: HarnessGroup,
-    action: 'start_remote' | 'stop_remote' | 'open_desktop'
+    action: 'start_remote' | 'stop_remote' | 'open_desktop' | 'apply_setup'
   ) => Promise<{ ok: boolean; output?: string; error?: string }>;
   organize: (actions: OrganizeAction[]) => Promise<SuperHarnessState>;
   archiveSession: (

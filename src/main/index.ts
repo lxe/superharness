@@ -1161,7 +1161,7 @@ function registerIpcHandlers(): void {
     async (
       _ev,
       harness: HarnessGroup,
-      action: 'start_remote' | 'stop_remote' | 'open_desktop'
+      action: 'start_remote' | 'stop_remote' | 'open_desktop' | 'apply_setup'
     ) => {
       const res = await dispatcher.controlHarness(harness, action);
       void refreshAndBroadcast();

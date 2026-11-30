@@ -48,7 +48,7 @@ const api: SuperHarnessApi = {
   startSession: (req: StartSessionRequest) => ipcRenderer.invoke('sh:start-session', req),
   controlHarness: (
     harness: HarnessGroup,
-    action: 'start_remote' | 'stop_remote' | 'open_desktop'
+    action: 'start_remote' | 'stop_remote' | 'open_desktop' | 'apply_setup'
   ) => ipcRenderer.invoke('sh:control-harness', harness, action),
   organize: (actions: OrganizeAction[]) => ipcRenderer.invoke('sh:organize', actions),
   archiveSession: (sessionId: string, opts?: { killTmux?: boolean }) =>

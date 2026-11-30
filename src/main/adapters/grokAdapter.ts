@@ -993,6 +993,45 @@ export function readGrokFollowUpBehavior(file = path.join(grokHome(), 'config.to
   return 'queue';
 }
 
+/**
+ * Sets `[ui] follow_up_behavior = "steer"` in Grok's config so Enter in a Grok terminal steers
+ * the running turn. Grok has no keystroke for that otherwise: Enter queues behind the turn and
+ * the send-now chord cancels it. Only that one line changes; a copy of the old file is kept.
+ */
+export function enableGrokTerminalSteer(file = path.join(grokHome(), 'config.toml')): void {
+  let text = '';
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch {
+    // no config yet
+  }
+  if (text) fs.writeFileSync(`${file}.bak-superharness`, text);
+  const lines = text.split('\n');
+  let uiStart = -1;
+  let uiEnd = lines.length;
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].trim();
+    if (!t.startsWith('[')) continue;
+    if (uiStart >= 0) {
+      uiEnd = i;
+      break;
+    }
+    if (t === '[ui]') uiStart = i;
+  }
+  const setting = 'follow_up_behavior = "steer"';
+  if (uiStart < 0) {
+    const body = text.replace(/\n*$/, '');
+    text = `${body}${body ? '\n\n' : ''}[ui]\n${setting}\n`;
+  } else {
+    const at = lines.slice(uiStart + 1, uiEnd).findIndex((l) => /^\s*follow_up_behavior\s*=/.test(l));
+    if (at >= 0) lines[uiStart + 1 + at] = setting;
+    else lines.splice(uiStart + 1, 0, setting);
+    text = lines.join('\n');
+  }
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, text);
+}
+
 /** Model ids and effort levels from ~/.grok/models_cache.json (what Grok last fetched). */
 export function readGrokModelsCache(file = path.join(grokHome(), 'models_cache.json')): Array<{
   id: string;
@@ -1233,6 +1272,14 @@ export function createGrokDriver(): HarnessDriver {
         totalSessionCount: sessions.length,
         capabilities: { canStartNew: Boolean(bin), canResume: Boolean(bin), canTmuxMirror: true, canControlDaemon: false },
         notes: `${sessions.length} sessions (${active.length} open in a terminal)`,
+        setup: {
+          done: readGrokFollowUpBehavior() === 'steer',
+          title: 'Let Superharness steer Grok terminals',
+          description:
+            'When a Grok session is open in a terminal, Superharness sends your message by typing it there. While Grok is working, Enter only queues the message until the turn ends, and Grok\'s send-now key (Ctrl+Enter) stops the turn first. Grok has no key that steers a running turn. This setting makes Enter steer: the message joins the running turn at its next safe point. It also changes what Enter does when you type in a Grok terminal yourself. Sessions Superharness runs itself already steer without it.',
+          file: path.join(grokHome(), 'config.toml'),
+          change: '[ui]\nfollow_up_behavior = "steer"',
+        },
       };
       return { detection, sessions };
     },
@@ -1430,7 +1477,15 @@ export function createGrokDriver(): HarnessDriver {
       return true;
     },
 
-    async controlDaemon() {
+    async controlDaemon(action) {
+      if (action === 'apply_setup') {
+        try {
+          enableGrokTerminalSteer();
+          return { ok: true, output: 'Grok terminals now steer: Enter joins the running turn. Grok terminals that are already open may need a restart to pick it up.' };
+        } catch (err) {
+          return { ok: false, error: `Could not update Grok's config: ${err instanceof Error ? err.message : String(err)}` };
+        }
+      }
       return { ok: false, error: 'Grok Build has no daemon to start or stop; Superharness runs Grok sessions itself.' };
     },
 

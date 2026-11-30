@@ -1322,7 +1322,7 @@ export class ControlServer {
           const body = await readBody();
           const result = await this.dispatcher.controlHarness(
             body.harness as HarnessGroup,
-            body.action as 'start_remote' | 'stop_remote' | 'open_desktop'
+            body.action as 'start_remote' | 'stop_remote' | 'open_desktop' | 'apply_setup'
           );
           await this.triggerRefresh();
           sendJson(result);
