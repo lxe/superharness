@@ -334,9 +334,9 @@ final class AppStoreTests: XCTestCase {
 
         // 1. Mid-session model & effort switching
         let sid = "codex:cx-control-server"
-        await store.setSessionModel(sessionId: sid, model: "gpt-5.3-codex-mini", reasoningEffort: "medium")
+        await store.setSessionModel(sessionId: sid, model: "gpt-6.2-astra", reasoningEffort: "medium")
         let updated = store.sessions.first(where: { $0.id == sid })
-        XCTAssertEqual(updated?.model, "gpt-5.3-codex-mini")
+        XCTAssertEqual(updated?.model, "gpt-6.2-astra")
         XCTAssertEqual(updated?.reasoningEffort, "medium")
 
         // 2. Per-harness project filtering

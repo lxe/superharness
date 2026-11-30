@@ -133,7 +133,7 @@ public actor MockSuperHarnessClient: SuperHarnessClientProtocol {
                 cwd: "/Users/maya/Developer/super-harness",
                 projectName: "super-harness",
                 gitBranch: "feat/ios-app",
-                model: "Claude Opus 4.6",
+                model: "claude-opus-5-5",
                 status: .idle,
                 isLive: true,
                 createdAt: now - 4 * day,
@@ -153,7 +153,7 @@ public actor MockSuperHarnessClient: SuperHarnessClientProtocol {
                 cwd: "/Users/maya/Developer/super-harness",
                 projectName: "super-harness",
                 gitBranch: "feat/ios-app",
-                model: "Gemini 3.1 Pro",
+                model: "gemini-4-neon",
                 status: .running,
                 isLive: true,
                 isRemote: true,
@@ -180,7 +180,7 @@ public actor MockSuperHarnessClient: SuperHarnessClientProtocol {
                 cwd: "/Users/maya/Developer/super-harness",
                 projectName: "super-harness",
                 gitBranch: "feat/mobile-api",
-                model: "gpt-5.3-codex",
+                model: "gpt-6.2-sol",
                 status: .waitingInput,
                 isLive: true,
                 isRemote: false,
@@ -208,7 +208,7 @@ public actor MockSuperHarnessClient: SuperHarnessClientProtocol {
                 cwd: "/Users/maya/Developer/super-harness",
                 projectName: "super-harness",
                 gitBranch: "main",
-                model: "claude-sonnet-4-6",
+                model: "claude-sonnet-5-5",
                 status: .idle,
                 isLive: true,
                 isRemote: true,
@@ -238,7 +238,7 @@ public actor MockSuperHarnessClient: SuperHarnessClientProtocol {
                 cwd: "/Users/maya/Developer/obsidian-kit",
                 projectName: "obsidian-kit",
                 gitBranch: "perf/virtual-list",
-                model: "Gemini 3.1 Flash",
+                model: "gemini-3.8-flash",
                 status: .idle,
                 isLive: false,
                 createdAt: now - 2 * day,
@@ -262,7 +262,7 @@ public actor MockSuperHarnessClient: SuperHarnessClientProtocol {
                 cwd: "/Users/maya/Developer/super-harness",
                 projectName: "super-harness",
                 gitBranch: "chore/tests",
-                model: "gpt-5.3-codex",
+                model: "gpt-6.2-sol",
                 status: .stopped,
                 isLive: false,
                 createdAt: now - 3 * day,
@@ -285,7 +285,7 @@ public actor MockSuperHarnessClient: SuperHarnessClientProtocol {
                 cwd: "/Users/maya/Developer/security-playbooks",
                 projectName: "security-playbooks",
                 gitBranch: "audit/ios-local-net",
-                model: "claude-opus-4-6",
+                model: "claude-opus-5-5",
                 status: .idle,
                 isLive: false,
                 createdAt: now - 4 * day,
@@ -392,7 +392,7 @@ public actor MockSuperHarnessClient: SuperHarnessClientProtocol {
                                 status: "running"
                             ),
                         ],
-                        harnessMeta: MessageHarnessMeta(model: "gpt-5.3-codex", sourceKind: .agent)
+                        harnessMeta: MessageHarnessMeta(model: "gpt-6.2-sol", sourceKind: .agent)
                     ),
                     UnifiedMessage(
                         id: "th-3",
@@ -405,7 +405,7 @@ public actor MockSuperHarnessClient: SuperHarnessClientProtocol {
                         role: .assistant,
                         timestamp: now - 25 * hour,
                         blocks: [.text(text: "Re-running the organizer tests against the staging snapshot now.\n\nInstall page: https://example.com/install/\n\nCode-styled: `https://example.com/code/`\n\nSee the [release notes](https://example.com/notes) too.\n\n- Dashboard: https://example.com/dash\n\n| Item | Link |\n| --- | --- |\n| Docs | [docs](https://example.com/docs) |"), .image(path: MockSuperHarnessClient.slowGeneratedImagePath, name: "generated.png", dataUrl: nil), .text(text: "That is the generated image.")],
-                        harnessMeta: MessageHarnessMeta(model: "gpt-5.3-codex", sourceKind: .agent)
+                        harnessMeta: MessageHarnessMeta(model: "gpt-6.2-sol", sourceKind: .agent)
                     ),
                 ],
                 liveActivity: LiveActivityState(isWorking: false)
@@ -443,7 +443,7 @@ public actor MockSuperHarnessClient: SuperHarnessClientProtocol {
                             Type any instruction to orchestrate across sessions or tap a harness tab to jump straight in.
                             """),
                         ],
-                        harnessMeta: MessageHarnessMeta(model: "Claude Opus 4.6", sourceKind: .agent)
+                        harnessMeta: MessageHarnessMeta(model: "claude-opus-5-5", sourceKind: .agent)
                     ),
                 ],
                 liveActivity: LiveActivityState(isWorking: false)
@@ -528,7 +528,7 @@ public actor MockSuperHarnessClient: SuperHarnessClientProtocol {
                             Related session: [Tailscale Control Server](conversation://cx-control-server). I'm running final simulator verification now — feel free to steer or follow up while I finish.
                             """),
                         ],
-                        harnessMeta: MessageHarnessMeta(model: "Gemini 3.1 Pro", sourceKind: .agent)
+                        harnessMeta: MessageHarnessMeta(model: "gemini-4-neon", sourceKind: .agent)
                     ),
                 ],
                 liveActivity: LiveActivityState(
@@ -620,7 +620,7 @@ public actor MockSuperHarnessClient: SuperHarnessClientProtocol {
                                 answered: false
                             ),
                         ],
-                        harnessMeta: MessageHarnessMeta(model: "gpt-5.3-codex", sourceKind: .agent)
+                        harnessMeta: MessageHarnessMeta(model: "gpt-6.2-sol", sourceKind: .agent)
                     ),
                 ],
                 liveActivity: LiveActivityState(isWorking: false)
@@ -657,7 +657,7 @@ public actor MockSuperHarnessClient: SuperHarnessClientProtocol {
                             4. **7-Day Spend**: Boxless inline metrics (`week`, `today`, `last 5h`) above a clean 7-bar chart with **Today** highlighted in the harness accent color.
                             """),
                         ],
-                        harnessMeta: MessageHarnessMeta(model: "claude-sonnet-4-6", sourceKind: .agent)
+                        harnessMeta: MessageHarnessMeta(model: "claude-sonnet-5-5", sourceKind: .agent)
                     ),
                 ],
                 liveActivity: LiveActivityState(isWorking: false)
@@ -1613,18 +1613,26 @@ public actor MockSuperHarnessClient: SuperHarnessClientProtocol {
     private static func makeBaseDemoCatalog(now: Double) -> HarnessCatalog {
         HarnessCatalog(
             models: [
+                // A subset of what the real hosts list, so demo screenshots show current models.
                 .antigravity: [
                     HarnessModelOption(
-                        id: "gemini-3.1-pro",
-                        label: "Gemini 3.1 Pro",
+                        id: "gemini-4-neon",
+                        label: "Gemini 4 Neon",
                         description: "Deep reasoning & multi-file edits",
                         isDefault: true,
-                        reasoningLevels: ["low", "medium", "high"],
+                        reasoningLevels: ["low", "medium", "high", "xhigh"],
                         defaultReasoningLevel: "high"
                     ),
                     HarnessModelOption(
-                        id: "gemini-3.1-flash",
-                        label: "Gemini 3.1 Flash",
+                        id: "gemini-4-carbon",
+                        label: "Gemini 4 Carbon",
+                        description: "Balanced speed & quality",
+                        reasoningLevels: ["low", "medium", "high"],
+                        defaultReasoningLevel: "medium"
+                    ),
+                    HarnessModelOption(
+                        id: "gemini-3.8-flash",
+                        label: "Gemini 3.8 Flash",
                         description: "Fast iteration & search",
                         reasoningLevels: ["low", "medium", "high"],
                         defaultReasoningLevel: "medium"
@@ -1632,36 +1640,57 @@ public actor MockSuperHarnessClient: SuperHarnessClientProtocol {
                 ],
                 .codex: [
                     HarnessModelOption(
-                        id: "gpt-5.3-codex",
-                        label: "GPT-5.3 Codex",
-                        description: "Flagship agentic coding",
+                        id: "gpt-6.2-sol",
+                        label: "GPT-6.2-Sol",
+                        description: "Fast, go-to model for coding and everyday work.",
                         isDefault: true,
-                        reasoningLevels: ["low", "medium", "high", "xhigh"],
+                        reasoningLevels: ["low", "medium", "high", "xhigh", "max", "ultra"],
                         defaultReasoningLevel: "high"
                     ),
                     HarnessModelOption(
-                        id: "gpt-5.3-codex-mini",
-                        label: "GPT-5.3 Codex Mini",
-                        description: "Low-latency tasks",
-                        reasoningLevels: ["low", "medium", "high"],
+                        id: "gpt-6.2-astra",
+                        label: "GPT-6.2-Astra",
+                        description: "Most capable model for complex coding and professional work.",
+                        reasoningLevels: ["low", "medium", "high", "xhigh", "max", "ultra"],
+                        defaultReasoningLevel: "medium"
+                    ),
+                    HarnessModelOption(
+                        id: "gpt-6.1-terra",
+                        label: "GPT-6.1 Terra",
+                        description: "Efficient model that excels at visual understanding and computer use.",
+                        reasoningLevels: ["low", "medium", "high", "xhigh", "max", "ultra"],
                         defaultReasoningLevel: "medium"
                     ),
                 ],
                 .claude: [
                     HarnessModelOption(
-                        id: "claude-opus-4-6",
-                        label: "Claude Opus 4.6",
-                        description: "Complex architecture & reviews",
+                        id: "claude-opus-5-5",
+                        label: "Opus 5.5",
+                        description: "For complex work and everyday tasks",
                         isDefault: true,
-                        reasoningLevels: ["low", "medium", "high", "max"],
+                        reasoningLevels: ["low", "medium", "high", "xhigh", "max"],
+                        defaultReasoningLevel: "medium"
+                    ),
+                    HarnessModelOption(
+                        id: "claude-fable-5-2",
+                        label: "Fable 5.2",
+                        description: "Most capable for your hardest and longest-running tasks",
+                        reasoningLevels: ["low", "medium", "high", "xhigh", "max"],
                         defaultReasoningLevel: "high"
                     ),
                     HarnessModelOption(
-                        id: "claude-sonnet-4-6",
-                        label: "Claude Sonnet 4.6",
-                        description: "Balanced speed & quality",
-                        reasoningLevels: ["low", "medium", "high"],
+                        id: "claude-sonnet-5-5",
+                        label: "Sonnet 5.5",
+                        description: "Most efficient for everyday tasks",
+                        reasoningLevels: ["low", "medium", "high", "xhigh", "max"],
                         defaultReasoningLevel: "medium"
+                    ),
+                    HarnessModelOption(
+                        id: "claude-haiku-5-5",
+                        label: "Haiku 5.5",
+                        description: "Fastest for quick answers",
+                        reasoningLevels: ["low", "medium", "high", "xhigh", "max"],
+                        defaultReasoningLevel: "low"
                     ),
                 ],
                 .pi: [
