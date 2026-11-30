@@ -714,7 +714,7 @@ export const SessionPane: React.FC<Props> = ({
                   msgAttachments.length > 0 ? msgAttachments : undefined
                 );
                 if (qRes.ok) {
-                  setDispatchNote(qRes.dispatchedVia || 'Codex queue');
+                  setDispatchNote('Queued until current turn finishes');
                   void loadTranscript(true);
                   return;
                 }
@@ -736,7 +736,9 @@ export const SessionPane: React.FC<Props> = ({
           const attached = markPendingFailed(session.id, errText);
           if (!attached) setStreamError(errText);
         } else {
-          setDispatchNote(res.dispatchedVia || null);
+          // A message that went through says nothing: how it was delivered (tmux typing,
+          // app-server…) is internal and only belongs in the host log.
+          setDispatchNote(null);
           if (session.dispatchMode === 'tmux-send') {
             setTimeout(() => void loadTranscript(true), 1200);
           }
@@ -795,7 +797,7 @@ export const SessionPane: React.FC<Props> = ({
           currentAttachments.length > 0 ? currentAttachments : undefined
         );
         if (qRes.ok) {
-          setDispatchNote(qRes.dispatchedVia || 'Codex queue');
+          setDispatchNote('Queued until current turn finishes');
           void loadTranscript(true);
           setTimeout(() => void loadTranscript(true), 600);
           return;
