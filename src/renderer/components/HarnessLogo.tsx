@@ -1,6 +1,6 @@
 import React, { useId } from 'react';
 import type { HarnessGroup, HarnessKind } from '../../shared/types';
-import { ANTIGRAVITY_PATH, CLAUDE_PATH, CODEX_PATH, ORCHESTRATOR_PATH } from './brandPaths';
+import { ANTIGRAVITY_PATH, CLAUDE_PATH, CODEX_PATH, GROK_PATHS, GROK_VIEWBOX, ORCHESTRATOR_PATH } from './brandPaths';
 
 interface Props {
   harness: HarnessKind | HarnessGroup;
@@ -167,19 +167,20 @@ export const HarnessLogo: React.FC<Props> = ({ harness, size = 15, className = '
     );
   }
 
-  // Grok Build: xAI's Grok mark, a ring broken by a diagonal slash, in fuchsia.
+  // Grok Build: xAI's Grok mark, in Grok Build's fuchsia.
   if (harness === 'grok') {
     return (
       <svg
         width={size}
         height={size}
-        viewBox="0 0 24 24"
+        viewBox={GROK_VIEWBOX}
         fill="none"
         className={`shrink-0 ${className}`}
         aria-label="Grok Build"
       >
-        <path d="M17.6 5.2A8.6 8.6 0 1 0 19.9 15.2" stroke="#E879F9" strokeWidth="2.6" strokeLinecap="round" />
-        <path d="M4.4 20.6 20.6 3.4" stroke="#F5D0FE" strokeWidth="2.6" strokeLinecap="round" />
+        {GROK_PATHS.map((d) => (
+          <path key={d.slice(0, 12)} d={d} fill="#E879F9" />
+        ))}
       </svg>
     );
   }

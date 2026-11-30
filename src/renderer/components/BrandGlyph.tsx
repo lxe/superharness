@@ -4,6 +4,8 @@ import {
   ANTIGRAVITY_PATH,
   CLAUDE_PATH,
   CODEX_PATH,
+  GROK_PATHS,
+  GROK_VIEWBOX,
   ORCHESTRATOR_PATH,
   SUPERHARNESS_PIECE_PATHS,
 } from './brandPaths';
@@ -91,9 +93,10 @@ export const BrandGlyph: React.FC<Props> = ({ brand, size = 14, className = '', 
   }
   if (brand === 'grok') {
     return (
-      <svg {...common} viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round">
-        <path d="M17.6 5.2A8.6 8.6 0 1 0 19.9 15.2" />
-        <path d="M4.4 20.6 20.6 3.4" />
+      <svg {...common} viewBox={GROK_VIEWBOX}>
+        {GROK_PATHS.map((d) => (
+          <path key={d.slice(0, 12)} d={d} fill="currentColor" />
+        ))}
       </svg>
     );
   }
