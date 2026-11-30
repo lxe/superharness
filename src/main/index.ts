@@ -1055,7 +1055,7 @@ function createWindow(): void {
 
 function registerIpcHandlers(): void {
   ipcMain.handle('sh:bootstrap', async () => {
-    const { harnesses, sessions } = await registry.discover();
+    const { harnesses, sessions } = await registry.discoverOrJoin();
     // Warm model/project catalog in the background so New Conversation opens instantaneously
     void catalogService.getCatalog(sessions);
     return {
@@ -1546,6 +1546,9 @@ app.whenReady().then(async () => {
   void syncTailcat();
   syncPushToTalk();
   registerIpcHandlers();
+  // Kick off initial session discovery in parallel with BrowserWindow startup so
+  // `sh:bootstrap` resolves immediately instead of waiting for React mount first.
+  void registry.discover().catch((err) => console.error('[Registry] startup discover failed:', err));
   createWindow();
   liveSync.start();
   harnessUpdates.start();

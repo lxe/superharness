@@ -31,6 +31,11 @@ import {
   prefetchSessionTranscript,
   rendererTranscriptCache,
 } from './utils/transcriptCache';
+import {
+  loadBootstrapCache,
+  loadTranscriptSnapshot,
+  saveBootstrapCache,
+} from './utils/bootstrapCache';
 import { reconcileById, reuseIfEqual } from './utils/reconcile';
 
 const EMPTY_QUEUE: QueuedMessageItem[] = [];
@@ -83,8 +88,24 @@ function readStoredSessionId(key: string): string | null {
 }
 
 export const App: React.FC = () => {
-  const [harnesses, setHarnesses] = useState<HarnessDetection[]>([]);
-  const [sessions, setSessions] = useState<UnifiedSession[]>([]);
+  const initialBootstrapCache = useMemo(() => {
+    const cached = loadBootstrapCache();
+    const savedActive = readStoredSessionId(ACTIVE_SESSION_STORAGE_KEY);
+    if (savedActive && !rendererTranscriptCache.has(savedActive)) {
+      const snap = loadTranscriptSnapshot(savedActive);
+      if (snap) {
+        rendererTranscriptCache.set(savedActive, snap, DEFAULT_TRANSCRIPT_LIMIT);
+      }
+    }
+    return cached;
+  }, []);
+  const [harnesses, setHarnesses] = useState<HarnessDetection[]>(
+    () => initialBootstrapCache?.harnesses ?? []
+  );
+  const [sessions, setSessions] = useState<UnifiedSession[]>(
+    () => initialBootstrapCache?.sessions ?? []
+  );
+  const [bootstrapped, setBootstrapped] = useState(false);
   const [usage, setUsage] = useState<UsageSnapshot | null>(null);
   const [catalog, setCatalog] = useState<HarnessCatalog | null>(null);
   const [state, setState] = useState<SuperHarnessState | null>(null);
@@ -191,12 +212,16 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     let mounted = true;
-    void window.superHarness.getBootstrap().then((boot) => {
-      if (!mounted) return;
-      setHarnesses(boot.harnesses);
-      setSessions(boot.sessions);
-      setState(boot.state);
-      setControlPort(boot.controlPort);
+    void window.superHarness
+      .getBootstrap()
+      .then((boot) => {
+        if (!mounted) return;
+        setHarnesses((prev) => reuseIfEqual(prev, boot.harnesses));
+        setSessions((prev) => reconcileById(prev, boot.sessions));
+        setState(boot.state);
+        setControlPort(boot.controlPort);
+        setBootstrapped(true);
+        saveBootstrapCache(boot.harnesses, boot.sessions);
 
       // Preserve the user's last selected chat across restarts; only fall back if it no longer exists.
       const savedActive = activeSessionIdRef.current;
@@ -243,7 +268,10 @@ export const App: React.FC = () => {
           if (mounted) prefetchSessionTranscript(s.id);
         }, 350 + idx * 140);
       });
-    });
+      })
+      .catch(() => {
+        if (mounted) setBootstrapped(true);
+      });
 
     void window.superHarness.getUsage().then((snap) => {
       if (mounted) setUsage(snap);
@@ -257,6 +285,8 @@ export const App: React.FC = () => {
       // unchanged objects (and the array) so the sidebar and panes skip re-rendering.
       setHarnesses((prev) => reuseIfEqual(prev, payload.harnesses));
       setSessions((prev) => reconcileById(prev, payload.sessions));
+      setBootstrapped(true);
+      saveBootstrapCache(payload.harnesses, payload.sessions);
       setLiveWorkingMap((prev) => (Object.keys(prev).length === 0 ? prev : {}));
     });
     const offState = window.superHarness.onStateChanged((next) => {
@@ -961,6 +991,7 @@ export const App: React.FC = () => {
 
   const folders = state?.folders ?? [];
   const masterMessages = state?.masterMessages ?? [];
+  const initialLoading = !bootstrapped && effectiveSessions.length === 0;
 
   return (
     <DictationProvider settings={state?.settings.dictation} openSetup={openDictationSetup}>
@@ -980,6 +1011,7 @@ export const App: React.FC = () => {
         activeSessionId={activeSessionId}
         splitSessionId={splitSessionId}
         searchInputRef={searchInputRef}
+        loading={initialLoading}
         refreshing={refreshing}
         onSelectSession={handleSelectSession}
         onOpenInSplit={handleOpenInSplit}
@@ -1133,6 +1165,7 @@ export const App: React.FC = () => {
         ) : (
           <SessionPane
             session={activeSession}
+            initialLoading={initialLoading}
             subagents={activeSubagents}
             folders={folders}
             catalog={catalog}
@@ -1156,6 +1189,7 @@ export const App: React.FC = () => {
         {splitSessionId && (
           <SessionPane
             session={splitSession}
+            initialLoading={initialLoading}
             subagents={splitSubagents}
             folders={folders}
             catalog={catalog}

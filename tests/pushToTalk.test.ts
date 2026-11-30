@@ -1,5 +1,6 @@
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs/promises';
 import { PassThrough } from 'node:stream';
-import type fs from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   domCodeToEvdevKey,
@@ -8,6 +9,7 @@ import {
   parseEvdevKeyFrames,
   PushToTalkMonitor,
   sysfsBitmaskHasBit,
+  type EvdevHelperHandle,
 } from '../src/main/services/pushToTalkMonitor';
 import { DEFAULT_PUSH_TO_TALK_KEY, pushToTalkKeyLabel } from '../src/renderer/utils/shortcut';
 import type { PushToTalkKeyEvent } from '../src/shared/types';
@@ -21,6 +23,21 @@ function makeEvdevFrame(type: number, code: number, value: number, size = EVDEV_
   buf.writeUInt16LE(code, codeOffset);
   buf.writeInt32LE(value, valueOffset);
   return buf;
+}
+
+class FakeEvdevHelper extends EventEmitter implements EvdevHelperHandle {
+  stdout = new PassThrough();
+  stdin = new PassThrough();
+  killed = false;
+  kill(): boolean {
+    this.killed = true;
+    this.stdout.end();
+    this.emit('exit', 0);
+    return true;
+  }
+  emitLine(obj: Record<string, unknown>): void {
+    this.stdout.write(`${JSON.stringify(obj)}\n`);
+  }
 }
 
 describe('push-to-talk key', () => {
@@ -43,25 +60,21 @@ describe('push-to-talk key', () => {
   });
 
   it('checks high bit indices (>= 32, e.g. KEY_CAPSLOCK=58) in sysfs bitmasks without 32-bit wrap', () => {
-    // Bit 58 = 1 << 58 = 0x0400000000000000 in word 0 (64-bit)
     expect(sysfsBitmaskHasBit('0400000000000000', 58, 64)).toBe(true);
-    expect(sysfsBitmaskHasBit('0000000004000000', 58, 64)).toBe(false); // bit 26 must NOT match 58
-    // Multi-word: bit 100 (AltRight) is bit 36 of word 1 (64-bit)
+    expect(sysfsBitmaskHasBit('0000000004000000', 58, 64)).toBe(false);
     expect(sysfsBitmaskHasBit('1000000000 0', 100, 64)).toBe(true);
     expect(sysfsBitmaskHasBit('0 1000000000', 100, 64)).toBe(false);
-    // 32-bit kernel words: bit 58 is bit 26 of word 1
     expect(sysfsBitmaskHasBit('04000000 00000000', 58, 32)).toBe(true);
   });
 
   it('parses evdev input_event frames across partial chunks and filters target keycode', () => {
-    const f1 = makeEvdevFrame(1, 58, 1); // CapsLock press
-    const fOther = makeEvdevFrame(1, 30, 1); // KeyA press (ignored)
-    const fSyn = makeEvdevFrame(0, 0, 0); // EV_SYN (ignored)
-    const fRep = makeEvdevFrame(1, 58, 2); // CapsLock repeat
-    const fUp = makeEvdevFrame(1, 58, 0); // CapsLock release
+    const f1 = makeEvdevFrame(1, 58, 1);
+    const fOther = makeEvdevFrame(1, 30, 1);
+    const fSyn = makeEvdevFrame(0, 0, 0);
+    const fRep = makeEvdevFrame(1, 58, 2);
+    const fUp = makeEvdevFrame(1, 58, 0);
     const combined = Buffer.concat([f1, fOther, fSyn, fRep, fUp]);
 
-    // Split right in the middle of frame 1 and frame 4
     const p1 = parseEvdevKeyFrames(combined.subarray(0, 10), Buffer.alloc(0), 58);
     expect(p1.events).toEqual([]);
     expect(p1.remainder.length).toBe(10);
@@ -71,61 +84,81 @@ describe('push-to-talk key', () => {
     expect(p2.events.map((e) => e.value)).toEqual([1, 2, 0]);
   });
 
-  it('tracks physical hold accurately, ignores repeats, deduplicates across devices, and gates on focus', () => {
+  it('tracks physical hold via epoll helper, ignores repeats, deduplicates across devices, and gates on focus', () => {
     const events: PushToTalkKeyEvent[] = [];
     let focused = true;
-    const streams = new Map<string, PassThrough>();
+    let fakeHelper: FakeEvdevHelper | null = null;
 
     const monitor = new PushToTalkMonitor({
       platform: 'linux',
       isWindowFocused: () => focused,
       onEvent: (ev) => events.push(ev),
       findDevices: () => ['/dev/input/event3', '/dev/input/event19'],
-      openStream: (devPath) => {
-        const s = new PassThrough();
-        streams.set(devPath, s);
-        return s as unknown as fs.ReadStream;
+      spawnHelper: () => {
+        fakeHelper = new FakeEvdevHelper();
+        return fakeHelper;
       },
     });
 
     monitor.sync({ enabled: true, keyCode: 'CapsLock' });
     expect(monitor.isNativeActive()).toBe(true);
+    fakeHelper!.emitLine({ ready: 2 });
 
     // Physical hold across both raw + virtual keyboard, with repeats
-    streams.get('/dev/input/event3')!.write(makeEvdevFrame(1, 58, 1));
-    streams.get('/dev/input/event19')!.write(makeEvdevFrame(1, 58, 1));
-    streams.get('/dev/input/event19')!.write(makeEvdevFrame(1, 58, 2));
-    streams.get('/dev/input/event19')!.write(makeEvdevFrame(1, 58, 2));
+    fakeHelper!.emitLine({ dev: '/dev/input/event3', value: 1 });
+    fakeHelper!.emitLine({ dev: '/dev/input/event19', value: 1 });
+    fakeHelper!.emitLine({ dev: '/dev/input/event19', value: 2 });
     expect(events).toEqual([{ kind: 'down', code: 'CapsLock', source: 'evdev' }]);
 
     // Even if window loses focus mid-hold, releasing emits 'up' once all devices release
     focused = false;
-    streams.get('/dev/input/event3')!.write(makeEvdevFrame(1, 58, 0));
+    fakeHelper!.emitLine({ dev: '/dev/input/event3', value: 0 });
     expect(events).toHaveLength(1);
-    streams.get('/dev/input/event19')!.write(makeEvdevFrame(1, 58, 0));
+    fakeHelper!.emitLine({ dev: '/dev/input/event19', value: 0 });
     expect(events).toEqual([
       { kind: 'down', code: 'CapsLock', source: 'evdev' },
       { kind: 'up', code: 'CapsLock', source: 'evdev' },
     ]);
 
     // Pressing while unfocused must NOT trigger push-to-talk
-    streams.get('/dev/input/event19')!.write(makeEvdevFrame(1, 58, 1));
-    streams.get('/dev/input/event19')!.write(makeEvdevFrame(1, 58, 0));
+    fakeHelper!.emitLine({ dev: '/dev/input/event19', value: 1 });
+    fakeHelper!.emitLine({ dev: '/dev/input/event19', value: 0 });
     expect(events).toHaveLength(2);
 
-    // Disabling mid-hold cleanly releases and closes streams
+    // Stopping mid-hold cleanly releases and terminates helper
     focused = true;
-    streams.get('/dev/input/event19')!.write(makeEvdevFrame(1, 58, 1));
+    fakeHelper!.emitLine({ dev: '/dev/input/event19', value: 1 });
     expect(events).toHaveLength(3);
     monitor.stop();
+    expect(fakeHelper!.killed).toBe(true);
     expect(events).toHaveLength(4);
     expect(events[3]).toEqual({ kind: 'up', code: 'CapsLock', source: 'evdev' });
     expect(monitor.isNativeActive()).toBe(false);
   });
 
-  it('discovers readable keyboard devices on Linux hosts with input-group access', () => {
+  it('never starves Node libuv async fs calls and stops cleanly when running live epoll helper', async () => {
     if (process.platform !== 'linux') return;
     const devices = findReadableEvdevKeyboards(58);
     expect(Array.isArray(devices)).toBe(true);
+    if (devices.length === 0) return;
+
+    const monitor = new PushToTalkMonitor({
+      platform: 'linux',
+      isWindowFocused: () => true,
+      onEvent: () => {},
+    });
+    monitor.sync({ enabled: true, keyCode: 'CapsLock' });
+    try {
+      // Previously, 4+ fs.createReadStream('/dev/input/event*') calls deadlocked all 4 libuv
+      // worker threads so any concurrent fs.promises.readFile hung indefinitely.
+      const reads = await Promise.all(
+        Array.from({ length: 8 }, () => fs.readFile('/proc/self/stat', 'utf8'))
+      );
+      expect(reads).toHaveLength(8);
+      expect(reads.every((r) => r.length > 0)).toBe(true);
+    } finally {
+      monitor.stop();
+      expect(monitor.isNativeActive()).toBe(false);
+    }
   });
 });

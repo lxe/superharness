@@ -598,6 +598,36 @@ body,
   will-change: transform, opacity;
 }
 
+/* Calm obsidian skeleton placeholder with compositor-only shimmer sweep */
+@keyframes sh-skeleton-sweep {
+  0% {
+    transform: translate3d(-100%, 0, 0);
+  }
+  100% {
+    transform: translate3d(100%, 0, 0);
+  }
+}
+
+.sh-skeleton {
+  position: relative;
+  overflow: hidden;
+  background-color: oklch(0.258 0.016 268 / 0.72);
+}
+
+.sh-skeleton::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    oklch(0.955 0.007 268 / 0.065) 50%,
+    transparent 100%
+  );
+  animation: sh-skeleton-sweep 1.65s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform;
+}
+
 /* Pause infinite CSS animations when the Electron window is hidden or a row is offscreen */
 .sh-window-hidden .sh-orb-sphere,
 .sh-window-hidden .sh-orb-shade,
@@ -606,6 +636,7 @@ body,
 .sh-window-hidden .sh-mark-piece,
 .sh-window-hidden .sh-mark-spin-piece,
 .sh-window-hidden .sh-unread-throb,
+.sh-window-hidden .sh-skeleton::after,
 .sh-window-hidden .sh-working-shimmer::after,
 [data-sh-offscreen='true'] .sh-orb-sphere,
 [data-sh-offscreen='true'] .sh-orb-shade,
@@ -614,6 +645,7 @@ body,
 [data-sh-offscreen='true'] .sh-mark-piece,
 [data-sh-offscreen='true'] .sh-mark-spin-piece,
 [data-sh-offscreen='true'] .sh-unread-throb,
+[data-sh-offscreen='true'] .sh-skeleton::after,
 [data-sh-offscreen='true'] .sh-working-shimmer::after,
 [data-sh-offscreen='true'].sh-working-shimmer::after {
   animation-play-state: paused !important;
@@ -627,6 +659,7 @@ body,
   .sh-mark-piece,
   .sh-mark-spin-piece,
   .sh-unread-throb,
+  .sh-skeleton::after,
   .sh-working-shimmer::after {
     animation-play-state: paused !important;
   }

@@ -28,6 +28,8 @@ export { RecencyClock, computeRecencyVisual } from './RecencyClock';
 export type { RecencyClockProps, RecencyTier, RecencyVisual } from './RecencyClock';
 export { WorkingOrb, WorkingIndicator, resolveHarnessOrbTone } from './WorkingOrb';
 export type { WorkingOrbProps, WorkingIndicatorProps, WorkingOrbTone } from './WorkingOrb';
+export { Skeleton, SidebarSkeleton, TranscriptSkeleton, SessionPaneSkeleton } from './Skeleton';
+export type { SkeletonProps } from './Skeleton';
 export {
   Switch,
   Checkbox,

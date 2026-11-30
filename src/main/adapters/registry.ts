@@ -101,6 +101,21 @@ export class HarnessRegistry {
     return this.discoverQueued;
   }
 
+  /**
+   * Returns cached sessions immediately if a discovery pass has already completed, joins an
+   * in-flight startup discovery pass without queuing a duplicate sweep, or kicks off a fresh
+   * pass on cold start. Ideal for initial renderer bootstrap so UI opens as fast as possible.
+   */
+  discoverOrJoin(): Promise<DiscoverResult> {
+    if (this.lastSessions.length > 0 && !this.discoverInFlight) {
+      return Promise.resolve(this.getCached());
+    }
+    if (this.discoverInFlight) {
+      return this.discoverInFlight;
+    }
+    return this.discover();
+  }
+
   private async discoverOnce(): Promise<DiscoverResult> {
     const state = this.store.getState();
     const { maxSessionsPerHarness, showArchived, enabledHarnesses, showHidden } = state.settings;

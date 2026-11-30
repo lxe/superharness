@@ -15,7 +15,16 @@ import type {
   UnifiedMessage,
   UnifiedSession,
 } from '../../shared/types';
-import { Badge, Button, Modal, WorkingIndicator, WorkingOrb } from '../ui';
+import {
+  Badge,
+  Button,
+  Modal,
+  SessionPaneSkeleton,
+  TranscriptSkeleton,
+  WorkingIndicator,
+  WorkingOrb,
+} from '../ui';
+import { saveTranscriptSnapshot } from '../utils/bootstrapCache';
 import { workingToneColor } from '../ui/WorkingOrb';
 import { isBusyDispatchError } from '../utils/queueStorage';
 import {
@@ -106,6 +115,7 @@ export type { ComposerDraft } from '../utils/composerDraftStore';
 
 interface Props {
   session: UnifiedSession | undefined;
+  initialLoading?: boolean;
   subagents: UnifiedSession[];
   folders: SessionFolder[];
   catalog?: HarnessCatalog | null;
@@ -149,6 +159,7 @@ const QUEUED_NOTE = 'Queued until current turn finishes';
 
 export const SessionPane: React.FC<Props> = ({
   session,
+  initialLoading = false,
   subagents,
   folders,
   catalog,
@@ -409,6 +420,9 @@ export const SessionPane: React.FC<Props> = ({
         if (preserveLaunchSeed) return;
 
         rendererTranscriptCache.set(reqId, res, reqLimit);
+        if (!isSplitPane && res.messages.length > 0) {
+          saveTranscriptSnapshot(reqId, res);
+        }
         // Guard against out-of-order async responses after switching sessions
         if (currentSessionRef.current !== reqId) return;
         if (!isTranscriptEquivalent(lastResultRef.current, res)) {
@@ -1001,6 +1015,9 @@ export const SessionPane: React.FC<Props> = ({
   }, [session]);
 
   if (!session) {
+    if (initialLoading) {
+      return <SessionPaneSkeleton isSplitPane={isSplitPane} />;
+    }
     return (
       <div className="flex-1 flex items-center justify-center text-ink-faint text-body bg-surface-canvas">
         Select a conversation
@@ -1070,10 +1087,7 @@ export const SessionPane: React.FC<Props> = ({
           )}
 
           {loading && messages.length === 0 ? (
-            <div className="py-16 flex items-center justify-center gap-2 text-caption text-ink-muted">
-              <WorkingOrb tone={session.harnessGroup} size="md" />
-              Loading…
-            </div>
+            <TranscriptSkeleton />
           ) : messages.length === 0 ? (
             <div className="py-20 text-center text-body text-ink-muted">
               Start a conversation below. Paste or drop images anytime.

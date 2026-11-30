@@ -34,6 +34,7 @@ import {
   PopoverSurface,
   SectionHeader,
   SegmentedControl,
+  SidebarSkeleton,
   resolveHarnessOrbTone,
 } from '../ui';
 import {
@@ -83,6 +84,7 @@ interface Props {
   activeSessionId: string;
   splitSessionId: string | null;
   searchInputRef: React.RefObject<HTMLInputElement | null>;
+  loading?: boolean;
   refreshing: boolean;
   onSelectSession: (id: string) => void;
   onOpenInSplit: (id: string) => void;
@@ -395,6 +397,7 @@ export const Sidebar: React.FC<Props> = React.memo(({
   activeSessionId,
   splitSessionId,
   searchInputRef,
+  loading = false,
   onSelectSession,
   onOpenInSplit,
   onNewSession,
@@ -2027,9 +2030,13 @@ export const Sidebar: React.FC<Props> = React.memo(({
         )}
 
         {topGroups.length === 0 ? (
-          <div className="px-3 py-10 text-center text-body text-ink-muted">
-            No conversations found
-          </div>
+          loading ? (
+            <SidebarSkeleton />
+          ) : (
+            <div className="px-3 py-10 text-center text-body text-ink-muted">
+              No conversations found
+            </div>
+          )
         ) : (
           <div className={sectionDrag ? '[&_*]:pointer-events-none' : undefined}>
             {topGroups.map((grp, grpIdx) => {

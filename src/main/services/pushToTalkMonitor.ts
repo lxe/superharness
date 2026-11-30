@@ -1,3 +1,4 @@
+import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { PushToTalkKeyEvent } from '../../shared/types';
@@ -138,6 +139,122 @@ const IS_64BIT =
 
 export const EVDEV_EVENT_SIZE = IS_64BIT ? 24 : 16;
 
+/**
+ * Tiny single-threaded Linux epoll evdev helper.
+ *
+ * Why a child process instead of `fs.createReadStream('/dev/input/event*')` in Node/Electron?
+ * libuv classifies Linux character devices as `UV_FILE` and dispatches blocking `read(2)` calls
+ * onto Node's 4-thread `UV_THREADPOOL`. Opening 4+ quiet `/dev/input/event*` devices immediately
+ * deadlocks the entire libuv threadpool (stalling all async `fs.promises` / `dns` calls and
+ * hanging `app.quit()` / `app.relaunch()` forever).
+ *
+ * Using Python's `selectors.DefaultSelector()` (`EpollSelector`) on `O_NONBLOCK` evdev fds plus
+ * `sys.stdin` uses zero libuv threads, 0% CPU while idle, filters strictly for the single
+ * configured `EV_KEY` code, and exits immediately when `stdin` closes or `SIGTERM` arrives.
+ */
+const PYTHON_EVDEV_EPOLL_SCRIPT = `
+import json, os, selectors, signal, struct, sys
+
+target_key = int(sys.argv[1])
+dev_paths = sys.argv[2:]
+fmt = struct.Struct('llHHi')
+ev_size = fmt.size
+sel = selectors.DefaultSelector()
+open_fds = {}
+running = True
+
+def _stop(_sig, _frame):
+    global running
+    running = False
+
+signal.signal(signal.SIGTERM, _stop)
+signal.signal(signal.SIGINT, _stop)
+
+stdin_fd = sys.stdin.fileno()
+try:
+    os.set_blocking(stdin_fd, False)
+    sel.register(stdin_fd, selectors.EVENT_READ, data=None)
+except OSError:
+    stdin_fd = -1
+
+for p in dev_paths:
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
+        sel.register(fd, selectors.EVENT_READ, data=p)
+        open_fds[fd] = p
+    except OSError:
+        pass
+
+sys.stdout.write(json.dumps({"ready": len(open_fds)}) + "\\n")
+sys.stdout.flush()
+
+if not open_fds:
+    sys.exit(0)
+
+try:
+    while running and open_fds:
+        try:
+            events = sel.select(timeout=1.0)
+        except InterruptedError:
+            continue
+        except OSError:
+            break
+        for key, _mask in events:
+            if key.data is None:
+                try:
+                    data = os.read(key.fd, 64)
+                    if not data:
+                        running = False
+                        break
+                except BlockingIOError:
+                    pass
+                except OSError:
+                    running = False
+                    break
+                continue
+            dev_path = key.data
+            while True:
+                try:
+                    buf = os.read(key.fd, ev_size * 32)
+                except BlockingIOError:
+                    break
+                except OSError:
+                    try:
+                        sel.unregister(key.fd)
+                    except Exception:
+                        pass
+                    try:
+                        os.close(key.fd)
+                    except OSError:
+                        pass
+                    open_fds.pop(key.fd, None)
+                    sys.stdout.write(json.dumps({"detach": dev_path}) + "\\n")
+                    sys.stdout.flush()
+                    break
+                if not buf:
+                    break
+                limit = len(buf) - (len(buf) % ev_size)
+                for off in range(0, limit, ev_size):
+                    _sec, _usec, ev_type, code, value = fmt.unpack_from(buf, off)
+                    if ev_type == 1 and code == target_key and (value == 0 or value == 1):
+                        sys.stdout.write(json.dumps({"dev": dev_path, "value": value}) + "\\n")
+                        sys.stdout.flush()
+finally:
+    for fd in list(open_fds.keys()):
+        try:
+            sel.unregister(fd)
+        except Exception:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    try:
+        sel.close()
+    except Exception:
+        pass
+`.trim();
+
 export function domCodeToEvdevKey(code: string): number | null {
   const n = DOM_CODE_TO_EVDEV_KEY[code];
   return typeof n === 'number' ? n : null;
@@ -239,12 +356,30 @@ export function findReadableEvdevKeyboards(
   return results;
 }
 
+export interface EvdevHelperHandle {
+  stdout: NodeJS.ReadableStream | null;
+  stdin: NodeJS.WritableStream | null;
+  kill: (signal?: NodeJS.Signals | number) => boolean;
+  unref?: () => void;
+  on: (event: 'error' | 'exit' | 'close', listener: (...args: unknown[]) => void) => unknown;
+}
+
 export interface PushToTalkMonitorOptions {
   isWindowFocused: () => boolean;
   onEvent: (ev: PushToTalkKeyEvent) => void;
   platform?: NodeJS.Platform;
   findDevices?: (targetKeyCode: number) => string[];
-  openStream?: (devPath: string) => fs.ReadStream;
+  spawnHelper?: (targetKeyCode: number, devices: string[]) => EvdevHelperHandle;
+}
+
+function defaultSpawnHelper(targetKeyCode: number, devices: string[]): ChildProcess {
+  return spawn(
+    'python3',
+    ['-u', '-c', PYTHON_EVDEV_EPOLL_SCRIPT, String(targetKeyCode), ...devices],
+    {
+      stdio: ['pipe', 'pipe', 'ignore'],
+    }
+  );
 }
 
 /**
@@ -252,37 +387,39 @@ export interface PushToTalkMonitorOptions {
  *
  * On Wayland/Linux setups with `compose:caps` or IMEs like `fcitx5`, the compositor/IME can
  * intercept or suppress DOM `keydown`/`keyup` for Caps Lock (or drop `keyup` while focused in
- * a textarea). Reading the single configured `EV_KEY` keycode from readable `/dev/input/event*`
- * keyboard streams only while Superharness is focused gives exact physical press/release timing.
+ * a textarea). Reading the single configured `EV_KEY` keycode via an isolated `epoll` helper
+ * only while Superharness is focused gives exact physical press/release timing without ever
+ * blocking Node's libuv threadpool or delaying shutdown.
  *
- * When evdev is unavailable (macOS, Windows, or Linux without `input` group access), callers
- * fall back cleanly to Electron `before-input-event` and DOM keyboard events.
+ * When evdev or `python3` is unavailable (macOS, Windows, or Linux without `input` group access),
+ * callers fall back cleanly to Electron `before-input-event` and DOM keyboard events.
  */
 export class PushToTalkMonitor {
   private readonly isWindowFocused: () => boolean;
   private readonly onEvent: (ev: PushToTalkKeyEvent) => void;
   private readonly platform: NodeJS.Platform;
   private readonly findDevices: (targetKeyCode: number) => string[];
-  private readonly openStream: (devPath: string) => fs.ReadStream;
+  private readonly spawnHelper: (targetKeyCode: number, devices: string[]) => EvdevHelperHandle;
 
   private enabled = false;
   private keyCode = 'CapsLock';
   private evdevKey: number | null = null;
-  private streams = new Map<string, fs.ReadStream>();
+  private helper: EvdevHelperHandle | null = null;
+  private activeDeviceCount = 0;
   private pressedDevices = new Set<string>();
   private emittedDown = false;
+  private generation = 0;
 
   constructor(opts: PushToTalkMonitorOptions) {
     this.isWindowFocused = opts.isWindowFocused;
     this.onEvent = opts.onEvent;
     this.platform = opts.platform ?? process.platform;
     this.findDevices = opts.findDevices ?? ((code) => findReadableEvdevKeyboards(code));
-    this.openStream =
-      opts.openStream ?? ((devPath) => fs.createReadStream(devPath, { highWaterMark: EVDEV_EVENT_SIZE * 16 }));
+    this.spawnHelper = opts.spawnHelper ?? defaultSpawnHelper;
   }
 
   isNativeActive(): boolean {
-    return this.enabled && this.streams.size > 0;
+    return this.enabled && this.helper !== null && this.activeDeviceCount > 0;
   }
 
   getActiveKeyCode(): string {
@@ -296,8 +433,7 @@ export class PushToTalkMonitor {
   sync(opts: { enabled: boolean; keyCode: string }): void {
     const nextCode = opts.keyCode || 'CapsLock';
     if (opts.enabled === this.enabled && nextCode === this.keyCode) {
-      if (this.enabled && this.platform === 'linux' && this.streams.size === 0) {
-        // Retry once if devices weren't open yet
+      if (this.enabled && this.platform === 'linux' && !this.helper) {
         this.startLinuxEvdev(nextCode);
       }
       return;
@@ -318,48 +454,76 @@ export class PushToTalkMonitor {
     if (evdevKey === null) return;
 
     const devices = this.findDevices(evdevKey);
-    for (const devPath of devices) {
-      try {
-        const stream = this.openStream(devPath);
-        let remainder: Buffer = Buffer.alloc(0);
-        stream.on('data', (raw: Buffer | string) => {
-          const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
-          const parsed = parseEvdevKeyFrames(chunk, remainder, evdevKey);
-          remainder = parsed.remainder;
-          for (const ev of parsed.events) {
-            this.handleEvdevValue(devPath, ev.value);
-          }
-        });
-        stream.on('error', () => {
-          this.detachDevice(devPath);
-        });
-        stream.on('close', () => {
-          this.detachDevice(devPath);
-        });
-        this.streams.set(devPath, stream);
-      } catch {
-        // ignore individual unreadable devices
+    if (devices.length === 0) return;
+
+    const gen = ++this.generation;
+    let child: EvdevHelperHandle;
+    try {
+      child = this.spawnHelper(evdevKey, devices);
+    } catch {
+      return;
+    }
+    this.helper = child;
+    this.activeDeviceCount = devices.length;
+
+    let lineBuf = '';
+    child.stdout?.on('data', (raw: Buffer | string) => {
+      if (gen !== this.generation) return;
+      lineBuf += typeof raw === 'string' ? raw : raw.toString('utf8');
+      let nl = lineBuf.indexOf('\n');
+      while (nl !== -1) {
+        const line = lineBuf.slice(0, nl).trim();
+        lineBuf = lineBuf.slice(nl + 1);
+        if (line) this.handleHelperLine(line, domCode, evdevKey);
+        nl = lineBuf.indexOf('\n');
       }
+    });
+
+    const onDown = () => {
+      if (gen !== this.generation) return;
+      this.helper = null;
+      this.activeDeviceCount = 0;
+      this.releaseIfHeld();
+    };
+    child.on('error', onDown);
+    child.on('exit', onDown);
+    child.on('close', onDown);
+  }
+
+  private handleHelperLine(line: string, domCode: string, evdevKey: number): void {
+    let msg: { ready?: number; dev?: string; value?: number; detach?: string };
+    try {
+      msg = JSON.parse(line) as { ready?: number; dev?: string; value?: number; detach?: string };
+    } catch {
+      return;
     }
 
-    if (this.streams.size > 0) {
-      console.log(
-        `[PushToTalk] evdev monitor active for ${domCode} (KEY_${evdevKey}) across ${this.streams.size} device(s)`
-      );
+    if (typeof msg.ready === 'number') {
+      this.activeDeviceCount = msg.ready;
+      if (msg.ready > 0) {
+        console.log(
+          `[PushToTalk] evdev epoll monitor active for ${domCode} (KEY_${evdevKey}) across ${msg.ready} device(s)`
+        );
+      }
+      return;
+    }
+
+    if (typeof msg.detach === 'string') {
+      this.activeDeviceCount = Math.max(0, this.activeDeviceCount - 1);
+      if (this.pressedDevices.delete(msg.detach) && this.pressedDevices.size === 0) {
+        this.releaseIfHeld();
+      }
+      return;
+    }
+
+    if (typeof msg.dev === 'string' && typeof msg.value === 'number') {
+      this.handleEvdevValue(msg.dev, msg.value);
     }
   }
 
-  private detachDevice(devPath: string): void {
-    const stream = this.streams.get(devPath);
-    if (stream) {
-      this.streams.delete(devPath);
-      try {
-        stream.destroy();
-      } catch {
-        // ignore
-      }
-    }
-    if (this.pressedDevices.delete(devPath) && this.pressedDevices.size === 0 && this.emittedDown) {
+  private releaseIfHeld(): void {
+    this.pressedDevices.clear();
+    if (this.emittedDown) {
       this.emittedDown = false;
       this.onEvent({ kind: 'up', code: this.keyCode, source: 'evdev' });
     }
@@ -367,7 +531,6 @@ export class PushToTalkMonitor {
 
   private handleEvdevValue(devPath: string, value: number): void {
     if (value === 1) {
-      // Physical key press
       const wasHeld = this.pressedDevices.size > 0;
       this.pressedDevices.add(devPath);
       if (!wasHeld && this.isWindowFocused()) {
@@ -375,7 +538,6 @@ export class PushToTalkMonitor {
         this.onEvent({ kind: 'down', code: this.keyCode, source: 'evdev' });
       }
     } else if (value === 0) {
-      // Physical key release (always propagate up if we emitted down)
       this.pressedDevices.delete(devPath);
       if (this.pressedDevices.size === 0 && this.emittedDown) {
         this.emittedDown = false;
@@ -386,19 +548,28 @@ export class PushToTalkMonitor {
   }
 
   stop(): void {
-    if (this.emittedDown) {
-      this.emittedDown = false;
-      this.onEvent({ kind: 'up', code: this.keyCode, source: 'evdev' });
-    }
-    this.pressedDevices.clear();
-    for (const stream of this.streams.values()) {
+    this.generation += 1;
+    this.releaseIfHeld();
+    const child = this.helper;
+    this.helper = null;
+    this.activeDeviceCount = 0;
+    if (child) {
       try {
-        stream.destroy();
+        child.stdin?.end();
+      } catch {
+        // ignore
+      }
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      try {
+        child.unref?.();
       } catch {
         // ignore
       }
     }
-    this.streams.clear();
     this.enabled = false;
     this.evdevKey = null;
   }
