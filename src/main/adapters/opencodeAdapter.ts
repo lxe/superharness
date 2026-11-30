@@ -898,6 +898,25 @@ export function createOpencodeDriver(client = new OpencodeServerClient()): Harne
       return { ok: false, error: 'Super Harness does not stop the OpenCode server: the OpenCode TUI and web app use it too. Run `opencode service stop` yourself if you mean it.' };
     },
 
+    async forkSession(session, ctx) {
+      const down = await ensureServer();
+      if (down) return { ok: false, error: down };
+      try {
+        const res = await client.request<{ data: Record<string, unknown> }>(
+          'POST',
+          `/api/session/${encodeURIComponent(session.nativeId)}/fork`,
+          { before: null }
+        );
+        const nativeId = String(res.data.id);
+        sessionCache.set(nativeId, res.data);
+        ctx.triggerRefresh(300);
+        ctx.triggerRefresh(1500);
+        return { ok: true, sessionId: `opencode:${nativeId}`, method: 'OpenCode session fork' };
+      } catch (err) {
+        return { ok: false, error: `OpenCode could not fork: ${err instanceof Error ? err.message : String(err)}` };
+      }
+    },
+
     async archiveSession(session) {
       try {
         await client.request('PATCH', `/api/session/${encodeURIComponent(session.nativeId)}`, { archived: true });

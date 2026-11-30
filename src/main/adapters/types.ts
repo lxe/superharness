@@ -123,7 +123,7 @@ export interface HarnessDriver {
 
   /**
    * Optional native fork: a new session that starts with this one's history, made by the
-   * harness itself (Claude --fork-session, Codex thread/fork, Muse session/fork, Pi --fork).
+   * harness itself (Claude --fork-session, Codex thread/fork, Muse session/fork, Pi --fork, OpenCode session fork).
    * Returns the new session's Superharness id. Harnesses without a native fork omit it.
    */
   forkSession?(
