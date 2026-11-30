@@ -1,5 +1,20 @@
 import type { UnifiedSession } from '../../shared/types';
 
+/**
+ * A sidebar row's age, compact: "now" under 10 minutes, else "18m", "21h", "3d", "2mo" shown
+ * after a small clock (`clock: true`) in place of the word "ago".
+ */
+export function formatRowAge(updatedAtMs: number, nowMs = Date.now()): { text: string; clock: boolean } {
+  const mins = Math.max(0, Math.floor((nowMs - updatedAtMs) / 60_000));
+  if (mins < 10) return { text: 'now', clock: false };
+  if (mins < 60) return { text: `${mins}m`, clock: true };
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return { text: `${hrs}h`, clock: true };
+  const days = Math.floor(hrs / 24);
+  if (days < 30) return { text: `${days}d`, clock: true };
+  return { text: `${Math.floor(days / 30)}mo`, clock: true };
+}
+
 /** Relative age as the iPhone list shows it: "just now", "5m ago", "3h ago", "2d ago". */
 export function formatUpdatedAgo(updatedAtMs: number, nowMs = Date.now()): string {
   const sec = Math.max(0, Math.floor((nowMs - updatedAtMs) / 1000));

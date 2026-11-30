@@ -4,6 +4,7 @@ import {
   Columns2,
   FolderPlus,
   HelpCircle,
+  Clock3,
   Laptop,
   ListFilter,
   MoreHorizontal,
@@ -55,7 +56,7 @@ import {
 import { prefetchSessionTranscript } from '../utils/transcriptCache';
 import { useComposerDraft } from '../utils/composerDraftStore';
 import type { DraftConversation } from './DraftSessionPane';
-import { formatUpdatedAgo, sessionRowSubtitle } from '../utils/sessionRowText';
+import { formatRowAge, sessionRowSubtitle } from '../utils/sessionRowText';
 import { HarnessLogo } from './HarnessLogo';
 import { PhoneAlertsButton } from './PhoneAlertsButton';
 import { SuperHarnessMark } from './SuperHarnessMark';
@@ -286,9 +287,18 @@ const SessionRow = React.memo(function SessionRow({
         s.hostAddress || (s.updatedAt && !isWorking) ? (
           <>
             {s.updatedAt && !isWorking ? (
-              <span className="text-[11.5px] tabular-nums text-ink-faint" title={new Date(s.updatedAt).toLocaleString()}>
-                {formatUpdatedAgo(s.updatedAt)}
-              </span>
+              (() => {
+                const age = formatRowAge(s.updatedAt);
+                return (
+                  <span
+                    className="inline-flex items-center gap-[3px] text-[11.5px] tabular-nums text-ink-faint"
+                    title={`Updated ${new Date(s.updatedAt).toLocaleString()}`}
+                  >
+                    {age.clock && <Clock3 className="w-[11px] h-[11px] shrink-0" strokeWidth={2} aria-hidden="true" />}
+                    {age.text}
+                  </span>
+                );
+              })()
             ) : null}
             {s.hostAddress ? (
               <span

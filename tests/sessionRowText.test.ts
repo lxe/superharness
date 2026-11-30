@@ -15,3 +15,15 @@ describe('desktop thread rows, as on iPhone', () => {
     expect(sessionRowSubtitle({ title: 'Fix the bug', preview: 'Fix the bug' } as never)).toBeNull();
   });
 });
+
+import { formatRowAge } from '../src/renderer/utils/sessionRowText';
+describe('desktop row age', () => {
+  const now = Date.parse('2026-11-30T20:00:00Z');
+  it('is "now" under 10 minutes, else a compact age shown with a clock', () => {
+    expect(formatRowAge(now - 9 * 60_000, now)).toEqual({ text: 'now', clock: false });
+    expect(formatRowAge(now - 18 * 60_000, now)).toEqual({ text: '18m', clock: true });
+    expect(formatRowAge(now - 21 * 3_600_000, now)).toEqual({ text: '21h', clock: true });
+    expect(formatRowAge(now - 3 * 86_400_000, now)).toEqual({ text: '3d', clock: true });
+    expect(formatRowAge(now - 65 * 86_400_000, now)).toEqual({ text: '2mo', clock: true });
+  });
+});

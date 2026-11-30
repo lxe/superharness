@@ -907,67 +907,60 @@ export const SettingsModal: React.FC<Props> = ({
                       key={h.id}
                       className={`transition-opacity ${enabled ? '' : 'opacity-60'}`}
                     >
-                      <div className="py-4 flex items-center justify-between gap-4">
-                        {/* Clickable identity & summary toggles inline details */}
-                        <button
-                          type="button"
-                          onClick={() =>
-                            h.installed &&
-                            setExpandedHarness((prev) => ({ ...prev, [h.id]: !prev[h.id] }))
-                          }
-                          className={`flex items-center gap-4 min-w-0 flex-1 text-left focus:outline-none focus-visible:shadow-none ${
-                            h.installed ? 'cursor-pointer group' : 'cursor-default'
-                          }`}
-                        >
-                          <div className="w-9 h-9 rounded-lg bg-surface-subtle border border-line-hairline flex items-center justify-center shrink-0">
-                            <HarnessLogo harness={h.id} size={18} />
-                          </div>
-                          <div className="min-w-0">
-                            <div className="flex items-baseline gap-2 min-w-0">
-                              <span className="text-body font-semibold text-ink-primary group-hover:text-white transition-colors truncate">
-                                {displayName}
-                              </span>
-                              {runtimeBits && (
-                                <span className="text-micro text-ink-faint shrink-0">
-                                  {runtimeBits}
-                                </span>
-                              )}
-                              {h.installed &&
-                                (isExpanded ? (
-                                  <ChevronDown className="w-3.5 h-3.5 text-ink-faint self-center shrink-0" />
-                                ) : (
-                                  <ChevronRight className="w-3.5 h-3.5 text-ink-faint opacity-0 group-hover:opacity-100 transition-opacity self-center shrink-0" />
-                                ))}
-                            </div>
-                            <div className="text-caption text-ink-muted mt-0.5 truncate">
-                              {summaryLine}
-                            </div>
-                          </div>
-                        </button>
-
-                        {/* Compact inline right controls: remote state + single action + switch */}
-                        <div className="flex items-center gap-3.5 shrink-0">
-                          {h.installed && enabled && h.setup && !h.setup.done && (
-                            <Button
-                              size="sm"
-                              variant="secondary"
-                              onClick={() => {
-                                setSetupError(null);
-                                setSetupFor(h.id);
-                              }}
+                      {/* Line 1: identity + switch. Line 2: version, runtime and counts. Line 3
+                          (only when there is something to do): remote control, update, setup —
+                          aligned under the text so nothing competes with the name. */}
+                      <div className="py-3.5 flex items-start gap-4">
+                        <div className="w-9 h-9 mt-0.5 rounded-lg bg-surface-subtle border border-line-hairline flex items-center justify-center shrink-0">
+                          <HarnessLogo harness={h.id} size={18} />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-3">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                h.installed &&
+                                setExpandedHarness((prev) => ({ ...prev, [h.id]: !prev[h.id] }))
+                              }
+                              className={`min-w-0 flex-1 text-left focus:outline-none focus-visible:shadow-none ${
+                                h.installed ? 'cursor-pointer group' : 'cursor-default'
+                              }`}
                             >
-                              Configure
-                            </Button>
-                          )}
-                          {h.installed && (
-                            <HarnessUpdateAction
-                              harness={h}
-                              job={updates.jobs[h.id]}
-                              onStart={() => startUpdate(h.id)}
-                            />
-                          )}
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="text-body font-semibold text-ink-primary group-hover:text-white transition-colors truncate">
+                                  {displayName}
+                                </span>
+                                {h.installed &&
+                                  (isExpanded ? (
+                                    <ChevronDown className="w-3.5 h-3.5 text-ink-faint shrink-0" />
+                                  ) : (
+                                    <ChevronRight className="w-3.5 h-3.5 text-ink-faint opacity-0 group-hover:opacity-100 transition-opacity shrink-0" />
+                                  ))}
+                              </div>
+                              <div className="text-caption text-ink-muted mt-0.5 truncate">
+                                {enabled && h.installed && runtimeBits ? `${runtimeBits} · ${summaryLine}` : summaryLine}
+                              </div>
+                            </button>
+                            <div className="shrink-0 self-start pt-0.5">
+                              <Switch
+                                checked={enabled}
+                                disabled={enabled && !h.installed}
+                                label={`Enable ${displayName}`}
+                                onChange={(next) =>
+                                  onUpdateSettings({
+                                    enabledHarnesses: {
+                                      ...settings.enabledHarnesses,
+                                      [h.id]: next,
+                                    },
+                                  })
+                                }
+                              />
+                            </div>
+                          </div>
+                          {enabled && h.installed && (
+                            <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-2 empty:hidden">
                           {h.installed && h.capabilities.canControlDaemon && (
-                            <>
+                            <span className="inline-flex items-center gap-2.5">
                               <span className="inline-flex items-center gap-1.5 text-caption text-ink-muted whitespace-nowrap">
                                 <span
                                   className={`w-1.5 h-1.5 rounded-full ${
@@ -1010,22 +1003,30 @@ export const SettingsModal: React.FC<Props> = ({
                                   Start
                                 </Button>
                               )}
-                            </>
+                            </span>
                           )}
 
-                          <Switch
-                            checked={enabled}
-                            disabled={enabled && !h.installed}
-                            label={`Enable ${displayName}`}
-                            onChange={(next) =>
-                              onUpdateSettings({
-                                enabledHarnesses: {
-                                  ...settings.enabledHarnesses,
-                                  [h.id]: next,
-                                },
-                              })
-                            }
-                          />
+                          {h.installed && enabled && h.setup && !h.setup.done && (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              onClick={() => {
+                                setSetupError(null);
+                                setSetupFor(h.id);
+                              }}
+                            >
+                              Configure
+                            </Button>
+                          )}
+                          {h.installed && (
+                            <HarnessUpdateAction
+                              harness={h}
+                              job={updates.jobs[h.id]}
+                              onStart={() => startUpdate(h.id)}
+                            />
+                          )}
+                            </div>
+                          )}
                         </div>
                       </div>
 
