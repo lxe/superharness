@@ -487,6 +487,8 @@ interface ClaudeBgScanState {
   byToolUseId: Map<string, string>;
   /** tool_use ids started with run_in_background: only their results count as launches. */
   backgroundToolUseIds: Set<string>;
+  /** TaskStop calls (tool_use id -> the task they stop); a successful result ends the task. */
+  stopToolUseIds: Map<string, string>;
 }
 const claudeBgScanByFile = new Map<string, ClaudeBgScanState>();
 const CLAUDE_BG_FIRST_SCAN_BYTES = 2 * 1024 * 1024;
@@ -497,6 +499,13 @@ const CLAUDE_BG_FIRST_SCAN_BYTES = 2 * 1024 * 1024;
  * these as working, so the session list must too. Transcripts reach hundreds of MB, so this
  * reads the last 2 MB once per file and afterwards only the bytes appended since.
  */
+/** The task a stop call ends: TaskStop { task_id }, or the older KillShell { shell_id }. */
+function stoppedTaskId(name: string, input: Record<string, unknown> | undefined): string | undefined {
+  if (name !== 'TaskStop' && name !== 'KillShell' && name !== 'KillBash') return undefined;
+  const id = input?.task_id ?? input?.shell_id;
+  return typeof id === 'string' && id.trim() ? id.trim() : undefined;
+}
+
 export function countClaudeBackgroundTasks(file: string, st: fs.Stats, now = Date.now()): number {
   let state = claudeBgScanByFile.get(file);
   if (!state || st.size < state.offset) {
@@ -506,6 +515,7 @@ export function countClaudeBackgroundTasks(file: string, st: fs.Stats, now = Dat
       launchedAt: new Map(),
       byToolUseId: new Map(),
       backgroundToolUseIds: new Set(),
+      stopToolUseIds: new Map(),
     };
     claudeBgScanByFile.set(file, state);
   }
@@ -532,7 +542,9 @@ export function countClaudeBackgroundTasks(file: string, st: fs.Stats, now = Dat
       const maybeLaunchResult =
         line.includes('Command running in background with ID') || line.includes('Async agent launched');
       const maybeNotification = line.includes('task-notification');
-      if (!maybeLaunchCall && !maybeLaunchResult && !maybeNotification) continue;
+      // An agent that stops a task (TaskStop) gets only a tool result, no notification.
+      const maybeStop = line.includes('"TaskStop"') || line.includes('"KillShell"') || line.includes('Successfully stopped task');
+      if (!maybeLaunchCall && !maybeLaunchResult && !maybeNotification && !maybeStop) continue;
       let obj: Record<string, unknown>;
       try {
         obj = JSON.parse(line) as Record<string, unknown>;
@@ -549,6 +561,8 @@ export function countClaudeBackgroundTasks(file: string, st: fs.Stats, now = Dat
           if (b?.type === 'tool_use' && typeof b.id === 'string' && input?.run_in_background === true) {
             state.backgroundToolUseIds.add(b.id);
           }
+          const stopped = b?.type === 'tool_use' && typeof b.id === 'string' ? stoppedTaskId(String(b.name ?? ''), input) : undefined;
+          if (stopped) state.stopToolUseIds.set(b.id as string, stopped);
         }
         continue;
       }
@@ -561,6 +575,11 @@ export function countClaudeBackgroundTasks(file: string, st: fs.Stats, now = Dat
           const b = item as Record<string, unknown>;
           if (b?.type === 'text' && typeof b.text === 'string') texts.push(b.text);
           if (b?.type !== 'tool_result' || typeof b.tool_use_id !== 'string') continue;
+          const stoppedId = state.stopToolUseIds.get(b.tool_use_id);
+          if (stoppedId && !b.is_error) {
+            state.launchedAt.delete(stoppedId);
+            continue;
+          }
           if (!state.backgroundToolUseIds.has(b.tool_use_id) || b.is_error) continue;
           const resultText =
             typeof b.content === 'string'
@@ -1553,6 +1572,7 @@ export function parseClaudeJsonlLines(
   const jsonlBgTasks = new Map<string, RunningTaskItem & { launchedAt: number }>();
   const bgTaskIdByToolUseId = new Map<string, string>();
   const completedTaskIds = new Set<string>();
+  const stopTaskByToolUseId = new Map<string, string>();
   const recordTaskNotification = (text: string): void => {
     if (!/<task-notification\b/i.test(text)) return;
     const tid = extractTagContent(text, 'task-id');
@@ -1882,6 +1902,12 @@ export function parseClaudeJsonlLines(
               target.output = resultText.slice(0, 10000);
               target.status = b.is_error ? 'error' : 'completed';
             }
+            const stoppedTask = stopTaskByToolUseId.get(b.tool_use_id);
+            if (stoppedTask && !b.is_error) {
+              // TaskStop ends a background task with no task notification.
+              completedTaskIds.add(stoppedTask);
+              jsonlBgTasks.delete(stoppedTask);
+            }
             if (!b.is_error) {
               const bgMeta = bgToolMetaById.get(b.tool_use_id);
               if (bgMeta) {
@@ -1992,6 +2018,8 @@ export function parseClaudeJsonlLines(
           const toolUseId = typeof b.id === 'string' ? b.id : undefined;
           if (toolUseId) {
             pendingToolNames.set(toolUseId, claudeToolFocus(name, input));
+            const stopped = stoppedTaskId(name, input);
+            if (stopped) stopTaskByToolUseId.set(toolUseId, stopped);
             if (name === 'Read' && typeof input.file_path === 'string') {
               toolReadPathById.set(toolUseId, input.file_path.trim());
             }

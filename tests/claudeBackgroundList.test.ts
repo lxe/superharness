@@ -40,3 +40,13 @@ describe('background commands quoted from elsewhere', () => {
     expect(inspectClaudeTranscriptActivity(transcript([...launch, queued]), true).backgroundTasks).toBe(0);
   });
 });
+
+describe('a background task an agent stopped', () => {
+  it('ends at the TaskStop result, which comes without a task notification', () => {
+    const stop = [
+      { type: 'assistant', timestamp: now, message: { role: 'assistant', content: [{ type: 'tool_use', id: 'ts1', name: 'TaskStop', input: { task_id: 'bk42' } }] } },
+      { type: 'user', timestamp: now, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'ts1', content: '{"message":"Successfully stopped task: bk42 (sleep 600)"}' }] } },
+    ];
+    expect(inspectClaudeTranscriptActivity(transcript([...launch, ...stop]), true).backgroundTasks).toBe(0);
+  });
+});
