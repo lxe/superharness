@@ -539,7 +539,7 @@ function inspectClaudeTranscriptActivity(
             if (!item || typeof item !== 'object') continue;
             const b = item as Record<string, unknown>;
             if (b.type === 'tool_use' && typeof b.id === 'string') {
-              pendingTools.set(b.id, String(b.name || 'tool'));
+              pendingTools.set(b.id, claudeToolFocus(String(b.name || 'tool'), b.input));
               sawToolUse = true;
             }
           }
@@ -1846,7 +1846,7 @@ export function parseClaudeJsonlLines(
           const input = (b.input ?? {}) as Record<string, unknown>;
           const toolUseId = typeof b.id === 'string' ? b.id : undefined;
           if (toolUseId) {
-            pendingToolNames.set(toolUseId, name);
+            pendingToolNames.set(toolUseId, claudeToolFocus(name, input));
             if (name === 'Read' && typeof input.file_path === 'string') {
               toolReadPathById.set(toolUseId, input.file_path.trim());
             }
@@ -2029,7 +2029,7 @@ export function parseClaudeJsonlLines(
   const visibleNativeQueue: QueuedMessageItem[] = [];
   const liveActivity: LiveActivityState = {
     isWorking,
-    focus: isWorking && activeTool ? `Running ${activeTool}` : undefined,
+    focus: isWorking && activeTool ? activeTool : undefined,
     steps: latestSteps,
     runningTasks,
     queuedMessages: visibleNativeQueue.length > 0 ? visibleNativeQueue : undefined,
@@ -3310,4 +3310,47 @@ export function createClaudeDriver(): HarnessDriver {
       return null;
     },
   };
+}
+
+/**
+ * The working row's line for a running Claude tool call, close to what Claude Code's own
+ * terminal shows: the call's description when it has one ("Run the unit tests"), else the
+ * command, file or pattern it acts on. Falls back to "Running <tool>".
+ */
+export function claudeToolFocus(name: string, rawInput: unknown): string {
+  const input = rawInput && typeof rawInput === 'object' ? (rawInput as Record<string, unknown>) : {};
+  const str = (k: string) => (typeof input[k] === 'string' ? (input[k] as string).trim() : '');
+  const clip = (t: string) => {
+    const line = t.split('\n')[0].trim();
+    return line.length > 80 ? `${line.slice(0, 79)}…` : line;
+  };
+  const base = (p: string) => p.split('/').filter(Boolean).pop() || p;
+  const description = str('description');
+  switch (name) {
+    case 'Bash':
+      return clip(description || (str('command') ? `$ ${str('command')}` : 'Running command'));
+    case 'Read':
+      return str('file_path') ? `Reading ${base(str('file_path'))}` : 'Reading';
+    case 'Edit':
+    case 'MultiEdit':
+      return str('file_path') ? `Editing ${base(str('file_path'))}` : 'Editing';
+    case 'Write':
+      return str('file_path') ? `Writing ${base(str('file_path'))}` : 'Writing';
+    case 'Grep':
+      return str('pattern') ? clip(`Searching for ${str('pattern')}`) : 'Searching';
+    case 'Glob':
+      return str('pattern') ? clip(`Finding ${str('pattern')}`) : 'Finding files';
+    case 'WebFetch': {
+      const url = str('url');
+      try {
+        return `Fetching ${new URL(url).host}`;
+      } catch {
+        return 'Fetching a page';
+      }
+    }
+    case 'WebSearch':
+      return str('query') ? clip(`Searching the web: ${str('query')}`) : 'Searching the web';
+    default:
+      return clip(description || `Running ${name}`);
+  }
 }
