@@ -1109,6 +1109,9 @@ export async function detectClaude(
           if (!e.isFile() || !e.name.endsWith('.jsonl')) continue;
           const nativeId = e.name.slice(0, -6);
           if (seenCliIds.has(nativeId)) continue;
+          // Archived in Claude Desktop: its transcript is still on disk, but the chat must not
+          // come back here as a plain CLI chat.
+          if (desktopMetaByCliId.get(nativeId)?.data.isArchived) continue;
           const full = path.join(fullDir, e.name);
           try {
             const st = fs.statSync(full);
