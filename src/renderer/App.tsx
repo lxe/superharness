@@ -630,9 +630,7 @@ export const App: React.FC = () => {
     setState(next);
   }, []);
 
-  // Quiet phone while I'm here: tell the host when this window is in use (at most every 20 s),
-  // and follow whether it is holding phone pushes.
-  const [phoneAlertsHolding, setPhoneAlertsHolding] = useState(false);
+  // Mute phone alerts while I'm here: tell the host when this window is in use (at most every 20 s).
   useEffect(() => {
     let last = 0;
     const report = () => {
@@ -643,11 +641,8 @@ export const App: React.FC = () => {
     };
     const events = ['keydown', 'pointerdown', 'pointermove', 'wheel'] as const;
     for (const e of events) window.addEventListener(e, report, { passive: true });
-    void window.superHarness.getPhoneAlertsStatus().then((st) => setPhoneAlertsHolding(st.holding));
-    const off = window.superHarness.onPhoneAlertsStatus((st) => setPhoneAlertsHolding(st.holding));
     return () => {
       for (const e of events) window.removeEventListener(e, report);
-      off();
     };
   }, []);
   const handleChangeQuietPhone = useCallback(
@@ -1000,12 +995,7 @@ export const App: React.FC = () => {
         showListSummaries={Boolean(state?.settings.showListSummaries)}
         phoneAlerts={
           state?.settings.mobileApi?.enabled || (state?.settings.mobileApi?.pairedDevices?.length ?? 0) > 0
-            ? {
-                quiet: Boolean(state?.settings.quietPhoneWhileActive),
-                holding: phoneAlertsHolding,
-                phoneNames: (state?.settings.mobileApi?.pairedDevices ?? []).map((d) => d.name),
-                onChange: handleChangeQuietPhone,
-              }
+            ? { muted: Boolean(state?.settings.quietPhoneWhileActive), onChange: handleChangeQuietPhone }
             : undefined
         }
       />

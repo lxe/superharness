@@ -58,7 +58,7 @@ import { useComposerDraft } from '../utils/composerDraftStore';
 import type { DraftConversation } from './DraftSessionPane';
 import { formatRowAge, sessionRowSubtitle } from '../utils/sessionRowText';
 import { HarnessLogo } from './HarnessLogo';
-import { PhoneAlertsButton } from './PhoneAlertsButton';
+import { PhoneAlertsToggle } from './PhoneAlertsButton';
 import { SuperHarnessMark } from './SuperHarnessMark';
 import { harnessUpdateNotice } from '../utils/harnessUpdates';
 import { HarnessUsageHoverCard } from './HarnessUsageHoverCard';
@@ -103,11 +103,9 @@ interface Props {
   onForkSession?: (session: UnifiedSession) => void;
   /** Show each thread's summary line under its title (Settings → Workspace). */
   showListSummaries?: boolean;
-  /** Quiet phone while I'm here: the phone button in the top bar (absent without a phone). */
+  /** Mute phone alerts while I'm here: the phone switch in the top bar (absent without a phone). */
   phoneAlerts?: {
-    quiet: boolean;
-    holding: boolean;
-    phoneNames: string[];
+    muted: boolean;
     onChange: (next: boolean) => void;
   };
 }
@@ -1689,12 +1687,7 @@ export const Sidebar: React.FC<Props> = React.memo(({
         </IconButton>
         <div className="flex items-center gap-0.5 relative">
           {phoneAlerts && (
-            <PhoneAlertsButton
-              holdWhileActive={phoneAlerts.quiet}
-              holding={phoneAlerts.holding}
-              phoneNames={phoneAlerts.phoneNames}
-              onChangeHoldWhileActive={phoneAlerts.onChange}
-            />
+            <PhoneAlertsToggle muted={phoneAlerts.muted} onChange={phoneAlerts.onChange} />
           )}
           {masterSession && (
             <IconButton

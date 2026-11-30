@@ -8,6 +8,8 @@ export interface SwitchProps {
   disabled?: boolean;
   label?: string;
   className?: string;
+  /** `sm`: a compact switch for toolbars and inline rows. */
+  size?: 'sm' | 'md';
 }
 
 export const Switch: React.FC<SwitchProps> = ({
@@ -16,6 +18,7 @@ export const Switch: React.FC<SwitchProps> = ({
   disabled = false,
   label,
   className,
+  size = 'md',
 }) => (
   <button
     type="button"
@@ -25,7 +28,8 @@ export const Switch: React.FC<SwitchProps> = ({
     disabled={disabled}
     onClick={() => onChange(!checked)}
     className={cn(
-      'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed focus:outline-none focus-visible:shadow-none',
+      'relative inline-flex shrink-0 items-center rounded-full border transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed focus:outline-none focus-visible:shadow-none',
+      size === 'sm' ? 'h-4 w-7' : 'h-5 w-9',
       checked
         ? 'bg-ink-primary border-ink-primary'
         : 'bg-surface-raised border-line-subtle hover:border-line-strong',
@@ -34,8 +38,11 @@ export const Switch: React.FC<SwitchProps> = ({
   >
     <span
       className={cn(
-        'inline-block h-3.5 w-3.5 rounded-full transition-transform',
-        checked ? 'translate-x-[18px] bg-surface-rail' : 'translate-x-[3px] bg-ink-muted'
+        'inline-block rounded-full transition-transform',
+        size === 'sm' ? 'h-2.5 w-2.5' : 'h-3.5 w-3.5',
+        checked
+          ? cn(size === 'sm' ? 'translate-x-[14px]' : 'translate-x-[18px]', 'bg-surface-rail')
+          : 'translate-x-[3px] bg-ink-muted'
       )}
     />
   </button>

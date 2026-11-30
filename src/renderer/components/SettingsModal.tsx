@@ -960,7 +960,8 @@ export const SettingsModal: React.FC<Props> = ({
                           {enabled && h.installed && (
                             <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-2 empty:hidden">
                           {h.installed && h.capabilities.canControlDaemon && (
-                            <span className="inline-flex items-center gap-2.5">
+                            h.id === 'claude' ? (
+                              <span className="inline-flex items-center gap-2.5">
                               <span className="inline-flex items-center gap-1.5 text-caption text-ink-muted whitespace-nowrap">
                                 <span
                                   className={`w-1.5 h-1.5 rounded-full ${
@@ -972,7 +973,6 @@ export const SettingsModal: React.FC<Props> = ({
                                 </span>
                               </span>
 
-                              {h.id === 'claude' ? (
                                 <Button
                                   size="sm"
                                   variant="secondary"
@@ -982,28 +982,19 @@ export const SettingsModal: React.FC<Props> = ({
                                 >
                                   New session
                                 </Button>
-                              ) : h.remoteControlEnabled ? (
-                                <Button
+                              </span>
+                            ) : (
+                              <label className="inline-flex items-center gap-2 text-caption text-ink-muted cursor-pointer">
+                                <span>Remote</span>
+                                <Switch
                                   size="sm"
-                                  variant="secondary"
-                                  loading={busyHarness === `${h.id}:stop_remote`}
+                                  checked={h.remoteControlEnabled}
                                   disabled={busyHarness !== null}
-                                  onClick={() => void handleControl(h.id, 'stop_remote')}
-                                >
-                                  Stop
-                                </Button>
-                              ) : (
-                                <Button
-                                  size="sm"
-                                  variant="secondary"
-                                  loading={busyHarness === `${h.id}:start_remote`}
-                                  disabled={busyHarness !== null}
-                                  onClick={() => void handleControl(h.id, 'start_remote')}
-                                >
-                                  Start
-                                </Button>
-                              )}
-                            </span>
+                                  label={`Remote control for ${displayName}`}
+                                  onChange={(next) => void handleControl(h.id, next ? 'start_remote' : 'stop_remote')}
+                                />
+                              </label>
+                            )
                           )}
 
                           {h.installed && enabled && h.setup && !h.setup.done && (
