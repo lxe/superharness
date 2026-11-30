@@ -407,7 +407,7 @@ export const DraftSessionPane: React.FC<Props> = ({
       <div className="flex-1 overflow-y-auto px-6 py-8 flex flex-col items-center justify-center">
         <div className="w-full max-w-[720px] space-y-6">
           <div className="text-center space-y-2">
-            <div className="inline-flex items-center justify-center w-12 h-12 rounded-2xl bg-[#1c1e24] shadow-[0_6px_18px_-6px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.06)] mb-1">
+            <div className="inline-flex items-center justify-center w-12 h-12 rounded-2xl bg-surface-popover shadow-[0_6px_18px_-6px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.06)] mb-1">
               {selectedGroup ? (
                 <HarnessLogo harness={selectedGroup} size={22} />
               ) : (
@@ -438,8 +438,8 @@ export const DraftSessionPane: React.FC<Props> = ({
               onClick={() => handleSelectHarness('antigravity')}
               className={`text-left p-3.5 rounded-2xl transition-all cursor-pointer ${
                 selectedGroup === 'antigravity'
-                  ? 'bg-[#23262f] text-ink-primary shadow-[0_6px_18px_-6px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.09)]'
-                  : 'bg-[#181a20] text-ink-muted hover:text-ink-primary hover:bg-[#1e2027] shadow-[0_2px_10px_-4px_rgba(0,0,0,0.32),inset_0_1px_0_rgba(255,255,255,0.04)]'
+                  ? 'bg-surface-raised text-ink-primary shadow-[0_6px_18px_-6px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.09)]'
+                  : 'bg-surface-subtle text-ink-muted hover:text-ink-primary hover:bg-surface-popover shadow-[0_2px_10px_-4px_rgba(0,0,0,0.32),inset_0_1px_0_rgba(255,255,255,0.04)]'
               }`}
             >
               <div className="flex items-center gap-2 text-label font-semibold">
@@ -457,8 +457,8 @@ export const DraftSessionPane: React.FC<Props> = ({
               onClick={() => handleSelectHarness('codex')}
               className={`text-left p-3.5 rounded-2xl transition-all cursor-pointer ${
                 selectedGroup === 'codex'
-                  ? 'bg-[#23262f] text-ink-primary shadow-[0_6px_18px_-6px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.09)]'
-                  : 'bg-[#181a20] text-ink-muted hover:text-ink-primary hover:bg-[#1e2027] shadow-[0_2px_10px_-4px_rgba(0,0,0,0.32),inset_0_1px_0_rgba(255,255,255,0.04)]'
+                  ? 'bg-surface-raised text-ink-primary shadow-[0_6px_18px_-6px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.09)]'
+                  : 'bg-surface-subtle text-ink-muted hover:text-ink-primary hover:bg-surface-popover shadow-[0_2px_10px_-4px_rgba(0,0,0,0.32),inset_0_1px_0_rgba(255,255,255,0.04)]'
               }`}
             >
               <div className="flex items-center gap-2 text-label font-semibold">
@@ -476,8 +476,8 @@ export const DraftSessionPane: React.FC<Props> = ({
               onClick={() => handleSelectHarness('muse')}
               className={`text-left p-3.5 rounded-2xl transition-all cursor-pointer ${
                 selectedGroup === 'muse'
-                  ? 'bg-[#23262f] text-ink-primary shadow-[0_6px_18px_-6px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.09)]'
-                  : 'bg-[#181a20] text-ink-muted hover:text-ink-primary hover:bg-[#1e2027] shadow-[0_2px_10px_-4px_rgba(0,0,0,0.32),inset_0_1px_0_rgba(255,255,255,0.04)]'
+                  ? 'bg-surface-raised text-ink-primary shadow-[0_6px_18px_-6px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.09)]'
+                  : 'bg-surface-subtle text-ink-muted hover:text-ink-primary hover:bg-surface-popover shadow-[0_2px_10px_-4px_rgba(0,0,0,0.32),inset_0_1px_0_rgba(255,255,255,0.04)]'
               }`}
             >
               <div className="flex items-center gap-2 text-label font-semibold">
@@ -495,8 +495,8 @@ export const DraftSessionPane: React.FC<Props> = ({
               onClick={() => handleSelectHarness('pi')}
               className={`text-left p-3.5 rounded-2xl transition-all cursor-pointer ${
                 selectedGroup === 'pi'
-                  ? 'bg-[#23262f] text-ink-primary shadow-[0_6px_18px_-6px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.09)]'
-                  : 'bg-[#181a20] text-ink-muted hover:text-ink-primary hover:bg-[#1e2027] shadow-[0_2px_10px_-4px_rgba(0,0,0,0.32),inset_0_1px_0_rgba(255,255,255,0.04)]'
+                  ? 'bg-surface-raised text-ink-primary shadow-[0_6px_18px_-6px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.09)]'
+                  : 'bg-surface-subtle text-ink-muted hover:text-ink-primary hover:bg-surface-popover shadow-[0_2px_10px_-4px_rgba(0,0,0,0.32),inset_0_1px_0_rgba(255,255,255,0.04)]'
               }`}
             >
               <div className="flex items-center gap-2 text-label font-semibold">
@@ -514,8 +514,8 @@ export const DraftSessionPane: React.FC<Props> = ({
               onClick={() => handleSelectHarness('opencode')}
               className={`text-left p-3.5 rounded-2xl transition-all cursor-pointer ${
                 selectedGroup === 'opencode'
-                  ? 'bg-[#23262f] text-ink-primary shadow-[0_6px_18px_-6px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.09)]'
-                  : 'bg-[#181a20] text-ink-muted hover:text-ink-primary hover:bg-[#1e2027] shadow-[0_2px_10px_-4px_rgba(0,0,0,0.32),inset_0_1px_0_rgba(255,255,255,0.04)]'
+                  ? 'bg-surface-raised text-ink-primary shadow-[0_6px_18px_-6px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.09)]'
+                  : 'bg-surface-subtle text-ink-muted hover:text-ink-primary hover:bg-surface-popover shadow-[0_2px_10px_-4px_rgba(0,0,0,0.32),inset_0_1px_0_rgba(255,255,255,0.04)]'
               }`}
             >
               <div className="flex items-center gap-2 text-label font-semibold">
@@ -533,8 +533,8 @@ export const DraftSessionPane: React.FC<Props> = ({
               onClick={() => handleSelectHarness('grok')}
               className={`text-left p-3.5 rounded-2xl transition-all cursor-pointer ${
                 selectedGroup === 'grok'
-                  ? 'bg-[#23262f] text-ink-primary shadow-[0_6px_18px_-6px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.09)]'
-                  : 'bg-[#181a20] text-ink-muted hover:text-ink-primary hover:bg-[#1e2027] shadow-[0_2px_10px_-4px_rgba(0,0,0,0.32),inset_0_1px_0_rgba(255,255,255,0.04)]'
+                  ? 'bg-surface-raised text-ink-primary shadow-[0_6px_18px_-6px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.09)]'
+                  : 'bg-surface-subtle text-ink-muted hover:text-ink-primary hover:bg-surface-popover shadow-[0_2px_10px_-4px_rgba(0,0,0,0.32),inset_0_1px_0_rgba(255,255,255,0.04)]'
               }`}
             >
               <div className="flex items-center gap-2 text-label font-semibold">
@@ -552,8 +552,8 @@ export const DraftSessionPane: React.FC<Props> = ({
               onClick={() => handleSelectHarness('claude-tmux')}
               className={`text-left p-3.5 rounded-2xl transition-all cursor-pointer ${
                 selectedGroup === 'claude'
-                  ? 'bg-[#23262f] text-ink-primary shadow-[0_6px_18px_-6px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.09)]'
-                  : 'bg-[#181a20] text-ink-muted hover:text-ink-primary hover:bg-[#1e2027] shadow-[0_2px_10px_-4px_rgba(0,0,0,0.32),inset_0_1px_0_rgba(255,255,255,0.04)]'
+                  ? 'bg-surface-raised text-ink-primary shadow-[0_6px_18px_-6px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.09)]'
+                  : 'bg-surface-subtle text-ink-muted hover:text-ink-primary hover:bg-surface-popover shadow-[0_2px_10px_-4px_rgba(0,0,0,0.32),inset_0_1px_0_rgba(255,255,255,0.04)]'
               }`}
             >
               <div className="flex items-center gap-2 text-label font-semibold">
@@ -589,7 +589,7 @@ export const DraftSessionPane: React.FC<Props> = ({
             className={`rounded-2xl transition-all ${
               dragOver
                 ? 'bg-surface-raised ring-1 ring-inset ring-white/15 shadow-[0_1px_3px_rgba(0,0,0,0.26),0_6px_14px_rgba(0,0,0,0.18)]'
-                : 'bg-[#1c1e24] shadow-[0_1px_2px_rgba(0,0,0,0.24),0_4px_12px_rgba(0,0,0,0.14),inset_0_1px_0_rgba(255,255,255,0.045)] focus-within:bg-[#1e2027] focus-within:shadow-[0_1px_3px_rgba(0,0,0,0.28),0_6px_16px_rgba(0,0,0,0.18),inset_0_1px_0_rgba(255,255,255,0.065)]'
+                : 'bg-surface-popover sh-shadow-card focus-within:bg-surface-raised/80 focus-within:sh-shadow-card-focus'
             }`}
           >
             {attachments.length > 0 && (
@@ -702,7 +702,7 @@ export const DraftSessionPane: React.FC<Props> = ({
                       ignoreRef={projectTriggerRef}
                       className="absolute left-0 bottom-[calc(100%+8px)] z-40 w-80 p-2 space-y-2"
                     >
-                      <div className="flex items-center gap-2 px-2.5 h-8 rounded-lg bg-[#14161b] shadow-[inset_0_1px_2px_rgba(0,0,0,0.32)] focus-within:ring-1 focus-within:ring-white/15">
+                      <div className="flex items-center gap-2 px-2.5 h-8 rounded-lg bg-surface-rail shadow-[inset_0_1px_2px_rgba(0,0,0,0.32)] focus-within:ring-1 focus-within:ring-white/15">
                         <Search className="w-3.5 h-3.5 text-ink-faint shrink-0" />
                         <input
                           autoFocus
@@ -844,7 +844,7 @@ export const DraftSessionPane: React.FC<Props> = ({
                       ignoreRef={modelTriggerRef}
                       className="absolute left-0 bottom-[calc(100%+8px)] z-40 w-80 p-2 space-y-2"
                     >
-                      <div className="flex items-center gap-2 px-2.5 h-8 rounded-lg bg-[#14161b] shadow-[inset_0_1px_2px_rgba(0,0,0,0.32)] focus-within:ring-1 focus-within:ring-white/15">
+                      <div className="flex items-center gap-2 px-2.5 h-8 rounded-lg bg-surface-rail shadow-[inset_0_1px_2px_rgba(0,0,0,0.32)] focus-within:ring-1 focus-within:ring-white/15">
                         <Search className="w-3.5 h-3.5 text-ink-faint shrink-0" />
                         <input
                           autoFocus

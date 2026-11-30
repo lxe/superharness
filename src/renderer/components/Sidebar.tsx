@@ -23,6 +23,7 @@ import type {
   UsageSnapshot,
 } from '../../shared/types';
 import {
+  Badge,
   Button,
   IconButton,
   Input,
@@ -2427,9 +2428,9 @@ export const Sidebar: React.FC<Props> = React.memo(({
               : activeDrag.sessions[0]?.title}
           </span>
           {activeDrag.overTargetId && activeDrag.overValid && activeDrag.overLabel && (
-            <span className="shrink-0 text-micro px-1.5 py-0.5 rounded bg-indigo-500/25 text-indigo-200 border border-indigo-400/30">
+            <Badge tone="accent" size="xs" className="shrink-0">
               → {activeDrag.overLabel}
-            </span>
+            </Badge>
           )}
         </div>
       )}

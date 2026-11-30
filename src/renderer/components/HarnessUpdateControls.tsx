@@ -92,7 +92,7 @@ export const HarnessUpdateStatus: React.FC<{
       {showLog && job.log.length > 0 && (
         <pre
           ref={logRef}
-          className="max-h-40 overflow-auto rounded-lg bg-surface-subtle border border-line-hairline px-3 py-2 font-mono text-micro text-ink-secondary whitespace-pre-wrap break-words"
+          className="max-h-40 overflow-auto rounded-lg bg-surface-code shadow-[inset_0_1px_2px_rgba(0,0,0,0.28)] px-3 py-2 font-mono text-micro text-ink-secondary whitespace-pre-wrap break-words"
         >
           {job.log.join('\n')}
         </pre>

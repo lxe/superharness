@@ -118,7 +118,7 @@ export function ChoicePills<T extends string | number>({
   return (
     <div
       className={cn(
-        'inline-flex items-center p-0.5 rounded-lg bg-surface-subtle border border-line-hairline',
+        'inline-flex items-center p-0.5 rounded-lg bg-surface-rail shadow-[inset_0_1px_2px_rgba(0,0,0,0.3)]',
         className
       )}
     >
@@ -130,14 +130,14 @@ export function ChoicePills<T extends string | number>({
             type="button"
             onClick={() => onChange(opt.value)}
             className={cn(
-              'inline-flex items-center gap-1.5 px-2.5 h-7 rounded-md text-caption font-medium transition-colors cursor-pointer whitespace-nowrap focus:outline-none focus-visible:shadow-none',
+              'inline-flex items-center justify-center gap-1.5 px-2.5 h-7 rounded-md text-caption font-medium transition-all cursor-pointer whitespace-nowrap focus:outline-none focus-visible:shadow-none',
               active
-                ? 'bg-white/[0.12] text-ink-primary'
+                ? 'bg-surface-raised text-ink-primary shadow-[0_1px_2px_rgba(0,0,0,0.24),inset_0_1px_0_rgba(255,255,255,0.06)]'
                 : 'text-ink-muted hover:text-ink-primary'
             )}
           >
             {opt.icon}
-            <span>{opt.label}</span>
+            <span className="leading-none sh-cap-center">{opt.label}</span>
           </button>
         );
       })}
@@ -172,7 +172,7 @@ export const UnitNumberInput: React.FC<UnitNumberInputProps> = ({
 }) => (
   <div
     className={cn(
-      'inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-surface-subtle border border-line-subtle focus-within:border-line-strong transition-colors',
+      'inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-surface-rail shadow-[inset_0_1px_2px_rgba(0,0,0,0.32)] focus-within:bg-surface-subtle focus-within:ring-1 focus-within:ring-white/15 transition-all',
       className
     )}
   >

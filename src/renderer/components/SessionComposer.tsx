@@ -218,14 +218,9 @@ export const SessionComposer: React.FC<SessionComposerProps> = React.memo(
           >
             <span className="leading-snug">{dispatchNote}</span>
             {onDismissDispatchNote && (
-              <button
-                type="button"
-                onClick={onDismissDispatchNote}
-                aria-label="Dismiss notice"
-                className="p-0.5 rounded hover:bg-white/10 text-amber-200/70 hover:text-amber-100 shrink-0 cursor-pointer"
-              >
+              <IconButton size="xs" label="Dismiss notice" onClick={onDismissDispatchNote}>
                 <X className="w-3.5 h-3.5" />
-              </button>
+              </IconButton>
             )}
           </div>
         )}
@@ -373,14 +368,9 @@ export const SessionComposer: React.FC<SessionComposerProps> = React.memo(
                             className="flex-1 min-w-0 bg-transparent text-caption text-ink-primary placeholder:text-ink-faint focus:outline-none focus-visible:shadow-none"
                           />
                           {modelSearch && (
-                            <button
-                              type="button"
-                              onClick={() => setModelSearch('')}
-                              aria-label="Clear filter"
-                              className="p-0.5 rounded text-ink-faint hover:text-ink-primary hover:bg-white/[0.06] transition-colors cursor-pointer"
-                            >
+                            <IconButton size="xs" label="Clear filter" onClick={() => setModelSearch('')}>
                               <X className="w-3 h-3" />
-                            </button>
+                            </IconButton>
                           )}
                         </div>
                       )}

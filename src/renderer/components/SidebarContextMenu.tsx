@@ -18,7 +18,7 @@ import {
 import type { OrganizeAction, SessionFolder, UnifiedSession } from '../../shared/types';
 import type { HarnessSectionOption } from '../utils/sidebarGrouping';
 import { BrandGlyph } from './BrandGlyph';
-import { MenuDivider, MenuHeader, MenuItem, PopoverSurface } from '../ui';
+import { Input, MenuDivider, MenuHeader, MenuItem, PopoverSurface } from '../ui';
 
 function harnessLabelForPin(session: UnifiedSession): string {
   return session.harnessGroup === 'master' ? 'harness' : HARNESS_TITLES[session.harnessGroup] ?? 'harness';
@@ -629,8 +629,9 @@ export const SidebarContextMenu: React.FC<SidebarContextMenuProps> = ({
 
           {creatingSection ? (
             <div className="px-1.5 py-1 flex items-center gap-1">
-              <input
+              <Input
                 autoFocus
+                inputSize="sm"
                 value={newSectionName}
                 onChange={(e) => setNewSectionName(e.target.value)}
                 onKeyDown={(e) => {
@@ -641,8 +642,7 @@ export const SidebarContextMenu: React.FC<SidebarContextMenuProps> = ({
                     setNewSectionName('');
                   }
                 }}
-                placeholder="Section name..."
-                className="w-full px-2 py-1 text-caption rounded-md bg-surface-base border border-line-subtle text-ink-primary placeholder:text-ink-faint focus:outline-none focus:border-line-strong"
+                placeholder="Section name…"
               />
             </div>
           ) : (
@@ -693,8 +693,9 @@ export const SidebarContextMenu: React.FC<SidebarContextMenuProps> = ({
 
         {creatingFolder ? (
           <div className="px-1.5 py-1 flex items-center gap-1">
-            <input
+            <Input
               autoFocus
+              inputSize="sm"
               value={newFolderName}
               onChange={(e) => setNewFolderName(e.target.value)}
               onKeyDown={(e) => {
@@ -705,8 +706,7 @@ export const SidebarContextMenu: React.FC<SidebarContextMenuProps> = ({
                   setNewFolderName('');
                 }
               }}
-              placeholder="Folder name..."
-              className="w-full px-2 py-1 text-caption rounded-md bg-surface-base border border-line-subtle text-ink-primary placeholder:text-ink-faint focus:outline-none focus:border-line-strong"
+              placeholder="Folder name…"
             />
           </div>
         ) : (

@@ -50,7 +50,7 @@ export const QueuedMessagesTray: React.FC<Props> = ({
           </span>
           {collapsed && (
             <Badge tone="neutral" mono>
-              <span className="translate-y-[1px] inline-block">{items.length}</span>
+              {items.length}
             </Badge>
           )}
           {subtitle && (

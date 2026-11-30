@@ -1059,12 +1059,9 @@ export const UserMessageView: React.FC<UserMessageViewProps> = React.memo(
                     <Badge tone={taskStatusTone}>{parsedTask.status}</Badge>
                   )}
                   {parsedTask.taskIds.map((tid) => (
-                    <span
-                      key={tid}
-                      className="inline-flex items-center px-1.5 py-0.5 rounded bg-white/[0.05] border border-line-hairline text-micro font-mono text-ink-muted"
-                    >
+                    <Badge key={tid} tone="neutral" size="xs" mono>
                       {tid}
-                    </span>
+                    </Badge>
                   ))}
                   {parsedTask.outputFile && (
                     <button

@@ -33,7 +33,7 @@ export const LiveStepsBar: React.FC<LiveStepsBarProps> = React.memo(({ steps }) 
   }
 
   return (
-    <div className="rounded-xl border border-line-hairline bg-surface-popover overflow-hidden">
+    <div className="rounded-2xl bg-surface-subtle sh-shadow-card overflow-hidden">
       <button
         type="button"
         onClick={() => setExpanded((v) => !v)}

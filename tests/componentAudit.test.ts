@@ -85,4 +85,30 @@ describe('Component-level UI & Electron overlay contract audit', () => {
     expect(src).toContain('ChevronDown');
     expect(src).not.toContain('<select');
   });
+
+  it('reuses ShortcutRecorder / SingleKeyRecorder for all keycap inputs in SettingsModal', () => {
+    const src = readRel('src/renderer/components/SettingsModal.tsx');
+    expect(src).toContain('<ShortcutRecorder');
+    expect(src).toContain('<SingleKeyRecorder');
+    expect(src).not.toContain('PushToTalkKeyField');
+  });
+
+  it('never references nonexistent bg-surface-base or hardcoded hex surfaces in core components', () => {
+    const componentDir = path.join(ROOT, 'src/renderer/components');
+    const files = fs
+      .readdirSync(componentDir)
+      .filter((f) => f.endsWith('.tsx') && !f.endsWith('.stories.tsx'));
+    for (const f of files) {
+      const src = readRel(`src/renderer/components/${f}`);
+      expect(src, `${f} must not reference nonexistent bg-surface-base`).not.toContain('bg-surface-base');
+      expect(src, `${f} must use semantic surface tokens instead of hardcoded hex backgrounds`).not.toMatch(
+        /\bbg-\[#[0-9a-fA-F]{3,8}\]/
+      );
+    }
+  });
+
+  it('does not double-nudge Badge children in QueuedMessagesTray', () => {
+    const src = readRel('src/renderer/components/QueuedMessagesTray.tsx');
+    expect(src).not.toContain('translate-y-[1px]');
+  });
 });

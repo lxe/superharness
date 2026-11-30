@@ -1,7 +1,7 @@
 import React, { useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown, Search, X } from 'lucide-react';
 import type { HarnessCatalog, HarnessGroup, MasterEngineConfig } from '../../shared/types';
-import { Badge, MenuDivider, MenuItem, MenuSectionLabel, PopoverSurface } from '../ui';
+import { Badge, IconButton, MenuDivider, MenuItem, MenuSectionLabel, PopoverSurface } from '../ui';
 import { HARNESS_TITLES } from '../utils/harnessMeta';
 import { resolveSessionModelControls } from '../utils/modelOptions';
 import { HarnessLogo } from './HarnessLogo';
@@ -150,14 +150,9 @@ export const MasterEngineMenu: React.FC<MasterEngineMenuProps> = ({ config, cata
                 className="flex-1 min-w-0 bg-transparent text-caption text-ink-primary placeholder:text-ink-faint focus:outline-none focus-visible:shadow-none"
               />
               {search && (
-                <button
-                  type="button"
-                  onClick={() => setSearch('')}
-                  aria-label="Clear filter"
-                  className="p-0.5 rounded text-ink-faint hover:text-ink-primary hover:bg-white/[0.06] transition-colors cursor-pointer"
-                >
+                <IconButton size="xs" label="Clear filter" onClick={() => setSearch('')}>
                   <X className="w-3 h-3" />
-                </button>
+                </IconButton>
               )}
             </div>
           )}

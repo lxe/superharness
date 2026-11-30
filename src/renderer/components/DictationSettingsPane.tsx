@@ -658,14 +658,9 @@ export const DictationSettingsPane: React.FC<Props> = ({
         {activeDownload.percent}% · {formatModelBytes(activeDownload.downloadedBytes)} /{' '}
         {formatModelBytes(activeDownload.totalBytes)}
       </span>
-      <button
-        type="button"
-        aria-label="Cancel download"
-        onClick={() => void handleCancelDownload()}
-        className="text-ink-faint hover:text-ink-primary transition-colors cursor-pointer shrink-0"
-      >
+      <IconButton size="xs" label="Cancel download" onClick={() => void handleCancelDownload()}>
         <X className="w-3.5 h-3.5" />
-      </button>
+      </IconButton>
     </div>
   ) : downloadError ? (
     <span className="text-rose-300/90">{downloadError}</span>

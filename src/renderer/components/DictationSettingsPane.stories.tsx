@@ -11,6 +11,13 @@ import {
   DictationSettingsPane,
   type DictationSettingsBridge,
 } from './DictationSettingsPane';
+import { ShortcutRecorder, SingleKeyRecorder } from './ShortcutRecorder';
+import { SettingsRow, Switch } from '../ui';
+import {
+  DEFAULT_DICTATION_SHORTCUT,
+  DEFAULT_PUSH_TO_TALK_KEY,
+  pushToTalkKeyLabel,
+} from '../utils/shortcut';
 
 const GPU_MODELS: LocalDictationModelInfo[] = [
   {
@@ -269,6 +276,66 @@ function InteractiveDictationStory({
         initialLocalState={initialState}
         defaultDropdownOpen={defaultDropdownOpen}
         initialConfirmModelId={initialConfirmModelId}
+        extraRows={
+          <>
+            <SettingsRow
+              label="Keyboard shortcut"
+              description="Starts and stops dictation in the composer you're typing in"
+              control={
+                <ShortcutRecorder
+                  value={settings.dictation?.shortcut || DEFAULT_DICTATION_SHORTCUT}
+                  defaultValue={DEFAULT_DICTATION_SHORTCUT}
+                  onChange={(shortcut) =>
+                    setSettings((prev) => ({
+                      ...prev,
+                      dictation: { ...(prev.dictation ?? { baseUrl: '' }), shortcut },
+                    }))
+                  }
+                />
+              }
+            />
+            <SettingsRow
+              label="Push to talk"
+              description="Hold the key to dictate, release it to transcribe"
+              control={
+                <Switch
+                  checked={Boolean(settings.dictation?.pushToTalk ?? true)}
+                  label="Push to talk"
+                  onChange={(pushToTalk) =>
+                    setSettings((prev) => ({
+                      ...prev,
+                      dictation: { ...(prev.dictation ?? { baseUrl: '' }), pushToTalk },
+                    }))
+                  }
+                />
+              }
+            />
+            {(settings.dictation?.pushToTalk ?? true) && (
+              <SettingsRow
+                label="Push-to-talk key"
+                description={
+                  (settings.dictation?.pushToTalkKey || DEFAULT_PUSH_TO_TALK_KEY) === 'CapsLock'
+                    ? 'Caps Lock still turns capitals on and off with each press'
+                    : 'Click, then press the key to use'
+                }
+                control={
+                  <SingleKeyRecorder
+                    value={settings.dictation?.pushToTalkKey || DEFAULT_PUSH_TO_TALK_KEY}
+                    defaultValue={DEFAULT_PUSH_TO_TALK_KEY}
+                    formatValue={pushToTalkKeyLabel}
+                    ariaLabel="Record push-to-talk key"
+                    onChange={(pushToTalkKey) =>
+                      setSettings((prev) => ({
+                        ...prev,
+                        dictation: { ...(prev.dictation ?? { baseUrl: '' }), pushToTalkKey },
+                      }))
+                    }
+                  />
+                }
+              />
+            )}
+          </>
+        }
       />
     </div>
   );
