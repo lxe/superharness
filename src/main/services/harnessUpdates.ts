@@ -183,6 +183,32 @@ export const HARNESS_UPDATE_SPECS: Record<HarnessGroup, HarnessSpec> = {
     latest: (io) => npmLatest(io, '@earendil-works/pi-coding-agent'),
     steps: () => [{ bin: 'pi', args: ['update', '--self'], display: 'pi update --self' }],
   },
+  opencode: {
+    name: 'OpenCode',
+    async latest(io) {
+      // npm and GitHub's "latest" still point at 1.x; the newest semver tag is the real release.
+      const source = 'GitHub releases (anomalyco/opencode)';
+      try {
+        const list = (await io.fetchJson('https://api.github.com/repos/anomalyco/opencode/releases?per_page=40')) as Array<{
+          tag_name?: unknown;
+          prerelease?: unknown;
+          draft?: unknown;
+        }>;
+        const versions = (Array.isArray(list) ? list : [])
+          .filter((r) => !r.prerelease && !r.draft && typeof r.tag_name === 'string' && /^v\d+\.\d+\.\d+$/.test(r.tag_name))
+          .map((r) => String(r.tag_name).slice(1));
+        const best = versions.sort((a, b) => {
+          const pa = a.split('.').map(Number);
+          const pb = b.split('.').map(Number);
+          return pb[0] - pa[0] || pb[1] - pa[1] || pb[2] - pa[2];
+        })[0];
+        return best ? { version: best, source } : { version: null, source, error: 'No release listed.' };
+      } catch (err) {
+        return { version: null, source, error: describeError(err) };
+      }
+    },
+    steps: () => [{ bin: 'opencode', args: ['upgrade'], display: 'opencode upgrade' }],
+  },
   muse: {
     name: 'Muse',
     async latest(io) {

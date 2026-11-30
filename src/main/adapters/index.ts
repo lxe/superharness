@@ -3,6 +3,7 @@ import { createClaudeDriver } from './claudeAdapter';
 import { createCodexDriver } from './codexAdapter';
 import { createMuseDriver } from './museAdapter';
 import { createPiDriver } from './piAdapter';
+import { createOpencodeDriver } from './opencodeAdapter';
 import type { HarnessDriver } from './types';
 
 export * from './types';
@@ -18,5 +19,6 @@ export function createDefaultDrivers(): HarnessDriver[] {
     createAntigravityDriver(),
     createMuseDriver(),
     createPiDriver(),
+    createOpencodeDriver(),
   ];
 }

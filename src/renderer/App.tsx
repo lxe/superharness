@@ -1039,6 +1039,8 @@ export const App: React.FC = () => {
                           ? 'muse-msp'
                           : launchedDraft.harness === 'pi'
                             ? 'pi-rpc'
+                            : launchedDraft.harness === 'opencode'
+                            ? 'opencode-api'
                             : launchedDraft.harness === 'claude-tmux'
                             ? 'tmux-send'
                             : 'claude-resume',

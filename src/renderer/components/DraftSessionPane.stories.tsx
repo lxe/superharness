@@ -91,6 +91,15 @@ const MOCK_CATALOG: HarnessCatalog = {
         reasoningLevels: ['off', 'low', 'high', 'max'],
       },
     ],
+    opencode: [
+      {
+        id: 'opencode/seaglass-alpha-free',
+        label: 'Seaglass Alpha Free',
+        group: 'opencode',
+        isDefault: true,
+        reasoningLevels: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+      },
+    ],
   },
   projects: [
     {

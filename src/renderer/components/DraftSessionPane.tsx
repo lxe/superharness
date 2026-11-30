@@ -75,6 +75,7 @@ function groupForDraftHarness(h: StartSessionRequest['harness'] | null): Harness
   if (h === 'codex') return 'codex';
   if (h === 'muse') return 'muse';
   if (h === 'pi') return 'pi';
+  if (h === 'opencode') return 'opencode';
   return 'claude';
 }
 
@@ -374,6 +375,8 @@ export const DraftSessionPane: React.FC<Props> = ({
           ? 'Muse'
           : selectedGroup === 'pi'
             ? 'Pi'
+            : selectedGroup === 'opencode'
+            ? 'OpenCode'
             : selectedGroup === 'claude'
             ? 'Claude'
             : null;
@@ -499,6 +502,25 @@ export const DraftSessionPane: React.FC<Props> = ({
               </div>
               <div className="text-caption text-ink-faint mt-1 leading-snug">
                 Pi RPC session, steerable
+              </div>
+            </button>
+
+            {/* OpenCode */}
+            <button
+              type="button"
+              onClick={() => handleSelectHarness('opencode')}
+              className={`text-left p-3.5 rounded-2xl transition-all cursor-pointer ${
+                selectedGroup === 'opencode'
+                  ? 'bg-[#23262f] text-ink-primary shadow-[0_6px_18px_-6px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.09)]'
+                  : 'bg-[#181a20] text-ink-muted hover:text-ink-primary hover:bg-[#1e2027] shadow-[0_2px_10px_-4px_rgba(0,0,0,0.32),inset_0_1px_0_rgba(255,255,255,0.04)]'
+              }`}
+            >
+              <div className="flex items-center gap-2 text-label font-semibold">
+                <HarnessLogo harness="opencode" size={16} />
+                <span className="truncate">OpenCode</span>
+              </div>
+              <div className="text-caption text-ink-faint mt-1 leading-snug">
+                OpenCode server session, steerable
               </div>
             </button>
 

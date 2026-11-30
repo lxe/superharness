@@ -48,7 +48,7 @@ export const HarnessSwitcher: StoryObj = {
 /** The sidebar's harness strip: Muse and Pi without a quota reading show an empty track. */
 export const HarnessGaugeStrip: StoryObj = {
   render: () => {
-    const [val, setVal] = useState<'all' | 'antigravity' | 'codex' | 'claude' | 'muse' | 'pi'>('all');
+    const [val, setVal] = useState<'all' | 'antigravity' | 'codex' | 'claude' | 'muse' | 'pi' | 'opencode'>('all');
     return (
       <div className="w-[340px] p-2.5 bg-[#181a20]">
         <SegmentedControl
@@ -63,6 +63,7 @@ export const HarnessGaugeStrip: StoryObj = {
             { id: 'claude', label: 'Claude', icon: <HarnessLogo harness="claude" size={14} />, working: true, progress: { value: 82, tone: 'claude' } },
             { id: 'muse', label: 'Muse', icon: <HarnessLogo harness="muse" size={16} />, progress: { value: null, tone: 'muse' } },
             { id: 'pi', label: 'Pi', icon: <HarnessLogo harness="pi" size={14} />, progress: { value: null, tone: 'pi' } },
+            { id: 'opencode', label: 'OpenCode', icon: <HarnessLogo harness="opencode" size={14} />, progress: { value: null, tone: 'opencode' } },
           ]}
         />
       </div>

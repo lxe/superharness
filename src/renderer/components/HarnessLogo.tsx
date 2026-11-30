@@ -150,6 +150,23 @@ export const HarnessLogo: React.FC<Props> = ({ harness, size = 15, className = '
     );
   }
 
+  // OpenCode: a square frame with a solid block in its lower half, in lime.
+  if (harness === 'opencode') {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        className={`shrink-0 ${className}`}
+        aria-label="OpenCode"
+      >
+        <rect x="4.2" y="3.2" width="15.6" height="17.6" rx="1.6" stroke="#A3E635" strokeWidth="2.4" />
+        <rect x="8.2" y="11.6" width="7.6" height="5.4" rx="0.6" fill="#BEF264" />
+      </svg>
+    );
+  }
+
   // Master Orchestrator: crisp monochrome four-point star
   return (
     <svg

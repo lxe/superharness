@@ -13,7 +13,8 @@ export type SidebarFilterTab =
   | 'tmux'
   | 'antigravity'
   | 'muse'
-  | 'pi';
+  | 'pi'
+  | 'opencode';
 
 export interface SubSection {
   id: string;
@@ -128,7 +129,8 @@ export function isSingleHarnessFilter(filter: SidebarFilterTab): filter is Harne
     filter === 'codex' ||
     filter === 'claude' ||
     filter === 'muse' ||
-    filter === 'pi'
+    filter === 'pi' ||
+    filter === 'opencode'
   );
 }
 
@@ -138,6 +140,7 @@ const HARNESS_DEFS: Array<{ id: HarnessGroup; label: string }> = [
   { id: 'claude', label: 'Claude' },
   { id: 'muse', label: 'Muse' },
   { id: 'pi', label: 'Pi' },
+  { id: 'opencode', label: 'OpenCode' },
 ];
 
 /** Default harness order; lxe can rearrange it (settings.harnessOrder). */
@@ -263,6 +266,7 @@ export function filterSidebarSessions(
     if (filter === 'antigravity' && s.harness !== 'antigravity') return false;
     if (filter === 'muse' && s.harness !== 'muse') return false;
     if (filter === 'pi' && s.harnessGroup !== 'pi') return false;
+    if (filter === 'opencode' && s.harnessGroup !== 'opencode') return false;
     if (q) {
       const hay =
         `${s.title} ${s.projectName} ${s.nativeSection || ''} ${s.cwd} ${s.harness} ${s.tmuxSessionName || ''}`.toLowerCase();
@@ -343,7 +347,8 @@ export function groupSessionsForSidebar(
       filter === 'codex' ||
       filter === 'claude' ||
       filter === 'muse' ||
-      filter === 'pi'
+      filter === 'pi' ||
+      filter === 'opencode'
     ) {
       const { pinnedItems, sections } = splitNativePinnedAndSections(filter, rest);
       const out: TopGroup[] = [];

@@ -1,4 +1,6 @@
 import { execFile } from 'node:child_process';
+import { OpencodeServerClient } from './opencodeClient';
+import { parseOpencodeModels } from '../adapters/opencodeAdapter';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -435,10 +437,11 @@ export class HarnessCatalogService {
 
     this.inFlight = (async () => {
       const museCfg = readMuseSettingsDefaults();
-      const [agyModels, museModels, pi, codexProjects, agyProjects] = await Promise.all([
+      const [agyModels, museModels, pi, opencode, codexProjects, agyProjects] = await Promise.all([
         this.fetchAgyModels(sessions),
         this.fetchMuseModels(museCfg.model),
         this.fetchPiModels(),
+        this.fetchOpencodeModels(),
         this.fetchCodexProjects(),
         this.fetchAgyProjects(),
       ]);
@@ -477,6 +480,7 @@ export class HarnessCatalogService {
           claude: claudeModels,
           muse: museModels,
           pi: pi.models,
+          opencode: opencode.models,
         },
         defaultReasoningEffort: {
           codex: codexCfg.reasoningEffort,
@@ -484,6 +488,7 @@ export class HarnessCatalogService {
           antigravity: agyModels[0]?.defaultReasoningLevel || 'high',
           muse: museCfg.reasoningEffort,
           pi: pi.thinking,
+          opencode: opencode.variant,
         },
         projects: mergeHarnessProjects(rawProjects),
         updatedAt: Date.now(),
@@ -555,6 +560,23 @@ export class HarnessCatalogService {
       }
     }
     return parseAgyModelsOutput(knownLines.join('\n'));
+  }
+
+  /** OpenCode's models from its running server; empty while the server is down. */
+  private async fetchOpencodeModels(): Promise<{ models: HarnessModelOption[]; variant?: string }> {
+    const client = new OpencodeServerClient();
+    try {
+      if (!client.record()) return { models: [] };
+      const [models, def] = await Promise.all([
+        client.get<unknown[]>('/api/model', 15_000),
+        client.get<Record<string, unknown>>('/api/model/default', 15_000).catch(() => null),
+      ]);
+      const defaultRef =
+        def && typeof def.providerID === 'string' && typeof def.id === 'string' ? `${def.providerID}/${def.id}` : undefined;
+      return { models: parseOpencodeModels(models, defaultRef) };
+    } catch {
+      return { models: [] };
+    }
   }
 
   private async fetchPiModels(): Promise<{ models: HarnessModelOption[]; thinking?: string }> {

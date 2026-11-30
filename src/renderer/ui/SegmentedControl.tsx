@@ -42,6 +42,7 @@ const GAUGE_COLORS: Record<ProgressTone, { stroke: string }> = {
   codex: { stroke: '#10a37f' },
   claude: { stroke: '#d97757' },
   pi: { stroke: '#22d3ee' },
+  opencode: { stroke: '#a3e635' },
   muse: { stroke: '#a855f7' },
   warning: { stroke: '#fbbf24' },
   danger: { stroke: '#fb7185' },
@@ -146,7 +147,7 @@ function resolveGaugePalette(
   tone: ProgressTone,
   estimated?: boolean
 ): { stroke: string } {
-  if (value !== null && !estimated && (tone === 'auto' || tone === 'antigravity' || tone === 'codex' || tone === 'claude' || tone === 'muse' || tone === 'pi')) {
+  if (value !== null && !estimated && (tone === 'auto' || tone === 'antigravity' || tone === 'codex' || tone === 'claude' || tone === 'muse' || tone === 'pi' || tone === 'opencode')) {
     if (value >= 95) return GAUGE_COLORS.danger;
     if (value >= 80) return GAUGE_COLORS.warning;
   }

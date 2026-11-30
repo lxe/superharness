@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { OPENCODE_DB } from './opencodeClient';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -948,12 +949,13 @@ export class UsageService {
       const markDirty = () => {
         dirty = true;
       };
-      const [antigravity, codex, claude, muse, pi] = await Promise.all([
+      const [antigravity, codex, claude, muse, pi, opencode] = await Promise.all([
         this.collectAntigravityUsage(now, markDirty, force),
         this.collectCodexUsage(now, markDirty),
         this.collectClaudeUsage(now, markDirty),
         this.collectMuseUsage(now, markDirty),
         this.collectPiUsage(now, markDirty),
+        this.collectOpencodeUsage(now),
       ]);
       if (dirty) {
         saveDiskCache(
@@ -975,6 +977,7 @@ export class UsageService {
         claude: expireSummary(claude, now),
         muse: expireSummary(muse, now),
         pi: expireSummary(pi, now),
+        opencode: expireSummary(opencode, now),
       };
       this.cache = snapshot;
       this.lastComputedAt = Date.now();
@@ -1113,6 +1116,48 @@ export class UsageService {
       dailySpend7d: buildDailySeries7d(acc, now),
       spendIsEstimated: false,
       note: 'API spend from local transcripts',
+    };
+  }
+
+  /** OpenCode records each assistant step's real cost in its database (read-only query). */
+  private async collectOpencodeUsage(now: number): Promise<HarnessUsageSummary> {
+    const cutoff = now - 14 * DAY_MS;
+    const acc = createAccumulator();
+    if (fs.existsSync(OPENCODE_DB)) {
+      const rows = await querySqliteReadOnly<{ t: number; cost: number | null; tokens: number | null }>(
+        OPENCODE_DB,
+        `SELECT time_created AS t,
+                json_extract(data, '$.cost') AS cost,
+                COALESCE(json_extract(data, '$.tokens.input'), 0) + COALESCE(json_extract(data, '$.tokens.output'), 0) +
+                COALESCE(json_extract(data, '$.tokens.reasoning'), 0) + COALESCE(json_extract(data, '$.tokens.cache.read'), 0) +
+                COALESCE(json_extract(data, '$.tokens.cache.write'), 0) AS tokens
+           FROM session_message WHERE type = 'assistant' AND time_created >= ?`,
+        [cutoff]
+      ).catch(() => []);
+      const hourMap = new Map<number, FileHourBucket>();
+      for (const r of rows) {
+        const spend = Math.max(0, Number(r.cost || 0));
+        const tokens = Math.max(0, Number(r.tokens || 0));
+        if (spend <= 0 && tokens <= 0) continue;
+        addEventToHourMap(hourMap, Number(r.t), spend, tokens);
+      }
+      foldBuckets(acc, Array.from(hourMap.values()), now);
+    }
+    return {
+      harness: 'opencode',
+      updatedAt: now,
+      planLabel: 'OpenCode',
+      barPercent: null,
+      barIsEstimated: false,
+      windows: [],
+      spend5hUsd: round2(acc.spend5h),
+      spend24hUsd: round2(acc.spend24h),
+      spend7dUsd: round2(acc.spend7d),
+      spend14dUsd: round2(acc.spend14d),
+      tokens7d: Math.round(acc.tokens7d),
+      dailySpend7d: buildDailySeries7d(acc, now),
+      spendIsEstimated: false,
+      note: 'API spend from OpenCode’s database',
     };
   }
 

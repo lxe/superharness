@@ -81,6 +81,14 @@ export const BrandGlyph: React.FC<Props> = ({ brand, size = 14, className = '', 
       </svg>
     );
   }
+  if (brand === 'opencode') {
+    return (
+      <svg {...common} viewBox="0 0 24 24">
+        <rect x="4.2" y="3.2" width="15.6" height="17.6" rx="1.6" stroke="currentColor" strokeWidth="2.2" />
+        <rect x="8.2" y="11.6" width="7.6" height="5.4" rx="0.6" fill="currentColor" />
+      </svg>
+    );
+  }
   return (
     <svg {...common} viewBox="0 0 24 24">
       <path d={ORCHESTRATOR_PATH} fill="currentColor" />

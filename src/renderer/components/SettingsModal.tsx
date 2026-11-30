@@ -144,6 +144,7 @@ const HARNESS_DISPLAY_NAMES: Record<HarnessGroup, string> = {
   antigravity: 'Google Antigravity',
   muse: 'Muse (Meta)',
   pi: 'Pi',
+  opencode: 'OpenCode',
 };
 
 function formatHarnessVersion(raw?: string | null): string | null {

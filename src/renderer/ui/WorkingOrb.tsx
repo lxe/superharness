@@ -16,7 +16,7 @@ interface OrbPalette {
 /**
  * Monochromatic HSB-derived opaque 3D sphere palettes matching the exact harness & status gauge hues
  * (same hue & near-same saturation across highlight/mid/shadow — no desaturated white/pastel washout):
- * Antigravity #60a5fa, Codex #10a37f, Claude #d97757, Muse #a855f7, Pi #22d3ee,
+ * Antigravity #60a5fa, Codex #10a37f, Claude #d97757, Muse #a855f7, Pi #22d3ee, OpenCode #a3e635,
  * Master #818cf8, All #d4d4d8, Warning #fbbf24, Danger #fb7185.
  */
 const ORB_PALETTES: Record<WorkingOrbTone, OrbPalette> = {
@@ -49,6 +49,12 @@ const ORB_PALETTES: Record<WorkingOrbTone, OrbPalette> = {
     highlight: '#4ee3f8',
     mid: '#22d3ee',
     deep: '#127f91',
+  },
+  opencode: {
+    glint: '#e2fca6',
+    highlight: '#c2f25f',
+    mid: '#a3e635',
+    deep: '#5a8a12',
   },
   master: {
     glint: '#afb7ff',

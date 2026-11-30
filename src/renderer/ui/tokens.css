@@ -26,6 +26,7 @@
   --color-brand-claude: #d97757;
   --color-brand-muse: #a855f7;
   --color-brand-pi: #22d3ee;
+  --color-brand-opencode: #a3e635;
   --color-brand-master: #818cf8;
 
   /* Semantic accents */
@@ -86,6 +87,7 @@
   --sh-brand-claude: #d97757;
   --sh-brand-muse: #a855f7;
   --sh-brand-pi: #22d3ee;
+  --sh-brand-opencode: #a3e635;
   --sh-brand-master: #818cf8;
 
   --sh-shadow-popover: 0 18px 40px -10px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.08);

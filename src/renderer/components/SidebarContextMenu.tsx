@@ -511,7 +511,9 @@ export const SidebarContextMenu: React.FC<SidebarContextMenuProps> = ({
                     ? 'Open in Muse'
                     : single.harness === 'pi'
                       ? 'Open in Pi'
-                      : 'Open in Harness'}
+                      : single.harness === 'opencode'
+                        ? 'Open in OpenCode'
+                        : 'Open in Harness'}
         </MenuItem>
       )}
 

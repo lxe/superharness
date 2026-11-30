@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
+import { resolveOpencodeBinary } from './opencodeClient';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -624,6 +625,14 @@ export async function openSessionInHarness(
       const args = session.nativeId ? [piBin, '--session', session.nativeId] : [piBin];
       await launchTerminalWithCommand(args, cwd, apps);
       return { ok: true, via: 'Pi CLI' };
+    }
+
+    // 8. OpenCode (the TUI attaches to the same background server Super Harness uses)
+    if (session.harness === 'opencode') {
+      const ocBin = (await resolveOpencodeBinary()) || 'opencode';
+      const args = session.nativeId ? [ocBin, '--session', session.nativeId] : [ocBin];
+      await launchTerminalWithCommand(args, cwd, apps);
+      return { ok: true, via: 'OpenCode TUI' };
     }
 
     return { ok: false, error: `Opening external harness is not supported for ${session.harness}` };

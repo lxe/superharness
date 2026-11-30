@@ -165,6 +165,30 @@ const MOCK_USAGE: UsageSnapshot = {
     spendIsEstimated: false,
     note: 'API spend from local transcripts',
   },
+  opencode: {
+    harness: 'opencode',
+    updatedAt: now - 30_000,
+    planLabel: 'OpenCode',
+    barPercent: null,
+    barIsEstimated: false,
+    windows: [],
+    spend5hUsd: 0.12,
+    spend24hUsd: 0.35,
+    spend7dUsd: 2.1,
+    spend14dUsd: 3.4,
+    tokens7d: 1_900_000,
+    dailySpend7d: [
+      { date: '2026-11-20', dayLabel: 'Fri', spendUsd: 0.2, tokens: 200_000 },
+      { date: '2026-11-21', dayLabel: 'Sat', spendUsd: 0.4, tokens: 300_000 },
+      { date: '2026-11-22', dayLabel: 'Sun', spendUsd: 0, tokens: 0 },
+      { date: '2026-11-23', dayLabel: 'Mon', spendUsd: 0.5, tokens: 450_000 },
+      { date: '2026-11-24', dayLabel: 'Tue', spendUsd: 0.3, tokens: 250_000 },
+      { date: '2026-11-25', dayLabel: 'Wed', spendUsd: 0.35, tokens: 300_000 },
+      { date: '2026-11-26', dayLabel: 'Thu', spendUsd: 0.35, tokens: 400_000 },
+    ],
+    spendIsEstimated: false,
+    note: 'API spend from OpenCode’s database',
+  },
 };
 
 const meta: Meta = {
@@ -219,6 +243,20 @@ export const PiUsage: StoryObj = {
     <div className="min-h-[480px] relative">
       <HarnessUsageHoverCard
         target="pi"
+        usage={MOCK_USAGE}
+        anchorRect={{ left: 24, bottom: 16, width: 80 }}
+        onMouseEnter={() => {}}
+        onMouseLeave={() => {}}
+      />
+    </div>
+  ),
+};
+
+export const OpencodeUsage: StoryObj = {
+  render: () => (
+    <div className="min-h-[480px] relative">
+      <HarnessUsageHoverCard
+        target="opencode"
         usage={MOCK_USAGE}
         anchorRect={{ left: 24, bottom: 16, width: 80 }}
         onMouseEnter={() => {}}
