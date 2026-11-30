@@ -372,6 +372,11 @@ export interface ForkOrigin {
   at: number;
 }
 
+export interface PhoneAlertsStatus {
+  /** Quiet phone while I'm here is on and someone is using this computer: pushes wait. */
+  holding: boolean;
+}
+
 export interface ForkSessionResult {
   ok: boolean;
   /** The new session's Superharness id. */
@@ -642,6 +647,11 @@ export interface DictationResult {
 }
 
 export interface SuperHarnessSettings {
+  /**
+   * Quiet phone while I'm here: hold phone pushes (task finished, input needed) while someone
+   * is using this computer (see desktopPresence). Default off.
+   */
+  quietPhoneWhileActive?: boolean;
   /**
    * lxe's harness order for the gauge strip and the harness sections in the All view
    * (shared by desktop and phone). Missing harnesses follow in the default order.
@@ -917,6 +927,11 @@ export interface SuperHarnessApi {
     patch: Partial<SuperHarnessSettings>
   ) => Promise<SuperHarnessState>;
   clearMasterHistory: () => Promise<SuperHarnessState>;
+  /** Tells the host someone is using this window (throttled by the caller). */
+  reportUserActivity: () => void;
+  /** Whether phone pushes are being held right now. */
+  getPhoneAlertsStatus: () => Promise<PhoneAlertsStatus>;
+  onPhoneAlertsStatus: (cb: (status: PhoneAlertsStatus) => void) => () => void;
   /** Summarize every recently changed thread now (Settings → Thread summaries). */
   refreshSummaries: () => Promise<{
     ok: boolean;

@@ -630,6 +630,31 @@ export const App: React.FC = () => {
     setState(next);
   }, []);
 
+  // Quiet phone while I'm here: tell the host when this window is in use (at most every 20 s),
+  // and follow whether it is holding phone pushes.
+  const [phoneAlertsHolding, setPhoneAlertsHolding] = useState(false);
+  useEffect(() => {
+    let last = 0;
+    const report = () => {
+      const now = Date.now();
+      if (now - last < 20_000) return;
+      last = now;
+      window.superHarness.reportUserActivity();
+    };
+    const events = ['keydown', 'pointerdown', 'pointermove', 'wheel'] as const;
+    for (const e of events) window.addEventListener(e, report, { passive: true });
+    void window.superHarness.getPhoneAlertsStatus().then((st) => setPhoneAlertsHolding(st.holding));
+    const off = window.superHarness.onPhoneAlertsStatus((st) => setPhoneAlertsHolding(st.holding));
+    return () => {
+      for (const e of events) window.removeEventListener(e, report);
+      off();
+    };
+  }, []);
+  const handleChangeQuietPhone = useCallback(
+    (next: boolean) => void handleUpdateSettings({ quietPhoneWhileActive: next }),
+    [handleUpdateSettings]
+  );
+
   const handleChangeGroupBy = useCallback(
     (g: SidebarGroupBy) => {
       void handleUpdateSettings({ sidebarGroupBy: g });
@@ -972,6 +997,16 @@ export const App: React.FC = () => {
         onArchiveSession={handleArchiveSession}
         onArchiveMany={handleArchiveMany}
         onForkSession={handleForkSession}
+        phoneAlerts={
+          state?.settings.mobileApi?.enabled || (state?.settings.mobileApi?.pairedDevices?.length ?? 0) > 0
+            ? {
+                quiet: Boolean(state?.settings.quietPhoneWhileActive),
+                holding: phoneAlertsHolding,
+                phoneNames: (state?.settings.mobileApi?.pairedDevices ?? []).map((d) => d.name),
+                onChange: handleChangeQuietPhone,
+              }
+            : undefined
+        }
       />
 
       {/* Draggable sidebar resize handle */}

@@ -192,10 +192,27 @@ export class PushNotifier {
     return [...this.devices.values()].map(({ keyHex: _key, ...d }) => d);
   }
 
-  async notify(payload: PushSendPayload, opts?: { bypassCooldown?: boolean }): Promise<{ sent: number; results: Array<{ rid: string; status: number; reason?: string }> }> {
+  /**
+   * Set by the host: true while alerts should wait (Quiet phone while I'm here, and someone is
+   * using this computer). Test pushes always go out.
+   */
+  private holdCheck: (() => boolean) | null = null;
+
+  setHoldCheck(check: (() => boolean) | null): void {
+    this.holdCheck = check;
+  }
+
+  async notify(
+    payload: PushSendPayload,
+    opts?: { bypassCooldown?: boolean }
+  ): Promise<{ sent: number; held?: boolean; results: Array<{ rid: string; status: number; reason?: string }> }> {
     const token = this.getMobileToken().trim();
     if (this.devices.size === 0) {
       return { sent: 0, results: [] };
+    }
+    if (payload.kind !== 'test' && this.holdCheck?.()) {
+      console.log(`[Push] held ${payload.kind} for ${payload.sessionId ?? 'global'}: you're at this computer`);
+      return { sent: 0, held: true, results: [] };
     }
 
     const dedupeKey = `${payload.kind}:${payload.sessionId ?? 'global'}`;

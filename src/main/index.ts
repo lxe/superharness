@@ -1,4 +1,5 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, net, protocol, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, net, powerMonitor, protocol, shell } from 'electron';
+import { DesktopPresence, systemIdleSupported } from './services/desktopPresence';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -347,6 +348,27 @@ function saveDataUrlAttachment(dataUrl: string, filename?: string): ImageAttachm
 }
 
 const pushNotifier = new PushNotifier(() => store.getState().settings.mobileApi?.token ?? '');
+// Quiet phone while I'm here: pushes wait while someone is using this computer.
+const desktopPresence = new DesktopPresence({
+  systemIdleSeconds: () => (systemIdleSupported() ? powerMonitor.getSystemIdleTime() : null),
+});
+const phoneAlertsHolding = (): boolean =>
+  Boolean(store.getState().settings.quietPhoneWhileActive) && desktopPresence.isActive();
+pushNotifier.setHoldCheck(phoneAlertsHolding);
+let lastPhoneAlertsHolding: boolean | null = null;
+const publishPhoneAlertsStatus = (): void => {
+  const holding = phoneAlertsHolding();
+  if (holding === lastPhoneAlertsHolding) return;
+  lastPhoneAlertsHolding = holding;
+  broadcastToRenderer('sh:phone-alerts', { holding });
+};
+setInterval(publishPhoneAlertsStatus, 10_000).unref();
+ipcMain.on('sh:user-activity', () => {
+  desktopPresence.noteActivity();
+  publishPhoneAlertsStatus();
+});
+ipcMain.handle('sh:phone-alerts-status', () => ({ holding: phoneAlertsHolding() }));
+store.subscribe(() => publishPhoneAlertsStatus());
 let defaultHostName = os.hostname().replace(/\.local$/, '') || 'Desktop';
 void defaultDesktopName().then((name) => {
   defaultHostName = name;
@@ -946,6 +968,8 @@ function createWindow(): void {
 
   // Opening the window marks the visible session read right away.
   mainWindow.on('focus', () => {
+    desktopPresence.noteActivity();
+    publishPhoneAlertsStatus();
     void refreshAndBroadcast();
   });
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {

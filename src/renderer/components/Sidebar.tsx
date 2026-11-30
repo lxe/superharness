@@ -57,6 +57,7 @@ import { prefetchSessionTranscript } from '../utils/transcriptCache';
 import { useComposerDraft } from '../utils/composerDraftStore';
 import type { DraftConversation } from './DraftSessionPane';
 import { HarnessLogo } from './HarnessLogo';
+import { PhoneAlertsButton } from './PhoneAlertsButton';
 import { SuperHarnessMark } from './SuperHarnessMark';
 import { harnessUpdateNotice } from '../utils/harnessUpdates';
 import { HarnessUsageHoverCard } from './HarnessUsageHoverCard';
@@ -99,6 +100,13 @@ interface Props {
   onArchiveSession: (session: UnifiedSession, killTmux?: boolean) => void;
   onArchiveMany: (sessions: UnifiedSession[], killTmux?: boolean) => void;
   onForkSession?: (session: UnifiedSession) => void;
+  /** Quiet phone while I'm here: the phone button in the top bar (absent without a phone). */
+  phoneAlerts?: {
+    quiet: boolean;
+    holding: boolean;
+    phoneNames: string[];
+    onChange: (next: boolean) => void;
+  };
 }
 
 interface ContextMenuState {
@@ -385,6 +393,7 @@ export const Sidebar: React.FC<Props> = React.memo(({
   onArchiveSession,
   onArchiveMany,
   onForkSession,
+  phoneAlerts,
 }) => {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<FilterTab>(() => {
@@ -1646,6 +1655,14 @@ export const Sidebar: React.FC<Props> = React.memo(({
           <SuperHarnessMark size={18} className="text-ink-primary" />
         </IconButton>
         <div className="flex items-center gap-0.5 relative">
+          {phoneAlerts && (
+            <PhoneAlertsButton
+              holdWhileActive={phoneAlerts.quiet}
+              holding={phoneAlerts.holding}
+              phoneNames={phoneAlerts.phoneNames}
+              onChangeHoldWhileActive={phoneAlerts.onChange}
+            />
+          )}
           {masterSession && (
             <IconButton
               label="Master Orchestrator"

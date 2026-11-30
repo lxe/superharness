@@ -330,6 +330,20 @@ export const MobileSettingsPane: React.FC<Props> = ({ settings, onUpdateSettings
         </SettingsGroup>
       </div>
 
+      <SettingsGroup title="Phone alerts">
+        <SettingsRow
+          label="Quiet phone while I’m here"
+          description="Pushes wait while you use this computer and resume after 2 minutes away. Also in the phone button at the top of the sidebar."
+          control={
+            <Switch
+              checked={Boolean(settings.quietPhoneWhileActive)}
+              onChange={(next) => onUpdateSettings({ quietPhoneWhileActive: next })}
+              label="Quiet phone while I’m here"
+            />
+          }
+        />
+      </SettingsGroup>
+
       <SettingsGroup title="Paired devices">
         {devices.length === 0 ? (
           <div className="py-4 text-caption text-ink-muted">No phones paired yet.</div>

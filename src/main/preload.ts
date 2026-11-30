@@ -3,6 +3,7 @@ import type {
   HarnessDetection,
   HarnessGroup,
   OrganizeAction,
+  PhoneAlertsStatus,
   StartSessionRequest,
   StreamEvent,
   SuperHarnessApi,
@@ -54,6 +55,13 @@ const api: SuperHarnessApi = {
   archiveSession: (sessionId: string, opts?: { killTmux?: boolean }) =>
     ipcRenderer.invoke('sh:archive-session', sessionId, opts),
   forkSession: (sessionId: string) => ipcRenderer.invoke('sh:fork-session', sessionId),
+  reportUserActivity: () => ipcRenderer.send('sh:user-activity'),
+  getPhoneAlertsStatus: () => ipcRenderer.invoke('sh:phone-alerts-status'),
+  onPhoneAlertsStatus: (cb: (status: PhoneAlertsStatus) => void) => {
+    const listener = (_ev: Electron.IpcRendererEvent, status: PhoneAlertsStatus) => cb(status);
+    ipcRenderer.on('sh:phone-alerts', listener);
+    return () => ipcRenderer.removeListener('sh:phone-alerts', listener);
+  },
   promoteToTmux: (sessionId: string) =>
     ipcRenderer.invoke('sh:promote-tmux', sessionId),
   updateSettings: (patch: Partial<SuperHarnessSettings>) =>
