@@ -150,6 +150,8 @@ export interface NavRowProps extends React.HTMLAttributes<HTMLDivElement> {
   /** Subtle age-based opacity for inactive rows (restored to 1.0 on active/selected/hover). */
   titleOpacity?: number;
   meta?: React.ReactNode;
+  /** Optional second line under the title (one line, truncated); the row grows to fit it. */
+  subtitle?: React.ReactNode;
   hoverActions?: React.ReactNode;
   active?: boolean;
   secondaryActive?: boolean;
@@ -166,6 +168,7 @@ export const NavRow: React.FC<NavRowProps> = ({
   titleBadge,
   titleOpacity,
   meta,
+  subtitle,
   hoverActions,
   active = false,
   secondaryActive = false,
@@ -184,7 +187,8 @@ export const NavRow: React.FC<NavRowProps> = ({
       <div
         title={tooltip ?? title}
         className={cn(
-          'group relative h-[34px] flex items-center gap-2 px-2.5 rounded-lg cursor-pointer transition-colors select-none',
+          'group relative flex gap-2 px-2.5 rounded-lg cursor-pointer transition-colors select-none',
+          subtitle ? 'items-start py-[6px]' : 'h-[34px] items-center',
           selected
             ? 'bg-indigo-500/20 text-ink-primary ring-1 ring-inset ring-indigo-400/40'
             : active
@@ -197,7 +201,7 @@ export const NavRow: React.FC<NavRowProps> = ({
         {...rest}
       >
         {icon && (
-          <span className="relative shrink-0 inline-flex items-center">
+          <span className={cn('relative shrink-0 inline-flex items-center', Boolean(subtitle) && 'h-[19px]')}>
             {icon}
             {unread && (
               <span
@@ -208,9 +212,10 @@ export const NavRow: React.FC<NavRowProps> = ({
             )}
           </span>
         )}
+        <span className="min-w-0 flex-1 flex flex-col">
         <span
           className={cn(
-            'min-w-0 flex-1 inline-flex items-center gap-1.5',
+            'min-w-0 inline-flex items-center gap-1.5',
             Boolean(hoverActions) && !meta && 'group-hover:pr-7',
             Boolean(hoverActions) && Boolean(meta) && 'group-hover:pr-1'
           )}
@@ -233,8 +238,17 @@ export const NavRow: React.FC<NavRowProps> = ({
             {title}
           </span>
         </span>
+        {subtitle && (
+          <span className="text-[12.5px] leading-[1.35] text-ink-muted truncate">{subtitle}</span>
+        )}
+        </span>
         {meta && (
-          <span className="shrink-0 inline-flex items-center justify-end gap-1.5 group-hover:opacity-0 transition-opacity">
+          <span
+            className={cn(
+              'shrink-0 inline-flex items-center justify-end gap-1.5 group-hover:opacity-0 transition-opacity',
+              Boolean(subtitle) && 'h-[19px]'
+            )}
+          >
             {meta}
           </span>
         )}

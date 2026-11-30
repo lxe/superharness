@@ -665,6 +665,8 @@ export interface SuperHarnessSettings {
   pollIntervalMs: number;
   maxSessionsPerHarness: number;
   sidebarGroupBy: SidebarGroupBy;
+  /** Desktop thread list: show each thread's summary (or latest message) under its title, as on iPhone. */
+  showListSummaries?: boolean;
   showArchived: boolean;
   showHidden: boolean;
   enabledHarnesses: Record<HarnessGroup, boolean>;

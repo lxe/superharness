@@ -4,7 +4,6 @@ import {
   Columns2,
   FolderPlus,
   HelpCircle,
-  Hourglass,
   Laptop,
   ListFilter,
   MoreHorizontal,
@@ -56,6 +55,7 @@ import {
 import { prefetchSessionTranscript } from '../utils/transcriptCache';
 import { useComposerDraft } from '../utils/composerDraftStore';
 import type { DraftConversation } from './DraftSessionPane';
+import { formatUpdatedAgo, sessionRowSubtitle } from '../utils/sessionRowText';
 import { HarnessLogo } from './HarnessLogo';
 import { PhoneAlertsButton } from './PhoneAlertsButton';
 import { SuperHarnessMark } from './SuperHarnessMark';
@@ -100,6 +100,8 @@ interface Props {
   onArchiveSession: (session: UnifiedSession, killTmux?: boolean) => void;
   onArchiveMany: (sessions: UnifiedSession[], killTmux?: boolean) => void;
   onForkSession?: (session: UnifiedSession) => void;
+  /** Show each thread's summary line under its title (Settings → Workspace). */
+  showListSummaries?: boolean;
   /** Quiet phone while I'm here: the phone button in the top bar (absent without a phone). */
   phoneAlerts?: {
     quiet: boolean;
@@ -204,9 +206,11 @@ interface SessionRowProps {
   isBeingDragged: boolean;
   workingTone: ReturnType<typeof resolveHarnessOrbTone>;
   apiRef: React.MutableRefObject<SessionRowApi>;
+  /** Show the summary (or latest message) line under the title, as on iPhone. */
+  showSummary?: boolean;
+  /** Changes once a minute so the relative times ("5m ago") stay current. */
+  minuteTick?: number;
 }
-
-const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** An unsent-draft row whose title follows the draft's text; typing re-renders only this row. */
 function DraftNavRow({
@@ -232,6 +236,7 @@ const SessionRow = React.memo(function SessionRow({
   isBeingDragged,
   workingTone,
   apiRef,
+  showSummary = false,
 }: SessionRowProps) {
   const showInlinePin = showPin && showLogo;
   const leadingIcon = showLogo ? (
@@ -244,7 +249,8 @@ const SessionRow = React.memo(function SessionRow({
       <HarnessPinIcon className="w-3 h-3" />
     </span>
   ) : undefined;
-  const isOldThread = Boolean(s.updatedAt && Date.now() - s.updatedAt > SEVEN_DAYS_MS);
+  const isWorking = s.status === 'running';
+  const sub = showSummary ? sessionRowSubtitle(s) : null;
 
   return (
     <NavRow
@@ -264,18 +270,26 @@ const SessionRow = React.memo(function SessionRow({
       active={isPrimary}
       secondaryActive={isSplit}
       selected={isMultiSelected}
-      working={s.status === 'running'}
+      working={isWorking}
       workingTone={workingTone}
       className={isBeingDragged ? 'opacity-45' : undefined}
       onPointerDown={(e) => apiRef.current.pointerDown(s, e)}
-      meta={
-        s.hostAddress || isOldThread ? (
+      subtitle={
+        sub ? (
           <>
-            {isOldThread && (
-              <span title="Older than 7 days" className="text-ink-faint">
-                <Hourglass className="w-3 h-3" />
+            {sub.done && <span className="text-emerald-400/80">✓ </span>}
+            {sub.text}
+          </>
+        ) : undefined
+      }
+      meta={
+        s.hostAddress || (s.updatedAt && !isWorking) ? (
+          <>
+            {s.updatedAt && !isWorking ? (
+              <span className="text-[11.5px] tabular-nums text-ink-faint" title={new Date(s.updatedAt).toLocaleString()}>
+                {formatUpdatedAgo(s.updatedAt)}
               </span>
-            )}
+            ) : null}
             {s.hostAddress ? (
               <span
                 title={`Running on ${s.hostLabel || s.hostAddress} (${s.hostAddress})`}
@@ -394,7 +408,14 @@ export const Sidebar: React.FC<Props> = React.memo(({
   onArchiveMany,
   onForkSession,
   phoneAlerts,
+  showListSummaries = false,
 }) => {
+  // Re-render rows once a minute so "5m ago" stays current.
+  const [minuteTick, setMinuteTick] = useState(() => Math.floor(Date.now() / 60_000));
+  useEffect(() => {
+    const id = window.setInterval(() => setMinuteTick(Math.floor(Date.now() / 60_000)), 15_000);
+    return () => window.clearInterval(id);
+  }, []);
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<FilterTab>(() => {
     try {
@@ -1636,6 +1657,8 @@ export const Sidebar: React.FC<Props> = React.memo(({
         isBeingDragged={Boolean(activeDrag?.sessions.some((d) => d.id === s.id))}
         workingTone={resolveHarnessOrbTone(s.harnessGroup, usage)}
         apiRef={rowApiRef}
+        showSummary={showListSummaries}
+        minuteTick={minuteTick}
       />
     );
   };

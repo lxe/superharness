@@ -533,6 +533,18 @@ export const SettingsModal: React.FC<Props> = ({
                   />
 
                   <SettingsRow
+                    label="Show summaries in the list"
+                    description="A second line under each thread: its summary, or your latest message"
+                    control={
+                      <Switch
+                        checked={Boolean(settings.showListSummaries)}
+                        label="Show summaries in the list"
+                        onChange={(v) => onUpdateSettings({ showListSummaries: v })}
+                      />
+                    }
+                  />
+
+                  <SettingsRow
                     label="Sessions per harness"
                     description="Older ones load on scroll"
                     control={

@@ -997,6 +997,7 @@ export const App: React.FC = () => {
         onArchiveSession={handleArchiveSession}
         onArchiveMany={handleArchiveMany}
         onForkSession={handleForkSession}
+        showListSummaries={Boolean(state?.settings.showListSummaries)}
         phoneAlerts={
           state?.settings.mobileApi?.enabled || (state?.settings.mobileApi?.pairedDevices?.length ?? 0) > 0
             ? {
