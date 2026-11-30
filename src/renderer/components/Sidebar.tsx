@@ -27,6 +27,7 @@ import {
   IconButton,
   Input,
   MenuDivider,
+  MenuHeader,
   MenuItem,
   MenuSectionLabel,
   NavRow,
@@ -105,6 +106,28 @@ interface ContextMenuState {
   y: number;
   sessions: UnifiedSession[];
   sectionLabel?: string;
+}
+
+type DockHarnessId = Exclude<HarnessGroup, 'master'>;
+
+const DOCK_HARNESS_LABELS: Record<DockHarnessId, string> = {
+  antigravity: 'Antigravity',
+  codex: 'Codex',
+  claude: 'Claude',
+  muse: 'Muse',
+  pi: 'Pi',
+  opencode: 'OpenCode',
+};
+
+function isDockHarnessId(id: FilterTab): id is DockHarnessId {
+  return (
+    id === 'antigravity' ||
+    id === 'codex' ||
+    id === 'claude' ||
+    id === 'muse' ||
+    id === 'pi' ||
+    id === 'opencode'
+  );
 }
 
 /** Small upright pin marking a chat pinned inside its harness (same glyph as the "Pin" menu items). */
@@ -446,6 +469,11 @@ export const Sidebar: React.FC<Props> = React.memo(({
   }, [filter]);
   const [newFolderName, setNewFolderName] = useState('');
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
+  const [harnessCtxMenu, setHarnessCtxMenu] = useState<{
+    harness: DockHarnessId;
+    x: number;
+    y: number;
+  } | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -2207,17 +2235,23 @@ export const Sidebar: React.FC<Props> = React.memo(({
               value={filter === 'live' || filter === 'tmux' ? 'all' : filter}
               onChange={(tab) => {
                 setFilter((prev) => (prev === tab ? 'all' : tab));
+                setHarnessCtxMenu(null);
                 dismissUsageHover();
               }}
               onItemMouseEnter={(id, el) => {
-                if (!usage) return;
-                const target: HarnessGroup | 'all' =
-                  id === 'antigravity' || id === 'codex' || id === 'claude' || id === 'muse' || id === 'pi' || id === 'opencode'
-                    ? id
-                    : 'all';
+                if (!usage || harnessCtxMenu) return;
+                const target: HarnessGroup | 'all' = isDockHarnessId(id) ? id : 'all';
                 openUsageHover(target, el);
               }}
               onItemMouseLeave={scheduleCloseUsageHover}
+              onItemContextMenu={(id, e) => {
+                if (!isDockHarnessId(id)) return;
+                e.preventDefault();
+                e.stopPropagation();
+                dismissUsageHover();
+                setCtxMenu(null);
+                setHarnessCtxMenu({ harness: id, x: e.clientX, y: e.clientY });
+              }}
               items={orderGaugeItems([
                 {
                   id: 'antigravity',
@@ -2338,6 +2372,34 @@ export const Sidebar: React.FC<Props> = React.memo(({
             </span>
           )}
         </div>
+      )}
+
+      {/* Harness Dock Right-Click Menu */}
+      {harnessCtxMenu && (
+        <PopoverSurface
+          width="sm"
+          onClose={() => setHarnessCtxMenu(null)}
+          style={{
+            left: Math.min(Math.max(8, harnessCtxMenu.x), Math.max(8, window.innerWidth - 204)),
+            bottom: Math.max(8, window.innerHeight - harnessCtxMenu.y),
+          }}
+          onClick={(e) => e.stopPropagation()}
+          className="fixed z-50 space-y-0.5"
+        >
+          <MenuHeader icon={<HarnessLogo harness={harnessCtxMenu.harness} size={13} />}>
+            {DOCK_HARNESS_LABELS[harnessCtxMenu.harness]}
+          </MenuHeader>
+          <MenuItem
+            icon={<SquarePen className="w-3.5 h-3.5" />}
+            onClick={() => {
+              const targetHarness = harnessCtxMenu.harness;
+              setHarnessCtxMenu(null);
+              onNewSession(targetHarness);
+            }}
+          >
+            New session
+          </MenuItem>
+        </PopoverSurface>
       )}
 
       {/* Right-Click / Triple-Dot Context Menu */}

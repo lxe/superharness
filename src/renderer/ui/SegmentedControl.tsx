@@ -24,6 +24,7 @@ export interface SegmentedControlProps<T extends string> {
   onChange: (value: T) => void;
   onItemMouseEnter?: (id: T, el: HTMLElement) => void;
   onItemMouseLeave?: (id: T) => void;
+  onItemContextMenu?: (id: T, e: React.MouseEvent<HTMLButtonElement>) => void;
   /** When true, tabs that provide an `icon` hide their text label and center only the logo. */
   iconOnly?: boolean;
   /** Visual style: `'bar'` (default horizontal progress bar) or `'gauge'` (circular radial gauge around icon). */
@@ -171,6 +172,7 @@ export function SegmentedControl<T extends string>({
   onChange,
   onItemMouseEnter,
   onItemMouseLeave,
+  onItemContextMenu,
   iconOnly = false,
   variant = 'bar',
   className,
@@ -318,6 +320,7 @@ export function SegmentedControl<T extends string>({
                 onItemMouseEnter?.(item.id, e.currentTarget);
               }}
               onMouseLeave={() => onItemMouseLeave?.(item.id)}
+              onContextMenu={(e) => onItemContextMenu?.(item.id, e)}
               onPointerDown={(e) => {
                 if (e.button !== 0 || !reorderable(item.id)) return;
                 pendingDragRef.current = {
@@ -548,6 +551,7 @@ export function SegmentedControl<T extends string>({
             onClick={() => onChange(item.id)}
             onMouseEnter={(e) => onItemMouseEnter?.(item.id, e.currentTarget)}
             onMouseLeave={() => onItemMouseLeave?.(item.id)}
+            onContextMenu={(e) => onItemContextMenu?.(item.id, e)}
             className={cn(
               'relative flex flex-col items-center justify-center gap-1 rounded-lg text-caption font-medium transition-colors cursor-pointer select-none',
               logoOnly ? 'px-1' : 'px-1.5',

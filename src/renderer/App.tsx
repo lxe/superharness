@@ -320,7 +320,13 @@ export const App: React.FC = () => {
             ? 'codex'
             : f === 'claude' || f === 'tmux'
               ? 'claude-tmux'
-              : null;
+              : f === 'muse'
+                ? 'muse'
+                : f === 'pi'
+                  ? 'pi'
+                  : f === 'opencode'
+                    ? 'opencode'
+                    : null;
 
       const defaultCwd = opts?.cwd?.trim() || state?.settings.defaultNewSessionCwd || '~';
       const newDraft: DraftConversation = {
