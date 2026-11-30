@@ -1,6 +1,5 @@
-import React from 'react';
-import { Smartphone } from 'lucide-react';
-import { Switch } from '../ui';
+import React, { useId } from 'react';
+import { IconButton } from '../ui';
 
 export interface PhoneAlertsToggleProps {
   /** Mute phone alerts while someone is using this computer (settings.quietPhoneWhileActive). */
@@ -8,13 +7,48 @@ export interface PhoneAlertsToggleProps {
   onChange: (next: boolean) => void;
 }
 
-/** A phone and a small switch in the sidebar's top bar: mute phone alerts while you're here. */
+/** Lucide's smartphone, with a slash (and a gap cut around it) when muted. */
+const PhoneGlyph: React.FC<{ muted: boolean }> = ({ muted }) => {
+  const maskId = `sh-phone-mute-${useId().replace(/:/g, '')}`;
+  return (
+    <svg
+      width={16}
+      height={16}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.75}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      {muted && (
+        <defs>
+          <mask id={maskId} maskUnits="userSpaceOnUse" x="0" y="0" width="24" height="24">
+            <rect width="24" height="24" fill="#fff" />
+            <path d="M3 3 21 21" stroke="#000" strokeWidth={5} />
+          </mask>
+        </defs>
+      )}
+      <g mask={muted ? `url(#${maskId})` : undefined}>
+        <rect x="5" y="2" width="14" height="20" rx="2" ry="2" />
+        <path d="M12 18h.01" />
+      </g>
+      {muted && <path d="M3 3 21 21" />}
+    </svg>
+  );
+};
+
+/**
+ * One phone button in the sidebar's top bar: click to mute phone alerts while you're at this
+ * computer, click again to unmute. The icon shows the state; the tooltip says what a click does.
+ */
 export const PhoneAlertsToggle: React.FC<PhoneAlertsToggleProps> = ({ muted, onChange }) => (
-  <label
-    title="Mute phone alerts"
-    className="sh-no-drag inline-flex items-center gap-1.5 h-8 px-1.5 rounded-lg cursor-pointer text-ink-muted hover:text-ink-primary hover:bg-white/[0.05] transition-colors"
+  <IconButton
+    label={muted ? 'Phone alerts muted while you’re here. Click to unmute.' : 'Phone alerts on. Click to mute while you’re here.'}
+    aria-pressed={muted}
+    onClick={() => onChange(!muted)}
   >
-    <Smartphone className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-    <Switch size="sm" checked={muted} onChange={onChange} label="Mute phone alerts" />
-  </label>
+    <PhoneGlyph muted={muted} />
+  </IconButton>
 );
