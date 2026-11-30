@@ -30,26 +30,63 @@ export interface SectionHeaderProps {
 }
 
 /**
+ * Pure predicate for whether a `sticky top-0` section header is actively covering
+ * scrolled rows beneath it. Always false at `scrollTop === 0` (including for the very
+ * first header sitting at `y = 0`), and flips true only once content beneath the header
+ * has actually scrolled past its bottom edge.
+ */
+export function isStickyHeaderOverlapping(
+  scrollTop: number,
+  headerRect: { top: number; bottom: number },
+  rootRect: { top: number },
+  nextSiblingRect: { top: number; height: number } | null
+): boolean {
+  if (scrollTop <= 0.5) return false;
+  if (!nextSiblingRect || nextSiblingRect.height <= 0) return false;
+  // Header must be pinned at the top of the scroll box (and still visible, not pushed off).
+  if (headerRect.top > rootRect.top + 1 || headerRect.bottom <= rootRect.top) return false;
+  // Content below the header must actually be tucked under the header's bottom edge.
+  return nextSiblingRect.top < headerRect.bottom - 0.5;
+}
+
+/**
  * A sticky section header that, while stuck over scrolled rows, casts a short fade onto them.
- * "Stuck" is detected the usual way: a 1px-shifted IntersectionObserver sees the header leave
- * the scroll box's top edge.
+ * Off at the top of the list (`scrollTop === 0`) and whenever no rows have scrolled beneath it.
  */
 const StuckHeader: React.FC<{ className: string; children: React.ReactNode }> = ({ className, children }) => {
   const ref = React.useRef<HTMLDivElement | null>(null);
   const [stuck, setStuck] = React.useState(false);
   React.useEffect(() => {
     const el = ref.current;
-    if (!el || typeof IntersectionObserver === 'undefined') return;
-    // The header sticks to its scroll box, not the window, so observe against that box.
+    if (!el) return;
+    // The header sticks to its scroll box, not the window, so track against that box.
     let root: HTMLElement | null = el.parentElement;
     while (root && !/(auto|scroll)/.test(getComputedStyle(root).overflowY)) root = root.parentElement;
-    const io = new IntersectionObserver(([entry]) => setStuck(entry.intersectionRatio < 1), {
-      root,
-      threshold: [1],
-      rootMargin: '-1px 0px 0px 0px',
-    });
-    io.observe(el);
-    return () => io.disconnect();
+    if (!root) return;
+
+    const update = () => {
+      const nextEl = el.nextElementSibling as HTMLElement | null;
+      const next = isStickyHeaderOverlapping(
+        root.scrollTop,
+        el.getBoundingClientRect(),
+        root.getBoundingClientRect(),
+        nextEl ? nextEl.getBoundingClientRect() : null
+      );
+      setStuck((prev) => (prev === next ? prev : next));
+    };
+
+    update();
+    root.addEventListener('scroll', update, { passive: true });
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(update);
+      ro.observe(root);
+      ro.observe(el);
+    }
+    return () => {
+      root.removeEventListener('scroll', update);
+      ro?.disconnect();
+    };
   }, []);
   return (
     <div ref={ref} className={className}>
