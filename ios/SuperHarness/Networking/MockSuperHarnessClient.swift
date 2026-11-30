@@ -346,6 +346,10 @@ public actor MockSuperHarnessClient: SuperHarnessClientProtocol {
                 lastUserText: "show spend on the gauge instead of a quota"
             ),
         ]
+        // As the host reports: harnesses with a native fork (Antigravity has none).
+        for i in self.sessions.indices where [.claude, .codex, .muse, .pi, .opencode, .grok].contains(self.sessions[i].harnessGroup) {
+            self.sessions[i].canFork = true
+        }
 
         let samplePreviewDataUrl = Self.makeSamplePreviewDataUrl()
 
@@ -1131,6 +1135,13 @@ public actor MockSuperHarnessClient: SuperHarnessClientProtocol {
                 sessions[idx].hidden = true
             case .unhideSession:
                 sessions[idx].hidden = false
+            case .moveSection:
+                let name = action.sectionName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let named = !name.isEmpty && name != "Ungrouped"
+                sessions[idx].nativeSection = named ? name : "Ungrouped"
+                sessions[idx].nativeSectionOrder = named ? (action.sectionOrder ?? 500) : 9999
+                sessions[idx].pinned = false
+                sessions[idx].pinnedToTop = false
             case .renameSession:
                 sessions[idx].customTitle = action.title
             case .assignFolder:
@@ -1185,6 +1196,38 @@ public actor MockSuperHarnessClient: SuperHarnessClientProtocol {
             broadcast(.sessions(harnesses: harnesses, sessions: sessions))
         }
         return ArchiveResponse(ok: true, method: "demo-archive", error: nil)
+    }
+
+    public func forkSession(sessionId: String) async throws -> ForkSessionResult {
+        guard let source = sessions.first(where: { $0.id == sessionId }) else {
+            return ForkSessionResult(ok: false, sessionId: nil, method: nil, error: "Session not found")
+        }
+        var fork = source
+        let nativeId = UUID().uuidString.lowercased()
+        fork.id = "\(source.harnessGroup.rawValue):\(nativeId)"
+        fork.nativeId = nativeId
+        fork.title = "\(source.displayTitle) (fork)"
+        fork.customTitle = fork.title
+        fork.status = .idle
+        fork.pinned = false
+        fork.pinnedToTop = false
+        let now = Date().timeIntervalSince1970 * 1000
+        fork.createdAt = now
+        fork.updatedAt = now
+        fork.forkedFrom = ForkOrigin(sessionId: source.id, title: source.displayTitle, at: now)
+        sessions.insert(fork, at: 0)
+        if var history = transcripts[source.id] {
+            history.sessionId = fork.id
+            history.messages.append(UnifiedMessage(
+                id: "sh-fork-\(fork.id)", role: .system, timestamp: now,
+                blocks: [.notice(title: "Forked from \(source.displayTitle)", detail: source.id)]
+            ))
+            history.totalCount = history.messages.count
+            history.liveActivity = nil
+            transcripts[fork.id] = history
+        }
+        broadcast(.sessions(harnesses: harnesses, sessions: sessions))
+        return ForkSessionResult(ok: true, sessionId: fork.id, method: "demo-fork", error: nil)
     }
 
     public func controlHarness(harness: HarnessGroup, action: HarnessControlAction) async throws -> ControlHarnessResponse {

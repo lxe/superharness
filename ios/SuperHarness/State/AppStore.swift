@@ -3456,6 +3456,57 @@ public final class AppStore {
         }
     }
 
+    /// Forks a session with its harness's native fork, then opens the new thread (as soon as
+    /// the host lists it).
+    public func forkSession(_ session: UnifiedSession) async {
+        do {
+            let res = try await client.forkSession(sessionId: session.id)
+            if res.ok, let newId = res.sessionId {
+                openSessionFromNotification(newId)
+            } else {
+                lastError = "Couldn't fork \"\(session.displayTitle)\": \(res.error ?? "unknown error")"
+            }
+        } catch {
+            reportError(error)
+        }
+    }
+
+    /// The harness's own sections for a session's harness, as the desktop lists them: named
+    /// sections by order, then Ungrouped.
+    public func availableSections(for group: HarnessGroupOrMaster) -> [(label: String, order: Int)] {
+        var info: [String: (order: Int, latest: Double)] = [:]
+        for s in sessions where s.harnessGroup == group {
+            guard let name = s.nativeSection, !name.isEmpty, name != "Ungrouped" else { continue }
+            let order = s.nativeSectionOrder ?? 500
+            if let prev = info[name] {
+                info[name] = (min(prev.order, order), max(prev.latest, s.updatedAt))
+            } else {
+                info[name] = (order, s.updatedAt)
+            }
+        }
+        let named = info.sorted { a, b in
+            a.value.order != b.value.order ? a.value.order < b.value.order : a.value.latest > b.value.latest
+        }.map { (label: $0.key, order: $0.value.order) }
+        return named + [(label: "Ungrouped", order: 9999)]
+    }
+
+    /// Moves a session into one of its harness's sections (nil = Ungrouped), like the desktop.
+    public func moveToSection(_ session: UnifiedSession, section: String?, order: Int) async {
+        mutateSession(session.id) { item in
+            item.nativeSection = section ?? "Ungrouped"
+            item.nativeSectionOrder = section == nil ? 9999 : order
+        }
+        scheduleSnapshotPersist()
+        var actions: [OrganizeAction] = []
+        if session.pinned { actions.append(OrganizeAction(type: .unpin, sessionId: session.id)) }
+        actions.append(OrganizeAction(type: .moveSection, sessionId: session.id, sectionName: section, sectionOrder: order))
+        do {
+            _ = try await client.organize(actions: actions)
+        } catch {
+            reportError(error)
+        }
+    }
+
     public func archiveSession(_ session: UnifiedSession) async {
         let prevStatus = session.status
         let prevHidden = session.hidden

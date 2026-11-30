@@ -860,6 +860,39 @@ public struct SessionListView: View {
             } label: {
                 Label("Rename", systemImage: "pencil")
             }
+            if session.canFork == true {
+                Button {
+                    Task { await store.forkSession(session) }
+                } label: {
+                    Label("Fork", systemImage: "arrow.triangle.branch")
+                }
+            }
+            if session.harnessGroup != .master {
+                Menu {
+                    let current = session.nativeSection ?? "Ungrouped"
+                    ForEach(store.availableSections(for: session.harnessGroup), id: \.label) { section in
+                        Button {
+                            Task {
+                                await store.moveToSection(
+                                    session,
+                                    section: section.label == "Ungrouped" ? nil : section.label,
+                                    order: section.order
+                                )
+                            }
+                        } label: {
+                            if current == section.label {
+                                Label(section.label, systemImage: "checkmark")
+                            } else if section.label == "Ungrouped" {
+                                Label(section.label, systemImage: "tray")
+                            } else {
+                                Label(section.label, systemImage: "folder")
+                            }
+                        }
+                    }
+                } label: {
+                    Label("Move to Section", image: session.harnessGroup.glyphImageName)
+                }
+            }
             Menu {
                 ForEach(store.folders.sorted(by: { $0.order < $1.order })) { folder in
                     Button {
@@ -890,7 +923,7 @@ public struct SessionListView: View {
                     }
                 }
             } label: {
-                Label("Move to Folder", systemImage: "folder")
+                Label("Move to Folder", image: superharnessGlyphImageName)
             }
             Button {
                 Task { await store.togglePin(session) }

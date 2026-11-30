@@ -73,6 +73,8 @@ public protocol SuperHarnessClientProtocol: Sendable {
     func updateSettings(pinnedOrder: [String]) async throws -> SuperHarnessSettings?
     func updateSettings(enabledHarnesses: [String: Bool]) async throws -> SuperHarnessSettings?
     func archiveSession(sessionId: String, killTmux: Bool) async throws -> ArchiveResponse
+    /// Forks a session with its harness's native fork; returns the new session's id.
+    func forkSession(sessionId: String) async throws -> ForkSessionResult
     func setSessionUnread(sessionId: String, unread: Bool) async throws
     func controlHarness(harness: HarnessGroup, action: HarnessControlAction) async throws -> ControlHarnessResponse
     /// Asks the host to run a harness's own updater. Progress arrives as `.harnessUpdate` events.
@@ -575,6 +577,11 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
             _ = try? await organize(actions: [OrganizeAction(type: .hideSession, sessionId: sessionId)])
             return ArchiveResponse(ok: true, method: "hide-fallback", error: nil)
         }
+    }
+
+    public func forkSession(sessionId: String) async throws -> ForkSessionResult {
+        struct ForkBody: Encodable { let sessionId: String }
+        return try await request(path: "/api/fork", method: "POST", body: ForkBody(sessionId: sessionId))
     }
 
     /// POST /api/sessions/read marks a session read; with `unread: true` it marks it unread.

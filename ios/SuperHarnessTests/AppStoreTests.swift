@@ -427,6 +427,40 @@ final class AppStoreTests: XCTestCase {
         XCTAssertFalse(store.isOfflineConfirmed)
     }
 
+    func testForkOpensTheNewThreadWithItsMarker() async {
+        let defaults = UserDefaults(suiteName: "AppStoreFork.\(UUID().uuidString)")!
+        defaults.set(ConnectionMode.demo.rawValue, forKey: "sh.connectionMode")
+        let store = AppStore(client: MockSuperHarnessClient(), keychain: InMemoryKeychainStore(), defaults: defaults)
+        defer { store.stopEventStream() }
+        await store.bootstrap()
+        guard let source = store.sessions.first(where: { $0.id == "codex:cx-control-server" }) else {
+            return XCTFail("demo session missing")
+        }
+        let before = store.selectedSessionId
+        await store.forkSession(source)
+        // The new session reaches the list through the (batched) session event stream.
+        for _ in 0..<60 {
+            if let id = store.selectedSessionId, id != before, store.sessions.contains(where: { $0.id == id }) { break }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let forkId = store.selectedSessionId
+        XCTAssertNotNil(forkId)
+        XCTAssertNotEqual(forkId, source.id)
+        let fork = store.sessions.first(where: { $0.id == forkId })
+        XCTAssertEqual(fork?.forkedFrom?.sessionId, source.id)
+    }
+
+    func testSectionsListNamedSectionsThenUngrouped() async {
+        let defaults = UserDefaults(suiteName: "AppStoreSections.\(UUID().uuidString)")!
+        defaults.set(ConnectionMode.demo.rawValue, forKey: "sh.connectionMode")
+        let store = AppStore(client: MockSuperHarnessClient(), keychain: InMemoryKeychainStore(), defaults: defaults)
+        defer { store.stopEventStream() }
+        await store.bootstrap()
+        let sections = store.availableSections(for: .codex)
+        XCTAssertEqual(sections.last?.label, "Ungrouped")
+        XCTAssertFalse(sections.dropLast().contains(where: { $0.label == "Ungrouped" }))
+    }
+
     func testWarningGlyphIsNotTheSyncGlyph() {
         XCTAssertEqual(ConnectionStatusPill.glyph(health: .offline("x"), isSyncing: true, offlineConfirmed: true), .problem)
     }

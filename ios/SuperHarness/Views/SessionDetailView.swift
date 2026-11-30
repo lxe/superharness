@@ -689,6 +689,37 @@ public struct SessionDetailView: View {
             } label: {
                 Label("Rename", systemImage: "pencil")
             }
+            if currentSession.canFork == true {
+                Button {
+                    Task { await store.forkSession(currentSession) }
+                } label: {
+                    Label("Fork", systemImage: "arrow.triangle.branch")
+                }
+            }
+            Menu {
+                let current = currentSession.nativeSection ?? "Ungrouped"
+                ForEach(store.availableSections(for: currentSession.harnessGroup), id: \.label) { section in
+                    Button {
+                        Task {
+                            await store.moveToSection(
+                                currentSession,
+                                section: section.label == "Ungrouped" ? nil : section.label,
+                                order: section.order
+                            )
+                        }
+                    } label: {
+                        if current == section.label {
+                            Label(section.label, systemImage: "checkmark")
+                        } else if section.label == "Ungrouped" {
+                            Label(section.label, systemImage: "tray")
+                        } else {
+                            Label(section.label, systemImage: "folder")
+                        }
+                    }
+                }
+            } label: {
+                Label("Move to Section", image: currentSession.harnessGroup.glyphImageName)
+            }
             Menu {
                 ForEach(store.folders.sorted(by: { $0.order < $1.order })) { folder in
                     Button {
@@ -718,7 +749,7 @@ public struct SessionDetailView: View {
                     }
                 }
             } label: {
-                Label("Move to Folder", systemImage: "folder")
+                Label("Move to Folder", image: superharnessGlyphImageName)
             }
             Button {
                 Task { await store.togglePin(currentSession) }
@@ -953,6 +984,8 @@ private struct MessageBubbleView: View, Equatable {
                 } else {
                     userMessageView
                 }
+            case .system where message.id.hasPrefix("sh-fork-"):
+                ForkDividerView(message: message)
             case .assistant, .system:
                 assistantMessageView
             }
@@ -1798,5 +1831,51 @@ private struct ScrollToBottomSurface: ViewModifier {
                 .overlay(Circle().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75))
                 .shadow(color: Color.black.opacity(0.35), radius: 8, y: 3)
         }
+    }
+}
+
+// MARK: - Fork divider
+
+/// "Forked from <source>" line the host inserts where a forked thread's own messages begin.
+/// Tapping the source's name opens it (session:// links go through the app's openURL handler).
+private struct ForkDividerView: View {
+    @Environment(\.openURL) private var openURL
+    let message: UnifiedMessage
+
+    private var notice: (title: String, sourceId: String?) {
+        for block in message.blocks {
+            if case .notice(let title, let detail) = block {
+                return (title.replacingOccurrences(of: "Forked from ", with: ""), detail)
+            }
+        }
+        return ("another chat", nil)
+    }
+
+    var body: some View {
+        let info = notice
+        HStack(spacing: 10) {
+            Rectangle().fill(SHColor.inkFaint.opacity(0.35)).frame(height: 1)
+            HStack(spacing: 5) {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.system(size: 11, weight: .semibold))
+                Text("Forked from \(info.title)")
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .font(SHTypography.caption)
+            .foregroundStyle(SHColor.inkMuted)
+            .layoutPriority(1)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                guard let id = info.sourceId,
+                      let url = URL(string: "session://\(id.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? id)")
+                else { return }
+                openURL(url)
+            }
+            Rectangle().fill(SHColor.inkFaint.opacity(0.35)).frame(height: 1)
+        }
+        .padding(.vertical, 6)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("thread.forkDivider")
     }
 }
