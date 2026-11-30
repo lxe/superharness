@@ -1,40 +1,81 @@
-import React, { useEffect, useState } from 'react';
-import { Check, Cpu, Download, Eye, EyeOff, Play, Square, Trash2, X } from 'lucide-react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { Check, ChevronDown, Download, Eye, EyeOff, Play, Square, Trash2, X } from 'lucide-react';
 import type {
   DictationMode,
   DictationSettings,
   DictationStatus,
   LocalDictationBackend,
   LocalDictationModelInfo,
+  LocalDictationSettings,
   LocalDictationState,
   SuperHarnessSettings,
 } from '../../shared/types';
 import {
-  Badge,
   Button,
   ChoicePills,
   IconButton,
   Input,
+  Modal,
   ProgressBar,
   Select,
   SettingsGroup,
   SettingsRow,
   Switch,
+  cn,
+  shouldDismissPopover,
 } from '../ui';
+
+/** Optional injectable bridge used by Storybook and tests; defaults to `window.superHarness`. */
+export interface DictationSettingsBridge {
+  getLocalDictationState: () => Promise<LocalDictationState>;
+  onLocalDictationState?: (cb: (state: LocalDictationState) => void) => () => void;
+  startLocalDictationServer: (cfg: LocalDictationSettings) => Promise<{ ok: boolean; error?: string }>;
+  stopLocalDictationServer: () => Promise<{ ok: boolean }>;
+  downloadLocalDictationModel: (modelId: string) => Promise<{ ok: boolean; error?: string }>;
+  cancelLocalDictationDownload: () => Promise<{ ok: boolean }>;
+  deleteLocalDictationModel: (modelId: string) => Promise<{ ok: boolean }>;
+  getDictationStatus: (cfg: DictationSettings) => Promise<DictationStatus>;
+}
 
 interface Props {
   settings: SuperHarnessSettings;
   onUpdateSettings: (patch: Partial<SuperHarnessSettings>) => void;
   /** Extra rows for the Desktop group (the shortcut recorder). */
   extraRows?: React.ReactNode;
+  /** Optional bridge override for Storybook / unit tests. */
+  bridge?: DictationSettingsBridge;
+  /** Optional initial local state (avoids flicker in Storybook / tests). */
+  initialLocalState?: LocalDictationState;
+  /** Story/test helper: open the model dropdown on mount. */
+  defaultDropdownOpen?: boolean;
+  /** Story/test helper: open the download confirmation modal for a model ID on mount. */
+  initialConfirmModelId?: string;
 }
 
 type TestState = { kind: 'idle' } | { kind: 'busy' } | { kind: 'done'; status: DictationStatus };
 
-function formatBytes(bytes: number): string {
+export interface ParsedModelDisplay {
+  name: string;
+  quant: string | null;
+  sizeLabel: string;
+}
+
+export function formatModelBytes(bytes: number): string {
   if (bytes >= 1_000_000_000) return `${(bytes / 1_000_000_000).toFixed(2)} GB`;
   if (bytes >= 1_000_000) return `${Math.round(bytes / 1_000_000)} MB`;
   return `${Math.max(1, Math.round(bytes / 1_000))} KB`;
+}
+
+/** Splits `"Whisper Large v3 Turbo (FP16)"` into `{ name, quant, sizeLabel }`. */
+export function parseModelDisplay(
+  model: Pick<LocalDictationModelInfo, 'id' | 'label' | 'sizeBytes' | 'downloadedBytes'>
+): ParsedModelDisplay {
+  const match = model.label.match(/^(.*?)\s*\(([^)]+)\)\s*$/);
+  const name = match ? match[1].trim() : model.label.trim();
+  const quant = match ? match[2].trim().toUpperCase() : null;
+  const sizeLabel = formatModelBytes(model.downloadedBytes ?? model.sizeBytes);
+  return { name, quant, sizeLabel };
 }
 
 function backendLabel(backend: string): string {
@@ -52,8 +93,270 @@ function backendLabel(backend: string): string {
   }
 }
 
+export interface DictationModelDropdownProps {
+  models: LocalDictationModelInfo[];
+  selectedModelId: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onSelect: (model: LocalDictationModelInfo) => void;
+  onDelete?: (modelId: string) => void;
+  disabled?: boolean;
+  downloadingModelId?: string;
+}
+
+/** Custom model selector displaying model name, quant type badge, and size. */
+export const DictationModelDropdown: React.FC<DictationModelDropdownProps> = ({
+  models,
+  selectedModelId,
+  open,
+  onOpenChange,
+  onSelect,
+  onDelete,
+  disabled = false,
+  downloadingModelId,
+}) => {
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const [coords, setCoords] = useState<{ top: number; left: number; width: number; flipUp: boolean } | null>(
+    null
+  );
+  const [highlightIdx, setHighlightIdx] = useState<number>(-1);
+
+  const selectedModel = models.find((m) => m.id === selectedModelId) ?? models[0];
+  const selectedDisplay = selectedModel ? parseModelDisplay(selectedModel) : null;
+
+  const updateCoords = useCallback(() => {
+    const el = triggerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const estimatedHeight = Math.min(models.length * 42 + 14, 280);
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const flipUp = spaceBelow < estimatedHeight + 12 && rect.top > estimatedHeight + 12;
+    const width = Math.max(rect.width, 356);
+    const maxLeft = Math.max(8, window.innerWidth - width - 8);
+    const left = Math.min(Math.max(8, rect.right - width), maxLeft);
+    setCoords({
+      top: flipUp ? rect.top - 6 : rect.bottom + 6,
+      left,
+      width,
+      flipUp,
+    });
+  }, [models.length]);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setCoords(null);
+      return;
+    }
+    updateCoords();
+    const idx = models.findIndex((m) => m.id === selectedModelId);
+    setHighlightIdx(idx >= 0 ? idx : 0);
+  }, [open, models, selectedModelId, updateCoords]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (shouldDismissPopover(e.target as Node | null, menuRef.current, triggerRef.current)) {
+        onOpenChange(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onOpenChange(false);
+        triggerRef.current?.focus();
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setHighlightIdx((i) => (models.length === 0 ? -1 : (i + 1) % models.length));
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setHighlightIdx((i) => (models.length === 0 ? -1 : (i - 1 + models.length) % models.length));
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        if (models.length > 0) setHighlightIdx(0);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        if (models.length > 0) setHighlightIdx(models.length - 1);
+      } else if (e.key === 'Enter') {
+        if (highlightIdx >= 0 && highlightIdx < models.length) {
+          e.preventDefault();
+          onOpenChange(false);
+          onSelect(models[highlightIdx]);
+        }
+      }
+    };
+    const onReflow = () => updateCoords();
+    document.addEventListener('mousedown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('resize', onReflow);
+    window.addEventListener('scroll', onReflow, true);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('resize', onReflow);
+      window.removeEventListener('scroll', onReflow, true);
+    };
+  }, [open, models, highlightIdx, onOpenChange, onSelect, updateCoords]);
+
+  const hasAnyDeletable = Boolean(
+    onDelete && models.some((m) => m.downloaded && m.id !== selectedModelId && m.id !== downloadingModelId)
+  );
+
+  const menu =
+    open && coords ? (
+      <div
+        ref={menuRef}
+        role="listbox"
+        aria-label="Whisper models"
+        style={{
+          position: 'fixed',
+          top: coords.top,
+          left: coords.left,
+          width: coords.width,
+          transform: coords.flipUp ? 'translateY(-100%)' : undefined,
+        }}
+        className={cn(
+          'sh-no-drag z-[60] rounded-xl border border-line-subtle bg-surface-popover/98 backdrop-blur-md p-1.5 select-none',
+          'shadow-[0_14px_38px_-10px_rgba(0,0,0,0.78),inset_0_1px_0_rgba(255,255,255,0.06)]'
+        )}
+      >
+        <div className="space-y-0.5 max-h-64 overflow-y-auto">
+          {models.map((m, idx) => {
+            const parsed = parseModelDisplay(m);
+            const isSelected = m.id === selectedModelId;
+            const isHighlighted = idx === highlightIdx;
+            const isDownloading = downloadingModelId === m.id;
+            const canDelete = Boolean(onDelete && m.downloaded && !isSelected && !isDownloading);
+
+            return (
+              <div
+                key={m.id}
+                role="option"
+                aria-selected={isSelected}
+                onMouseEnter={() => setHighlightIdx(idx)}
+                onClick={() => {
+                  if (disabled) return;
+                  onOpenChange(false);
+                  onSelect(m);
+                }}
+                className={cn(
+                  'group flex items-center gap-2 px-2.5 py-2 rounded-lg text-caption transition-colors cursor-pointer',
+                  isSelected
+                    ? 'bg-white/[0.09] text-ink-primary'
+                    : isHighlighted
+                      ? 'bg-white/[0.06] text-ink-primary'
+                      : 'text-ink-secondary hover:bg-white/[0.06] hover:text-ink-primary'
+                )}
+              >
+                <span className="w-3.5 h-3.5 flex items-center justify-center shrink-0">
+                  {isSelected && m.downloaded ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  ) : m.downloaded ? (
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400/75" title="Downloaded" />
+                  ) : (
+                    <Download className="w-3 h-3 text-ink-faint" />
+                  )}
+                </span>
+
+                <span className={cn('truncate flex-1 min-w-0', isSelected && 'font-medium')}>
+                  {parsed.name}
+                </span>
+
+                <span className="shrink-0 w-10 flex justify-end">
+                  {parsed.quant && (
+                    <span className="px-1.5 py-0.5 rounded text-[10px] font-mono uppercase tracking-wide bg-white/[0.06] text-ink-secondary border border-line-hairline">
+                      {parsed.quant}
+                    </span>
+                  )}
+                </span>
+
+                <span className="shrink-0 w-[56px] text-right text-micro font-mono tabular-nums text-ink-muted">
+                  {parsed.sizeLabel}
+                </span>
+
+                {hasAnyDeletable && (
+                  <span className="shrink-0 w-5 h-5 flex items-center justify-center">
+                    {canDelete && (
+                      <button
+                        type="button"
+                        aria-label={`Delete ${m.label}`}
+                        title={`Delete ${m.label}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDelete?.(m.id);
+                        }}
+                        className="w-5 h-5 rounded flex items-center justify-center text-ink-faint opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-rose-300 hover:bg-rose-500/15 transition-all cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    )}
+                  </span>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    ) : null;
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        role="combobox"
+        aria-label="Transcription model"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        disabled={disabled || models.length === 0}
+        onClick={() => onOpenChange(!open)}
+        className={cn(
+          'sh-no-drag w-[324px] max-w-full h-9 px-3 rounded-lg border text-left flex items-center gap-2 transition-colors cursor-pointer',
+          'bg-surface-subtle hover:bg-surface-elevated border-line-subtle hover:border-line-strong',
+          'disabled:opacity-45 disabled:cursor-not-allowed focus:outline-none focus-visible:border-line-strong',
+          open && 'border-line-strong bg-surface-elevated'
+        )}
+      >
+        {selectedDisplay ? (
+          <>
+            <span className="text-caption font-medium text-ink-primary truncate flex-1 min-w-0">
+              {selectedDisplay.name}
+            </span>
+            {selectedDisplay.quant && (
+              <span className="shrink-0 px-1.5 py-0.5 rounded text-[10px] font-mono uppercase tracking-wide bg-white/[0.06] text-ink-secondary border border-line-hairline">
+                {selectedDisplay.quant}
+              </span>
+            )}
+            <span className="shrink-0 text-micro font-mono tabular-nums text-ink-muted">
+              {selectedDisplay.sizeLabel}
+            </span>
+          </>
+        ) : (
+          <span className="text-caption text-ink-faint flex-1">Loading models…</span>
+        )}
+        <ChevronDown
+          className={cn(
+            'w-3.5 h-3.5 text-ink-muted shrink-0 transition-transform duration-150',
+            open && 'rotate-180'
+          )}
+        />
+      </button>
+      {menu && (typeof document !== 'undefined' && document.body ? createPortal(menu, document.body) : menu)}
+    </>
+  );
+};
+
 /** Settings → Dictation: built-in native whisperd server (default) or an external OpenAI-compatible server. */
-export const DictationSettingsPane: React.FC<Props> = ({ settings, onUpdateSettings, extraRows }) => {
+export const DictationSettingsPane: React.FC<Props> = ({
+  settings,
+  onUpdateSettings,
+  extraRows,
+  bridge: bridgeProp,
+  initialLocalState,
+  defaultDropdownOpen = false,
+  initialConfirmModelId,
+}) => {
   const saved: DictationSettings = settings.dictation ?? { baseUrl: '' };
   const mode: DictationMode = saved.mode ?? (saved.baseUrl?.trim() ? 'external' : 'local');
 
@@ -65,10 +368,39 @@ export const DictationSettingsPane: React.FC<Props> = ({ settings, onUpdateSetti
   });
   const [showKey, setShowKey] = useState(false);
   const [test, setTest] = useState<TestState>({ kind: 'idle' });
-  const [localState, setLocalState] = useState<LocalDictationState | null>(null);
+  const [localState, setLocalState] = useState<LocalDictationState | null>(initialLocalState ?? null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [dropdownOpen, setDropdownOpen] = useState(defaultDropdownOpen);
+  const [confirmModel, setConfirmModel] = useState<LocalDictationModelInfo | null>(() => {
+    if (!initialConfirmModelId || !initialLocalState) return null;
+    return initialLocalState.models.find((m) => m.id === initialConfirmModelId) ?? null;
+  });
+  const [downloadError, setDownloadError] = useState<string | null>(null);
 
-  // Follow changes made elsewhere (another window, the one-time YapYap prefill).
+  // Capture Escape when our confirmation modal is open so parent SettingsModal stays open.
+  useEffect(() => {
+    if (!confirmModel) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setConfirmModel(null);
+      }
+    };
+    document.addEventListener('keydown', onKey, true);
+    return () => document.removeEventListener('keydown', onKey, true);
+  }, [confirmModel]);
+
+  const getBridge = useCallback((): DictationSettingsBridge | undefined => {
+    if (bridgeProp) return bridgeProp;
+    const winBridge = window.superHarness;
+    if (typeof winBridge?.getLocalDictationState === 'function') {
+      return winBridge;
+    }
+    return undefined;
+  }, [bridgeProp]);
+
+  // Follow changes made elsewhere.
   useEffect(() => {
     setDraft({
       baseUrl: saved.baseUrl ?? '',
@@ -81,8 +413,8 @@ export const DictationSettingsPane: React.FC<Props> = ({ settings, onUpdateSetti
   // Fetch local hardware/model/server state & subscribe to live updates.
   useEffect(() => {
     let alive = true;
-    const bridge = window.superHarness;
-    if (typeof bridge?.getLocalDictationState !== 'function') return;
+    const bridge = getBridge();
+    if (!bridge) return;
 
     void bridge.getLocalDictationState().then((st) => {
       if (alive) setLocalState(st);
@@ -97,7 +429,7 @@ export const DictationSettingsPane: React.FC<Props> = ({ settings, onUpdateSetti
       alive = false;
       unsub?.();
     };
-  }, []);
+  }, [getBridge]);
 
   const commit = (key: keyof typeof draft) => {
     const value = draft[key].trim();
@@ -158,17 +490,19 @@ export const DictationSettingsPane: React.FC<Props> = ({ settings, onUpdateSetti
   const autoStart = saved.local?.autoStart ?? true;
 
   const handleStartLocal = async (overrideModelId?: string, overrideBackend?: LocalDictationBackend) => {
+    const bridge = getBridge();
+    if (!bridge) return;
     const modelId = overrideModelId ?? selectedModelId;
     const backend = overrideBackend ?? selectedBackend;
     setBusyAction('start');
     try {
-      await window.superHarness.startLocalDictationServer({
+      await bridge.startLocalDictationServer({
         modelId,
         backend,
         autoStart,
         port: saved.local?.port,
       });
-      const st = await window.superHarness.getLocalDictationState();
+      const st = await bridge.getLocalDictationState();
       setLocalState(st);
     } finally {
       setBusyAction(null);
@@ -176,24 +510,39 @@ export const DictationSettingsPane: React.FC<Props> = ({ settings, onUpdateSetti
   };
 
   const handleStopLocal = async () => {
+    const bridge = getBridge();
+    if (!bridge) return;
     setBusyAction('stop');
     try {
-      await window.superHarness.stopLocalDictationServer();
-      const st = await window.superHarness.getLocalDictationState();
+      await bridge.stopLocalDictationServer();
+      const st = await bridge.getLocalDictationState();
       setLocalState(st);
     } finally {
       setBusyAction(null);
     }
   };
 
-  const handleDownloadModel = async (modelId: string) => {
-    setBusyAction(`dl:${modelId}`);
+  const activateModel = (modelId: string) => {
+    updateLocal({ modelId });
+    if (localState?.phase === 'running' && localState.activeModelId !== modelId) {
+      void handleStartLocal(modelId, selectedBackend);
+    }
+  };
+
+  const handleDownloadAndSelect = async (model: LocalDictationModelInfo) => {
+    const bridge = getBridge();
+    if (!bridge) return;
+    setConfirmModel(null);
+    setDownloadError(null);
+    setBusyAction(`dl:${model.id}`);
     try {
-      const res = await window.superHarness.downloadLocalDictationModel(modelId);
-      const st = await window.superHarness.getLocalDictationState();
+      const res = await bridge.downloadLocalDictationModel(model.id);
+      const st = await bridge.getLocalDictationState();
       setLocalState(st);
-      if (res.ok && !saved.local?.modelId) {
-        updateLocal({ modelId });
+      if (res.ok) {
+        activateModel(model.id);
+      } else if (res.error && !/cancel/i.test(res.error)) {
+        setDownloadError(res.error);
       }
     } finally {
       setBusyAction(null);
@@ -201,26 +550,41 @@ export const DictationSettingsPane: React.FC<Props> = ({ settings, onUpdateSetti
   };
 
   const handleDeleteModel = async (modelId: string) => {
+    const bridge = getBridge();
+    if (!bridge) return;
     setBusyAction(`del:${modelId}`);
     try {
-      await window.superHarness.deleteLocalDictationModel(modelId);
-      const st = await window.superHarness.getLocalDictationState();
+      await bridge.deleteLocalDictationModel(modelId);
+      const st = await bridge.getLocalDictationState();
       setLocalState(st);
     } finally {
       setBusyAction(null);
     }
   };
 
-  const handleSelectModel = (model: LocalDictationModelInfo) => {
-    updateLocal({ modelId: model.id });
-    if (localState?.phase === 'running' && localState.activeModelId !== model.id) {
-      void handleStartLocal(model.id, selectedBackend);
+  const handleDropdownSelect = (model: LocalDictationModelInfo) => {
+    setDownloadError(null);
+    if (model.downloaded) {
+      if (model.id !== selectedModelId || localState?.activeModelId !== model.id) {
+        activateModel(model.id);
+      }
+      return;
     }
+    // Not downloaded yet: prompt before downloading so the user can confirm or pick another model.
+    setConfirmModel(model);
+  };
+
+  const handleCancelDownload = async () => {
+    const bridge = getBridge();
+    if (!bridge) return;
+    await bridge.cancelLocalDictationDownload();
   };
 
   const runTest = async () => {
+    const bridge = getBridge();
+    if (!bridge) return;
     setTest({ kind: 'busy' });
-    const status = await window.superHarness.getDictationStatus({
+    const status = await bridge.getDictationStatus({
       ...saved,
       mode: 'external',
       baseUrl: draft.baseUrl.trim(),
@@ -249,12 +613,16 @@ export const DictationSettingsPane: React.FC<Props> = ({ settings, onUpdateSetti
   const hw = localState?.hardware;
   const hwSummary = hw
     ? hw.hasGpu && hw.gpuName
-      ? `${hw.gpuName}${hw.vramMb ? ` (${Math.round(hw.vramMb / 1024)} GB)` : ''} · ${backendLabel(hw.recommendedBackend)}`
-      : `CPU (${hw.cpuCores} cores)`
-    : 'Detecting hardware…';
+      ? `${hw.gpuName}${hw.vramMb ? ` · ${Math.round(hw.vramMb / 1024)} GB` : ''}`
+      : `CPU · ${hw.cpuCores} cores`
+    : undefined;
 
   const phase = localState?.phase ?? 'stopped';
   const isBusyPhase = phase === 'installing' || phase === 'starting' || busyAction === 'start';
+  const activeDownload = localState?.download;
+  const downloadingModel = activeDownload
+    ? localState?.models.find((m) => m.id === activeDownload.modelId)
+    : undefined;
 
   let serverStatusNode: React.ReactNode;
   if (phase === 'running') {
@@ -262,9 +630,7 @@ export const DictationSettingsPane: React.FC<Props> = ({ settings, onUpdateSetti
       <span className="inline-flex items-center gap-1.5 text-ink-secondary">
         <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
         <span className="truncate">
-          Running on {localState?.baseUrl}
-          {localState?.activeModelId ? ` · ${localState.activeModelId}` : ''}
-          {localState?.activeBackend ? ` (${backendLabel(localState.activeBackend)})` : ''}
+          Running{localState?.activeBackend ? ` · ${backendLabel(localState.activeBackend)}` : ''}
         </span>
       </span>
     );
@@ -272,35 +638,50 @@ export const DictationSettingsPane: React.FC<Props> = ({ settings, onUpdateSetti
     serverStatusNode = (
       <span className="inline-flex items-center gap-1.5 text-amber-300/90">
         <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse shrink-0" />
-        <span className="truncate">{localState?.statusMessage || 'Starting built-in server…'}</span>
+        <span className="truncate">{localState?.statusMessage || 'Starting…'}</span>
       </span>
     );
   } else if (phase === 'error' && localState?.error) {
     serverStatusNode = <span className="text-rose-300/90 break-words">{localState.error}</span>;
   } else {
-    serverStatusNode = (
-      <span className="text-ink-muted">
-        Stopped. Start to transcribe locally for both Desktop and paired phones.
-      </span>
-    );
+    serverStatusNode = <span className="text-ink-muted">Stopped</span>;
   }
+
+  const modelRowDescription = activeDownload ? (
+    <div className="flex items-center gap-2 pt-1 max-w-xs">
+      <ProgressBar value={activeDownload.percent} tone="antigravity" size="sm" className="flex-1" />
+      <span className="text-[11px] font-mono text-ink-muted tabular-nums shrink-0">
+        {downloadingModel ? `${parseModelDisplay(downloadingModel).quant ?? ''} ` : ''}
+        {activeDownload.percent}% · {formatModelBytes(activeDownload.downloadedBytes)} /{' '}
+        {formatModelBytes(activeDownload.totalBytes)}
+      </span>
+      <button
+        type="button"
+        aria-label="Cancel download"
+        onClick={() => void handleCancelDownload()}
+        className="text-ink-faint hover:text-ink-primary transition-colors cursor-pointer shrink-0"
+      >
+        <X className="w-3.5 h-3.5" />
+      </button>
+    </div>
+  ) : downloadError ? (
+    <span className="text-rose-300/90">{downloadError}</span>
+  ) : undefined;
+
+  const confirmDisplay = confirmModel ? parseModelDisplay(confirmModel) : null;
 
   return (
     <div className="space-y-7">
-      <SettingsGroup
-        title="Transcription Engine"
-        description="Use an external OpenAI-compatible server (like Yap Yap on another machine) or run Superharness's built-in local Whisper server on this computer. Paired phones automatically proxy through whichever you pick."
-      >
+      <SettingsGroup title="Engine">
         <SettingsRow
           label="Mode"
-          description="Where voice audio is transcribed"
           control={
             <ChoicePills<DictationMode>
               value={mode}
               onChange={setMode}
               options={[
-                { value: 'local', label: 'Built-in (Local)' },
-                { value: 'external', label: 'External server' },
+                { value: 'local', label: 'Built-in' },
+                { value: 'external', label: 'External' },
               ]}
             />
           }
@@ -308,20 +689,21 @@ export const DictationSettingsPane: React.FC<Props> = ({ settings, onUpdateSetti
       </SettingsGroup>
 
       {mode === 'external' ? (
-        <SettingsGroup
-          title="External Server"
-          description="Any OpenAI-compatible transcription server (POST /v1/audio/transcriptions)."
-        >
+        <SettingsGroup title="External Server">
           <SettingsRow
             label="Server URL"
-            description="For example http://192.168.0.10:8122"
             control={
-              <Input inputSize="sm" mono className="w-72" placeholder="http://host:port" {...field('baseUrl')} />
+              <Input
+                inputSize="sm"
+                mono
+                className="w-72"
+                placeholder="http://host:8122"
+                {...field('baseUrl')}
+              />
             }
           />
           <SettingsRow
             label="API key"
-            description="Optional. Sent as a Bearer token"
             control={
               <div className="flex items-center gap-1.5">
                 <Input
@@ -329,7 +711,7 @@ export const DictationSettingsPane: React.FC<Props> = ({ settings, onUpdateSetti
                   mono
                   className="w-60"
                   type={showKey ? 'text' : 'password'}
-                  placeholder="None"
+                  placeholder="Optional"
                   autoComplete="off"
                   spellCheck={false}
                   {...field('apiKey')}
@@ -342,17 +724,15 @@ export const DictationSettingsPane: React.FC<Props> = ({ settings, onUpdateSetti
           />
           <SettingsRow
             label="Model"
-            description="Optional. Leave blank for the server default"
             control={<Input inputSize="sm" className="w-56" placeholder="Server default" {...field('model')} />}
           />
           <SettingsRow
             label="Language"
-            description="Optional ISO code such as en. Leave blank to auto-detect"
-            control={<Input inputSize="sm" className="w-28" placeholder="Auto" {...field('language')} />}
+            control={<Input inputSize="sm" className="w-24" placeholder="Auto" {...field('language')} />}
           />
           <SettingsRow
             label="Connection"
-            description={testLine ?? 'Checks the server and the API key'}
+            description={testLine ?? undefined}
             control={
               <Button
                 size="sm"
@@ -367,191 +747,148 @@ export const DictationSettingsPane: React.FC<Props> = ({ settings, onUpdateSetti
           />
         </SettingsGroup>
       ) : (
-        <>
-          <SettingsGroup
-            title="Built-in Server"
-            description="Runs whisperd (native C++ over whisper.cpp, zero Python) bound to 127.0.0.1 with an ephemeral Bearer token."
-          >
-            <SettingsRow
-              label="Hardware"
-              description={
-                <span className="inline-flex flex-wrap items-center gap-1.5">
-                  <Cpu className="w-3.5 h-3.5 text-ink-muted shrink-0" />
-                  <span>{hwSummary}</span>
-                  {hw && !hw.hasFfmpeg && (
-                    <Badge tone="warning" size="xs">
-                      ffmpeg missing (needed for iPhone m4a)
-                    </Badge>
-                  )}
-                </span>
-              }
-              control={
-                <Badge tone={hw?.hasGpu ? 'success' : 'neutral'} size="sm">
-                  {hw?.hasGpu ? 'GPU accelerated' : 'CPU mode'}
-                </Badge>
-              }
-            />
-            <SettingsRow
-              label="Server"
-              description={serverStatusNode}
-              control={
-                phase === 'running' ? (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    loading={busyAction === 'stop'}
-                    disabled={busyAction !== null}
-                    onClick={() => void handleStopLocal()}
-                  >
-                    <Square className="w-3 h-3" />
-                    Stop
-                  </Button>
-                ) : (
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    loading={isBusyPhase}
-                    disabled={isBusyPhase || Boolean(localState?.download)}
-                    onClick={() => void handleStartLocal()}
-                  >
-                    <Play className="w-3 h-3" />
-                    Start
-                  </Button>
-                )
-              }
-            />
-            <SettingsRow
-              label="Accelerator"
-              description="Auto picks the fastest prebuilt native whisperd backend for this machine (Metal, CUDA, Vulkan, or CPU)"
-              control={
-                <Select
-                  inputSize="sm"
-                  className="w-48"
-                  value={selectedBackend}
-                  onChange={(e) => {
-                    const next = e.target.value as LocalDictationBackend;
-                    updateLocal({ backend: next });
-                    if (localState?.phase === 'running') {
-                      void handleStartLocal(selectedModelId, next);
-                    }
-                  }}
+        <SettingsGroup title="Local Server">
+          <SettingsRow
+            label="Server"
+            description={serverStatusNode}
+            control={
+              phase === 'running' ? (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  iconLeft={<Square className="w-3 h-3" />}
+                  loading={busyAction === 'stop'}
+                  disabled={busyAction !== null}
+                  onClick={() => void handleStopLocal()}
                 >
-                  <option value="auto">
-                    Auto ({hw ? backendLabel(hw.recommendedBackend) : 'Detecting'})
+                  Stop
+                </Button>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  iconLeft={<Play className="w-3 h-3" />}
+                  loading={isBusyPhase}
+                  disabled={isBusyPhase || Boolean(activeDownload)}
+                  onClick={() => void handleStartLocal()}
+                >
+                  Start
+                </Button>
+              )
+            }
+          />
+
+          <SettingsRow
+            label="Model"
+            description={modelRowDescription}
+            control={
+              <DictationModelDropdown
+                models={localState?.models ?? []}
+                selectedModelId={selectedModelId}
+                open={dropdownOpen}
+                onOpenChange={setDropdownOpen}
+                onSelect={handleDropdownSelect}
+                onDelete={(id) => void handleDeleteModel(id)}
+                disabled={Boolean(activeDownload) || isBusyPhase}
+                downloadingModelId={activeDownload?.modelId}
+              />
+            }
+          />
+
+          <SettingsRow
+            label="Accelerator"
+            description={hwSummary}
+            control={
+              <Select
+                inputSize="sm"
+                className="w-48"
+                value={selectedBackend}
+                onChange={(e) => {
+                  const next = e.target.value as LocalDictationBackend;
+                  updateLocal({ backend: next });
+                  if (localState?.phase === 'running') {
+                    void handleStartLocal(selectedModelId, next);
+                  }
+                }}
+              >
+                <option value="auto">
+                  Auto ({hw ? backendLabel(hw.recommendedBackend) : 'Detecting'})
+                </option>
+                {(hw?.availableBackends ?? ['cpu']).map((b) => (
+                  <option key={b} value={b}>
+                    {backendLabel(b)}
                   </option>
-                  {(hw?.availableBackends ?? ['cpu']).map((b) => (
-                    <option key={b} value={b}>
-                      {backendLabel(b)}
-                    </option>
-                  ))}
-                </Select>
-              }
-            />
-            <SettingsRow
-              label="Start automatically"
-              description="Launch the local dictation server when Superharness opens"
-              control={
-                <Switch
-                  checked={autoStart}
-                  onChange={(checked) => updateLocal({ autoStart: checked })}
-                />
-              }
-            />
-            <SettingsRow
-              label="Language"
-              description="Optional ISO code such as en. Leave blank to auto-detect"
-              control={<Input inputSize="sm" className="w-28" placeholder="Auto" {...field('language')} />}
-            />
-          </SettingsGroup>
+                ))}
+              </Select>
+            }
+          />
 
-          <SettingsGroup
-            title="Models"
-            description="Downloaded directly from Hugging Face into ~/.config/super-harness/dictation/models. Pick a larger model on GPU or a smaller one for fast CPU transcription."
-          >
-            {(localState?.models ?? []).map((m) => {
-              const isSelected = m.id === selectedModelId;
-              const isDownloading = localState?.download?.modelId === m.id;
-              const dl = isDownloading ? localState?.download : undefined;
+          <SettingsRow
+            label="Start automatically"
+            control={
+              <Switch checked={autoStart} onChange={(checked) => updateLocal({ autoStart: checked })} />
+            }
+          />
 
-              return (
-                <SettingsRow
-                  key={m.id}
-                  label={m.label}
-                  description={
-                    <div className="space-y-1.5">
-                      <div className="flex flex-wrap items-center gap-1.5 text-ink-muted">
-                        <span>
-                          {m.description} · {formatBytes(m.downloadedBytes ?? m.sizeBytes)}
-                        </span>
-                        {m.recommended && (
-                          <Badge tone="accent" size="xs">
-                            Recommended
-                          </Badge>
-                        )}
-                        {isSelected && m.downloaded && (
-                          <Badge tone="success" size="xs" icon={<Check className="w-2.5 h-2.5" />}>
-                            Selected
-                          </Badge>
-                        )}
-                      </div>
-                      {dl && (
-                        <div className="flex items-center gap-2 max-w-xs">
-                          <ProgressBar value={dl.percent} tone="antigravity" size="sm" className="flex-1" />
-                          <span className="text-[11px] font-mono text-ink-muted tabular-nums shrink-0">
-                            {dl.percent}% ({formatBytes(dl.downloadedBytes)} / {formatBytes(dl.totalBytes)})
-                          </span>
-                        </div>
-                      )}
-                    </div>
-                  }
-                  control={
-                    isDownloading ? (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => void window.superHarness.cancelLocalDictationDownload()}
-                      >
-                        <X className="w-3.5 h-3.5" />
-                        Cancel
-                      </Button>
-                    ) : m.downloaded ? (
-                      <div className="flex items-center gap-1.5">
-                        <Button
-                          size="sm"
-                          variant={isSelected ? 'secondary' : 'primary'}
-                          disabled={isSelected || isBusyPhase}
-                          onClick={() => handleSelectModel(m)}
-                        >
-                          {isSelected ? 'Selected' : 'Use'}
-                        </Button>
-                        <IconButton
-                          label={`Delete ${m.label}`}
-                          disabled={busyAction !== null}
-                          onClick={() => void handleDeleteModel(m.id)}
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </IconButton>
-                      </div>
-                    ) : (
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        disabled={Boolean(localState?.download) || busyAction !== null}
-                        onClick={() => void handleDownloadModel(m.id)}
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        Download
-                      </Button>
-                    )
-                  }
-                />
-              );
-            })}
-          </SettingsGroup>
-        </>
+          <SettingsRow
+            label="Language"
+            control={<Input inputSize="sm" className="w-24" placeholder="Auto" {...field('language')} />}
+          />
+        </SettingsGroup>
       )}
 
       {extraRows && <SettingsGroup title="Desktop">{extraRows}</SettingsGroup>}
+
+      {confirmModel && confirmDisplay && (
+        <Modal
+          open
+          width="sm"
+          title="Download model?"
+          icon={<Download className="w-4 h-4" />}
+          onClose={() => setConfirmModel(null)}
+          footer={
+            <>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  setConfirmModel(null);
+                  setDropdownOpen(true);
+                }}
+              >
+                Choose another
+              </Button>
+              <Button
+                size="sm"
+                variant="primary"
+                iconLeft={<Download className="w-3.5 h-3.5" />}
+                onClick={() => void handleDownloadAndSelect(confirmModel)}
+              >
+                Download ({confirmDisplay.sizeLabel})
+              </Button>
+            </>
+          }
+        >
+          <div className="space-y-3">
+            <div className="rounded-xl border border-line-hairline bg-surface-subtle px-3.5 py-2.5 flex items-center gap-2">
+              <span className="text-caption font-medium text-ink-primary truncate flex-1">
+                {confirmDisplay.name}
+              </span>
+              {confirmDisplay.quant && (
+                <span className="shrink-0 px-1.5 py-0.5 rounded text-[10px] font-mono uppercase tracking-wide bg-white/[0.06] text-ink-secondary border border-line-hairline">
+                  {confirmDisplay.quant}
+                </span>
+              )}
+              <span className="shrink-0 text-micro font-mono tabular-nums text-ink-muted">
+                {confirmDisplay.sizeLabel}
+              </span>
+            </div>
+            <p className="text-caption text-ink-secondary">
+              This model isn&apos;t downloaded yet. Download it now, or pick another model.
+            </p>
+          </div>
+        </Modal>
+      )}
     </div>
   );
 };

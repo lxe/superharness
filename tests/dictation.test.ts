@@ -18,6 +18,10 @@ import {
   recommendedModelForHardware,
   resolveBackend,
 } from '../src/main/services/localDictation';
+import {
+  formatModelBytes,
+  parseModelDisplay,
+} from '../src/renderer/components/DictationSettingsPane';
 import type { SuperHarnessState } from '../src/shared/types';
 
 interface Captured {
@@ -308,5 +312,48 @@ describe('local built-in dictation service', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('dictation model display helpers', () => {
+  it('extracts model name, quant type, and formatted size from catalog labels', () => {
+    expect(
+      parseModelDisplay({
+        id: 'large-v3-turbo',
+        label: 'Whisper Large v3 Turbo (FP16)',
+        sizeBytes: 1_620_000_000,
+      })
+    ).toEqual({
+      name: 'Whisper Large v3 Turbo',
+      quant: 'FP16',
+      sizeLabel: '1.62 GB',
+    });
+
+    expect(
+      parseModelDisplay({
+        id: 'large-v3-turbo-q5_0',
+        label: 'Whisper Large v3 Turbo (Q5)',
+        sizeBytes: 574_000_000,
+      })
+    ).toEqual({
+      name: 'Whisper Large v3 Turbo',
+      quant: 'Q5',
+      sizeLabel: '574 MB',
+    });
+
+    expect(
+      parseModelDisplay({
+        id: 'custom',
+        label: 'Custom Whisper',
+        sizeBytes: 82_000_000,
+        downloadedBytes: 85_000_000,
+      })
+    ).toEqual({
+      name: 'Custom Whisper',
+      quant: null,
+      sizeLabel: '85 MB',
+    });
+
+    expect(formatModelBytes(512_000)).toBe('512 KB');
   });
 });

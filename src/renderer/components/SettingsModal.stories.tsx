@@ -89,7 +89,7 @@ const meta: Meta = {
 };
 export default meta;
 
-function InteractiveSettings({ initialTab }: { initialTab: 'workspace' | 'harnesses' }) {
+function InteractiveSettings({ initialTab }: { initialTab: 'workspace' | 'harnesses' | 'dictation' }) {
   const [st, setSt] = useState<SuperHarnessState>(INITIAL_STATE);
   return (
     <div className="h-[700px] relative">
@@ -141,4 +141,8 @@ export const WorkspaceTab: StoryObj = {
 
 export const HarnessesTab: StoryObj = {
   render: () => <InteractiveSettings initialTab="harnesses" />,
+};
+
+export const DictationTab: StoryObj = {
+  render: () => <InteractiveSettings initialTab="dictation" />,
 };
