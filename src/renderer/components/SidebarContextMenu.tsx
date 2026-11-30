@@ -7,7 +7,6 @@ import {
   Columns2,
   ExternalLink,
   Folder,
-  FolderInput,
   Inbox,
   Pin,
   PinOff,
@@ -17,6 +16,7 @@ import {
 } from 'lucide-react';
 import type { OrganizeAction, SessionFolder, UnifiedSession } from '../../shared/types';
 import type { HarnessSectionOption } from '../utils/sidebarGrouping';
+import { BrandGlyph } from './BrandGlyph';
 import { MenuDivider, MenuHeader, MenuItem, PopoverSurface } from '../ui';
 
 function harnessLabelForPin(session: UnifiedSession): string {
@@ -572,12 +572,8 @@ export const SidebarContextMenu: React.FC<SidebarContextMenuProps> = ({
       {canMoveSection && (
         <MenuSubmenu
           id="section"
-          icon={<FolderInput className="w-3.5 h-3.5" />}
-          label={
-            isMulti
-              ? `Move ${targets.length} to section`
-              : `Move to ${harnessLabelForPin(single)} section`
-          }
+          icon={<BrandGlyph brand={single.harnessGroup} />}
+          label={isMulti ? `Move ${targets.length} to section` : 'Move to section'}
           open={showMoveSections}
           safeZoneRef={safeZoneRef}
           onSelectSubmenu={setOpenSubmenu}
@@ -642,7 +638,7 @@ export const SidebarContextMenu: React.FC<SidebarContextMenuProps> = ({
 
       <MenuSubmenu
         id="folder"
-        icon={<FolderInput className="w-3.5 h-3.5" />}
+        icon={<BrandGlyph brand="superharness" />}
         label={isMulti ? `Move ${targets.length} to folder` : 'Move to folder'}
         open={showMoveFolders}
         safeZoneRef={safeZoneRef}
