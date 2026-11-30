@@ -100,6 +100,17 @@ const MOCK_CATALOG: HarnessCatalog = {
         reasoningLevels: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
       },
     ],
+    grok: [
+      {
+        id: 'grok-4.7',
+        label: 'grok-4.7',
+        description: 'grok-4.7 · 256K context',
+        isDefault: true,
+        reasoningLevels: ['low', 'medium', 'high', 'xhigh'],
+        defaultReasoningLevel: 'high',
+      },
+      { id: 'grok-4.7-build-fast', label: 'grok-4.7-build-fast', reasoningLevels: ['low', 'medium', 'high', 'xhigh'] },
+    ],
   },
   projects: [
     {

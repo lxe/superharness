@@ -34,12 +34,12 @@ export function toolCallFocus(name: string, rawInput: unknown): string {
   const file = str('file_path', 'path', 'filePath', 'file', 'target_file');
   const key = name.toLowerCase().replace(/[^a-z]/g, '');
 
-  if (['bash', 'shell', 'execcommand', 'exec', 'runcommand', 'terminal'].includes(key)) {
+  if (['bash', 'shell', 'execcommand', 'exec', 'runcommand', 'runterminalcommand', 'terminal'].includes(key)) {
     const cmd = str('command', 'cmd');
     return clip(description || (cmd ? `$ ${cmd}` : 'Running command'));
   }
   if (['read', 'readfile', 'view', 'cat', 'openfile'].includes(key)) return file ? `Reading ${base(file)}` : 'Reading';
-  if (['edit', 'multiedit', 'editfile', 'strreplace', 'applypatch', 'patch'].includes(key)) {
+  if (['edit', 'multiedit', 'editfile', 'strreplace', 'searchreplace', 'applypatch', 'patch'].includes(key)) {
     return file ? `Editing ${base(file)}` : 'Editing';
   }
   if (['write', 'writefile', 'create', 'createfile'].includes(key)) return file ? `Writing ${base(file)}` : 'Writing';

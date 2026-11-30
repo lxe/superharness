@@ -414,7 +414,7 @@ function readParentPid(pid: number): number {
   }
 }
 
-function ancestorPids(pid: number, max = 12): number[] {
+export function ancestorPids(pid: number, max = 12): number[] {
   const out = [pid];
   let cur = pid;
   for (let i = 0; i < max; i++) {
@@ -427,7 +427,7 @@ function ancestorPids(pid: number, max = 12): number[] {
 }
 
 let tmuxPanesCache: { at: number; panes: Map<number, string> } | null = null;
-async function listTmuxPanes(): Promise<Map<number, string>> {
+export async function listTmuxPanes(): Promise<Map<number, string>> {
   if (tmuxPanesCache && Date.now() - tmuxPanesCache.at < 3000) return tmuxPanesCache.panes;
   let panes = new Map<number, string>();
   try {
@@ -916,7 +916,7 @@ export function buildPiUndeliverableError(title: string, reason: 'terminal' | 'a
   );
 }
 
-async function typeIntoTmux(target: string, text: string, submitKey: 'Enter' | 'M-Enter'): Promise<void> {
+export async function typeIntoTmux(target: string, text: string, submitKey: 'Enter' | 'M-Enter'): Promise<void> {
   if (text.includes('\n') || text.length > 500) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-pi-tmux-'));
     const file = path.join(dir, 'prompt.txt');

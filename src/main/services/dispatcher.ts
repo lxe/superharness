@@ -22,6 +22,7 @@ function harnessGroupForStartRequest(harness: StartSessionRequest['harness']): H
   if (harness === 'muse') return 'muse';
   if (harness === 'pi') return 'pi';
   if (harness === 'opencode') return 'opencode';
+  if (harness === 'grok') return 'grok';
   return 'claude';
 }
 

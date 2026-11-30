@@ -34,6 +34,7 @@ const HARNESS_ACCOUNT_LINKS: Record<HarnessGroup, HarnessLink[]> = {
   muse: [],
   pi: [],
   opencode: [],
+  grok: [{ label: 'Usage and billing', url: 'https://console.x.ai' }],
 };
 
 
@@ -225,6 +226,8 @@ const SpendTrendSection: React.FC<SpendChartProps> = ({
               ? 'bg-brand-pi'
               : harness === 'opencode'
                 ? 'bg-brand-opencode'
+                : harness === 'grok'
+                  ? 'bg-brand-grok'
                 : 'bg-ink-primary';
 
   return (
@@ -392,6 +395,7 @@ export const HarnessUsageHoverCard: React.FC<Props> = ({
       usage.muse,
       usage.pi,
       usage.opencode,
+      usage.grok,
     ].filter((x): x is HarnessUsageSummary => Boolean(x));
     const total5h = list.reduce((a, x) => a + x.spend5hUsd, 0);
     const total24h = list.reduce((a, x) => a + x.spend24hUsd, 0);
@@ -408,7 +412,8 @@ export const HarnessUsageHoverCard: React.FC<Props> = ({
             (usage.claude?.dailySpend7d[idx]?.spendUsd ?? 0) +
             (usage.muse?.dailySpend7d[idx]?.spendUsd ?? 0) +
             (usage.pi?.dailySpend7d[idx]?.spendUsd ?? 0) +
-            (usage.opencode?.dailySpend7d[idx]?.spendUsd ?? 0)) *
+            (usage.opencode?.dailySpend7d[idx]?.spendUsd ?? 0) +
+            (usage.grok?.dailySpend7d[idx]?.spendUsd ?? 0)) *
             100
         ) / 100,
       tokens:
@@ -417,7 +422,8 @@ export const HarnessUsageHoverCard: React.FC<Props> = ({
         (usage.claude?.dailySpend7d[idx]?.tokens ?? 0) +
         (usage.muse?.dailySpend7d[idx]?.tokens ?? 0) +
         (usage.pi?.dailySpend7d[idx]?.tokens ?? 0) +
-        (usage.opencode?.dailySpend7d[idx]?.tokens ?? 0),
+        (usage.opencode?.dailySpend7d[idx]?.tokens ?? 0) +
+        (usage.grok?.dailySpend7d[idx]?.tokens ?? 0),
     }));
 
     return (

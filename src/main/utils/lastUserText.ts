@@ -85,6 +85,22 @@ const FORMATS: Record<string, HarnessFormat> = {
       return typeof m.content === 'string' ? m.content : textOfBlocks(m.content);
     },
   },
+  // Grok Build updates.jsonl: user_message_chunk updates are what the person typed; a
+  // message sent mid-turn is wrapped in <user_query> (unwrapped here). Host-driven turns
+  // (goals, loops) carry `hostTurn` and are not typed text.
+  grok: {
+    needles: ['"user_message_chunk"'],
+    extract: (o) => {
+      const u = (o.params as Record<string, unknown> | undefined)?.update as Record<string, unknown> | undefined;
+      if (u?.sessionUpdate !== 'user_message_chunk') return undefined;
+      const meta = (u._meta ?? {}) as Record<string, unknown>;
+      if (meta.hostTurn === true) return undefined;
+      const c = (u.content ?? {}) as Record<string, unknown>;
+      if (typeof c.text !== 'string') return undefined;
+      const m = meta.interjection === true ? c.text.match(/<user_query>\s*([\s\S]*?)\s*<\/user_query>/) : null;
+      return m ? m[1] : c.text;
+    },
+  },
 };
 
 /** One line: no attachment markers, collapsed whitespace, capped length. */

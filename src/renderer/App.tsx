@@ -326,7 +326,9 @@ export const App: React.FC = () => {
                   ? 'pi'
                   : f === 'opencode'
                     ? 'opencode'
-                    : null;
+                    : f === 'grok'
+                      ? 'grok'
+                      : null;
 
       const defaultCwd = opts?.cwd?.trim() || state?.settings.defaultNewSessionCwd || '~';
       const newDraft: DraftConversation = {
@@ -1011,7 +1013,13 @@ export const App: React.FC = () => {
                       ? 'antigravity'
                       : launchedDraft.harness === 'muse'
                         ? 'muse'
-                        : 'claude';
+                        : launchedDraft.harness === 'pi'
+                          ? 'pi'
+                          : launchedDraft.harness === 'opencode'
+                            ? 'opencode'
+                            : launchedDraft.harness === 'grok'
+                              ? 'grok'
+                              : 'claude';
                 const cwdParts = launchedDraft.cwd.split('/').filter(Boolean);
                 const projectName = cwdParts[cwdParts.length - 1] || launchedDraft.cwd || 'Project';
                 const titleText =
@@ -1047,6 +1055,8 @@ export const App: React.FC = () => {
                             ? 'pi-rpc'
                             : launchedDraft.harness === 'opencode'
                             ? 'opencode-api'
+                            : launchedDraft.harness === 'grok'
+                            ? 'grok-acp'
                             : launchedDraft.harness === 'claude-tmux'
                             ? 'tmux-send'
                             : 'claude-resume',

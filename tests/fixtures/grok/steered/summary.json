@@ -1,0 +1,25 @@
+{
+  "info": {
+    "id": "01a22df6-7729-7443-857f-7035e55c36ed",
+    "cwd": "/tmp/grok-fixture/ws2"
+  },
+  "agent_id": "ag1.2c88a981a83e45fd846d218a3854d258",
+  "attempt_id": "at1.495bb18d24504b1dbd63181be9a2b6f4",
+  "session_summary": "Mock reply to: <system-reminder>Generate a session title for the conversation ab",
+  "created_at": "2026-11-30T19:37:36.812189227Z",
+  "updated_at": "2026-11-30T19:39:35.316967778Z",
+  "num_messages": 21,
+  "num_chat_messages": 18,
+  "current_model_id": "grok-build",
+  "next_trace_turn": 4,
+  "chat_format_version": 1,
+  "request_id": "206acc1a-67f6-4cff-80b1-830b5fb0c024",
+  "grok_home": "/tmp/grok-fixture/ghome",
+  "last_active_at": "2026-11-30T19:39:35.314245200Z",
+  "generated_title": "Mock reply to: <system-reminder>Generate a session title for the conversation ab",
+  "agent_name": "grok-build-plan",
+  "sandbox_profile": "off",
+  "reasoning_effort": "low",
+  "last_turn_summary": "Mock reply to: hello ACP",
+  "last_turn_summary_prompt_id": "206acc1a-67f6-4cff-80b1-830b5fb0c024"
+}

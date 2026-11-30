@@ -129,6 +129,11 @@ async function npmLatest(io: UpdaterIO, pkg: string, tag = 'latest'): Promise<La
   }
 }
 
+/** The latest version from `grok update --check` output. */
+export function parseGrokLatest(out: string): string | null {
+  return out.match(/\(latest:\s*v?(\d+\.\d+\.\d+[^)\s]*)\)/)?.[1] ?? null;
+}
+
 function readJson(io: UpdaterIO, p: string): Record<string, unknown> | null {
   const raw = io.readFile(p);
   if (!raw) return null;
@@ -177,6 +182,21 @@ export const HARNESS_UPDATE_SPECS: Record<HarnessGroup, HarnessSpec> = {
     },
     steps: () => [{ bin: 'claude', args: ['update'], display: 'claude update' }],
     exe: /\/claude\/versions\/(\d+\.\d+\.\d+[^/ ]*)(?: \(deleted\))?$/,
+  },
+  grok: {
+    name: 'Grok Build',
+    // Grok's own check prints `Grok Build - v1.0.96 (latest: 1.0.97) [stable]`.
+    async latest(io) {
+      const source = 'grok update --check';
+      try {
+        const out = await io.exec('grok', ['--no-auto-update', 'update', '--check'], 20_000);
+        return { version: parseGrokLatest(out), source };
+      } catch (err) {
+        return { version: null, source, error: describeError(err) };
+      }
+    },
+    steps: () => [{ bin: 'grok', args: ['update'], display: 'grok update' }],
+    selfUpdating: 'Grok Build checks for updates in the background each time it starts (unless [cli] auto_update = false).',
   },
   pi: {
     name: 'Pi',

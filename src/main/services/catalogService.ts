@@ -15,6 +15,7 @@ import type {
 import { querySqliteReadOnly } from '../utils/sqlite';
 import { projectNameFromCwd, whichBinary } from '../utils/system';
 import { runPiRpcQuery } from './piRpcClient';
+import { readGrokModelsCache, resolveGrokBinary } from '../adapters/grokAdapter';
 
 const execFileAsync = promisify(execFile);
 
@@ -49,6 +50,28 @@ const PI_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
  * Thinking levels come from the model's `thinkingLevelMap`, where `null` marks a level
  * the provider does not support; reasoning models without a map get Pi's standard set.
  */
+/** `grok models` marks the default model: `  * grok-build (default)`. */
+export function parseGrokModelsDefault(stdout: string): string | undefined {
+  const m = stdout.match(/^\s*\*\s+(\S+)\s+\(default\)/m) ?? stdout.match(/^Default model:\s*(\S+)/m);
+  return m?.[1];
+}
+
+/** Grok's cached model catalog → model options (hidden models left out). */
+export function parseGrokModels(models: ReturnType<typeof readGrokModelsCache>, defaultId?: string): HarnessModelOption[] {
+  const out: HarnessModelOption[] = models
+    .filter((m) => !m.hidden)
+    .map((m) => ({
+      id: m.id,
+      label: m.name || m.id,
+      description: [m.id, m.contextWindow ? `${Math.round(m.contextWindow / 1000)}K context` : undefined].filter(Boolean).join(' · '),
+      isDefault: m.id === defaultId,
+      reasoningLevels: m.efforts.length ? m.efforts : undefined,
+      defaultReasoningLevel: m.defaultEffort && m.efforts.includes(m.defaultEffort) ? m.defaultEffort : undefined,
+    }));
+  out.sort((a, b) => Number(Boolean(b.isDefault)) - Number(Boolean(a.isDefault)));
+  return out;
+}
+
 export function parsePiModels(
   models: unknown,
   defaultRef?: string,
@@ -437,11 +460,12 @@ export class HarnessCatalogService {
 
     this.inFlight = (async () => {
       const museCfg = readMuseSettingsDefaults();
-      const [agyModels, museModels, pi, opencode, codexProjects, agyProjects] = await Promise.all([
+      const [agyModels, museModels, pi, opencode, grok, codexProjects, agyProjects] = await Promise.all([
         this.fetchAgyModels(sessions),
         this.fetchMuseModels(museCfg.model),
         this.fetchPiModels(),
         this.fetchOpencodeModels(),
+        this.fetchGrokModels(),
         this.fetchCodexProjects(),
         this.fetchAgyProjects(),
       ]);
@@ -481,6 +505,7 @@ export class HarnessCatalogService {
           muse: museModels,
           pi: pi.models,
           opencode: opencode.models,
+          grok: grok.models,
         },
         defaultReasoningEffort: {
           codex: codexCfg.reasoningEffort,
@@ -489,6 +514,7 @@ export class HarnessCatalogService {
           muse: museCfg.reasoningEffort,
           pi: pi.thinking,
           opencode: opencode.variant,
+          grok: grok.effort,
         },
         projects: mergeHarnessProjects(rawProjects),
         updatedAt: Date.now(),
@@ -592,6 +618,22 @@ export class HarnessCatalogService {
     } catch {
       return { models: [] };
     }
+  }
+
+  /** Grok's own model catalog (`~/.grok/models_cache.json`); the default comes from `grok models`. */
+  private async fetchGrokModels(): Promise<{ models: HarnessModelOption[]; effort?: string }> {
+    let defaultId: string | undefined;
+    try {
+      const bin = await resolveGrokBinary();
+      if (bin) {
+        const { stdout } = await execFileAsync(bin, ['--no-auto-update', 'models'], { timeout: 10_000, maxBuffer: 1024 * 1024 });
+        defaultId = parseGrokModelsDefault(stdout);
+      }
+    } catch {
+      // not signed in or offline: the cache still lists the models
+    }
+    const models = parseGrokModels(readGrokModelsCache(), defaultId);
+    return { models, effort: models.find((m) => m.isDefault)?.defaultReasoningLevel };
   }
 
   private async fetchMuseModels(defaultModelId?: string): Promise<HarnessModelOption[]> {

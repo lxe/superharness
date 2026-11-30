@@ -1,7 +1,7 @@
 import type { UnifiedSession } from './types';
 
 /** Harnesses with a native fork Superharness can drive (Antigravity has none). */
-const FORKABLE = new Set(['claude', 'codex', 'muse', 'pi', 'opencode']);
+const FORKABLE = new Set(['claude', 'codex', 'muse', 'pi', 'opencode', 'grok']);
 
 /**
  * Whether Superharness can fork this session with its harness's own fork. Shared by the host

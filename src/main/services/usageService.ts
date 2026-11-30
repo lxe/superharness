@@ -15,6 +15,7 @@ import { querySqliteReadOnly } from '../utils/sqlite';
 import { whichBinary } from '../utils/system';
 
 import { piSessionsDir } from '../adapters/piAdapter';
+import { listGrokSessionDirs } from '../adapters/grokAdapter';
 
 const execFileAsync = promisify(execFile);
 
@@ -280,6 +281,27 @@ export function priceAntigravityTokens(
   }
   // Gemini Pro flagship API-equivalent rates ($1.25/M in, $0.125/M cached, $10/M out)
   return (uncachedInput * 1.25 + cacheRead * 0.125 + output * 10.0) / 1_000_000;
+}
+
+/** Per-turn spend from a Grok session's usage.json (`costUsdTicks` are 1e-10 USD). */
+export function parseGrokUsageTurns(file: string): Array<{ ts: number; spendUsd: number; tokens: number }> {
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as { turns?: unknown };
+    const turns = Array.isArray(raw.turns) ? raw.turns : [];
+    const out: Array<{ ts: number; spendUsd: number; tokens: number }> = [];
+    for (const t of turns) {
+      const r = (t ?? {}) as Record<string, unknown>;
+      const ts = Date.parse(String(r.endedAt ?? ''));
+      if (!Number.isFinite(ts)) continue;
+      const spendUsd = Math.max(0, Number(r.costUsdTicks || 0)) / 1e10;
+      const tokens = Math.max(0, Number(r.totalTokens || 0));
+      if (spendUsd <= 0 && tokens <= 0) continue;
+      out.push({ ts, spendUsd, tokens });
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 async function scanJsonlLines(
@@ -949,13 +971,14 @@ export class UsageService {
       const markDirty = () => {
         dirty = true;
       };
-      const [antigravity, codex, claude, muse, pi, opencode] = await Promise.all([
+      const [antigravity, codex, claude, muse, pi, opencode, grok] = await Promise.all([
         this.collectAntigravityUsage(now, markDirty, force),
         this.collectCodexUsage(now, markDirty),
         this.collectClaudeUsage(now, markDirty),
         this.collectMuseUsage(now, markDirty),
         this.collectPiUsage(now, markDirty),
         this.collectOpencodeUsage(now),
+        this.collectGrokUsage(now, markDirty),
       ]);
       if (dirty) {
         saveDiskCache(
@@ -978,6 +1001,7 @@ export class UsageService {
         muse: expireSummary(muse, now),
         pi: expireSummary(pi, now),
         opencode: expireSummary(opencode, now),
+        grok: expireSummary(grok, now),
       };
       this.cache = snapshot;
       this.lastComputedAt = Date.now();
@@ -1158,6 +1182,57 @@ export class UsageService {
       dailySpend7d: buildDailySeries7d(acc, now),
       spendIsEstimated: false,
       note: 'API spend from OpenCode’s database',
+    };
+  }
+
+  /**
+   * Grok Build records the cost of every turn it runs (`usage.json` → `turns[].costUsdTicks`,
+   * 1e-10 USD, as the xAI API bills it), so the gauge shows spend like Pi's. Sessions written
+   * in the last 14 days are read; each file is cached by size and mtime.
+   */
+  private async collectGrokUsage(now: number, markDirty: () => void): Promise<HarnessUsageSummary> {
+    const cutoff = now - 14 * DAY_MS;
+    const acc = createAccumulator();
+    for (const s of listGrokSessionDirs()) {
+      if (s.mtimeMs < cutoff) break; // newest first
+      const file = path.join(s.dir, 'usage.json');
+      let st: fs.Stats;
+      try {
+        st = fs.statSync(file);
+      } catch {
+        continue;
+      }
+      const cacheKey = `grok:${file}`;
+      const cached = this.fileCache[cacheKey];
+      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+        foldBuckets(acc, cached.buckets, now);
+        continue;
+      }
+      const hourMap = new Map<number, FileHourBucket>();
+      for (const turn of parseGrokUsageTurns(file)) {
+        if (turn.ts < cutoff) continue;
+        addEventToHourMap(hourMap, turn.ts, turn.spendUsd, turn.tokens);
+      }
+      const buckets = Array.from(hourMap.values());
+      this.fileCache[cacheKey] = { mtimeMs: st.mtimeMs, size: st.size, buckets };
+      markDirty();
+      foldBuckets(acc, buckets, now);
+    }
+    return {
+      harness: 'grok',
+      updatedAt: now,
+      planLabel: 'Grok Build',
+      barPercent: null,
+      barIsEstimated: false,
+      windows: [],
+      spend5hUsd: round2(acc.spend5h),
+      spend24hUsd: round2(acc.spend24h),
+      spend7dUsd: round2(acc.spend7d),
+      spend14dUsd: round2(acc.spend14d),
+      tokens7d: Math.round(acc.tokens7d),
+      dailySpend7d: buildDailySeries7d(acc, now),
+      spendIsEstimated: false,
+      note: 'Spend from Grok’s own per-turn cost records',
     };
   }
 

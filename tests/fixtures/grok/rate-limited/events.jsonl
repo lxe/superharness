@@ -1,0 +1,4 @@
+{"ts":"2026-11-30T19:35:50.103Z","type":"turn_started","session_id":"01a22df4-d631-77b0-be55-790ec09e7cfe","turn_number":0,"model_id":"grok-build","yolo_mode":false,"conversation_message_count":3,"session_relationship":"primary","schema_version":"1.0"}
+{"ts":"2026-11-30T19:35:50.142Z","type":"loop_started","loop_index":0}
+{"ts":"2026-11-30T19:35:50.144Z","type":"phase_changed","phase":"waiting_for_model"}
+{"ts":"2026-11-30T19:35:52.380Z","type":"turn_ended","outcome":"error"}

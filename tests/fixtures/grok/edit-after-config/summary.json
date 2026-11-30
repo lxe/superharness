@@ -1,0 +1,23 @@
+{
+  "info": {
+    "id": "01a22df7-02d0-7b00-a67a-2ed70206ae26",
+    "cwd": "/tmp/grok-fixture/ws2"
+  },
+  "agent_id": "ag1.94978265f8c54011b87115c23a966180",
+  "attempt_id": "at1.8634c70e50f6495bac986d9a04518b3c",
+  "session_summary": "after config EDITME",
+  "created_at": "2026-11-30T19:38:12.562540145Z",
+  "updated_at": "2026-11-30T19:38:12.664819128Z",
+  "num_messages": 8,
+  "num_chat_messages": 9,
+  "current_model_id": "grok-4.6",
+  "next_trace_turn": 1,
+  "chat_format_version": 1,
+  "request_id": "8a690fdc-fbf2-4318-baa4-dcabf5c2ebb6",
+  "grok_home": "/tmp/grok-fixture/ghome",
+  "last_active_at": "2026-11-30T19:38:12.664819128Z",
+  "generated_title": "after config EDITME",
+  "agent_name": "grok-build-plan",
+  "sandbox_profile": "off",
+  "reasoning_effort": "high"
+}

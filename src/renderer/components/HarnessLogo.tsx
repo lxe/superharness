@@ -167,6 +167,23 @@ export const HarnessLogo: React.FC<Props> = ({ harness, size = 15, className = '
     );
   }
 
+  // Grok Build: xAI's Grok mark, a ring broken by a diagonal slash, in fuchsia.
+  if (harness === 'grok') {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        className={`shrink-0 ${className}`}
+        aria-label="Grok Build"
+      >
+        <path d="M17.6 5.2A8.6 8.6 0 1 0 19.9 15.2" stroke="#E879F9" strokeWidth="2.6" strokeLinecap="round" />
+        <path d="M4.4 20.6 20.6 3.4" stroke="#F5D0FE" strokeWidth="2.6" strokeLinecap="round" />
+      </svg>
+    );
+  }
+
   // Master Orchestrator: crisp monochrome four-point star
   return (
     <svg

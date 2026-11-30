@@ -68,9 +68,10 @@ const SESSION_LINK_SCHEMES: Record<string, HarnessGroup | undefined> = {
   muse: 'muse',
   pi: 'pi',
   opencode: 'opencode',
+  grok: 'grok',
 };
 
-const KNOWN_HARNESS_PREFIXES = new Set<HarnessGroup>(['antigravity', 'codex', 'claude', 'muse', 'pi', 'opencode']);
+const KNOWN_HARNESS_PREFIXES = new Set<HarnessGroup>(['antigravity', 'codex', 'claude', 'muse', 'pi', 'opencode', 'grok']);
 
 /**
  * Parses deep links to sessions/conversations across all supported harnesses
@@ -284,6 +285,8 @@ export function getHarnessVisual(harness: HarnessKind): HarnessVisual {
       return { label: 'Pi', glyph: 'π', subtleColor: 'text-zinc-400' };
     case 'opencode':
       return { label: 'OpenCode', glyph: '▣', subtleColor: 'text-zinc-400' };
+    case 'grok':
+      return { label: 'Grok', glyph: '⊘', subtleColor: 'text-zinc-400' };
   }
 }
 

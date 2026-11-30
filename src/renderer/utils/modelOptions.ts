@@ -175,6 +175,8 @@ export function resolveSessionModelControls(
                     ? ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']
                     : harnessGroup === 'pi'
                       ? ['off', 'minimal', 'low', 'medium', 'high']
+                      : harnessGroup === 'grok'
+                        ? ['low', 'medium', 'high']
                       : suffixMatch
                       ? ['low', 'medium', 'high', 'xhigh']
                       : undefined,
@@ -199,6 +201,8 @@ export function resolveSessionModelControls(
     thinkingLevels = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
   } else if (harnessGroup === 'pi') {
     thinkingLevels = ['off', 'minimal', 'low', 'medium', 'high'];
+  } else if (harnessGroup === 'grok') {
+    thinkingLevels = ['low', 'medium', 'high'];
   } else {
     thinkingLevels = !trimmedModel ? ['low', 'medium', 'high', 'xhigh'] : [];
   }

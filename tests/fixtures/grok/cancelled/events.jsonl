@@ -1,0 +1,9 @@
+{"ts":"2026-11-30T19:38:16.681Z","type":"turn_started","session_id":"01a22df7-12c8-75b3-aa78-bdd302da46ee","turn_number":0,"model_id":"grok-build","yolo_mode":false,"conversation_message_count":3,"session_relationship":"primary","schema_version":"1.0"}
+{"ts":"2026-11-30T19:38:16.726Z","type":"loop_started","loop_index":0}
+{"ts":"2026-11-30T19:38:16.729Z","type":"phase_changed","phase":"waiting_for_model"}
+{"ts":"2026-11-30T19:38:16.730Z","type":"first_token"}
+{"ts":"2026-11-30T19:38:16.730Z","type":"phase_changed","phase":"streaming_reasoning"}
+{"ts":"2026-11-30T19:38:16.730Z","type":"phase_changed","phase":"streaming_text"}
+{"ts":"2026-11-30T19:38:17.731Z","type":"phase_changed","phase":"streaming_text"}
+{"ts":"2026-11-30T19:38:18.731Z","type":"phase_changed","phase":"streaming_text"}
+{"ts":"2026-11-30T19:38:19.676Z","type":"turn_ended","outcome":"cancelled","cancellation_category":"mid_turn_abort"}

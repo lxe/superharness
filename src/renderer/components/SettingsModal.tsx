@@ -145,6 +145,7 @@ const HARNESS_DISPLAY_NAMES: Record<HarnessGroup, string> = {
   muse: 'Muse (Meta)',
   pi: 'Pi',
   opencode: 'OpenCode',
+  grok: 'Grok Build (xAI)',
 };
 
 function formatHarnessVersion(raw?: string | null): string | null {

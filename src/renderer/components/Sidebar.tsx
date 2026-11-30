@@ -117,6 +117,7 @@ const DOCK_HARNESS_LABELS: Record<DockHarnessId, string> = {
   muse: 'Muse',
   pi: 'Pi',
   opencode: 'OpenCode',
+  grok: 'Grok',
 };
 
 function isDockHarnessId(id: FilterTab): id is DockHarnessId {
@@ -126,7 +127,8 @@ function isDockHarnessId(id: FilterTab): id is DockHarnessId {
     id === 'claude' ||
     id === 'muse' ||
     id === 'pi' ||
-    id === 'opencode'
+    id === 'opencode' ||
+    id === 'grok'
   );
 }
 
@@ -388,7 +390,7 @@ export const Sidebar: React.FC<Props> = React.memo(({
   const [filter, setFilter] = useState<FilterTab>(() => {
     try {
       const saved = localStorage.getItem('sh:sidebarFilter') as FilterTab | null;
-      if (saved && ['all', 'live', 'codex', 'claude', 'tmux', 'antigravity', 'muse', 'pi', 'opencode'].includes(saved)) {
+      if (saved && ['all', 'live', 'codex', 'claude', 'tmux', 'antigravity', 'muse', 'pi', 'opencode', 'grok'].includes(saved)) {
         return saved;
       }
     } catch {
@@ -402,7 +404,7 @@ export const Sidebar: React.FC<Props> = React.memo(({
   // not installed locally but still has sessions, such as remote ones, stays. Until the first
   // detection arrives, every harness shows, so the bar does not fill in piece by piece.
   const shownHarnesses = useMemo(() => {
-    const all: HarnessGroup[] = ['antigravity', 'codex', 'claude', 'muse', 'pi', 'opencode'];
+    const all: HarnessGroup[] = ['antigravity', 'codex', 'claude', 'muse', 'pi', 'opencode', 'grok'];
     if (harnesses.length === 0) return new Set(all);
     const withSessions = new Set(sessions.map((session) => session.harnessGroup));
     return new Set(
@@ -753,6 +755,7 @@ export const Sidebar: React.FC<Props> = React.memo(({
       muse: false,
       pi: false,
       opencode: false,
+      grok: false,
     };
     for (const s of sessions) {
       if (s.harnessGroup !== 'master' && s.status === 'running') {
@@ -1414,6 +1417,7 @@ export const Sidebar: React.FC<Props> = React.memo(({
         (filter === 'muse' && target.harnessGroup === 'muse') ||
         (filter === 'pi' && target.harnessGroup === 'pi') ||
         (filter === 'opencode' && target.harnessGroup === 'opencode') ||
+        (filter === 'grok' && target.harnessGroup === 'grok') ||
         (filter === 'live' && target.isLive) ||
         (filter === 'tmux' && target.harness === 'claude-tmux');
 
@@ -1740,6 +1744,7 @@ export const Sidebar: React.FC<Props> = React.memo(({
                   ['muse', 'Muse'],
                   ['pi', 'Pi'],
                   ['opencode', 'OpenCode'],
+                  ['grok', 'Grok'],
                 ] as Array<[FilterTab, string]>
               ).map(([k, lbl]) => (
                 <MenuItem
@@ -2325,6 +2330,18 @@ export const Sidebar: React.FC<Props> = React.memo(({
                     value: usage?.opencode?.barPercent ?? null,
                     tone: 'opencode',
                     estimated: usage?.opencode?.barIsEstimated,
+                  },
+                },
+                {
+                  id: 'grok',
+                  label: 'Grok',
+                  icon: <HarnessLogo harness="grok" size={tabLogoSize} />,
+                  working: workingByHarness.grok,
+                  notice: harnessUpdateNotice(harnesses.find((h) => h.id === 'grok')),
+                  progress: {
+                    value: usage?.grok?.barPercent ?? null,
+                    tone: 'grok',
+                    estimated: usage?.grok?.barIsEstimated,
                   },
                 },
               ], harnessOrder, shownHarnesses)}
