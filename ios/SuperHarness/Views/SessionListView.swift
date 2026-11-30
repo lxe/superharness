@@ -1890,6 +1890,14 @@ struct SessionListRow: View, Equatable {
                         .foregroundStyle(SHColor.statusWarning)
                         .frame(height: trailingSlotHeight)
                         .accessibilityLabel("Question pending")
+                } else if !isBusy, let tasks = session.backgroundTasks, tasks > 0 {
+                    // The turn ended but a background command or agent still runs: a clock,
+                    // not the working shimmer.
+                    Image(systemName: "clock")
+                        .font(.system(size: 13.5 * scale, weight: .medium))
+                        .foregroundStyle(SHColor.inkMuted)
+                        .frame(height: trailingSlotHeight)
+                        .accessibilityLabel(tasks == 1 ? "1 background task running" : "\(tasks) background tasks running")
                 } else {
                     HStack(spacing: 6) {
                         Text(UsageMetrics.formatUpdatedAgo(session.updatedAt))

@@ -4,6 +4,7 @@ import {
   Columns2,
   FolderPlus,
   HelpCircle,
+  Clock3,
   Laptop,
   ListFilter,
   MoreHorizontal,
@@ -251,6 +252,8 @@ const SessionRow = React.memo(function SessionRow({
     </span>
   ) : undefined;
   const isWorking = s.status === 'running';
+  // The turn ended but a background command or agent still runs: a clock, not the shimmer.
+  const backgroundOnly = !isWorking && (s.backgroundTasks ?? 0) > 0;
   const sub = showSummary ? sessionRowSubtitle(s) : null;
 
   return (
@@ -284,9 +287,16 @@ const SessionRow = React.memo(function SessionRow({
         ) : undefined
       }
       meta={
-        s.hostAddress || (s.updatedAt && !isWorking) ? (
+        s.hostAddress || backgroundOnly || (s.updatedAt && !isWorking) ? (
           <>
-            {s.updatedAt && !isWorking ? (
+            {backgroundOnly ? (
+              <span
+                className="text-ink-muted"
+                title={`${s.backgroundTasks} background task${s.backgroundTasks === 1 ? '' : 's'} running`}
+              >
+                <Clock3 className="w-3.5 h-3.5" />
+              </span>
+            ) : s.updatedAt && !isWorking ? (
               <span
                 className="text-[11.5px] tabular-nums text-ink-faint"
                 title={`Updated ${new Date(s.updatedAt).toLocaleString()}`}

@@ -164,6 +164,8 @@ export interface UnifiedSession {
   liveOwner?: 'daemon' | 'tmux' | 'desktop' | 'super-harness';
   /** Held by a plain terminal with no programmatic attach endpoint (Muse or Pi TUI outside tmux). */
   isTerminalHeld?: boolean;
+  /** Background commands or agents still running after the turn ended (the list shows a clock). */
+  backgroundTasks?: number;
   /** Superharness can fork this session with its harness's native fork (see shared/forking). */
   canFork?: boolean;
   /** Set when Superharness forked this session from another one. */

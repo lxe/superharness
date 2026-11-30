@@ -346,6 +346,10 @@ public actor MockSuperHarnessClient: SuperHarnessClientProtocol {
                 lastUserText: "show spend on the gauge instead of a quota"
             ),
         ]
+        // A chat whose turn ended while a background command still runs (the list shows a clock).
+        if let i = self.sessions.firstIndex(where: { $0.title.hasPrefix("Security review") }) {
+            self.sessions[i].backgroundTasks = 1
+        }
         // As the host reports: harnesses with a native fork (Antigravity has none).
         for i in self.sessions.indices where [.claude, .codex, .muse, .pi, .opencode, .grok].contains(self.sessions[i].harnessGroup) {
             self.sessions[i].canFork = true

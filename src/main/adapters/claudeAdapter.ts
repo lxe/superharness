@@ -1107,9 +1107,10 @@ export async function detectClaude(
           data.status === 'running' ||
           data.status === 'busy' ||
           busySessionIds.has(data.sessionId) ||
-          activity.working ||
-          bgSubagents.active.length > 0 ||
-          (activity.backgroundTasks ?? 0) > 0;
+          activity.working;
+        // Background commands and agents keep going after the turn ends; the chat is not
+        // working then, but the list marks it (a clock) from this count.
+        const backgroundTasks = bgSubagents.active.length + (activity.backgroundTasks ?? 0);
         const updatedAt =
           (activity.lastMessageMs ?? 0) > 0
             ? activity.lastMessageMs!
@@ -1140,6 +1141,7 @@ export async function detectClaude(
           gitBranch: branch,
           model: launchFlags.model || desktopMatch?.data.model || headMeta.model,
           forkedFrom: 'forkedFrom' in headMeta ? headMeta.forkedFrom : undefined,
+          backgroundTasks: backgroundTasks > 0 ? backgroundTasks : undefined,
           reasoningEffort: launchFlags.effort,
           runningModel: launchFlags.model,
           runningReasoningEffort: launchFlags.effort,
@@ -2145,10 +2147,11 @@ export function parseClaudeJsonlLines(
   }
   const runningTasks = mergedTasks.length > 0 ? mergedTasks : undefined;
 
+  // A background task running after the turn ended is not the agent working; it shows as
+  // runningTasks (the thread's "N tasks running" row, a clock in the list) instead.
   const isWorking =
     tailActivity.working ||
     meta?.pidStatus === 'busy' ||
-    Boolean(runningTasks?.length) ||
     (nowMs - sourceMtimeMs < 30_000 &&
       (pendingToolNames.size > 0 || Boolean(latestSteps?.some((s) => s.status === 'in_progress'))));
   // Claude delivers every message typed during a turn into that same turn at the next tool

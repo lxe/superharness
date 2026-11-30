@@ -532,6 +532,8 @@ public struct UnifiedSession: Codable, Identifiable, Sendable, Equatable, Hashab
     /// New activity since the person last had the session open on any client. The host
     /// computes it and never sets it while the session is running.
     public var unread: Bool?
+    /// Background commands or agents still running after the turn ended (the row shows a clock).
+    public var backgroundTasks: Int?
     /// The host can fork this session with its harness's native fork (Claude, Codex, Muse, Pi).
     public var canFork: Bool?
     /// Set when this session was forked from another one; the thread shows a marker.
@@ -696,6 +698,7 @@ public struct UnifiedSession: Codable, Identifiable, Sendable, Equatable, Hashab
         summary = try? c.decodeIfPresent(String.self, forKey: .summary)
         unread = try? c.decodeIfPresent(Bool.self, forKey: .unread)
         canFork = try? c.decodeIfPresent(Bool.self, forKey: .canFork)
+        backgroundTasks = try? c.decodeIfPresent(Int.self, forKey: .backgroundTasks)
         forkedFrom = try? c.decodeIfPresent(ForkOrigin.self, forKey: .forkedFrom)
     }
 
