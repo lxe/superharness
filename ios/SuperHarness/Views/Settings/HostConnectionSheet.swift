@@ -97,6 +97,8 @@ public struct HostConnectionSheet: View {
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(SHColor.inkFaint)
                     }
+                    // The category rows are the menu itself: more height than a settings row.
+                    .padding(.vertical, 9)
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("settings.category.\(category.rawValue)")
