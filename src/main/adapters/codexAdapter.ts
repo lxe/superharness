@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type {
+  AbortRunResult,
   HarnessDetection,
   ImageAttachment,
   LiveActivityState,
@@ -17,7 +18,10 @@ import type {
   UnifiedMessage,
   UnifiedSession,
 } from '../../shared/types';
-import { CodexAppServerClient } from '../services/codexAppServerClient';
+import {
+  CodexAppServerClient,
+  isCodexTurnInProgressStatus,
+} from '../services/codexAppServerClient';
 import { querySqliteReadOnly } from '../utils/sqlite';
 import {
   CODEX_EFFORTS,
@@ -113,66 +117,168 @@ interface CodexItemRow {
 
 let cachedCodexVersion: string | null | undefined;
 
-function inspectCodexRolloutActivity(
+export interface CodexRolloutActivity {
+  working: boolean;
+  mtimeMs: number;
+  activeTurnId?: string;
+  sawTerminalEvent: boolean;
+}
+
+const ROLLOUT_SCAN_WINDOWS = [65_536, 262_144, 1_048_576, 4_194_304];
+
+export function inspectCodexRolloutActivity(
   rolloutPath: string | undefined,
-  codexAlive: boolean
-): { working: boolean; mtimeMs: number } {
-  if (!rolloutPath) return { working: false, mtimeMs: 0 };
+  codexAlive: boolean,
+  now = Date.now()
+): CodexRolloutActivity {
+  if (!rolloutPath) return { working: false, mtimeMs: 0, sawTerminalEvent: false };
   let st: fs.Stats;
   try {
     st = fs.statSync(rolloutPath);
   } catch {
-    return { working: false, mtimeMs: 0 };
+    return { working: false, mtimeMs: 0, sawTerminalEvent: false };
   }
 
-  const ageMs = Date.now() - st.mtimeMs;
+  const ageMs = now - st.mtimeMs;
   if (ageMs > 30 * 60 * 1000) {
-    return { working: false, mtimeMs: st.mtimeMs };
+    return { working: false, mtimeMs: st.mtimeMs, sawTerminalEvent: false };
   }
 
   try {
-    const readLen = Math.min(st.size, 49152);
     const fd = fs.openSync(rolloutPath, 'r');
-    const buf = Buffer.alloc(readLen);
-    fs.readSync(fd, buf, 0, readLen, st.size - readLen);
-    fs.closeSync(fd);
-    const tail = buf.toString('utf8');
-    const lines = tail.split('\n');
-    const startIdx = st.size > readLen ? 1 : 0;
+    try {
+      let started = false;
+      let activeTurnId: string | undefined;
+      let sawBoundaryEvent = false;
+      let sawTerminalEvent = false;
+      let pendingCalls = 0;
 
-    let started = false;
-    let sawTerminalEvent = false;
-    let pendingCalls = 0;
+      for (const windowBytes of ROLLOUT_SCAN_WINDOWS) {
+        const readLen = Math.min(st.size, windowBytes);
+        const buf = Buffer.allocUnsafe(readLen);
+        const bytesRead = fs.readSync(fd, buf, 0, readLen, st.size - readLen);
+        const tail = buf.subarray(0, bytesRead).toString('utf8');
+        const lines = tail.split('\n');
+        const startIdx = st.size > readLen ? 1 : 0;
 
-    for (let i = startIdx; i < lines.length; i++) {
-      const line = lines[i];
-      if (!line.trim()) continue;
-      if (line.includes('"task_started"')) {
-        started = true;
-        sawTerminalEvent = false;
-      } else if (line.includes('"task_complete"') || line.includes('"turn_aborted"')) {
         started = false;
-        sawTerminalEvent = true;
+        activeTurnId = undefined;
+        sawBoundaryEvent = false;
+        sawTerminalEvent = false;
         pendingCalls = 0;
-      } else if (line.includes('"function_call"') || line.includes('"custom_tool_call"')) {
-        pendingCalls++;
-      } else if (
-        line.includes('"function_call_output"') ||
-        line.includes('"custom_tool_call_output"')
-      ) {
-        pendingCalls = Math.max(0, pendingCalls - 1);
+        const openCallIds = new Set<string>();
+
+        for (let i = startIdx; i < lines.length; i++) {
+          const line = lines[i];
+          if (!line.trim()) continue;
+          const maybeRelevant =
+            line.includes('"task_started"') ||
+            line.includes('"task_complete"') ||
+            line.includes('"turn_aborted"') ||
+            line.includes('"function_call"') ||
+            line.includes('"custom_tool_call"') ||
+            line.includes('"function_call_output"') ||
+            line.includes('"custom_tool_call_output"');
+          if (!maybeRelevant) continue;
+
+          let parsed: Record<string, unknown> | null = null;
+          try {
+            parsed = JSON.parse(line) as Record<string, unknown>;
+          } catch {
+            continue;
+          }
+          const outerType = typeof parsed.type === 'string' ? parsed.type : '';
+          const payload =
+            parsed.payload && typeof parsed.payload === 'object'
+              ? (parsed.payload as Record<string, unknown>)
+              : null;
+          const payloadType = typeof payload?.type === 'string' ? payload.type : '';
+
+          if (outerType === 'event_msg' && payloadType === 'task_started') {
+            started = true;
+            sawBoundaryEvent = true;
+            sawTerminalEvent = false;
+            activeTurnId = typeof payload?.turn_id === 'string' ? payload.turn_id : undefined;
+            openCallIds.clear();
+            pendingCalls = 0;
+          } else if (
+            outerType === 'event_msg' &&
+            (payloadType === 'task_complete' || payloadType === 'turn_aborted')
+          ) {
+            started = false;
+            activeTurnId = undefined;
+            sawBoundaryEvent = true;
+            sawTerminalEvent = true;
+            openCallIds.clear();
+            pendingCalls = 0;
+          } else if (
+            outerType === 'response_item' &&
+            (payloadType === 'function_call' || payloadType === 'custom_tool_call')
+          ) {
+            const cid = typeof payload?.call_id === 'string' ? payload.call_id : '';
+            if (cid) openCallIds.add(cid);
+            else pendingCalls++;
+          } else if (
+            outerType === 'response_item' &&
+            (payloadType === 'function_call_output' || payloadType === 'custom_tool_call_output')
+          ) {
+            const cid = typeof payload?.call_id === 'string' ? payload.call_id : '';
+            if (cid) openCallIds.delete(cid);
+            else pendingCalls = Math.max(0, pendingCalls - 1);
+          }
+        }
+
+        pendingCalls += openCallIds.size;
+        if (sawBoundaryEvent || readLen >= st.size) {
+          break;
+        }
       }
+
+      const maxActiveAge = codexAlive ? 20 * 60 * 1000 : 2 * 60 * 1000;
+      const working = sawTerminalEvent
+        ? false
+        : ((started || pendingCalls > 0) && ageMs < maxActiveAge) ||
+          (!sawBoundaryEvent && codexAlive && ageMs < 90_000);
+
+      return { working, mtimeMs: st.mtimeMs, activeTurnId, sawTerminalEvent };
+    } finally {
+      fs.closeSync(fd);
     }
-
-    const maxActiveAge = codexAlive ? 20 * 60 * 1000 : 2 * 60 * 1000;
-    const working =
-      ((started || pendingCalls > 0) && ageMs < maxActiveAge) ||
-      (!sawTerminalEvent && codexAlive && ageMs < 20_000);
-
-    return { working, mtimeMs: st.mtimeMs };
   } catch {
-    return { working: false, mtimeMs: st.mtimeMs };
+    return { working: false, mtimeMs: st.mtimeMs, sawTerminalEvent: false };
   }
+}
+
+/**
+ * Unifies Codex working state across the managed app-server daemon and the
+ * on-disk rollout file.
+ *
+ * Crucially, when Codex Desktop owns a thread in its private stdio app-server,
+ * the shared managed daemon sees `notLoaded` and projects an in-flight turn as
+ * `status: "interrupted"` in `thread/turns/list`. Checking the rollout's latest
+ * boundary event prevents `isWorking` from thrashing to `false` mid-turn.
+ */
+export function resolveCodexWorkingState(input: {
+  ownActiveTurn: boolean;
+  foreignActiveTurn: boolean;
+  daemonTurns: Array<Record<string, unknown>>;
+  rolloutActivity: CodexRolloutActivity;
+}): boolean {
+  if (input.ownActiveTurn || input.foreignActiveTurn) return true;
+  if (input.daemonTurns.some((t) => isCodexTurnInProgressStatus(t.status))) {
+    return true;
+  }
+  if (!input.rolloutActivity.working) return false;
+
+  const rolloutTurnId = input.rolloutActivity.activeTurnId;
+  if (rolloutTurnId) {
+    const matched = input.daemonTurns.find((t) => t.id === rolloutTurnId);
+    const status = String(matched?.status ?? '').toLowerCase();
+    if (status === 'completed' || status === 'failed') {
+      return false;
+    }
+  }
+  return true;
 }
 
 export interface StartedCodexEffort {
@@ -1305,32 +1411,43 @@ export function createCodexDriver(): HarnessDriver {
             } catch {
               // queue stays undefined; transcript is unaffected
             }
-            let isWorking = appServer.hasActiveTurn(session.nativeId);
-            if (!isWorking) {
+            const rolloutActivity = inspectCodexRolloutActivity(session.transcriptPath, true);
+            let daemonTurns: Array<Record<string, unknown>> = [];
+            if (!appServer.hasActiveTurn(session.nativeId)) {
               try {
-                const turns = await appServer.listTurns(session.nativeId, 3);
-                isWorking = turns.some(
-                  (t) => String(t.status || '').toLowerCase() === 'inprogress'
-                );
+                daemonTurns = await appServer.listTurns(session.nativeId, 3);
               } catch {
-                // keep own-turn signal
+                // keep own/foreign/rollout signal
               }
             }
+            const isWorking = resolveCodexWorkingState({
+              ownActiveTurn: appServer.hasOwnActiveTurn(session.nativeId),
+              foreignActiveTurn: appServer.hasForeignActiveTurn(session.nativeId),
+              daemonTurns,
+              rolloutActivity,
+            });
             const sliced =
               messagesAll.length > limit
                 ? messagesAll.slice(messagesAll.length - limit)
                 : messagesAll;
+            const latestMsgTs = sliced[sliced.length - 1]?.timestamp ?? 0;
+            const latestQueueTs = queuedMessages?.[queuedMessages.length - 1]?.createdAt ?? 0;
+            const stableMtimeMs = Math.max(
+              rolloutActivity.mtimeMs,
+              latestMsgTs,
+              latestQueueTs
+            );
             return {
               sessionId: session.id,
               messages: sliced,
               totalCount: messagesAll.length,
               hasMore: messagesAll.length > limit || cursor !== null,
-              sourceMtimeMs: Date.now(),
+              sourceMtimeMs: stableMtimeMs,
               liveActivity: {
                 isWorking,
                 focus: isWorking ? 'Codex turn in progress' : undefined,
                 queuedMessages,
-                lastEventAt: Date.now(),
+                lastEventAt: stableMtimeMs || undefined,
               },
             };
           }
@@ -1551,15 +1668,28 @@ export function createCodexDriver(): HarnessDriver {
       }
     },
 
-    abort(sessionId: string, emitStream: (ev: StreamEvent) => void): boolean {
+    async abort(
+      sessionId: string,
+      emitStream: (ev: StreamEvent) => void,
+      session?: UnifiedSession
+    ): Promise<boolean | AbortRunResult> {
       if (!sessionId.startsWith('codex:')) return false;
-      if (!appServer.isSocketAvailable()) return false;
+      if (!appServer.isSocketAvailable()) {
+        return {
+          ok: false,
+          error: 'Cannot stop Codex turn: the Codex app-server daemon is not running.',
+        };
+      }
       const nativeId = sessionId.slice('codex:'.length);
-      // Native interrupt for any turn (own or Desktop/TUI-started); the
-      // client discovers the active turn from notifications/turns/list.
-      void appServer.interruptTurn(nativeId);
-      emitStream({ sessionId, runId: 'abort', kind: 'done' });
-      return true;
+      const rolloutActivity = inspectCodexRolloutActivity(session?.transcriptPath, true);
+      const res = await appServer.interruptTurn(nativeId, {
+        rolloutActive: rolloutActivity.working,
+        rolloutTurnId: rolloutActivity.activeTurnId,
+      });
+      if (res.ok) {
+        emitStream({ sessionId, runId: 'abort', kind: 'done' });
+      }
+      return res;
     },
 
     async moveSection(session: UnifiedSession, sectionName: string | null): Promise<boolean> {

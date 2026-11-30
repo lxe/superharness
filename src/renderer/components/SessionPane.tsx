@@ -38,7 +38,7 @@ import { LiveStepsBar } from './LiveStepsBar';
 import { QueuedMessagesTray } from './QueuedMessagesTray';
 import { SessionComposer } from './SessionComposer';
 import { SessionHeader } from './SessionHeader';
-import { reconcileById } from '../utils/reconcile';
+import { reconcileById, reuseIfEqual } from '../utils/reconcile';
 import { filesToAttachments, isImageAttachment } from '../utils/attachments';
 import { useStableCallback } from '../utils/useStableCallback';
 import { setComposerDraft, useComposerDraft } from '../utils/composerDraftStore';
@@ -467,7 +467,7 @@ export const SessionPane: React.FC<Props> = ({
         const merged = mergeWithOptimistic(sessionId, res.messages, res.liveActivity);
         setMessages((prev) => reconcileById(prev, merged));
         setTotalCount(res.totalCount);
-        setLiveActivity(res.liveActivity);
+        setLiveActivity((prev) => reuseIfEqual(prev, res.liveActivity));
       }
     });
     return () => {
@@ -893,11 +893,36 @@ export const SessionPane: React.FC<Props> = ({
     [isStreaming, messages, streamingBlocks, streamingText]
   );
 
+  const [stopping, setStopping] = useState(false);
+
+  useEffect(() => {
+    setStopping(false);
+    setDispatchNote(null);
+  }, [session?.id]);
+
+  useEffect(() => {
+    if (!isAgentBusy) {
+      setStopping(false);
+    }
+  }, [isAgentBusy]);
+
   const handleAbort = useCallback(async () => {
-    if (!session) return;
-    await window.superHarness.abortRun(session.id);
-    setIsStreaming(false);
-  }, [session]);
+    if (!session || stopping) return;
+    setStopping(true);
+    setDispatchNote(null);
+    try {
+      const res = await window.superHarness.abortRun(session.id);
+      if (res && res.ok === false) {
+        setDispatchNote(res.error || 'Could not stop this turn.');
+        setStopping(false);
+        return;
+      }
+      setIsStreaming(false);
+    } catch (err) {
+      setDispatchNote(err instanceof Error ? err.message : 'Could not stop this turn.');
+      setStopping(false);
+    }
+  }, [session, stopping]);
 
   const handleMessageOpenPath = useCallback(
     (fp: string, opts?: { startLine?: number; endLine?: number }) => {
@@ -1276,9 +1301,11 @@ export const SessionPane: React.FC<Props> = ({
             input={input}
             attachments={attachments}
             sending={sending}
+            stopping={stopping}
             isStreaming={effectiveStreaming}
             isAgentBusy={isAgentBusy}
             dispatchNote={dispatchNote}
+            onDismissDispatchNote={() => setDispatchNote(null)}
             textareaRef={textareaRef}
             onInputChange={setInput}
             onRemoveAttachment={handleRemoveAttachment}

@@ -123,7 +123,7 @@ export interface HarnessDriver {
 
   /**
    * Optional native fork: a new session that starts with this one's history, made by the
-   * harness itself (Claude --fork-session, Codex thread/fork, Muse session/fork, Pi --fork, OpenCode session fork, Grok x.ai/session/fork).
+   * harness itself (Claude --fork-session, Codex thread/fork, Muse session/fork, Pi --fork).
    * Returns the new session's Superharness id. Harnesses without a native fork omit it.
    */
   forkSession?(
@@ -131,12 +131,12 @@ export interface HarnessDriver {
     ctx: DispatchContext
   ): Promise<{ ok: boolean; sessionId?: string; method?: string; error?: string }>;
 
-    /** Optional hook to cancel a harness-managed run (e.g., Antigravity ACP, Codex app-server, or Claude tmux). */
+  /** Optional hook to cancel a harness-managed run (e.g., Antigravity ACP, Codex app-server, or Claude tmux). */
   abort?(
     sessionId: string,
     emitStream: (ev: StreamEvent) => void,
     session?: UnifiedSession
-  ): boolean;
+  ): boolean | Promise<boolean | import('../../shared/types').AbortRunResult>;
 
   /** Optional hook to sync section moves natively with the harness daemon (e.g., Codex `thread/section/move`). */
   moveSection?(session: UnifiedSession, sectionName: string | null): Promise<boolean>;

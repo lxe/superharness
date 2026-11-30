@@ -21,8 +21,6 @@ function harnessGroupForStartRequest(harness: StartSessionRequest['harness']): H
   if (harness === 'antigravity') return 'antigravity';
   if (harness === 'muse') return 'muse';
   if (harness === 'pi') return 'pi';
-  if (harness === 'opencode') return 'opencode';
-  if (harness === 'grok') return 'grok';
   return 'claude';
 }
 
@@ -82,18 +80,30 @@ export class HarnessDispatcher {
     }
   }
 
-  abort(sessionId: string): boolean {
+  async abort(sessionId: string): Promise<import('../../shared/types').AbortRunResult> {
     const session = this.registry.getSession(sessionId);
     for (const driver of this.registry.getDrivers()) {
-      if (driver.abort?.(sessionId, this.emitStream, session)) {
-        setTimeout(() => this.triggerRefresh(), 500);
-        setTimeout(() => this.triggerRefresh(), 1500);
-        return true;
+      if (!driver.abort) continue;
+      const raw = await driver.abort(sessionId, this.emitStream, session);
+      if (typeof raw === 'boolean') {
+        if (raw) {
+          setTimeout(() => this.triggerRefresh(), 350);
+          setTimeout(() => this.triggerRefresh(), 1200);
+          return { ok: true };
+        }
+        continue;
+      }
+      if (raw && typeof raw === 'object') {
+        if (raw.ok) {
+          setTimeout(() => this.triggerRefresh(), 350);
+          setTimeout(() => this.triggerRefresh(), 1200);
+        }
+        return raw;
       }
     }
 
     const proc = this.activeRuns.get(sessionId);
-    if (!proc) return false;
+    if (!proc) return { ok: false };
     try {
       proc.kill('SIGTERM');
     } catch {
@@ -105,7 +115,7 @@ export class HarnessDispatcher {
       runId: 'abort',
       kind: 'done',
     });
-    return true;
+    return { ok: true };
   }
 
   async sendToSession(

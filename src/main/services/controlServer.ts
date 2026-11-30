@@ -114,7 +114,7 @@ export interface ControlServerHooks {
     opts?: { force?: boolean }
   ) => Promise<SendMessageResult>;
   onMessageSent?: (sessionId: string) => void;
-  abortRun?: (sessionId: string) => Promise<{ ok: boolean }>;
+  abortRun?: (sessionId: string) => Promise<import('../../shared/types').AbortRunResult>;
   saveAttachment?: (dataUrl: string, filename?: string) => Promise<ImageAttachment>;
   saveRawAttachment?: (
     buffer: Buffer,
@@ -1130,7 +1130,7 @@ export class ControlServer {
           );
           const result = this.hooks.abortRun
             ? await this.hooks.abortRun(sessionId)
-            : { ok: this.dispatcher.abort(sessionId) };
+            : await this.dispatcher.abort(sessionId);
           sendJson(result);
           return;
         }

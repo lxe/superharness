@@ -73,6 +73,31 @@ interface TraceGroupProps {
   onOpenSessionLink?: (href: string) => void;
 }
 
+const CoalescedTerminalBody: React.FC<{
+  commands: Array<Extract<UnifiedBlock, { type: 'command' }>>;
+}> = ({ commands }) => (
+  <div className="rounded-xl bg-surface-code shadow-[inset_0_1px_2px_rgba(0,0,0,0.28)] px-3.5 py-2.5 space-y-2.5 max-h-72 overflow-y-auto font-mono text-micro">
+    {commands.map((cmd, idx) => (
+      <div key={idx} className={idx > 0 ? 'pt-2.5 border-t border-white/[0.05] space-y-1.5' : 'space-y-1.5'}>
+        <div className="flex items-start gap-2 text-ink-secondary leading-relaxed">
+          <span className="text-ink-faint select-none shrink-0">$</span>
+          <code className="break-all flex-1">{cmd.command}</code>
+          {cmd.exitCode !== undefined && cmd.exitCode !== null && cmd.exitCode !== 0 && (
+            <Badge tone="danger" mono className="shrink-0 mt-0.5">
+              exit {cmd.exitCode}
+            </Badge>
+          )}
+        </div>
+        {cmd.output?.trim() && (
+          <pre className="text-ink-muted whitespace-pre-wrap break-all pl-3.5 leading-relaxed">
+            {cmd.output.trim()}
+          </pre>
+        )}
+      </div>
+    ))}
+  </div>
+);
+
 const CoalescedTerminalGroup: React.FC<{
   commands: Array<Extract<UnifiedBlock, { type: 'command' }>>;
 }> = ({ commands }) => {
@@ -99,26 +124,7 @@ const CoalescedTerminalGroup: React.FC<{
         ) : undefined
       }
     >
-      <div className="rounded-xl bg-surface-code shadow-[inset_0_1px_2px_rgba(0,0,0,0.28)] px-3.5 py-2.5 space-y-2.5 max-h-72 overflow-y-auto font-mono text-micro">
-        {commands.map((cmd, idx) => (
-          <div key={idx} className={idx > 0 ? 'pt-2.5 border-t border-white/[0.05] space-y-1.5' : 'space-y-1.5'}>
-            <div className="flex items-start gap-2 text-ink-secondary leading-relaxed">
-              <span className="text-ink-faint select-none shrink-0">$</span>
-              <code className="break-all flex-1">{cmd.command}</code>
-              {cmd.exitCode !== undefined && cmd.exitCode !== null && cmd.exitCode !== 0 && (
-                <Badge tone="danger" mono className="shrink-0 mt-0.5">
-                  exit {cmd.exitCode}
-                </Badge>
-              )}
-            </div>
-            {cmd.output?.trim() && (
-              <pre className="text-ink-muted whitespace-pre-wrap break-all pl-3.5 leading-relaxed">
-                {cmd.output.trim()}
-              </pre>
-            )}
-          </div>
-        ))}
-      </div>
+      <CoalescedTerminalBody commands={commands} />
     </CollapsibleCard>
   );
 };
@@ -179,7 +185,11 @@ export const CollapsedTraceGroup: React.FC<TraceGroupProps> = React.memo(({ bloc
     <DisclosureRow label={summary}>
       {renderItems.map((item) =>
         item.kind === 'commands' ? (
-          <CoalescedTerminalGroup key={item.key} commands={item.commands} />
+          renderItems.length === 1 ? (
+            <CoalescedTerminalBody key={item.key} commands={item.commands} />
+          ) : (
+            <CoalescedTerminalGroup key={item.key} commands={item.commands} />
+          )
         ) : (
           <CoalescedBlockView
             key={item.key}

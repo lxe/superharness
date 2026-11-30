@@ -5,7 +5,12 @@ import http from 'node:http';
 import net, { type Socket } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import type { ImageAttachment, QueuedMessageItem, StreamEvent } from '../../shared/types';
+import type { AbortRunResult, ImageAttachment, QueuedMessageItem, StreamEvent } from '../../shared/types';
+
+/** Matches both camelCase (`inProgress`) and snake_case (`in_progress`) turn statuses. */
+export function isCodexTurnInProgressStatus(status: unknown): boolean {
+  return /^in_?progress$/i.test(String(status ?? '').trim());
+}
 
 export const DEFAULT_CODEX_DAEMON_SOCK = path.join(
   os.homedir(),
@@ -267,6 +272,10 @@ export class CodexAppServerClient {
   private activeTurns = new Map<string, ActiveTurnRun>(); // nativeThreadId -> run
   /** Turns started by other clients (Desktop/TUI), learned from turn/started. */
   private foreignTurnIds = new Map<string, string>(); // nativeThreadId -> turnId
+  /** Threads where Stop was pressed while turn/start was still awaiting a turnId. */
+  private pendingInterrupts = new Set<string>();
+  /** Cooldown until timestamp (ms) when another writer (Codex Desktop) holds the thread lock. */
+  private externalWriterCooldownUntil = new Map<string, number>();
   private lastActivityAt = new Map<string, number>();
   private activityTrailingTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
@@ -327,8 +336,21 @@ export class CodexAppServerClient {
     });
   }
 
-  hasActiveTurn(nativeThreadId: string): boolean {
+  hasOwnActiveTurn(nativeThreadId: string): boolean {
     return this.activeTurns.has(nativeThreadId);
+  }
+
+  hasForeignActiveTurn(nativeThreadId: string): boolean {
+    return this.foreignTurnIds.has(nativeThreadId);
+  }
+
+  hasActiveTurn(nativeThreadId: string): boolean {
+    return this.activeTurns.has(nativeThreadId) || this.foreignTurnIds.has(nativeThreadId);
+  }
+
+  isExternallyOwned(nativeThreadId: string, now = Date.now()): boolean {
+    const until = this.externalWriterCooldownUntil.get(nativeThreadId);
+    return typeof until === 'number' && now < until;
   }
 
   private sendRawFrame(payload: Buffer, opcode = 0x1): void {
@@ -468,6 +490,9 @@ export class CodexAppServerClient {
       run.onComplete();
     }
     this.activeTurns.clear();
+    this.foreignTurnIds.clear();
+    this.pendingInterrupts.clear();
+    this.externalWriterCooldownUntil.clear();
   }
 
   private handleChunk(chunk: Buffer): void {
@@ -554,10 +579,21 @@ export class CodexAppServerClient {
       const turn = params.turn as Record<string, unknown> | undefined;
       if (typeof turn?.id === 'string' && turn.id) {
         this.foreignTurnIds.set(threadId, turn.id);
+        if (this.pendingInterrupts.delete(threadId)) {
+          void this.request('turn/interrupt', { threadId, turnId: turn.id }).catch(() => {});
+        }
       }
     }
     if (method === 'turn/completed') {
       this.foreignTurnIds.delete(threadId);
+      this.pendingInterrupts.delete(threadId);
+    }
+    if (method === 'thread/status/changed') {
+      const status = params.status as Record<string, unknown> | undefined;
+      const statusType = typeof status?.type === 'string' ? status.type : '';
+      if (statusType === 'idle' || statusType === 'notLoaded' || statusType === 'systemError') {
+        this.foreignTurnIds.delete(threadId);
+      }
     }
 
     const run = this.activeTurns.get(threadId);
@@ -715,10 +751,19 @@ export class CodexAppServerClient {
       const res = await this.request('turn/start', turnParams, 25_000);
       const turn = res.turn as Record<string, unknown> | undefined;
       const turnId = typeof turn?.id === 'string' ? turn.id : undefined;
-      if (turnId) run.turnId = turnId;
+      if (turnId) {
+        run.turnId = turnId;
+        if (this.pendingInterrupts.delete(opts.nativeThreadId)) {
+          void this.request('turn/interrupt', {
+            threadId: opts.nativeThreadId,
+            turnId,
+          }).catch(() => {});
+        }
+      }
       return { turnId };
     } catch (err) {
       this.activeTurns.delete(opts.nativeThreadId);
+      this.pendingInterrupts.delete(opts.nativeThreadId);
       this.resumedThreads.delete(opts.nativeThreadId);
       throw err;
     }
@@ -728,8 +773,33 @@ export class CodexAppServerClient {
   async resumeThread(nativeThreadId: string): Promise<void> {
     await this.ensureConnected();
     if (this.resumedThreads.has(nativeThreadId)) return;
-    await this.request('thread/resume', { threadId: nativeThreadId, excludeTurns: true });
-    this.resumedThreads.add(nativeThreadId);
+    if (this.isExternallyOwned(nativeThreadId)) return;
+    try {
+      await this.request('thread/resume', { threadId: nativeThreadId, excludeTurns: true });
+      this.resumedThreads.add(nativeThreadId);
+      this.externalWriterCooldownUntil.delete(nativeThreadId);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/already has an active (?:writer|turn)/i.test(msg)) {
+        this.externalWriterCooldownUntil.set(nativeThreadId, Date.now() + 15_000);
+      }
+      throw err;
+    }
+  }
+
+  async readThread(
+    nativeThreadId: string,
+    includeTurns = true
+  ): Promise<Record<string, unknown> | null> {
+    await this.ensureConnected();
+    const res = await this.request(
+      'thread/read',
+      { threadId: nativeThreadId, includeTurns },
+      10_000
+    );
+    return res.thread && typeof res.thread === 'object'
+      ? (res.thread as Record<string, unknown>)
+      : null;
   }
 
   async unsubscribeThread(nativeThreadId: string): Promise<void> {
@@ -804,22 +874,39 @@ export class CodexAppServerClient {
       .filter((q): q is QueuedMessageItem => q !== null);
   }
 
-  /** Active turn discovery: own run, then observed foreign turn, then turns/list. */
-  private async findActiveTurnId(nativeThreadId: string): Promise<string | undefined> {
+  /** Active turn discovery: own run, observed foreign turn, turns/list, then thread/read. */
+  private async findActiveTurnInfo(
+    nativeThreadId: string
+  ): Promise<{ turnId?: string; notLoaded?: boolean }> {
     const own = this.activeTurns.get(nativeThreadId)?.turnId;
-    if (own) return own;
+    if (own) return { turnId: own };
     const foreign = this.foreignTurnIds.get(nativeThreadId);
-    if (foreign) return foreign;
+    if (foreign) return { turnId: foreign };
     try {
       const turns = await this.listTurns(nativeThreadId, 5);
-      const active = turns.find(
-        (t) => String(t.status || '').toLowerCase() === 'inprogress'
-      );
-      if (typeof active?.id === 'string' && active.id) return active.id;
+      const active = turns.find((t) => isCodexTurnInProgressStatus(t.status));
+      if (typeof active?.id === 'string' && active.id) return { turnId: active.id };
     } catch {
       // fall through
     }
-    return undefined;
+    try {
+      const thread = await this.readThread(nativeThreadId, true);
+      const statusObj = thread?.status as Record<string, unknown> | undefined;
+      const statusType = typeof statusObj?.type === 'string' ? statusObj.type : '';
+      const turns = Array.isArray(thread?.turns)
+        ? (thread.turns as Array<Record<string, unknown>>)
+        : [];
+      const active = turns.find((t) => isCodexTurnInProgressStatus(t.status));
+      if (typeof active?.id === 'string' && active.id) return { turnId: active.id };
+      if (statusType === 'notLoaded') return { notLoaded: true };
+    } catch {
+      // fall through
+    }
+    return {};
+  }
+
+  private async findActiveTurnId(nativeThreadId: string): Promise<string | undefined> {
+    return (await this.findActiveTurnInfo(nativeThreadId)).turnId;
   }
 
   async steerTurn(
@@ -855,18 +942,108 @@ export class CodexAppServerClient {
     }
   }
 
-  async interruptTurn(nativeThreadId: string): Promise<boolean> {
+  async interruptTurn(
+    nativeThreadId: string,
+    opts?: { rolloutActive?: boolean; rolloutTurnId?: string }
+  ): Promise<AbortRunResult> {
+    const desktopOwnedError =
+      'This turn is running in the Codex Desktop app, which holds an exclusive lock on the thread. Stop it in the Codex window.';
     try {
       await this.ensureConnected();
-      const turnId = await this.findActiveTurnId(nativeThreadId);
-      if (!turnId) return false;
-      await this.request('turn/interrupt', {
-        threadId: nativeThreadId,
-        turnId,
-      });
-      return true;
-    } catch {
-      return false;
+
+      // Handle Stop pressed right after turn/start before the daemon returns turnId.
+      const ownRun = this.activeTurns.get(nativeThreadId);
+      if (ownRun && !ownRun.turnId) {
+        this.pendingInterrupts.add(nativeThreadId);
+        for (let i = 0; i < 20; i++) {
+          if (ownRun.turnId || !this.activeTurns.has(nativeThreadId)) break;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+      }
+
+      const info = await this.findActiveTurnInfo(nativeThreadId);
+      let turnId = info.turnId;
+
+      if (!turnId && opts?.rolloutTurnId && !info.notLoaded) {
+        turnId = opts.rolloutTurnId;
+      }
+
+      if (!turnId) {
+        if (info.notLoaded || this.isExternallyOwned(nativeThreadId)) {
+          if (opts?.rolloutActive) {
+            console.log(
+              `[codex] interruptTurn thread=${nativeThreadId} blocked: owned by Codex Desktop (notLoaded in daemon)`
+            );
+            return { ok: false, ownedByDesktop: true, error: desktopOwnedError };
+          }
+          // Thread is not loaded in daemon; probe resume once to see if another writer owns it.
+          try {
+            await this.resumeThread(nativeThreadId);
+            const retryInfo = await this.findActiveTurnInfo(nativeThreadId);
+            turnId = retryInfo.turnId;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (/already has an active (?:writer|turn)/i.test(msg)) {
+              console.log(`[codex] interruptTurn thread=${nativeThreadId} blocked: ${msg}`);
+              return { ok: false, ownedByDesktop: true, error: desktopOwnedError };
+            }
+          }
+        }
+      }
+
+      if (!turnId) {
+        if (this.pendingInterrupts.has(nativeThreadId)) {
+          return { ok: true, method: 'Codex pending interrupt' };
+        }
+        if (opts?.rolloutActive) {
+          console.log(
+            `[codex] interruptTurn thread=${nativeThreadId} no daemon turnId while rollout active`
+          );
+          return { ok: false, ownedByDesktop: true, error: desktopOwnedError };
+        }
+        return { ok: false, error: 'No active Codex turn found to stop.' };
+      }
+
+      try {
+        await this.request('turn/interrupt', {
+          threadId: nativeThreadId,
+          turnId,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/thread not found|not loaded/i.test(msg)) {
+          try {
+            await this.resumeThread(nativeThreadId);
+            await this.request('turn/interrupt', {
+              threadId: nativeThreadId,
+              turnId,
+            });
+          } catch (retryErr) {
+            const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
+            if (/already has an active (?:writer|turn)|thread not found/i.test(retryMsg)) {
+              console.log(`[codex] interruptTurn thread=${nativeThreadId} blocked: ${retryMsg}`);
+              return { ok: false, ownedByDesktop: true, error: desktopOwnedError };
+            }
+            console.warn(`[codex] interruptTurn thread=${nativeThreadId} failed: ${retryMsg}`);
+            return { ok: false, error: retryMsg };
+          }
+        } else if (/already has an active (?:writer|turn)/i.test(msg)) {
+          console.log(`[codex] interruptTurn thread=${nativeThreadId} blocked: ${msg}`);
+          return { ok: false, ownedByDesktop: true, error: desktopOwnedError };
+        } else {
+          console.warn(`[codex] interruptTurn thread=${nativeThreadId} failed: ${msg}`);
+          return { ok: false, error: msg };
+        }
+      }
+
+      this.foreignTurnIds.delete(nativeThreadId);
+      this.pendingInterrupts.delete(nativeThreadId);
+      console.log(`[codex] interruptTurn thread=${nativeThreadId} turn=${turnId} ok=true`);
+      return { ok: true, method: 'Codex turn/interrupt' };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`[codex] interruptTurn thread=${nativeThreadId} error: ${msg}`);
+      return { ok: false, error: msg };
     }
   }
 
@@ -941,5 +1118,8 @@ export class CodexAppServerClient {
     }
     this.pending.clear();
     this.activeTurns.clear();
+    this.foreignTurnIds.clear();
+    this.pendingInterrupts.clear();
+    this.externalWriterCooldownUntil.clear();
   }
 }

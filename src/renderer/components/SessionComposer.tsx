@@ -50,9 +50,11 @@ export interface SessionComposerProps {
   input: string;
   attachments: ImageAttachment[];
   sending: boolean;
+  stopping?: boolean;
   isStreaming: boolean;
   isAgentBusy: boolean;
   dispatchNote: string | null;
+  onDismissDispatchNote?: () => void;
   textareaRef: React.RefObject<HTMLTextAreaElement | null>;
   onInputChange: (next: string) => void;
   onRemoveAttachment: (id: string) => void;
@@ -81,9 +83,11 @@ export const SessionComposer: React.FC<SessionComposerProps> = React.memo(
     input,
     attachments,
     sending,
+    stopping = false,
     isStreaming,
     isAgentBusy,
-    dispatchNote: _dispatchNote,
+    dispatchNote,
+    onDismissDispatchNote,
     textareaRef,
     onInputChange,
     onRemoveAttachment,
@@ -207,6 +211,25 @@ export const SessionComposer: React.FC<SessionComposerProps> = React.memo(
             : 'bg-surface-popover sh-shadow-card focus-within:bg-surface-raised/80 focus-within:sh-shadow-card-focus'
         }`}
       >
+        {dispatchNote && (
+          <div
+            role="status"
+            className="mx-3 mt-2.5 mb-0.5 px-3 py-1.5 rounded-xl bg-amber-500/10 text-amber-200/90 text-caption flex items-center justify-between gap-2"
+          >
+            <span className="leading-snug">{dispatchNote}</span>
+            {onDismissDispatchNote && (
+              <button
+                type="button"
+                onClick={onDismissDispatchNote}
+                aria-label="Dismiss notice"
+                className="p-0.5 rounded hover:bg-white/10 text-amber-200/70 hover:text-amber-100 shrink-0 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        )}
+
         {attachments.length > 0 && (
           <div className="px-3.5 pt-3 pb-1 flex items-center gap-2 flex-wrap">
             {attachments.map((att) => (
@@ -497,10 +520,11 @@ export const SessionComposer: React.FC<SessionComposerProps> = React.memo(
             (isMaster || (!input.trim() && attachments.length === 0)) ? (
               <button
                 type="button"
+                disabled={stopping}
                 onClick={onAbort}
-                title="Stop"
-                aria-label="Stop"
-                className="group w-7 h-7 rounded-full block shrink-0 cursor-pointer"
+                title={stopping ? 'Stopping…' : 'Stop'}
+                aria-label={stopping ? 'Stopping…' : 'Stop'}
+                className="group w-7 h-7 rounded-full block shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-wait"
               >
                 {/* Circle and square share one SVG so they rasterize together: separately laid-out
                     elements snap to device pixels independently and drift apart at fractional DPR. */}

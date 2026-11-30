@@ -823,6 +823,13 @@ export interface HarnessCatalog {
   updatedAt: number;
 }
 
+export interface AbortRunResult {
+  ok: boolean;
+  error?: string;
+  method?: string;
+  ownedByDesktop?: boolean;
+}
+
 export interface SuperHarnessApi {
   getBootstrap: () => Promise<{
     harnesses: HarnessDetection[];
@@ -869,7 +876,7 @@ export interface SuperHarnessApi {
     prompt: string,
     attachments?: ImageAttachment[]
   ) => Promise<SendMessageResult>;
-  abortRun: (sessionId: string) => Promise<{ ok: boolean }>;
+  abortRun: (sessionId: string) => Promise<AbortRunResult>;
   startSession: (req: StartSessionRequest) => Promise<{
     ok: boolean;
     sessionId?: string;

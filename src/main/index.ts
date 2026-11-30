@@ -746,7 +746,7 @@ const controlServer = new ControlServer(
       if (sessionId === 'master:root' && masterEngineRef) {
         return { ok: masterEngineRef.abort() };
       }
-      return { ok: dispatcher.abort(sessionId) };
+      return dispatcher.abort(sessionId);
     },
     saveAttachment: async (dataUrl, filename) => saveDataUrlAttachment(dataUrl, filename),
     saveRawAttachment: async (buffer, mimeType, filename) =>
@@ -1145,7 +1145,7 @@ function registerIpcHandlers(): void {
     if (sessionId === 'master:root') {
       return { ok: masterEngine.abort() };
     }
-    return { ok: dispatcher.abort(sessionId) };
+    return dispatcher.abort(sessionId);
   });
 
   ipcMain.handle('sh:start-session', async (_ev, req: StartSessionRequest) => {
