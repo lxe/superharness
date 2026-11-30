@@ -44,8 +44,10 @@ if [ "$METHOD" = "development" ]; then
   CONFIG="Debug"
 fi
 
-echo "Unlocking macOS login keychain for codesign..."
-security unlock-keychain ~/Library/Keychains/login.keychain-db
+if [ "${SH_SKIP_KEYCHAIN_UNLOCK:-0}" != "1" ]; then
+  echo "Unlocking macOS login keychain for codesign..."
+  security unlock-keychain ~/Library/Keychains/login.keychain-db
+fi
 
 ARCHIVE="/tmp/sh-ota-SuperHarness.xcarchive"
 EXPORT="/tmp/sh-ota-export"

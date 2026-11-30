@@ -4,6 +4,7 @@ import type {
   MobileAccessInfo,
   MobileAddress,
   MobileApiSettings,
+  MobileTransport,
   PairingSession,
   SuperHarnessSettings,
 } from '../../shared/types';
@@ -26,7 +27,23 @@ const ADDRESS_LABEL: Record<MobileAddress['kind'], string> = {
   'tailscale-dns': 'Tailscale name',
   'tailscale-ip': 'Tailscale IP',
   lan: 'Local network',
+  tailcat: 'Tailcat',
 };
+
+function transportBadgeMeta(transport: MobileTransport): {
+  label: string;
+  tone: 'accent' | 'success' | 'neutral';
+} {
+  switch (transport) {
+    case 'tailscale':
+      return { label: 'Tailscale', tone: 'accent' };
+    case 'lan':
+      return { label: 'LAN', tone: 'neutral' };
+    case 'tailcat':
+    default:
+      return { label: 'Tailcat', tone: 'success' };
+  }
+}
 
 function formatCountdown(ms: number): string {
   const s = Math.max(0, Math.ceil(ms / 1000));
@@ -73,11 +90,18 @@ export const MobileSettingsPane: React.FC<Props> = ({ settings, onUpdateSettings
     void window.superHarness.getMobileAccessInfo().then(setInfo);
   }, []);
 
-  // Re-read addresses and the listening port when access, port or name change.
+  // Re-read addresses and the listening port when access, port, name or tailcat change.
   useEffect(() => {
     const t = setTimeout(refreshInfo, 300);
     return () => clearTimeout(t);
-  }, [refreshInfo, mobile.enabled, mobile.port, mobile.hostName]);
+  }, [refreshInfo, mobile.enabled, mobile.port, mobile.hostName, mobile.tailcat]);
+
+  // Poll briefly while Tailcat is starting so the status flips to Ready live.
+  useEffect(() => {
+    if (info?.tailcat?.phase !== 'starting') return;
+    const t = setInterval(refreshInfo, 1000);
+    return () => clearInterval(t);
+  }, [info?.tailcat?.phase, refreshInfo]);
 
   useEffect(() => setPortDraft(String(mobile.port ?? 47890)), [mobile.port]);
   useEffect(() => setNameDraft(mobile.hostName ?? ''), [mobile.hostName]);
@@ -198,14 +222,52 @@ export const MobileSettingsPane: React.FC<Props> = ({ settings, onUpdateSettings
       ? `Port ${mobile.port} is unavailable. Another app may be using it.`
       : null;
 
+  const tailcatEnabled = mobile.tailcat !== false;
+  const tailcatStatus = info?.tailcat;
+  const tailcatStatusNode: React.ReactNode = !mobile.enabled || !tailcatEnabled ? (
+    'Off'
+  ) : tailcatStatus?.phase === 'running' ? (
+    <span className="inline-flex items-center gap-1.5 text-ink-secondary">
+      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+      <span>Ready</span>
+    </span>
+  ) : tailcatStatus?.phase === 'starting' ? (
+    <span className="inline-flex items-center gap-1.5 text-amber-300/90">
+      <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse shrink-0" />
+      <span>Starting…</span>
+    </span>
+  ) : tailcatStatus?.phase === 'error' ? (
+    <span className="text-rose-300/90 break-words">{tailcatStatus.error || 'Unavailable'}</span>
+  ) : (
+    'Stopped'
+  );
+
   return (
     <div className="space-y-7">
       <SettingsGroup title="Phone access">
         <SettingsRow
           label="Allow phones to connect"
-          description="Lets the Superharness iPhone app reach this desktop. Phones need to pair first."
           control={<Switch checked={mobile.enabled} onChange={(enabled) => updateMobile({ enabled })} />}
         />
+        {mobile.enabled && (
+          <SettingsRow
+            label={
+              <span className="inline-flex items-center gap-2">
+                <span>Tailcat remote tunnel</span>
+                <Badge tone="success" size="xs">
+                  Default
+                </Badge>
+              </span>
+            }
+            description={tailcatStatusNode}
+            control={
+              <Switch
+                checked={tailcatEnabled}
+                onChange={(checked) => updateMobile({ tailcat: checked })}
+              />
+            }
+          />
+        )}
       </SettingsGroup>
 
       <div ref={pairAreaRef}>
@@ -272,26 +334,36 @@ export const MobileSettingsPane: React.FC<Props> = ({ settings, onUpdateSettings
         {devices.length === 0 ? (
           <div className="py-4 text-caption text-ink-muted">No phones paired yet.</div>
         ) : (
-          devices.map((d) => (
-            <SettingsRow
-              key={d.id}
-              label={d.name}
-              description={`Paired ${formatDate(d.createdAt)}${
-                d.lastSeenAt
-                  ? ` · last seen ${formatRelativeTime(d.lastSeenAt) === 'now' ? 'just now' : `${formatRelativeTime(d.lastSeenAt)} ago`}`
-                  : ''
-              }`}
-              control={
-                <Button
-                  size="xs"
-                  variant="danger"
-                  onClick={() => setRevokeTarget({ id: d.id, name: d.name })}
-                >
-                  Revoke
-                </Button>
-              }
-            />
-          ))
+          devices.map((d) => {
+            const badge = transportBadgeMeta(d.transport ?? 'tailcat');
+            return (
+              <SettingsRow
+                key={d.id}
+                label={
+                  <span className="inline-flex items-center gap-2">
+                    <span>{d.name}</span>
+                    <Badge tone={badge.tone} size="xs">
+                      {badge.label}
+                    </Badge>
+                  </span>
+                }
+                description={`Paired ${formatDate(d.createdAt)}${
+                  d.lastSeenAt
+                    ? ` · last seen ${formatRelativeTime(d.lastSeenAt) === 'now' ? 'just now' : `${formatRelativeTime(d.lastSeenAt)} ago`}`
+                    : ''
+                }`}
+                control={
+                  <Button
+                    size="xs"
+                    variant="danger"
+                    onClick={() => setRevokeTarget({ id: d.id, name: d.name })}
+                  >
+                    Revoke
+                  </Button>
+                }
+              />
+            );
+          })
         )}
       </SettingsGroup>
 

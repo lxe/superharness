@@ -81,13 +81,16 @@ import type {
   HarnessGroup,
   HarnessUpdateJob,
   ImageAttachment,
+  MobileAddress,
   MobileApiSettings,
+  MobileTransport,
   OrganizeAction,
   SendMessageResult,
   StartSessionRequest,
   SuperHarnessSettings,
   UsageSnapshot,
 } from '../../shared/types';
+import { classifyRequestTransport } from './mobileAccess';
 import type { HarnessRegistry } from '../adapters/registry';
 import type { ConfigStore } from '../store/configStore';
 import type { HarnessDispatcher } from './dispatcher';
@@ -141,6 +144,12 @@ export interface ControlServerHooks {
   getHarnessUpdateJobs?: () => HarnessUpdateJob[];
   /** Phone pairing (/api/pair, per-device tokens). Without it only the legacy token works. */
   pairing?: PairingService;
+  /** Returns this desktop's current mobile endpoints (Tailscale, LAN, Tailcat) for transport negotiation. */
+  getMobileEndpoints?: () => Promise<{
+    addresses: MobileAddress[];
+    port: number;
+    tailcatAddress?: string;
+  }>;
   sendTestPush?: (opts?: { title?: string; body?: string }) => Promise<unknown>;
   readFilePreview?: (
     filePath: string,
@@ -482,7 +491,7 @@ export class ControlServer {
   }
 
   private createRequestHandler(
-    authenticate: (bearer: string) => AuthResult | null,
+    authenticate: (bearer: string, transport?: MobileTransport) => AuthResult | null,
     opts: { mobile: boolean } = { mobile: false }
   ): http.RequestListener {
     return async (req, res) => {
@@ -526,11 +535,18 @@ export class ControlServer {
       };
 
       const url = new URL(req.url || '/', 'http://127.0.0.1');
+      const requestTransport: MobileTransport | undefined = opts.mobile
+        ? classifyRequestTransport(req.socket.remoteAddress, req.headers['x-superharness-transport'])
+        : undefined;
 
       // Pairing routes are the only unauthenticated ones, and only on the phone listener.
       const pairing = this.hooks.pairing;
       if (opts.mobile && pairing && url.pathname === '/api/pair/info' && req.method === 'GET') {
-        sendJson({ ...pairing.info(), protocolVersion: MOBILE_PROTOCOL_VERSION });
+        sendJson({
+          ...pairing.info(),
+          protocolVersion: MOBILE_PROTOCOL_VERSION,
+          detectedTransport: requestTransport,
+        });
         return;
       }
       if (opts.mobile && pairing && url.pathname === '/api/pair' && req.method === 'POST') {
@@ -549,15 +565,22 @@ export class ControlServer {
           sendJson({ ok: false, error: 'Invalid request body' }, 400);
           return;
         }
-        const result = pairing.attempt(body, req.socket.remoteAddress || 'unknown');
-        console.log(`[ControlServer] /api/pair from ${req.socket.remoteAddress} → ${result.status}`);
+        const result = pairing.attempt(body, req.socket.remoteAddress || 'unknown', requestTransport);
+        console.log(
+          `[ControlServer] /api/pair from ${req.socket.remoteAddress} (${requestTransport ?? 'unknown'}) → ${result.status}`
+        );
+        if (result.status === 200 && this.hooks.getMobileEndpoints) {
+          const endpoints = await this.hooks.getMobileEndpoints().catch(() => undefined);
+          sendJson({ ...result.body, ...(endpoints ? { endpoints } : {}) }, result.status);
+          return;
+        }
         sendJson(result.body, result.status);
         return;
       }
 
       const authHeader = String(req.headers.authorization || '');
       const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-      const authResult = bearer ? authenticate(bearer) : null;
+      const authResult = bearer ? authenticate(bearer, requestTransport) : null;
       if (!authResult) {
         sendJson({ error: 'Unauthorized' }, 401);
         return;
@@ -756,9 +779,12 @@ export class ControlServer {
                 .map((s) => s.id),
             ])
           ).sort();
-          const [usage, catalog] = await Promise.all([
+          const [usage, catalog, mobileEndpoints] = await Promise.all([
             this.hooks.getUsage ? this.hooks.getUsage(false).catch(() => undefined) : Promise.resolve(undefined),
             this.hooks.getCatalog ? this.hooks.getCatalog(false).catch(() => undefined) : Promise.resolve(undefined),
+            opts.mobile && this.hooks.getMobileEndpoints
+              ? this.hooks.getMobileEndpoints().catch(() => undefined)
+              : Promise.resolve(undefined),
           ]);
           sendJson({
             protocolVersion: MOBILE_PROTOCOL_VERSION,
@@ -769,6 +795,8 @@ export class ControlServer {
             state: redactStateForClients(this.store.getState()),
             usage,
             catalog,
+            ...(requestTransport ? { transport: requestTransport } : {}),
+            ...(mobileEndpoints ? { mobileEndpoints } : {}),
           });
           return;
         }
@@ -1369,9 +1397,9 @@ export class ControlServer {
       const legacyToken = cfg.token;
       const srv = http.createServer(
         this.createRequestHandler(
-          (bearer) =>
+          (bearer, transport) =>
             this.hooks.pairing
-              ? this.hooks.pairing.authenticate(bearer, legacyToken)
+              ? this.hooks.pairing.authenticate(bearer, legacyToken, transport)
               : legacyToken && bearer === legacyToken
                 ? { kind: 'legacy' }
                 : null,

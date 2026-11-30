@@ -20,7 +20,10 @@
 		2F4EAB6F8A71F118353BA8BC /* DesignSystemCatalogView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4CF1A456E5B5974658EE650D /* DesignSystemCatalogView.swift */; };
 		3064B4B9FD999DF4903D6406 /* UnifiedModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5AF23DE67DEC4BC7BCD02FE3 /* UnifiedModels.swift */; };
 		333CD61BC2E508702C671EBF /* DesignTokens.swift in Sources */ = {isa = PBXBuildFile; fileRef = E96979DF16520EDF4CA5B1E3 /* DesignTokens.swift */; };
+		3BA64CAC408C1C690AC34CDE /* TailcatTunnel.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9E60C2542DCB9551CCD7C45 /* TailcatTunnel.swift */; };
 		3BC8DEBECAACCE35901CB4F4 /* SessionDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C86DC35E20AE64E921325ED /* SessionDetailView.swift */; };
+		41D1886C5F09E1168F6EF55A /* TailcatKit in Frameworks */ = {isa = PBXBuildFile; productRef = 27031B7DCCCED85E623316B9 /* TailcatKit */; };
+		434D2CB5130DDAF2F4D52250 /* SiteScreenshotTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D2AA863736E846F362ED91 /* SiteScreenshotTests.swift */; };
 		589B5CBA382148223528629F /* MarkdownRendererTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F2FD73070D3FD8CCBF7ADC3 /* MarkdownRendererTests.swift */; };
 		641F180A4937B2B8F8D6A4B9 /* HarnessUpdateRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97B83B932E07A08BFBF624EC /* HarnessUpdateRow.swift */; };
 		6DB4EC6056EC873D7153805C /* ComposerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 28A6445834AB007663A5F452 /* ComposerView.swift */; };
@@ -35,6 +38,7 @@
 		AADC6F8FE5E48F5FAF0F0861 /* DesktopBrowser.swift in Sources */ = {isa = PBXBuildFile; fileRef = 030F691EA46A8A00C461D4FD /* DesktopBrowser.swift */; };
 		ACA3E568707B33B147D52947 /* DictationController.swift in Sources */ = {isa = PBXBuildFile; fileRef = BEB22201F11A8A2983A53F4F /* DictationController.swift */; };
 		ADD714F564383E54EF5B8B81 /* LiveE2ETests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1095336CFF8AE462BB2B21A /* LiveE2ETests.swift */; };
+		B36699D785D2AFBB19569AB8 /* TailcatTransportTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F42838CFEAC9CD89F37D29D4 /* TailcatTransportTests.swift */; };
 		BF59EED4F0E8348DB67D3361 /* SuperHarnessMark.swift in Sources */ = {isa = PBXBuildFile; fileRef = 21967B86378726819726498F /* SuperHarnessMark.swift */; };
 		C14594C3E11AF45391F16AFD /* PairingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 446F83211E74E0622B22A911 /* PairingView.swift */; };
 		C303B32C1FC3946E71CA10C0 /* SSEParserTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D0A6E42E4F447EA38EFC0CF /* SSEParserTests.swift */; };
@@ -100,23 +104,39 @@
 		AEC979A2F98EABAB2973B321 /* MarkdownRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownRenderer.swift; sourceTree = "<group>"; };
 		B2CF83C5F080B19E9BD84B9F /* UsageSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UsageSheetView.swift; sourceTree = "<group>"; };
 		BEB22201F11A8A2983A53F4F /* DictationController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DictationController.swift; sourceTree = "<group>"; };
+		C9E60C2542DCB9551CCD7C45 /* TailcatTunnel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TailcatTunnel.swift; sourceTree = "<group>"; };
 		D0FA9A134E448ABB74F5E662 /* PairingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingTests.swift; sourceTree = "<group>"; };
 		DA90424201ECEA79B20ABCB0 /* SkeletonViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SkeletonViews.swift; sourceTree = "<group>"; };
 		E6426621CF77E0D00CE20ED2 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		E660C8A1CCFE544CBA9C128B /* PairingClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingClient.swift; sourceTree = "<group>"; };
+		E8D2AA863736E846F362ED91 /* SiteScreenshotTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SiteScreenshotTests.swift; sourceTree = "<group>"; };
 		E96979DF16520EDF4CA5B1E3 /* DesignTokens.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesignTokens.swift; sourceTree = "<group>"; };
 		EC81BA786656690D2B549EC6 /* HostConnectionSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostConnectionSheet.swift; sourceTree = "<group>"; };
 		EDDA3BBC15E9D4BDB8FA97EB /* DraftChatView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DraftChatView.swift; sourceTree = "<group>"; };
 		F2D219A7D39171E0D3C3E69E /* PerfLogger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerfLogger.swift; sourceTree = "<group>"; };
+		F42838CFEAC9CD89F37D29D4 /* TailcatTransportTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TailcatTransportTests.swift; sourceTree = "<group>"; };
 		F9878A30B6C69BE537E80FCA /* UnifiedModelsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UnifiedModelsTests.swift; sourceTree = "<group>"; };
+		F9AFDD5B44ABF1DCB77208E2 /* TailcatKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = TailcatKit; path = Packages/TailcatKit; sourceTree = SOURCE_ROOT; };
 		FDA4F120699CEE741D48D4A1 /* SuperHarnessTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = SuperHarnessTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		7AC93A10C60A57520CA11ED9 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				41D1886C5F09E1168F6EF55A /* TailcatKit in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
 		0802FF5403F314A05275D6AC /* SuperHarnessUITests */ = {
 			isa = PBXGroup;
 			children = (
 				A1095336CFF8AE462BB2B21A /* LiveE2ETests.swift */,
+				E8D2AA863736E846F362ED91 /* SiteScreenshotTests.swift */,
 			);
 			path = SuperHarnessUITests;
 			sourceTree = "<group>";
@@ -225,6 +245,7 @@
 				6F2FD73070D3FD8CCBF7ADC3 /* MarkdownRendererTests.swift */,
 				D0FA9A134E448ABB74F5E662 /* PairingTests.swift */,
 				1D0A6E42E4F447EA38EFC0CF /* SSEParserTests.swift */,
+				F42838CFEAC9CD89F37D29D4 /* TailcatTransportTests.swift */,
 				F9878A30B6C69BE537E80FCA /* UnifiedModelsTests.swift */,
 			);
 			path = SuperHarnessTests;
@@ -249,6 +270,7 @@
 				9382D72BC4B46BF9F35F9BD5 /* PushManager.swift */,
 				5DE6A3D1DC0475E5ED214AE8 /* SSEClient.swift */,
 				5F708471A80436ECDA9FC8BC /* SuperHarnessClient.swift */,
+				C9E60C2542DCB9551CCD7C45 /* TailcatTunnel.swift */,
 			);
 			path = Networking;
 			sourceTree = "<group>";
@@ -264,6 +286,7 @@
 		DE087CBD3CD6A97EC6DDEDB8 = {
 			isa = PBXGroup;
 			children = (
+				F29821603E78DC118E575D69 /* Packages */,
 				37DED27EB19E614DE6CCF741 /* SuperHarness */,
 				9C98BF8EA0FA08FBA9ED516A /* SuperHarnessTests */,
 				0802FF5403F314A05275D6AC /* SuperHarnessUITests */,
@@ -278,6 +301,14 @@
 				2C3BE61300B275C4E032407E /* NewSessionSheet.swift */,
 			);
 			path = Draft;
+			sourceTree = "<group>";
+		};
+		F29821603E78DC118E575D69 /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				F9AFDD5B44ABF1DCB77208E2 /* TailcatKit */,
+			);
+			path = Packages;
 			sourceTree = "<group>";
 		};
 		FA59D1CE0F12416BD0082B2D /* Views */ = {
@@ -326,6 +357,7 @@
 			buildPhases = (
 				DA81D0E5FF177BEC98B6C85B /* Sources */,
 				EE077444D69BA1E0A3B87489 /* Resources */,
+				7AC93A10C60A57520CA11ED9 /* Frameworks */,
 			);
 			buildRules = (
 			);
@@ -333,6 +365,7 @@
 			);
 			name = SuperHarness;
 			packageProductDependencies = (
+				27031B7DCCCED85E623316B9 /* TailcatKit */,
 			);
 			productName = SuperHarness;
 			productReference = 76FC82ADDCBADAFE8A4E8FF7 /* SuperHarness.app */;
@@ -389,6 +422,9 @@
 			);
 			mainGroup = DE087CBD3CD6A97EC6DDEDB8;
 			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				09962499796EAFB65179A3BF /* XCLocalSwiftPackageReference "Packages/TailcatKit" */,
+			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 0F937894BC1172D45D0DF23A /* Products */;
 			projectDirPath = "";
@@ -421,6 +457,7 @@
 				589B5CBA382148223528629F /* MarkdownRendererTests.swift in Sources */,
 				96B9C33989460BE1D4DFAB01 /* PairingTests.swift in Sources */,
 				C303B32C1FC3946E71CA10C0 /* SSEParserTests.swift in Sources */,
+				B36699D785D2AFBB19569AB8 /* TailcatTransportTests.swift in Sources */,
 				A0F1B37D28CBAF95418A00C2 /* UnifiedModelsTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -430,6 +467,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				ADD714F564383E54EF5B8B81 /* LiveE2ETests.swift in Sources */,
+				434D2CB5130DDAF2F4D52250 /* SiteScreenshotTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -467,6 +505,7 @@
 				9245ACE801E49716AD3E292D /* SuperHarnessApp.swift in Sources */,
 				C95A2EB7C312F305BED1B4E7 /* SuperHarnessClient.swift in Sources */,
 				BF59EED4F0E8348DB67D3361 /* SuperHarnessMark.swift in Sources */,
+				3BA64CAC408C1C690AC34CDE /* TailcatTunnel.swift in Sources */,
 				3064B4B9FD999DF4903D6406 /* UnifiedModels.swift in Sources */,
 				0294F0FCDCA6909757BCC38D /* UsageSheetView.swift in Sources */,
 			);
@@ -775,6 +814,20 @@
 			defaultConfigurationName = Debug;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		09962499796EAFB65179A3BF /* XCLocalSwiftPackageReference "Packages/TailcatKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/TailcatKit;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		27031B7DCCCED85E623316B9 /* TailcatKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = TailcatKit;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = B99AC43C4936B7ADDEA35B8D /* Project object */;
 }

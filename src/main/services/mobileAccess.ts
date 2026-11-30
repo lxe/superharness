@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import { promisify } from 'node:util';
-import type { MobileAddress } from '../../shared/types';
+import type { MobileAddress, MobileTransport } from '../../shared/types';
 
 const execFileAsync = promisify(execFile);
 
@@ -18,6 +18,37 @@ const IGNORED_IFACE =
 function isTailscaleIPv4(ip: string): boolean {
   const [a, b] = ip.split('.').map(Number);
   return a === 100 && b >= 64 && b <= 127;
+}
+
+function isTailscaleIPv6(ip: string): boolean {
+  return ip.toLowerCase().startsWith('fd7a:115c:a1e0:');
+}
+
+function isLoopbackAddress(ip: string): boolean {
+  return ip === '127.0.0.1' || ip === '::1' || ip.startsWith('127.');
+}
+
+/**
+ * Classifies how an incoming mobile HTTP request reached this desktop:
+ *   - Tailscale CGNAT (100.64.0.0/10) or fd7a:115c:a1e0::/48 -> 'tailscale'
+ *   - Loopback (127.0.0.1 / ::1) -> 'tailcat' (local `tailcat serve` tunnel proxy)
+ *   - Private RFC1918 LAN IP -> 'lan' (unless explicitly overridden)
+ *   - Fallback -> header hint if valid, else 'tailcat'
+ */
+export function classifyRequestTransport(
+  remoteAddress: string | undefined,
+  headerTransport?: string | string[] | undefined
+): MobileTransport {
+  const raw = (remoteAddress || '').trim();
+  const ip = raw.startsWith('::ffff:') ? raw.slice(7) : raw;
+  const rawHint = Array.isArray(headerTransport) ? headerTransport[0] : headerTransport;
+  const hint =
+    rawHint === 'tailscale' || rawHint === 'tailcat' || rawHint === 'lan' ? rawHint : undefined;
+
+  if (ip && (isTailscaleIPv4(ip) || isTailscaleIPv6(ip))) return 'tailscale';
+  if (ip && isLoopbackAddress(ip)) return hint ?? 'tailcat';
+  if (ip && isPrivateIPv4(ip)) return 'lan';
+  return hint ?? 'tailcat';
 }
 
 function isPrivateIPv4(ip: string): boolean {
@@ -119,10 +150,12 @@ export function buildPairingUrl(p: {
   port: number;
   code: string;
   hosts: string[];
+  tailcatAddress?: string;
 }): string {
   const enc = encodeURIComponent;
+  const tcPart = p.tailcatAddress?.trim() ? `&tc=${enc(p.tailcatAddress.trim())}` : '';
   return (
     `superharness://pair?v=1&name=${enc(p.name)}&id=${enc(p.hostId)}&port=${p.port}` +
-    `&code=${enc(p.code)}&hosts=${enc(p.hosts.join(','))}`
+    `&code=${enc(p.code)}&hosts=${enc(p.hosts.join(','))}${tcPart}`
   );
 }

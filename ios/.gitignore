@@ -7,3 +7,6 @@ DerivedData/
 # Bootstrap & runner temp files
 .*-prompt.txt
 .agy-*
+
+# Built binary archive (rebuild with ios/scripts/build-tailcat-xcframework.sh)
+Packages/TailcatKit/CTailcat.xcframework/

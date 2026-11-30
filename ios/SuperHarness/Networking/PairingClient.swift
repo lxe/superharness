@@ -3,7 +3,7 @@ import Foundation
 // MARK: - Pairing link (the desktop's QR code)
 
 /// The contents of the desktop's pairing QR code:
-/// `superharness://pair?v=1&name=<desktop name>&id=<hostId>&port=<port>&code=<6 digits>&hosts=<a,b,c>`.
+/// `superharness://pair?v=1&name=<desktop name>&id=<hostId>&port=<port>&code=<6 digits>&hosts=<a,b,c>&tc=<tc...>`.
 public struct PairingLink: Equatable, Sendable {
     public static let supportedVersion = 1
     public static let defaultPort = 47890
@@ -15,6 +15,26 @@ public struct PairingLink: Equatable, Sendable {
     public var code: String
     /// Addresses to try, best first (Tailscale name, Tailscale IP, LAN IP).
     public var hosts: [String]
+    /// Optional persistent Tailcat address (`tc...`) for zero-config encrypted negotiation & fallback.
+    public var tailcatAddress: String?
+
+    public init(
+        version: Int,
+        hostName: String,
+        hostId: String,
+        port: Int,
+        code: String,
+        hosts: [String],
+        tailcatAddress: String? = nil
+    ) {
+        self.version = version
+        self.hostName = hostName
+        self.hostId = hostId
+        self.port = port
+        self.code = code
+        self.hosts = hosts
+        self.tailcatAddress = tailcatAddress
+    }
 
     public enum ParseError: Error, Equatable, LocalizedError, Sendable {
         case notAPairingCode
@@ -58,7 +78,9 @@ public struct PairingLink: Equatable, Sendable {
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        guard !hosts.isEmpty else { return .failure(.missingAddresses) }
+        let tcRaw = values["tc"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tailcatAddress = (tcRaw?.isEmpty == false) ? tcRaw : nil
+        guard !hosts.isEmpty || tailcatAddress != nil else { return .failure(.missingAddresses) }
 
         let port = Int(values["port"] ?? "").flatMap { (1...65535).contains($0) ? $0 : nil } ?? defaultPort
         return .success(PairingLink(
@@ -67,7 +89,8 @@ public struct PairingLink: Equatable, Sendable {
             hostId: values["id"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
             port: port,
             code: code,
-            hosts: hosts
+            hosts: hosts,
+            tailcatAddress: tailcatAddress
         ))
     }
 
@@ -129,13 +152,22 @@ public struct PairInfo: Codable, Equatable, Sendable {
     public var hostName: String?
     public var version: String?
     public var pairingOpen: Bool?
+    public var detectedTransport: MobileTransport?
 
-    public init(ok: Bool = true, hostId: String? = nil, hostName: String? = nil, version: String? = nil, pairingOpen: Bool? = nil) {
+    public init(
+        ok: Bool = true,
+        hostId: String? = nil,
+        hostName: String? = nil,
+        version: String? = nil,
+        pairingOpen: Bool? = nil,
+        detectedTransport: MobileTransport? = nil
+    ) {
         self.ok = ok
         self.hostId = hostId
         self.hostName = hostName
         self.version = version
         self.pairingOpen = pairingOpen
+        self.detectedTransport = detectedTransport
     }
 }
 
@@ -146,6 +178,34 @@ public struct PairGrant: Equatable, Sendable {
     public var hostName: String
     /// The address that answered, saved as the host address.
     public var baseURL: URL
+    /// Negotiated transport (`tailscale`, `tailcat`, or `lan`).
+    public var transport: MobileTransport
+    /// Persistent Tailcat address (`tc...`) reported by QR or desktop endpoints.
+    public var tailcatAddress: String?
+    /// Desktop's mobile API port.
+    public var remotePort: Int
+    /// All direct candidate base URLs (Tailscale + LAN) for future auto-negotiation.
+    public var candidateURLs: [String]
+
+    public init(
+        token: String,
+        hostId: String,
+        hostName: String,
+        baseURL: URL,
+        transport: MobileTransport? = nil,
+        tailcatAddress: String? = nil,
+        remotePort: Int? = nil,
+        candidateURLs: [String] = []
+    ) {
+        self.token = token
+        self.hostId = hostId
+        self.hostName = hostName
+        self.baseURL = baseURL
+        self.transport = transport ?? MobileTransport.classify(url: baseURL)
+        self.tailcatAddress = tailcatAddress
+        self.remotePort = remotePort ?? baseURL.port ?? PairingLink.defaultPort
+        self.candidateURLs = candidateURLs
+    }
 }
 
 public enum PairingError: Error, Equatable, LocalizedError, Sendable {
@@ -263,6 +323,8 @@ public struct HTTPPairingService: PairingServiceProtocol {
             var token: String?
             var hostId: String?
             var hostName: String?
+            var transport: MobileTransport?
+            var endpoints: MobileEndpointsSnapshot?
             var error: String?
         }
         let parsed = try? JSONDecoder().decode(Body.self, from: body)
@@ -271,7 +333,16 @@ public struct HTTPPairingService: PairingServiceProtocol {
             guard parsed?.ok != false, let token = parsed?.token, !token.isEmpty else {
                 throw PairingError.server(parsed?.error ?? "The desktop’s reply had no token in it.")
             }
-            return PairGrant(token: token, hostId: parsed?.hostId ?? "", hostName: parsed?.hostName ?? "", baseURL: baseURL)
+            return PairGrant(
+                token: token,
+                hostId: parsed?.hostId ?? "",
+                hostName: parsed?.hostName ?? "",
+                baseURL: baseURL,
+                transport: parsed?.transport,
+                tailcatAddress: parsed?.endpoints?.tailcatAddress,
+                remotePort: parsed?.endpoints?.port,
+                candidateURLs: parsed?.endpoints?.directCandidateURLStrings ?? []
+            )
         case 401, 403:
             throw PairingError.wrongCode(parsed?.error)
         case 429:

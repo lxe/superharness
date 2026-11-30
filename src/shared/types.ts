@@ -430,6 +430,8 @@ export interface FilePreviewData {
   error?: string;
 }
 
+export type MobileTransport = 'tailscale' | 'tailcat' | 'lan';
+
 export interface MobileApiSettings {
   enabled: boolean;
   bindHost: string;
@@ -442,11 +444,20 @@ export interface MobileApiSettings {
   pairedDevices?: PairedDevice[];
   /** Name phones show for this desktop (pairing prompt, Bonjour). Empty: the computer's name. */
   hostName?: string;
+  /** Expose the phone API over Tailcat (zero-config encrypted tunnel, default: true). */
+  tailcat?: boolean;
 }
 
 export interface MobileAddress {
   address: string;
-  kind: 'tailscale-dns' | 'tailscale-ip' | 'lan';
+  kind: 'tailscale-dns' | 'tailscale-ip' | 'lan' | 'tailcat';
+}
+
+export interface TailcatStatus {
+  enabled: boolean;
+  phase: 'stopped' | 'starting' | 'running' | 'error';
+  address?: string;
+  error?: string;
 }
 
 export interface MobileAccessInfo {
@@ -457,6 +468,7 @@ export interface MobileAccessInfo {
   listeningPort: number;
   addresses: MobileAddress[];
   bonjour: boolean;
+  tailcat?: TailcatStatus;
 }
 
 export interface PairingSession {
@@ -465,10 +477,11 @@ export interface PairingSession {
   url: string;
   qrDataUrl: string;
   hosts: string[];
+  tailcatAddress?: string;
 }
 
 export type PairingEvent =
-  | { type: 'paired'; device: { id: string; name: string } }
+  | { type: 'paired'; device: { id: string; name: string; transport?: MobileTransport } }
   | { type: 'closed'; reason: 'expired' | 'too_many_attempts' | 'cancelled' | 'paired' };
 
 export interface PairedDevice {
@@ -478,6 +491,8 @@ export interface PairedDevice {
   tokenHash: string;
   createdAt: number;
   lastSeenAt?: number;
+  /** Active/last-seen transport negotiated by this phone ('tailscale', 'tailcat', or 'lan'). */
+  transport?: MobileTransport;
 }
 
 export type DictationMode = 'external' | 'local';

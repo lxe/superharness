@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import type {
   MobileApiSettings,
+  MobileTransport,
   PairedDevice,
   PairingEvent,
   SuperHarnessSettings,
@@ -33,7 +34,16 @@ export interface PairingCode {
 }
 
 export type PairAttemptResult =
-  | { status: 200; body: { ok: true; token: string; hostId: string; hostName: string } }
+  | {
+      status: 200;
+      body: {
+        ok: true;
+        token: string;
+        hostId: string;
+        hostName: string;
+        transport?: MobileTransport;
+      };
+    }
   | { status: 401 | 429 | 400; body: { ok: false; error: string } };
 
 export type AuthResult = { kind: 'legacy' } | { kind: 'device'; deviceId: string };
@@ -164,7 +174,8 @@ export class PairingService {
   /** Handles POST /api/pair. */
   attempt(
     body: { code?: unknown; deviceName?: unknown; deviceId?: unknown },
-    address: string
+    address: string,
+    transport?: MobileTransport
   ): PairAttemptResult {
     if (this.rateLimited(address)) {
       return { status: 429, body: { ok: false, error: 'Too many attempts. Wait a minute and try again.' } };
@@ -199,12 +210,14 @@ export class PairingService {
     this.clearActive();
     const token = crypto.randomBytes(32).toString('hex');
     const now = this.now();
+    const resolvedTransport: MobileTransport = transport ?? 'tailcat';
     const device: PairedDevice = {
       id: deviceId,
       name: deviceName || 'iPhone',
       tokenHash: hashToken(token),
       createdAt: now,
       lastSeenAt: now,
+      transport: resolvedTransport,
     };
     const hostId = this.hostId();
     const others = (this.mobile()?.pairedDevices ?? []).filter((d) => d.id !== deviceId);
@@ -212,16 +225,27 @@ export class PairingService {
     if (replaced) this.opts.onRevoke?.(deviceId);
     this.updateMobile({ pairedDevices: [...others, device] });
     this.lastSeenWritten.set(deviceId, now);
-    this.opts.onEvent?.({ type: 'paired', device: { id: device.id, name: device.name } });
+    this.opts.onEvent?.({
+      type: 'paired',
+      device: { id: device.id, name: device.name, transport: resolvedTransport },
+    });
     this.opts.onEvent?.({ type: 'closed', reason: 'paired' });
-    return { status: 200, body: { ok: true, token, hostId, hostName: this.hostName } };
+    return {
+      status: 200,
+      body: { ok: true, token, hostId, hostName: this.hostName, transport: resolvedTransport },
+    };
   }
 
   /**
    * Checks a Bearer token against the legacy shared token and every paired device. Updates the
-   * device's lastSeenAt (at most every two minutes, so requests don't rewrite settings).
+   * device's lastSeenAt (at most every two minutes, so requests don't rewrite settings) and updates
+   * its active transport immediately whenever the phone switches between Tailscale, Tailcat, and LAN.
    */
-  authenticate(bearer: string, legacyToken: string | undefined): AuthResult | null {
+  authenticate(
+    bearer: string,
+    legacyToken: string | undefined,
+    transport?: MobileTransport
+  ): AuthResult | null {
     if (!bearer) return null;
     if (legacyToken && safeEqual(bearer, legacyToken)) return { kind: 'legacy' };
     const hash = hashToken(bearer);
@@ -230,10 +254,15 @@ export class PairingService {
     if (!device) return null;
     const t = this.now();
     const last = this.lastSeenWritten.get(device.id) ?? device.lastSeenAt ?? 0;
-    if (t - last >= LAST_SEEN_THROTTLE_MS) {
+    const transportChanged = Boolean(transport && device.transport !== transport);
+    if (transportChanged || t - last >= LAST_SEEN_THROTTLE_MS) {
       this.lastSeenWritten.set(device.id, t);
       this.updateMobile({
-        pairedDevices: devices.map((d) => (d.id === device.id ? { ...d, lastSeenAt: t } : d)),
+        pairedDevices: devices.map((d) =>
+          d.id === device.id
+            ? { ...d, lastSeenAt: t, ...(transport ? { transport } : {}) }
+            : d
+        ),
       });
     }
     return { kind: 'device', deviceId: device.id };

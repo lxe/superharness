@@ -27,6 +27,7 @@ import { checkDictationServer, transcribeAudio } from './services/dictation';
 import { LocalDictationService } from './services/localDictation';
 import { PairingService } from './services/pairing';
 import { BonjourAdvertiser } from './services/bonjourAdvertiser';
+import { TailcatService } from './services/tailcatService';
 import { buildPairingUrl, defaultDesktopName, mobileAddresses } from './services/mobileAccess';
 import QRCode from 'qrcode';
 
@@ -352,6 +353,21 @@ void defaultDesktopName().then((name) => {
   void syncBonjour();
 });
 const bonjourAdvertiser = new BonjourAdvertiser();
+const tailcatService = new TailcatService({
+  onChange: (st) => {
+    if (st.phase === 'running') {
+      console.log('[Tailcat] tunnel ready (address hidden)');
+    } else if (st.phase === 'error' && st.error) {
+      console.warn('[Tailcat] error:', st.error);
+    }
+  },
+});
+async function syncTailcat(): Promise<void> {
+  const mobile = store.getState().settings.mobileApi;
+  const port = controlServer.mobilePort;
+  const enabled = Boolean(mobile?.enabled && port > 0 && mobile.tailcat !== false);
+  await tailcatService.sync({ enabled, port });
+}
 let mobileAddressCache: { at: number; list: MobileAddress[] } | null = null;
 async function getMobileAddressesCached(force = false): Promise<MobileAddress[]> {
   if (!force && mobileAddressCache && Date.now() - mobileAddressCache.at < 15_000) return mobileAddressCache.list;
@@ -764,6 +780,11 @@ const controlServer = new ControlServer(
       }
     },
     getActiveWorkingSessionIds: () => getActiveWorkingSessionIds(),
+    getMobileEndpoints: async () => ({
+      addresses: await getMobileAddressesCached(),
+      port: controlServerRef?.mobilePort ?? 0,
+      tailcatAddress: tailcatService.getAddress(),
+    }),
     restartApp: async (opts) => scheduleDetachedRestart(opts),
     refreshSummaries: async (opts) => sessionSummarizer.refresh(opts),
     getSummaries: () => sessionSummarizer.getAll(),
@@ -883,7 +904,10 @@ store.subscribe((state) => {
   broadcastToRenderer('sh:state-changed', state);
   controlServer.broadcastEvent('state', state);
   schedulePolling(state.settings.pollIntervalMs);
-  void controlServer.syncMobileListener(state.settings.mobileApi).then(() => syncBonjour());
+  void controlServer.syncMobileListener(state.settings.mobileApi).then(() => {
+    void syncBonjour();
+    void syncTailcat();
+  });
 });
 
 function schedulePolling(intervalMs: number): void {
@@ -1242,15 +1266,31 @@ function registerIpcHandlers(): void {
     listeningPort: controlServer.mobilePort,
     addresses: await getMobileAddressesCached(true),
     bonjour: bonjourAdvertiser.active,
+    tailcat: tailcatService.getStatus(),
   }));
   ipcMain.handle('sh:pairing-open', async (): Promise<PairingSession | { error: string }> => {
     const port = controlServer.mobilePort;
     if (!port) return { error: 'Turn on “Allow phones to connect” first.' };
+    const mobile = store.getState().settings.mobileApi;
+    if (mobile?.tailcat !== false) {
+      if (tailcatService.getStatus().phase === 'stopped') {
+        void syncTailcat();
+      }
+      await tailcatService.waitUntilReady(4000);
+    }
     const hosts = (await getMobileAddressesCached()).map((a) => a.address);
+    const tailcatAddress = tailcatService.getAddress();
     const { code, expiresAt } = pairingService.open();
-    const url = buildPairingUrl({ name: pairingService.hostName, hostId: pairingService.hostId(), port, code, hosts });
+    const url = buildPairingUrl({
+      name: pairingService.hostName,
+      hostId: pairingService.hostId(),
+      port,
+      code,
+      hosts,
+      tailcatAddress,
+    });
     const qrDataUrl = await QRCode.toDataURL(url, { errorCorrectionLevel: 'M', margin: 1, width: 360 });
-    return { code, expiresAt, url, qrDataUrl, hosts };
+    return { code, expiresAt, url, qrDataUrl, hosts, tailcatAddress };
   });
   ipcMain.handle('sh:pairing-close', async () => pairingService.close('cancelled'));
   ipcMain.handle('sh:revoke-device', async (_ev, deviceId: string) => pairingService.revoke(deviceId));
@@ -1447,6 +1487,7 @@ app.whenReady().then(async () => {
   await controlServer.start();
   await controlServer.syncMobileListener(store.getState().settings.mobileApi);
   void syncBonjour();
+  void syncTailcat();
   registerIpcHandlers();
   createWindow();
   liveSync.start();
@@ -1482,6 +1523,7 @@ app.whenReady().then(async () => {
 });
 
 app.on('before-quit', () => {
+  tailcatService.stop();
   void localDictation.stop();
 });
 

@@ -44,7 +44,7 @@ public struct PairingView: View {
                 nearbySection
                 manualButton
 
-                Text("Both devices need to be on the same network. Tailscale on both works best: it connects them from anywhere and encrypts the link.")
+                Text("Connects automatically over Tailscale when on the same tailnet, or Tailcat encrypted tunnel from anywhere.")
                     .font(SHTypography.caption)
                     .foregroundStyle(SHColor.inkMuted)
                     .multilineTextAlignment(.center)
@@ -294,7 +294,13 @@ public struct PairingView: View {
     private func handleScanned(_ raw: String) {
         switch PairingLink.parse(raw) {
         case .success(let link):
-            startPairing(candidates: link.candidateBaseURLs, expectedHostId: link.hostId, code: link.code)
+            startPairing(
+                candidates: link.candidateBaseURLs,
+                expectedHostId: link.hostId,
+                code: link.code,
+                tailcatAddress: link.tailcatAddress,
+                remotePort: link.port
+            )
         case .failure(let error):
             errorMessage = error.errorDescription
         }
@@ -315,17 +321,43 @@ public struct PairingView: View {
         }
     }
 
-    private func startPairing(candidates: [URL], expectedHostId: String, code: String) {
+    private func startPairing(
+        candidates: [URL],
+        expectedHostId: String,
+        code: String,
+        tailcatAddress: String? = nil,
+        remotePort: Int? = nil
+    ) {
         isWorking = true
         errorMessage = nil
-        Task { await runPairing(candidates: candidates, expectedHostId: expectedHostId, code: code) }
+        Task {
+            await runPairing(
+                candidates: candidates,
+                expectedHostId: expectedHostId,
+                code: code,
+                tailcatAddress: tailcatAddress,
+                remotePort: remotePort
+            )
+        }
     }
 
-    private func runPairing(candidates: [URL], expectedHostId: String, code: String) async {
+    private func runPairing(
+        candidates: [URL],
+        expectedHostId: String,
+        code: String,
+        tailcatAddress: String? = nil,
+        remotePort: Int? = nil
+    ) async {
         isWorking = true
         workingLabel = "Pairing…"
         do {
-            try await store.pair(candidates: candidates, expectedHostId: expectedHostId, code: code)
+            try await store.pair(
+                candidates: candidates,
+                expectedHostId: expectedHostId,
+                code: code,
+                tailcatAddress: tailcatAddress,
+                remotePort: remotePort
+            )
         } catch {
             errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }

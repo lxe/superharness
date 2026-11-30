@@ -8,17 +8,55 @@ public struct PairedMachine: Codable, Identifiable, Equatable, Sendable {
     public var id: String
     public var name: String
     public var urlString: String
+    /// Persistent Tailcat address (`tc...`) for zero-config encrypted remote access.
+    public var tailcatAddress: String?
+    /// Desktop mobile API port (used when dialing via Tailcat).
+    public var remotePort: Int?
+    /// Direct candidate base URLs (Tailscale DNS/IP and LAN) for automatic transport negotiation.
+    public var candidateURLs: [String]?
+    /// Most recently negotiated transport (`tailscale`, `tailcat`, or `lan`).
+    public var transport: MobileTransport?
 
-    public init(id: String, name: String, urlString: String) {
+    public init(
+        id: String,
+        name: String,
+        urlString: String,
+        tailcatAddress: String? = nil,
+        remotePort: Int? = nil,
+        candidateURLs: [String]? = nil,
+        transport: MobileTransport? = nil
+    ) {
         self.id = id
         self.name = name
         self.urlString = urlString
+        self.tailcatAddress = tailcatAddress
+        self.remotePort = remotePort
+        self.candidateURLs = candidateURLs
+        self.transport = transport
     }
 
-    /// The address without the scheme, e.g. "100.64.0.3:47890".
+    /// The address without the scheme, e.g. "100.64.0.3:47890" (or "Tailcat" when connected via Tailcat).
     public var address: String {
+        if effectiveTransport == .tailcat, tailcatAddress != nil {
+            return "Tailcat encrypted tunnel"
+        }
         guard let url = URL(string: urlString), let host = url.host else { return urlString }
         return url.port.map { "\(host):\($0)" } ?? host
+    }
+
+    /// Resolved transport label (Tailscale when on Tailscale, else Tailcat by default when available, else LAN).
+    public var effectiveTransport: MobileTransport {
+        if let transport { return transport }
+        if let url = URL(string: urlString), MobileTransport.classify(url: url) == .tailscale {
+            return .tailscale
+        }
+        if let tc = tailcatAddress, !tc.isEmpty {
+            return .tailcat
+        }
+        if let url = URL(string: urlString) {
+            return MobileTransport.classify(url: url)
+        }
+        return .tailcat
     }
 
     /// The name to show: the desktop's name, or its address when it has none.

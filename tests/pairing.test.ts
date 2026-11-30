@@ -125,7 +125,10 @@ describe('pairing API', () => {
     expect(JSON.stringify(state)).not.toContain(body.token);
 
     expect((await authed(body.token)).status).toBe(200);
-    expect(events).toContainEqual({ type: 'paired', device: { id: 'dev-1', name: 'lxe iPhone' } });
+    expect(events).toContainEqual({
+      type: 'paired',
+      device: { id: 'dev-1', name: 'lxe iPhone', transport: 'tailcat' },
+    });
     expect(pairing.pairingOpen()).toBe(false);
   });
 

@@ -1972,6 +1972,35 @@ public struct HealthCheckResponse: Codable, Sendable, Equatable {
     }
 }
 
+public struct MobileEndpointAddress: Codable, Sendable, Equatable {
+    public var address: String
+    public var kind: String
+
+    public init(address: String, kind: String) {
+        self.address = address
+        self.kind = kind
+    }
+}
+
+public struct MobileEndpointsSnapshot: Codable, Sendable, Equatable {
+    public var addresses: [MobileEndpointAddress]
+    public var port: Int
+    public var tailcatAddress: String?
+
+    public init(addresses: [MobileEndpointAddress] = [], port: Int = 47890, tailcatAddress: String? = nil) {
+        self.addresses = addresses
+        self.port = port
+        self.tailcatAddress = tailcatAddress
+    }
+
+    public var directCandidateURLStrings: [String] {
+        addresses.compactMap { entry in
+            guard entry.kind != "tailcat" else { return nil }
+            return PairingAddress.baseURL(from: entry.address, defaultPort: port)?.absoluteString
+        }
+    }
+}
+
 public struct BootstrapPayload: Codable, Sendable, Equatable {
     public var protocolVersion: Int?
     public var seq: Int?
@@ -1981,6 +2010,8 @@ public struct BootstrapPayload: Codable, Sendable, Equatable {
     public var state: SuperHarnessState?
     public var usage: UsageSnapshot?
     public var catalog: HarnessCatalog?
+    public var transport: MobileTransport?
+    public var mobileEndpoints: MobileEndpointsSnapshot?
 
     public init(
         protocolVersion: Int? = nil,
@@ -1990,7 +2021,9 @@ public struct BootstrapPayload: Codable, Sendable, Equatable {
         activeWorkingSessionIds: [String]? = nil,
         state: SuperHarnessState? = nil,
         usage: UsageSnapshot? = nil,
-        catalog: HarnessCatalog? = nil
+        catalog: HarnessCatalog? = nil,
+        transport: MobileTransport? = nil,
+        mobileEndpoints: MobileEndpointsSnapshot? = nil
     ) {
         self.protocolVersion = protocolVersion
         self.seq = seq
@@ -2000,6 +2033,8 @@ public struct BootstrapPayload: Codable, Sendable, Equatable {
         self.state = state
         self.usage = usage
         self.catalog = catalog
+        self.transport = transport
+        self.mobileEndpoints = mobileEndpoints
     }
 
     public init(from decoder: Decoder) throws {
@@ -2012,6 +2047,8 @@ public struct BootstrapPayload: Codable, Sendable, Equatable {
         state = try? c.decodeIfPresent(SuperHarnessState.self, forKey: .state)
         usage = try? c.decodeIfPresent(UsageSnapshot.self, forKey: .usage)
         catalog = try? c.decodeIfPresent(HarnessCatalog.self, forKey: .catalog)
+        transport = try? c.decodeIfPresent(MobileTransport.self, forKey: .transport)
+        mobileEndpoints = try? c.decodeIfPresent(MobileEndpointsSnapshot.self, forKey: .mobileEndpoints)
     }
 }
 

@@ -127,19 +127,44 @@ public struct HostConnectionSheet: View {
             if isActive, let message = testResult?.message { return message }
             return machine.address
         }()
+        let transport = isActive ? store.activeTransport : machine.effectiveTransport
+        let transportTint: Color = {
+            switch transport {
+            case .tailscale: return SHColor.accentPrimary
+            case .tailcat: return SHColor.statusSuccess
+            case .lan: return SHColor.inkSecondary
+            }
+        }()
         return HStack(spacing: 4) {
             Button {
                 guard !isActive else { return }
                 Task { await store.switchMachine(to: machine.id) }
             } label: {
                 HStack(spacing: 8) {
-                    iconLabel(
-                        icon: "desktopcomputer",
-                        title: machine.displayName,
-                        detail: detail,
-                        tint: SHColor.inkPrimary,
-                        detailColor: isActive && testResult != nil && !isTesting ? testResultColor : SHColor.inkMuted
-                    )
+                    Image(systemName: "desktopcomputer")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(SHColor.inkPrimary)
+                        .frame(width: Self.iconColumn, alignment: .center)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(machine.displayName)
+                                .font(SHTypography.label)
+                                .foregroundStyle(SHColor.inkPrimary)
+                                .lineLimit(1)
+                            if store.connectionMode != .demo {
+                                Text(transport.label)
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(transportTint)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(transportTint.opacity(0.16), in: Capsule())
+                            }
+                        }
+                        Text(detail)
+                            .font(SHTypography.micro)
+                            .foregroundStyle(isActive && testResult != nil && !isTesting ? testResultColor : SHColor.inkMuted)
+                            .lineLimit(2)
+                    }
                     Spacer(minLength: 8)
                     if let status {
                         HStack(spacing: 5) {

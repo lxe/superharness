@@ -238,6 +238,10 @@ public final class AppStore {
     public private(set) var machines: [PairedMachine] = []
     public private(set) var activeMachineId: String = ""
     public var activeMachine: PairedMachine? { machines.first { $0.id == activeMachineId } }
+    /// Negotiated transport for the active machine (`tailscale`, `tailcat`, or `lan`).
+    public private(set) var activeTransport: MobileTransport = .tailcat
+    @ObservationIgnored private var tailcatProxy: TailcatLoopbackProxy?
+    @ObservationIgnored private var didInitialTransportNegotiation = false
     /// A short line shown above the dock for a moment after the machine changes.
     public private(set) var machineSwitchNotice: String?
     /// The pairing screen shown as a sheet, to pair one more machine.
@@ -801,9 +805,16 @@ public final class AppStore {
             }
         }
 
+        if connectionMode == .live, !hasInjectedClient, !didInitialTransportNegotiation,
+           let machine = activeMachine, !bearerToken.isEmpty {
+            didInitialTransportNegotiation = true
+            await configureLiveTransport(for: machine, token: bearerToken)
+        }
+
         do {
             let payload = try await client.fetchBootstrap()
             applyBootstrap(payload)
+            syncTransportFromBootstrap(payload)
             hasBootstrapped = true
             clearStaleTranscriptActivity()
             Task { [weak self] in await self?.refreshHarnessUpdateJobs() }
@@ -3843,18 +3854,87 @@ public final class AppStore {
         return fresh
     }
 
-    /// Checks which address reaches the desktop, exchanges the 6-digit code for this phone's
+    /// Checks which address reaches the desktop (negotiating Tailscale when both devices share
+    /// a tailnet, otherwise defaulting to Tailcat), exchanges the 6-digit code for this phone's
     /// own token, stores it, and loads the sessions. Throws a `PairingError` to show.
-    public func pair(candidates: [URL], expectedHostId: String, code: String) async throws {
-        let grant = try await PairingFlow.pair(
-            candidates: candidates,
-            expectedHostId: expectedHostId,
-            code: code,
-            deviceName: deviceName,
-            deviceId: deviceId,
-            service: pairingService
-        )
-        await completePairing(grant)
+    public func pair(
+        candidates: [URL],
+        expectedHostId: String,
+        code: String,
+        tailcatAddress: String? = nil,
+        remotePort: Int? = nil
+    ) async throws {
+        let trimmedTC = tailcatAddress?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tcAddr = (trimmedTC?.isEmpty == false) ? trimmedTC : nil
+        let port = remotePort ?? candidates.first?.port ?? PairingLink.defaultPort
+
+        // Start a temporary Tailcat loopback proxy when a `tc...` address is in the QR code so
+        // pairing negotiation works even off-LAN and without system Tailscale installed.
+        var tempProxy: TailcatLoopbackProxy?
+        var proxyURL: URL?
+        if let tcAddr, !usesMockPairing {
+            let proxy = TailcatLoopbackProxy(
+                tailcatAddress: tcAddr,
+                remotePort: UInt16(clamping: port)
+            )
+            if let url = try? await proxy.start() {
+                tempProxy = proxy
+                proxyURL = url
+            }
+        }
+
+        // Preference order: Tailscale (direct tailnet) -> Tailcat (default zero-config) -> LAN.
+        let tailscaleCandidates = candidates.filter { MobileTransport.classify(url: $0) == .tailscale }
+        let lanCandidates = candidates.filter { MobileTransport.classify(url: $0) != .tailscale }
+        var orderedCandidates: [URL] = tailscaleCandidates
+        if let proxyURL { orderedCandidates.append(proxyURL) }
+        orderedCandidates.append(contentsOf: lanCandidates)
+
+        do {
+            let grant = try await PairingFlow.pair(
+                candidates: orderedCandidates,
+                expectedHostId: expectedHostId,
+                code: code,
+                deviceName: deviceName,
+                deviceId: deviceId,
+                service: pairingService
+            )
+            let pairedViaProxy = (proxyURL != nil && grant.baseURL == proxyURL)
+            let mergedCandidates = Array(
+                NSOrderedSet(array: candidates.map(\.absoluteString) + grant.candidateURLs)
+            ).compactMap { $0 as? String }
+            let resolvedTC = grant.tailcatAddress ?? tcAddr
+            let resolvedTransport: MobileTransport = pairedViaProxy
+                ? .tailcat
+                : (grant.transport == .tailscale ? .tailscale : (resolvedTC != nil ? .tailcat : grant.transport))
+
+            // Prefer keeping a non-loopback canonical URL on the machine record alongside tcAddr.
+            let canonicalURLString: String = {
+                if !pairedViaProxy { return grant.baseURL.absoluteString }
+                if let firstDirect = mergedCandidates.first { return firstDirect }
+                return grant.baseURL.absoluteString
+            }()
+
+            var enrichedGrant = grant
+            enrichedGrant.transport = resolvedTransport
+            enrichedGrant.tailcatAddress = resolvedTC
+            enrichedGrant.remotePort = grant.remotePort
+            enrichedGrant.candidateURLs = mergedCandidates
+
+            await completePairing(
+                enrichedGrant,
+                canonicalURLString: canonicalURLString,
+                activeProxy: pairedViaProxy ? tempProxy : nil
+            )
+            if !pairedViaProxy, let tempProxy {
+                await tempProxy.stop()
+            }
+        } catch {
+            if let tempProxy {
+                await tempProxy.stop()
+            }
+            throw error
+        }
     }
 
     /// The desktop's name at an address, for confirming a manually typed address.
@@ -3862,7 +3942,11 @@ public final class AppStore {
         try? await pairingService.info(baseURL: url)
     }
 
-    private func completePairing(_ grant: PairGrant) async {
+    private func completePairing(
+        _ grant: PairGrant,
+        canonicalURLString: String? = nil,
+        activeProxy: TailcatLoopbackProxy? = nil
+    ) async {
         pairedHostName = grant.hostName
         pairedHostId = grant.hostId
         defaults.set(grant.hostName, forKey: StorageKey.pairedHostName)
@@ -3870,30 +3954,176 @@ public final class AppStore {
         pairingNotice = nil
         lastError = nil
 
-        // Pairing again with a desktop updates its entry; a new desktop is added and shown.
+        let storedURL = canonicalURLString ?? grant.baseURL.absoluteString
         let machine = PairedMachine(
             id: grant.hostId.isEmpty ? "legacy-\(UUID().uuidString)" : grant.hostId,
             name: grant.hostName,
-            urlString: grant.baseURL.absoluteString
+            urlString: storedURL,
+            tailcatAddress: grant.tailcatAddress,
+            remotePort: grant.remotePort,
+            candidateURLs: grant.candidateURLs.isEmpty ? nil : grant.candidateURLs,
+            transport: grant.transport
         )
         let isChangingMachine = !activeMachineId.isEmpty && activeMachineId != machine.id
         machines = PairedMachines.upserting(machine, into: machines)
         try? keychain.saveToken(grant.token, for: machine.tokenAccount)
         activeMachineId = machine.id
+        activeTransport = machine.effectiveTransport
         persistMachines()
         isAddMachineSheetPresented = false
         if isChangingMachine {
             resetHostState()
             showMachineNotice(machine.displayName)
         }
-        await applyConnectionSettings(
-            mode: usesMockPairing ? .demo : .live,
-            urlString: grant.baseURL.absoluteString,
-            token: grant.token
-        )
+        if let activeProxy, let liveProxyURL = await activeProxy.proxyURL {
+            if let old = tailcatProxy { await old.stop() }
+            tailcatProxy = activeProxy
+            didInitialTransportNegotiation = true
+            await applyConnectionSettings(
+                mode: usesMockPairing ? .demo : .live,
+                urlString: liveProxyURL.absoluteString,
+                token: grant.token,
+                transport: .tailcat,
+                preserveTailcatProxy: true
+            )
+        } else {
+            didInitialTransportNegotiation = true
+            await applyConnectionSettings(
+                mode: usesMockPairing ? .demo : .live,
+                urlString: storedURL,
+                token: grant.token,
+                transport: grant.transport
+            )
+        }
         Task { [weak self] in await self?.refreshDictationStatus() }
         // The push relay key is derived from the token this phone uses, which just changed.
         PushNotificationCoordinator.shared.syncCurrentTokenIfAvailable()
+    }
+
+    /// Negotiates the active transport for a paired machine:
+    ///   1. If a Tailscale address reaches this desktop (same tailnet) -> use Tailscale.
+    ///   2. Otherwise, if a Tailcat address is available -> use Tailcat by default.
+    ///   3. Otherwise -> fall back to the saved direct URL (LAN).
+    private func configureLiveTransport(for machine: PairedMachine, token: String) async {
+        let allCandidates: [URL] = {
+            var raw = machine.candidateURLs ?? []
+            if !machine.urlString.isEmpty { raw.append(machine.urlString) }
+            var seen = Set<String>()
+            return raw.compactMap { s -> URL? in
+                guard !s.isEmpty, seen.insert(s).inserted else { return nil }
+                return try? LiveSuperHarnessClient.normalizeBaseURL(s)
+            }
+        }()
+        let tailscaleCandidates = allCandidates.filter { MobileTransport.classify(url: $0) == .tailscale }
+        let expectedId = machine.id.hasPrefix("legacy-") ? "" : machine.id
+
+        // 1. Check whether we share a Tailscale network with this desktop.
+        if !tailscaleCandidates.isEmpty {
+            let fastProbe = HTTPPairingService(infoTimeout: 1.4)
+            if let hit = try? await PairingFlow.firstReachable(
+                tailscaleCandidates,
+                expectedHostId: expectedId,
+                service: fastProbe
+            ) {
+                if let old = tailcatProxy {
+                    tailcatProxy = nil
+                    await old.stop()
+                }
+                updateActiveMachineTransport(.tailscale, canonicalURL: hit.url.absoluteString)
+                client = LiveSuperHarnessClient(baseURL: hit.url, token: token, transport: .tailscale)
+                return
+            }
+        }
+
+        // 2. Not on Tailscale (or Tailscale unreachable): use Tailcat by default when available.
+        if let tcAddr = machine.tailcatAddress, !tcAddr.isEmpty {
+            let port = UInt16(clamping: machine.remotePort ?? PairingLink.defaultPort)
+            let proxy: TailcatLoopbackProxy
+            if let existing = tailcatProxy, existing.tailcatAddress == tcAddr, existing.remotePort == port {
+                proxy = existing
+            } else {
+                if let old = tailcatProxy {
+                    tailcatProxy = nil
+                    await old.stop()
+                }
+                proxy = TailcatLoopbackProxy(tailcatAddress: tcAddr, remotePort: port)
+                tailcatProxy = proxy
+            }
+            if let proxyURL = try? await proxy.start() {
+                updateActiveMachineTransport(.tailcat, canonicalURL: nil)
+                client = LiveSuperHarnessClient(baseURL: proxyURL, token: token, transport: .tailcat)
+                return
+            }
+        }
+
+        // 3. Fallback: direct URL (LAN or legacy setup without Tailcat).
+        if let url = try? LiveSuperHarnessClient.normalizeBaseURL(machine.urlString) {
+            let resolved = MobileTransport.classify(url: url)
+            updateActiveMachineTransport(resolved, canonicalURL: nil)
+            client = LiveSuperHarnessClient(baseURL: url, token: token, transport: resolved)
+        }
+    }
+
+    private func updateActiveMachineTransport(_ transport: MobileTransport, canonicalURL: String?) {
+        activeTransport = transport
+        guard let idx = machines.firstIndex(where: { $0.id == activeMachineId }) else { return }
+        var updated = machines[idx]
+        var changed = false
+        if updated.transport != transport {
+            updated.transport = transport
+            changed = true
+        }
+        if let canonicalURL, !canonicalURL.isEmpty, updated.urlString != canonicalURL,
+           !MobileTransport.isLoopbackHost(URL(string: canonicalURL)?.host ?? "") {
+            updated.urlString = canonicalURL
+            changed = true
+        }
+        if changed {
+            machines[idx] = updated
+            persistMachines()
+        }
+    }
+
+    private func syncTransportFromBootstrap(_ payload: BootstrapPayload) {
+        guard let idx = machines.firstIndex(where: { $0.id == activeMachineId }) else { return }
+        var updated = machines[idx]
+        var changed = false
+        if let reported = payload.transport, updated.transport != reported {
+            updated.transport = reported
+            activeTransport = reported
+            changed = true
+        }
+        if let endpoints = payload.mobileEndpoints {
+            if let tc = endpoints.tailcatAddress, !tc.isEmpty, updated.tailcatAddress != tc {
+                updated.tailcatAddress = tc
+                changed = true
+            }
+            if endpoints.port > 0, updated.remotePort != endpoints.port {
+                updated.remotePort = endpoints.port
+                changed = true
+            }
+            let direct = endpoints.directCandidateURLStrings
+            if !direct.isEmpty, updated.candidateURLs != direct {
+                updated.candidateURLs = direct
+                changed = true
+            }
+        }
+        if changed {
+            machines[idx] = updated
+            persistMachines()
+        }
+    }
+
+    /// Re-initializes the Tailcat tunnel promptly after iOS wakes from suspension so stale
+    /// sockets are dropped immediately instead of waiting on TCP timeouts.
+    public func handleSceneActive() async {
+        guard connectionMode == .live, !needsPairing else { return }
+        if let proxy = tailcatProxy {
+            await proxy.reconnect()
+            if sseTask != nil {
+                startEventStream()
+            }
+        }
     }
 
     /// Unpair chosen by the person: tell the desktop to drop this phone, then forget the
@@ -4050,6 +4280,7 @@ public final class AppStore {
         showMachineNotice(notice ?? machine.displayName)
         // Stand-in machines and stand-in pairing (debug, tests) load sample data, not a host.
         let usesSampleData = usesMockMachines || usesMockPairing
+        didInitialTransportNegotiation = false
         await applyConnectionSettings(mode: usesSampleData ? .demo : .live, urlString: machine.urlString, token: token)
         if !usesSampleData {
             Task { [weak self] in await self?.refreshDictationStatus() }
@@ -4097,6 +4328,11 @@ public final class AppStore {
         activeMachineId = ""
         persistMachines()
         stopEventStream()
+        if let oldProxy = tailcatProxy {
+            tailcatProxy = nil
+            Task { await oldProxy.stop() }
+        }
+        didInitialTransportNegotiation = false
         keychain.deleteToken(for: StorageKey.tokenAccount)
         defaults.removeObject(forKey: StorageKey.hostURL)
         defaults.removeObject(forKey: StorageKey.pairedHostName)
@@ -4162,8 +4398,18 @@ public final class AppStore {
         }
     }
 
-    public func applyConnectionSettings(mode: ConnectionMode, urlString: String, token: String) async {
+    public func applyConnectionSettings(
+        mode: ConnectionMode,
+        urlString: String,
+        token: String,
+        transport: MobileTransport? = nil,
+        preserveTailcatProxy: Bool = false
+    ) async {
         stopEventStream()
+        if !preserveTailcatProxy, let old = tailcatProxy {
+            tailcatProxy = nil
+            await old.stop()
+        }
         connectionMode = mode
         hostURLString = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         bearerToken = token
@@ -4194,14 +4440,22 @@ public final class AppStore {
             client = MockSuperHarnessClient()
             connectionHealth = .demo
         case .live:
-            do {
-                let url = try LiveSuperHarnessClient.normalizeBaseURL(hostURLString)
-                client = LiveSuperHarnessClient(baseURL: url, token: token)
+            if !preserveTailcatProxy, let machine = activeMachine, !didInitialTransportNegotiation {
+                didInitialTransportNegotiation = true
                 connectionHealth = .connecting
-            } catch {
-                connectionHealth = .offline(error.localizedDescription)
-                reportError(error)
-                return
+                await configureLiveTransport(for: machine, token: token)
+            } else {
+                do {
+                    let url = try LiveSuperHarnessClient.normalizeBaseURL(hostURLString)
+                    let resolved = transport ?? MobileTransport.classify(url: url)
+                    activeTransport = resolved
+                    client = LiveSuperHarnessClient(baseURL: url, token: token, transport: resolved)
+                    connectionHealth = .connecting
+                } catch {
+                    connectionHealth = .offline(error.localizedDescription)
+                    reportError(error)
+                    return
+                }
             }
         }
 

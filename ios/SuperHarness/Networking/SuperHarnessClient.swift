@@ -157,6 +157,7 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
 
     public let baseURL: URL
     public let clientId: String
+    public let transport: MobileTransport
     private let token: String
     private let session: URLSession
     private let sseClient: SSEClient
@@ -164,7 +165,7 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
     private let encoder: JSONEncoder
     private let lastEventIdBox = LockedEventIdBox()
 
-    private static func makeDedicatedSession() -> URLSession {
+    private static func makeDedicatedSession(transport: MobileTransport) -> URLSession {
         let cfg = URLSessionConfiguration.default
         cfg.httpMaximumConnectionsPerHost = 8
         cfg.waitsForConnectivity = false
@@ -172,19 +173,23 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
         cfg.urlCache = URLCache(memoryCapacity: 16 * 1024 * 1024, diskCapacity: 64 * 1024 * 1024)
         cfg.timeoutIntervalForRequest = 45
         cfg.timeoutIntervalForResource = 120
+        cfg.httpAdditionalHeaders = ["X-SuperHarness-Transport": transport.rawValue]
         return URLSession(configuration: cfg)
     }
 
     public init(
         baseURL: URL,
         token: String,
+        transport: MobileTransport? = nil,
         session: URLSession? = nil,
         clientId: String? = nil,
         defaults: UserDefaults = .standard
     ) {
+        let resolvedTransport = transport ?? MobileTransport.classify(url: baseURL)
         self.baseURL = baseURL
+        self.transport = resolvedTransport
         self.token = token
-        self.session = session ?? Self.makeDedicatedSession()
+        self.session = session ?? Self.makeDedicatedSession(transport: resolvedTransport)
         self.sseClient = SSEClient()
         self.decoder = JSONDecoder()
         self.encoder = JSONEncoder()
