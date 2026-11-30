@@ -174,6 +174,8 @@ describe('push-to-talk key', () => {
     expect(matchesPushToTalkBeforeInput({ code: 'Backquote', key: '`' }, 'Backquote')).toBe(true);
     expect(matchesPushToTalkBeforeInput({ code: 'KeyA', key: 'a' }, 'CapsLock')).toBe(false);
     expect(matchesPushToTalkBeforeInput({ code: 'KeyA', key: 'Compose' }, 'AltRight')).toBe(false);
+    // A Compose key on Right Alt keeps working when Caps Lock is the push-to-talk key.
+    expect(matchesPushToTalkBeforeInput({ code: 'AltRight', key: 'Compose' }, 'CapsLock')).toBe(false);
   });
 
   it('snapshots and rolls back stray characters or Compose preedit in editable inputs', () => {
@@ -217,5 +219,13 @@ describe('push-to-talk key', () => {
 
     // No-op when value is already clean
     expect(restoreEditableSnapshot(snap!)).toBe(false);
+  });
+});
+
+describe('push-to-talk key choice', () => {
+  it('only keys nobody types with', async () => {
+    const { isHoldableKey } = await import('../src/renderer/components/ShortcutRecorder');
+    for (const k of ['CapsLock', 'AltRight', 'ControlLeft', 'F13', 'ScrollLock', 'ContextMenu']) expect(isHoldableKey(k)).toBe(true);
+    for (const k of ['KeyA', 'Space', 'Enter', 'Backspace', 'Digit1', 'Backquote']) expect(isHoldableKey(k)).toBe(false);
   });
 });

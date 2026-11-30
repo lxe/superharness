@@ -55,9 +55,16 @@ export function saveBootstrapCache(
         return b.updatedAt - a.updatedAt;
       })
       .slice(0, MAX_CACHED_SESSIONS);
+    // The cache is shown before discovery finishes; working and background states from the
+    // last run would be stale by then, so they are not kept.
+    const settled = ranked.map((s) =>
+      s.status === 'running' || s.isLive || s.backgroundTasks
+        ? { ...s, status: s.status === 'running' ? ('idle' as const) : s.status, isLive: false, backgroundTasks: undefined }
+        : s
+    );
     const payload: CachedBootstrapSnapshot = {
       harnesses,
-      sessions: ranked,
+      sessions: settled,
       savedAt: Date.now(),
     };
     localStorage.setItem(BOOTSTRAP_CACHE_KEY, JSON.stringify(payload));

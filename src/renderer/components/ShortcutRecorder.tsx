@@ -115,7 +115,10 @@ export const SingleKeyRecorder: React.FC<SingleKeyRecorderProps> = ({
         setRecording(false);
         return;
       }
-      if (e.code) onChange(e.code);
+      // Only keys nobody types with can be held to talk: modifiers, locks and function keys.
+      // A letter, Space or Enter would stop working in every text field.
+      if (!e.code || !isHoldableKey(e.code)) return;
+      onChange(e.code);
       setRecording(false);
     };
     const onDown = (e: MouseEvent) => {
@@ -155,3 +158,8 @@ export const SingleKeyRecorder: React.FC<SingleKeyRecorderProps> = ({
     </div>
   );
 };
+
+/** Keys that can be the push-to-talk key: modifiers, lock keys, Pause, Menu and F-keys. */
+export function isHoldableKey(code: string): boolean {
+  return /^(CapsLock|ScrollLock|NumLock|Pause|ContextMenu|F([1-9]|1[0-9]|2[0-4])|(Alt|Control|Shift|Meta)(Left|Right))$/.test(code);
+}

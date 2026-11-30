@@ -53,7 +53,9 @@ function restoreRegisteredComposer(el: TextEditableElement, value: string): bool
 function matchesPushToTalkDomEvent(e: KeyboardEvent, pttKey: string): boolean {
   if (!pttKey) return false;
   if (e.code === pttKey) return true;
-  if (pttKey === 'CapsLock' && (e.key === 'Compose' || e.key === 'CapsLock')) return true;
+  // Some layouts map Caps Lock to Compose (it then arrives with an empty code): accept that,
+  // but not a Compose key elsewhere (Right Alt, Menu), which reports its own code.
+  if (pttKey === 'CapsLock' && (!e.code || e.code === 'CapsLock') && (e.key === 'Compose' || e.key === 'CapsLock')) return true;
   return false;
 }
 
@@ -262,7 +264,9 @@ export const DictationProvider: React.FC<{
     const offNative = window.superHarness?.onPushToTalkEvent?.((ev) => {
       if (ev.code !== pttKey) return;
       if (ev.kind === 'down') {
-        triggerDown(true);
+        // Only the evdev helper sees the key-up outside the window; a before-input press
+        // still needs the blur fallback to stop recording on Alt-Tab.
+        triggerDown(ev.source === 'evdev');
       } else if (ev.kind === 'up') {
         triggerUp();
       }

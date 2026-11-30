@@ -1906,8 +1906,10 @@ export const Sidebar: React.FC<Props> = React.memo(({
       {globalPinnedSessions.length > 0 && (
         <div
           data-drop-pinned="true"
-          // Pinned chats never scroll on their own: the list below scrolls instead.
-          className={`shrink-0 px-2.5 py-2 space-y-0.5 border-b border-line-hairline ${
+          // Pinned chats don't scroll on their own: the list below scrolls instead. Only when
+          // they would take more than half the sidebar do they get their own scroll, so the
+          // list below can never be pushed out of view.
+          className={`shrink-0 max-h-[50%] overflow-y-auto px-2.5 py-2 space-y-0.5 border-b border-line-hairline ${
             pinDrag || activeDrag ? '[&_*]:pointer-events-none' : ''
           }`}
         >

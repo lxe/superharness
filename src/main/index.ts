@@ -1594,19 +1594,19 @@ app.whenReady().then(async () => {
 });
 
 app.on('before-quit', () => {
-  pushToTalkMonitor.stop();
+  pushToTalkMonitor.dispose();
   tailcatService.stop();
   void localDictation.stop();
 });
 
 app.on('will-quit', () => {
-  pushToTalkMonitor.stop();
+  pushToTalkMonitor.dispose();
 });
 
 app.on('window-all-closed', () => {
   if (pollTimer) clearInterval(pollTimer);
   if (usageTimer) clearInterval(usageTimer);
-  pushToTalkMonitor.stop();
+  pushToTalkMonitor.dispose();
   liveSync.stop();
   harnessUpdates.stop();
   void localDictation.stop();

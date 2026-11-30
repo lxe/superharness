@@ -271,7 +271,10 @@ export function matchesPushToTalkBeforeInput(
 ): boolean {
   if (!pttKey) return false;
   if (input.code === pttKey) return true;
-  if (pttKey === 'CapsLock' && (input.key === 'Compose' || input.key === 'CapsLock')) {
+  // Caps Lock mapped to Compose: only for the physical Caps Lock key (see DictationButton).
+  // Caps Lock mapped to Compose arrives with an empty code; a Compose key elsewhere (Right
+  // Alt, Menu) reports its own code and keeps working.
+  if (pttKey === 'CapsLock' && (!input.code || input.code === 'CapsLock') && (input.key === 'Compose' || input.key === 'CapsLock')) {
     return true;
   }
   return false;
@@ -447,10 +450,24 @@ export class PushToTalkMonitor {
     return this.enabled;
   }
 
+  /** Set once the app quits: nothing may start the helper again. */
+  private disposed = false;
+  /** When the helper last failed to start, so store changes don't rescan or respawn each time. */
+  private lastStartFailureAt = 0;
+  private inputWatcher: fs.FSWatcher | null = null;
+  private rescanTimer: ReturnType<typeof setTimeout> | null = null;
+
   sync(opts: { enabled: boolean; keyCode: string }): void {
+    if (this.disposed) return;
     const nextCode = opts.keyCode || 'CapsLock';
     if (opts.enabled === this.enabled && nextCode === this.keyCode) {
-      if (this.enabled && this.platform === 'linux' && !this.helper) {
+      // Retry a failed start at most every 30 s, not on every settings or session change.
+      if (
+        this.enabled &&
+        this.platform === 'linux' &&
+        !this.helper &&
+        Date.now() - this.lastStartFailureAt > 30_000
+      ) {
         this.startLinuxEvdev(nextCode);
       }
       return;
@@ -461,8 +478,51 @@ export class PushToTalkMonitor {
     this.keyCode = nextCode;
 
     if (this.enabled && this.platform === 'linux') {
+      this.lastStartFailureAt = 0;
       this.startLinuxEvdev(nextCode);
+      this.watchInputDevices();
     }
+  }
+
+  /** Stops for good (app quit): closes the helper and the device watch; sync() does nothing after. */
+  dispose(): void {
+    this.disposed = true;
+    this.stop();
+  }
+
+  /**
+   * A keyboard plugged in or reconnected after start gets a new /dev/input/eventN the helper
+   * isn't reading; restart the helper when the device list changes.
+   */
+  private watchInputDevices(): void {
+    if (this.inputWatcher) return;
+    try {
+      this.inputWatcher = fs.watch('/dev/input', () => {
+        if (this.rescanTimer) clearTimeout(this.rescanTimer);
+        this.rescanTimer = setTimeout(() => {
+          this.rescanTimer = null;
+          if (this.disposed || !this.enabled) return;
+          const code = this.keyCode;
+          this.stopHelper();
+          this.lastStartFailureAt = 0;
+          this.startLinuxEvdev(code);
+        }, 800);
+      });
+      this.inputWatcher.on('error', () => this.unwatchInputDevices());
+    } catch {
+      this.inputWatcher = null;
+    }
+  }
+
+  private unwatchInputDevices(): void {
+    if (this.rescanTimer) clearTimeout(this.rescanTimer);
+    this.rescanTimer = null;
+    try {
+      this.inputWatcher?.close();
+    } catch {
+      // ignore
+    }
+    this.inputWatcher = null;
   }
 
   private startLinuxEvdev(domCode: string): void {
@@ -471,13 +531,17 @@ export class PushToTalkMonitor {
     if (evdevKey === null) return;
 
     const devices = this.findDevices(evdevKey);
-    if (devices.length === 0) return;
+    if (devices.length === 0) {
+      this.lastStartFailureAt = Date.now();
+      return;
+    }
 
     const gen = ++this.generation;
     let child: EvdevHelperHandle;
     try {
       child = this.spawnHelper(evdevKey, devices);
     } catch {
+      this.lastStartFailureAt = Date.now();
       return;
     }
     this.helper = child;
@@ -498,6 +562,8 @@ export class PushToTalkMonitor {
 
     const onDown = () => {
       if (gen !== this.generation) return;
+      // The helper exited on its own (no python3, no permission...): back off before retrying.
+      this.lastStartFailureAt = Date.now();
       this.helper = null;
       this.activeDeviceCount = 0;
       this.releaseIfHeld();
@@ -565,6 +631,14 @@ export class PushToTalkMonitor {
   }
 
   stop(): void {
+    this.unwatchInputDevices();
+    this.stopHelper();
+    this.enabled = false;
+    this.evdevKey = null;
+  }
+
+  /** Ends the helper process but keeps the settings (used to restart it on device changes). */
+  private stopHelper(): void {
     this.generation += 1;
     this.releaseIfHeld();
     const child = this.helper;
@@ -587,7 +661,5 @@ export class PushToTalkMonitor {
         // ignore
       }
     }
-    this.enabled = false;
-    this.evdevKey = null;
   }
 }

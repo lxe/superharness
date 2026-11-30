@@ -464,7 +464,18 @@ export class HarnessDispatcher {
     parseLine: (line: string, gotAnyDelta: boolean) => boolean;
   }): void {
     const { sessionId, runId, bin, args, cwd, parseLine } = opts;
-    this.abort(sessionId);
+    // Replace any earlier run for this chat right now. (abort() is async and checks the
+    // drivers first; called here unawaited it used to reach activeRuns after the new child
+    // was registered and killed the run it was starting.)
+    const previous = this.activeRuns.get(sessionId);
+    if (previous) {
+      try {
+        previous.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      this.activeRuns.delete(sessionId);
+    }
 
     const child = spawn(bin, args, {
       cwd,
@@ -495,8 +506,13 @@ export class HarnessDispatcher {
       stderrBuf += chunk.toString('utf8');
     });
 
+    // An earlier run's exit must not drop a newer run's entry.
+    const releaseRun = () => {
+      if (this.activeRuns.get(sessionId) === child) this.activeRuns.delete(sessionId);
+    };
+
     child.on('error', (err) => {
-      this.activeRuns.delete(sessionId);
+      releaseRun();
       this.emitStream({
         sessionId,
         runId,
@@ -508,7 +524,7 @@ export class HarnessDispatcher {
 
     child.on('close', (code) => {
       if (stdoutBuf.trim()) handleLine(stdoutBuf);
-      this.activeRuns.delete(sessionId);
+      releaseRun();
       if (code && code !== 0) {
         const errText = stderrBuf.trim() || `Harness exited with code ${code}`;
         this.emitStream({

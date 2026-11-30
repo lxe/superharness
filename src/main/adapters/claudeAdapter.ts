@@ -543,7 +543,14 @@ export function countClaudeBackgroundTasks(file: string, st: fs.Stats, now = Dat
         line.includes('Command running in background with ID') || line.includes('Async agent launched');
       const maybeNotification = line.includes('task-notification');
       // An agent that stops a task (TaskStop) gets only a tool result, no notification.
-      const maybeStop = line.includes('"TaskStop"') || line.includes('"KillShell"') || line.includes('Successfully stopped task');
+      // The stop's result line names neither the tool nor (for KillShell) the phrase, so any
+      // line answering a known stop call is a candidate too.
+      const maybeStop =
+        line.includes('"TaskStop"') ||
+        line.includes('"KillShell"') ||
+        line.includes('"KillBash"') ||
+        line.includes('Successfully stopped task') ||
+        (state.stopToolUseIds.size > 0 && [...state.stopToolUseIds.keys()].some((id) => line.includes(id)));
       if (!maybeLaunchCall && !maybeLaunchResult && !maybeNotification && !maybeStop) continue;
       let obj: Record<string, unknown>;
       try {
