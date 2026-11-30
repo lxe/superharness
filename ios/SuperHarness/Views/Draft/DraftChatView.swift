@@ -274,6 +274,7 @@ public struct DraftChatView: View {
         case .claudeCli, .claudeTmux: return "tmux + remote control"
         case .muse: return "Headless exec, resumable"
         case .pi: return "Pi RPC session, steerable"
+        case .opencode: return "OpenCode server session, steerable"
         }
     }
 

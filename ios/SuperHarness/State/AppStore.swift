@@ -2033,7 +2033,7 @@ public final class AppStore {
         }
         let proj = session.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = proj.lowercased()
-        let redundantHarnessNames: Set<String> = ["antigravity", "codex", "claude", "muse", "pi", "master", "super harness", ""]
+        let redundantHarnessNames: Set<String> = ["antigravity", "codex", "claude", "muse", "pi", "opencode", "master", "super harness", ""]
         if !redundantHarnessNames.contains(lower) {
             if isHomeProjectLabel(proj, cwd: session.cwd, knownHomeUsernames: knownHomeUsernames) {
                 return "Home (~)"

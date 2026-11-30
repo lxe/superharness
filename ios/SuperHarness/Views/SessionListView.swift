@@ -14,6 +14,7 @@ public enum SessionRowFormatting {
         "claude desktop",
         "muse",
         "pi",
+        "opencode",
         "master",
         "super harness",
     ]

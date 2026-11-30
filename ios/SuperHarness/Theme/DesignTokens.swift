@@ -25,6 +25,7 @@ public enum SHColor {
     public static let brandClaude = Color(hex: 0xD97757)
     public static let brandMuse = Color(hex: 0xA855F7)
     public static let brandPi = Color(hex: 0x22D3EE)
+    public static let brandOpencode = Color(hex: 0xA3E635)
     /// The orchestrator's colour. Neutral: the app keeps purple out entirely.
     public static let brandMaster = Color(hex: 0xD3D7E0)
 
@@ -57,6 +58,7 @@ public enum SHColor {
         case .claudeTmux, .claudeDesktop, .claudeCli: return brandClaude
         case .muse: return brandMuse
         case .pi: return brandPi
+        case .opencode: return brandOpencode
         }
     }
 
@@ -67,6 +69,7 @@ public enum SHColor {
         case .claude: return brandClaude
         case .muse: return brandMuse
         case .pi: return brandPi
+        case .opencode: return brandOpencode
         }
     }
 
@@ -78,6 +81,7 @@ public enum SHColor {
         case .claude: return brandClaude
         case .muse: return brandMuse
         case .pi: return brandPi
+        case .opencode: return brandOpencode
         }
     }
 
@@ -216,6 +220,13 @@ public struct HarnessVisual: Sendable {
                 symbolName: "function",
                 color: SHColor.brandPi
             )
+        case .opencode:
+            return HarnessVisual(
+                label: "OpenCode",
+                shortLabel: "OpenCode",
+                symbolName: "square.bottomhalf.filled",
+                color: SHColor.brandOpencode
+            )
         }
     }
 
@@ -226,6 +237,7 @@ public struct HarnessVisual: Sendable {
         case .claude: return forKind(.claudeCli)
         case .muse: return forKind(.muse)
         case .pi: return forKind(.pi)
+        case .opencode: return forKind(.opencode)
         }
     }
 }
@@ -254,6 +266,7 @@ public struct HarnessLogoView: View {
         case .claudeTmux, .claudeDesktop, .claudeCli: return "HarnessClaude"
         case .muse: return "HarnessMuse"
         case .pi: return "HarnessPi"
+        case .opencode: return "HarnessOpencode"
         case .master: return "HarnessMaster"
         }
     }

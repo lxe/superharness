@@ -46,6 +46,7 @@ public enum HarnessKind: String, Codable, CaseIterable, Sendable, Hashable {
     case antigravity
     case muse
     case pi
+    case opencode
 
     public var groupOrMaster: HarnessGroupOrMaster {
         switch self {
@@ -55,6 +56,7 @@ public enum HarnessKind: String, Codable, CaseIterable, Sendable, Hashable {
         case .claudeTmux, .claudeDesktop, .claudeCli: return .claude
         case .muse: return .muse
         case .pi: return .pi
+        case .opencode: return .opencode
         }
     }
 
@@ -66,6 +68,7 @@ public enum HarnessKind: String, Codable, CaseIterable, Sendable, Hashable {
         case .claudeTmux, .claudeDesktop, .claudeCli: return .claude
         case .muse: return .muse
         case .pi: return .pi
+        case .opencode: return .opencode
         }
     }
 
@@ -78,6 +81,7 @@ public enum HarnessKind: String, Codable, CaseIterable, Sendable, Hashable {
         case .antigravity: return .agyResume
         case .muse: return .museExec
         case .pi: return .piRpc
+        case .opencode: return .opencodeApi
         }
     }
 }
@@ -88,6 +92,7 @@ public enum HarnessGroup: String, Codable, CaseIterable, Identifiable, Sendable,
     case claude
     case muse
     case pi
+    case opencode
 
     public var id: String { rawValue }
 
@@ -98,6 +103,7 @@ public enum HarnessGroup: String, Codable, CaseIterable, Identifiable, Sendable,
         case .claude: return "Claude"
         case .muse: return "Muse"
         case .pi: return "Pi"
+        case .opencode: return "OpenCode"
         }
     }
 
@@ -108,6 +114,7 @@ public enum HarnessGroup: String, Codable, CaseIterable, Identifiable, Sendable,
         case .claude: return .claudeCli
         case .muse: return .muse
         case .pi: return .pi
+        case .opencode: return .opencode
         }
     }
 
@@ -118,6 +125,7 @@ public enum HarnessGroup: String, Codable, CaseIterable, Identifiable, Sendable,
         case .claude: return .claudeTmux
         case .muse: return .muse
         case .pi: return .pi
+        case .opencode: return .opencode
         }
     }
 }
@@ -129,6 +137,7 @@ public enum HarnessGroupOrMaster: String, Codable, Sendable, Hashable {
     case antigravity
     case muse
     case pi
+    case opencode
 }
 
 public enum StartHarnessKind: String, Codable, CaseIterable, Identifiable, Sendable, Hashable {
@@ -138,6 +147,7 @@ public enum StartHarnessKind: String, Codable, CaseIterable, Identifiable, Senda
     case claudeTmux = "claude-tmux"
     case muse
     case pi
+    case opencode
 
     public var id: String { rawValue }
 
@@ -153,6 +163,7 @@ public enum StartHarnessKind: String, Codable, CaseIterable, Identifiable, Senda
         case .claudeTmux: return "Claude tmux"
         case .muse: return "Muse"
         case .pi: return "Pi"
+        case .opencode: return "OpenCode"
         }
     }
 
@@ -163,6 +174,7 @@ public enum StartHarnessKind: String, Codable, CaseIterable, Identifiable, Senda
         case .claudeCli, .claudeTmux: return .claude
         case .muse: return .muse
         case .pi: return .pi
+        case .opencode: return .opencode
         }
     }
 
@@ -174,6 +186,7 @@ public enum StartHarnessKind: String, Codable, CaseIterable, Identifiable, Senda
         case .claudeTmux: return .claudeTmux
         case .muse: return .muse
         case .pi: return .pi
+        case .opencode: return .opencode
         }
     }
 }
@@ -200,6 +213,7 @@ public enum DispatchMode: String, Codable, Sendable, Hashable {
     case agyResume = "agy-resume"
     case museExec = "muse-exec"
     case piRpc = "pi-rpc"
+    case opencodeApi = "opencode-api"
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
@@ -1728,19 +1742,22 @@ public struct UsageSnapshot: Codable, Sendable, Equatable {
     public var claude: HarnessUsageSummary
     public var muse: HarnessUsageSummary?
     public var pi: HarnessUsageSummary?
+    public var opencode: HarnessUsageSummary?
 
     public init(
         antigravity: HarnessUsageSummary,
         codex: HarnessUsageSummary,
         claude: HarnessUsageSummary,
         muse: HarnessUsageSummary? = nil,
-        pi: HarnessUsageSummary? = nil
+        pi: HarnessUsageSummary? = nil,
+        opencode: HarnessUsageSummary? = nil
     ) {
         self.antigravity = antigravity
         self.codex = codex
         self.claude = claude
         self.muse = muse
         self.pi = pi
+        self.opencode = opencode
     }
 
     public init(from decoder: Decoder) throws {
@@ -1758,6 +1775,7 @@ public struct UsageSnapshot: Codable, Sendable, Equatable {
         claude = parsed[.claude] ?? HarnessUsageSummary(harness: .claude)
         muse = parsed[.muse]
         pi = parsed[.pi]
+        opencode = parsed[.opencode]
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -1767,10 +1785,11 @@ public struct UsageSnapshot: Codable, Sendable, Equatable {
         try c.encode(claude, forKey: .claude)
         try c.encodeIfPresent(muse, forKey: .muse)
         try c.encodeIfPresent(pi, forKey: .pi)
+        try c.encodeIfPresent(opencode, forKey: .opencode)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case antigravity, codex, claude, muse, pi
+        case antigravity, codex, claude, muse, pi, opencode
     }
 
     public subscript(_ group: HarnessGroup) -> HarnessUsageSummary {
@@ -1780,6 +1799,7 @@ public struct UsageSnapshot: Codable, Sendable, Equatable {
         case .claude: return claude
         case .muse: return muse ?? HarnessUsageSummary(harness: .muse)
         case .pi: return pi ?? HarnessUsageSummary(harness: .pi)
+        case .opencode: return opencode ?? HarnessUsageSummary(harness: .opencode)
         }
     }
 
@@ -1790,6 +1810,9 @@ public struct UsageSnapshot: Codable, Sendable, Equatable {
         }
         if let pi {
             list.append(pi)
+        }
+        if let opencode {
+            list.append(opencode)
         }
         return list
     }
@@ -2261,6 +2284,7 @@ public enum SessionLinkResolver {
         "claude": .claude,
         "muse": .muse,
         "pi": .pi,
+        "opencode": .opencode,
         "session": nil,
         "sh": nil,
         "super-harness": nil,
