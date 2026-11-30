@@ -71,3 +71,31 @@ export const HarnessGaugeStrip: StoryObj = {
     );
   },
 };
+
+/** The harness dock at the narrowest, default and a wide sidebar: buttons keep their size and
+ * wrap into balanced rows (7 harnesses: 4 + 3) when one row would squeeze them. */
+export const HarnessGaugeDockWidths: StoryObj = {
+  render: () => {
+    const items = (['claude', 'codex', 'antigravity', 'muse', 'pi', 'opencode', 'grok'] as const).map((h) => ({
+      id: h,
+      label: h,
+      icon: <HarnessLogo harness={h} size={h === 'muse' ? 16 : 14} />,
+      progress: { value: h === 'antigravity' ? 60 : h === 'claude' ? 20 : null, tone: h },
+    }));
+    return (
+      <div className="space-y-4 bg-[#121317] p-4">
+        {[240, 312, 420].map((w) => (
+          <div key={w} style={{ width: w }} className="px-2.5 pt-1.5 pb-2 bg-surface-subtle">
+            <SegmentedControl
+              variant="gauge"
+              className="bg-transparent shadow-none rounded-none !p-0"
+              value={'all' as never}
+              onChange={() => {}}
+              items={items as never}
+            />
+          </div>
+        ))}
+      </div>
+    );
+  },
+};

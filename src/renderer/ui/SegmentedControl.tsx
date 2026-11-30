@@ -158,6 +158,22 @@ function resolveGaugePalette(
 
 const GAUGE_RADIUS = 15;
 
+/** Narrowest a gauge tab may get (the 32px ring plus 3px each side), and the dock gap. */
+export const GAUGE_CELL_MIN_PX = 38;
+export const GAUGE_GAP_PX = 4;
+
+/**
+ * Columns for the gauge dock: everything on one row when it fits; otherwise the fewest rows
+ * that fit, with items spread evenly across them (7 in a narrow dock: 4 + 3).
+ */
+export function balancedGaugeColumns(count: number, innerWidth: number, minCell: number, gap: number): number {
+  if (count <= 0) return 1;
+  const fit = Math.max(1, Math.floor((innerWidth + gap) / (minCell + gap)));
+  if (fit >= count) return count;
+  const rows = Math.ceil(count / fit);
+  return Math.ceil(count / rows);
+}
+
 /** The pixel size of a gauge tab's logo when it is an SVG component with a numeric `size` prop
  * (HarnessLogo, BrandGlyph); null for anything else, which keeps the layout-centered path. */
 function gaugeIconSize(icon: React.ReactNode): number | null {
@@ -181,6 +197,25 @@ export function SegmentedControl<T extends string>({
   canReorder,
 }: SegmentedControlProps<T>) {
   const gaugeContainerRef = useAnimationVisibilityRef<HTMLDivElement>();
+  // Gauge buttons never shrink below GAUGE_CELL_MIN_PX. When they don't all fit on one line
+  // the dock becomes a balanced grid (7 harnesses: 4 + 3, never 6 + 1).
+  const [gaugeColumns, setGaugeColumns] = React.useState(items.length);
+  const gaugeColumnsRef = React.useRef(gaugeColumns);
+  gaugeColumnsRef.current = gaugeColumns;
+  React.useLayoutEffect(() => {
+    if (variant !== 'gauge') return;
+    const el = gaugeContainerRef.current;
+    if (!el) return;
+    const update = () => {
+      const cs = getComputedStyle(el);
+      const inner = el.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+      setGaugeColumns(balancedGaugeColumns(items.length, inner, GAUGE_CELL_MIN_PX, GAUGE_GAP_PX));
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [variant, items.length]);
   const hasAnyProgress = items.some((i) => i.progress !== undefined);
   const [dragId, setDragId] = React.useState<T | null>(null);
   const [overId, setOverId] = React.useState<T | null>(null);
@@ -210,7 +245,9 @@ export function SegmentedControl<T extends string>({
       const buttons = container.querySelectorAll<HTMLElement>('[data-gauge-id]');
       for (const btn of buttons) {
         const rect = btn.getBoundingClientRect();
-        if (x >= rect.left && x <= rect.right && y >= rect.top - 12 && y <= rect.bottom + 12) {
+        // Above/below slack helps on a single row; between stacked rows it would be ambiguous.
+        const slack = gaugeColumnsRef.current < buttons.length ? 2 : 12;
+        if (x >= rect.left && x <= rect.right && y >= rect.top - slack && y <= rect.bottom + slack) {
           const id = btn.dataset.gaugeId as T | undefined;
           if (id && isReorderableId(id)) return id;
         }
@@ -282,7 +319,7 @@ export function SegmentedControl<T extends string>({
       <div
         ref={gaugeContainerRef}
         role="tablist"
-        style={{ gridTemplateColumns: `repeat(${items.length}, minmax(0, 1fr))` }}
+        style={{ gridTemplateColumns: `repeat(${gaugeColumns}, minmax(${GAUGE_CELL_MIN_PX}px, 1fr))` }}
         className={cn(
           'grid gap-1 p-1.5 rounded-2xl bg-surface-subtle shadow-[0_2px_8px_-3px_rgba(0,0,0,0.35),inset_0_1px_0_rgba(255,255,255,0.04)]',
           className

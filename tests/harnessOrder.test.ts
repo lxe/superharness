@@ -32,3 +32,18 @@ describe('harness order', () => {
     expect(groups.map((g) => g.id)).toEqual(['harness:muse', 'harness:claude', 'harness:antigravity', 'harness:codex']);
   });
 });
+
+import { balancedGaugeColumns } from '../src/renderer/ui/SegmentedControl';
+describe('harness dock grid', () => {
+  it('keeps one row when everything fits, else balances the rows', () => {
+    expect(balancedGaugeColumns(7, 7 * 48, 44, 4)).toBe(7);
+    // The real dock: 38px cells. Default 312px sidebar (292 inside) keeps one row; the 240px
+    // minimum (220 inside) stacks 4 + 3.
+    expect(balancedGaugeColumns(7, 292, 38, 4)).toBe(7);
+    expect(balancedGaugeColumns(7, 220, 38, 4)).toBe(4);
+    expect(balancedGaugeColumns(7, 6 * 48, 44, 4)).toBe(4); // 4 + 3, not 6 + 1
+    expect(balancedGaugeColumns(7, 4 * 48, 44, 4)).toBe(4);
+    expect(balancedGaugeColumns(7, 3 * 48, 44, 4)).toBe(3); // 3 + 3 + 1 → 3 columns
+    expect(balancedGaugeColumns(5, 4 * 48, 44, 4)).toBe(3); // 3 + 2
+  });
+});
