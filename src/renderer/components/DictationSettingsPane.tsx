@@ -12,6 +12,7 @@ import type {
   SuperHarnessSettings,
 } from '../../shared/types';
 import {
+  Badge,
   Button,
   ChoicePills,
   IconButton,
@@ -217,11 +218,11 @@ export const DictationModelDropdown: React.FC<DictationModelDropdownProps> = ({
           transform: coords.flipUp ? 'translateY(-100%)' : undefined,
         }}
         className={cn(
-          'sh-no-drag z-[60] rounded-xl border border-line-subtle bg-surface-popover/98 backdrop-blur-md p-1.5 select-none',
-          'shadow-[0_14px_38px_-10px_rgba(0,0,0,0.78),inset_0_1px_0_rgba(255,255,255,0.06)]'
+          'sh-no-drag z-[9999] rounded-xl bg-surface-popover p-1.5 select-none',
+          'shadow-[0_6px_18px_rgba(0,0,0,0.42),0_1px_2px_rgba(0,0,0,0.32),inset_0_1px_0_rgba(255,255,255,0.06)]'
         )}
       >
-        <div className="space-y-0.5 max-h-64 overflow-y-auto">
+        <div className="space-y-0.5 max-h-64 overflow-y-auto sh-scroll-hover">
           {models.map((m, idx) => {
             const parsed = parseModelDisplay(m);
             const isSelected = m.id === selectedModelId;
@@ -241,9 +242,9 @@ export const DictationModelDropdown: React.FC<DictationModelDropdownProps> = ({
                   onSelect(m);
                 }}
                 className={cn(
-                  'group flex items-center gap-2 px-2.5 py-2 rounded-lg text-caption transition-colors cursor-pointer',
+                  'group flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-caption transition-colors cursor-pointer',
                   isSelected
-                    ? 'bg-white/[0.09] text-ink-primary'
+                    ? 'bg-white/[0.08] text-ink-primary'
                     : isHighlighted
                       ? 'bg-white/[0.06] text-ink-primary'
                       : 'text-ink-secondary hover:bg-white/[0.06] hover:text-ink-primary'
@@ -259,19 +260,19 @@ export const DictationModelDropdown: React.FC<DictationModelDropdownProps> = ({
                   )}
                 </span>
 
-                <span className={cn('truncate flex-1 min-w-0', isSelected && 'font-medium')}>
+                <span className={cn('truncate flex-1 min-w-0 leading-none pt-[0.5px]', isSelected && 'font-medium')}>
                   {parsed.name}
                 </span>
 
-                <span className="shrink-0 w-10 flex justify-end">
+                <span className="shrink-0 w-11 flex items-center justify-end">
                   {parsed.quant && (
-                    <span className="px-1.5 py-0.5 rounded text-[10px] font-mono uppercase tracking-wide bg-white/[0.06] text-ink-secondary border border-line-hairline">
+                    <Badge tone="neutral" size="xs" mono>
                       {parsed.quant}
-                    </span>
+                    </Badge>
                   )}
                 </span>
 
-                <span className="shrink-0 w-[56px] text-right text-micro font-mono tabular-nums text-ink-muted">
+                <span className="shrink-0 w-[56px] text-right text-micro font-mono tabular-nums leading-none sh-cap-center text-ink-muted">
                   {parsed.sizeLabel}
                 </span>
 
@@ -312,23 +313,24 @@ export const DictationModelDropdown: React.FC<DictationModelDropdownProps> = ({
         disabled={disabled || models.length === 0}
         onClick={() => onOpenChange(!open)}
         className={cn(
-          'sh-no-drag w-[324px] max-w-full h-9 px-3 rounded-lg border text-left flex items-center gap-2 transition-colors cursor-pointer',
-          'bg-surface-subtle hover:bg-surface-elevated border-line-subtle hover:border-line-strong',
-          'disabled:opacity-45 disabled:cursor-not-allowed focus:outline-none focus-visible:border-line-strong',
-          open && 'border-line-strong bg-surface-elevated'
+          'sh-no-drag w-[324px] max-w-full h-8 px-3 rounded-lg text-left flex items-center gap-2 transition-all cursor-pointer select-none',
+          'bg-surface-raised hover:bg-surface-bubble text-ink-primary',
+          'shadow-[0_1px_2px_rgba(0,0,0,0.24),inset_0_1px_0_rgba(255,255,255,0.06)]',
+          'focus:outline-none focus-visible:shadow-none focus-visible:ring-1 focus-visible:ring-white/20 disabled:opacity-45 disabled:cursor-not-allowed',
+          open && 'bg-surface-bubble ring-1 ring-white/15'
         )}
       >
         {selectedDisplay ? (
           <>
-            <span className="text-caption font-medium text-ink-primary truncate flex-1 min-w-0">
+            <span className="text-caption text-ink-primary truncate flex-1 min-w-0 leading-none pt-[0.5px]">
               {selectedDisplay.name}
             </span>
             {selectedDisplay.quant && (
-              <span className="shrink-0 px-1.5 py-0.5 rounded text-[10px] font-mono uppercase tracking-wide bg-white/[0.06] text-ink-secondary border border-line-hairline">
+              <Badge tone="neutral" size="xs" mono className="shrink-0">
                 {selectedDisplay.quant}
-              </span>
+              </Badge>
             )}
-            <span className="shrink-0 text-micro font-mono tabular-nums text-ink-muted">
+            <span className="shrink-0 text-micro font-mono tabular-nums leading-none sh-cap-center text-ink-muted">
               {selectedDisplay.sizeLabel}
             </span>
           </>
@@ -336,9 +338,10 @@ export const DictationModelDropdown: React.FC<DictationModelDropdownProps> = ({
           <span className="text-caption text-ink-faint flex-1">Loading models…</span>
         )}
         <ChevronDown
+          aria-hidden="true"
           className={cn(
             'w-3.5 h-3.5 text-ink-muted shrink-0 transition-transform duration-150',
-            open && 'rotate-180'
+            open && 'rotate-180 text-ink-secondary'
           )}
         />
       </button>
@@ -870,16 +873,16 @@ export const DictationSettingsPane: React.FC<Props> = ({
           }
         >
           <div className="space-y-3">
-            <div className="rounded-xl border border-line-hairline bg-surface-subtle px-3.5 py-2.5 flex items-center gap-2">
-              <span className="text-caption font-medium text-ink-primary truncate flex-1">
+            <div className="rounded-xl bg-surface-subtle px-3.5 py-2.5 flex items-center gap-2 shadow-[inset_0_1px_2px_rgba(0,0,0,0.28)]">
+              <span className="text-caption font-medium text-ink-primary truncate flex-1 leading-none pt-[0.5px]">
                 {confirmDisplay.name}
               </span>
               {confirmDisplay.quant && (
-                <span className="shrink-0 px-1.5 py-0.5 rounded text-[10px] font-mono uppercase tracking-wide bg-white/[0.06] text-ink-secondary border border-line-hairline">
+                <Badge tone="neutral" size="xs" mono className="shrink-0">
                   {confirmDisplay.quant}
-                </span>
+                </Badge>
               )}
-              <span className="shrink-0 text-micro font-mono tabular-nums text-ink-muted">
+              <span className="shrink-0 text-micro font-mono tabular-nums leading-none sh-cap-center text-ink-muted">
                 {confirmDisplay.sizeLabel}
               </span>
             </div>

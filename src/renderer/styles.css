@@ -30,6 +30,12 @@ body,
   }
 }
 
+/* Optically center cap-height text inside badges, chips, and keycap buttons across all fonts/OSes */
+.sh-cap-center {
+  text-box-trim: trim-both;
+  text-box-edge: cap alphabetic;
+}
+
 /* Native window-manager drag affordance for top bars */
 .sh-drag-region {
   -webkit-app-region: drag;

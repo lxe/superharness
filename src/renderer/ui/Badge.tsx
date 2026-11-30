@@ -45,7 +45,7 @@ export const Badge: React.FC<BadgeProps> = ({
       {...rest}
     >
       {icon && <span className="shrink-0 inline-flex items-center">{icon}</span>}
-      <span className="leading-none translate-y-[0.5px]">{children}</span>
+      <span className="leading-none sh-cap-center">{children}</span>
     </span>
   );
 };

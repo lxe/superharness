@@ -57,13 +57,13 @@ export const ShortcutRecorder: React.FC<Props> = ({ value, defaultValue, onChang
         type="button"
         onClick={() => setRecording((v) => !v)}
         aria-label="Record dictation shortcut"
-        className={`h-8 min-w-[140px] px-2.5 rounded-lg border font-mono text-caption transition-colors cursor-pointer ${
+        className={`h-8 min-w-[140px] px-3 rounded-lg inline-flex items-center justify-center font-mono text-caption transition-all cursor-pointer select-none focus:outline-none focus-visible:shadow-none focus-visible:ring-1 focus-visible:ring-white/20 ${
           recording
-            ? 'border-line-strong bg-white/[0.1] text-ink-primary'
-            : 'border-line-hairline bg-white/[0.04] text-ink-secondary hover:text-ink-primary hover:bg-white/[0.07]'
+            ? 'bg-surface-bubble text-ink-primary ring-1 ring-white/20 shadow-[0_1px_2px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.08)]'
+            : 'bg-surface-raised hover:bg-surface-bubble text-ink-secondary hover:text-ink-primary shadow-[0_1px_2px_rgba(0,0,0,0.24),inset_0_1px_0_rgba(255,255,255,0.06)]'
         }`}
       >
-        {recording ? 'Press keys…' : value}
+        <span className="leading-none sh-cap-center">{recording ? 'Press keys…' : value}</span>
       </button>
       <IconButton
         label="Reset to default"
