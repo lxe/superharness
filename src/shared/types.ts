@@ -595,6 +595,12 @@ export interface LocalDictationHardware {
   hasFfmpeg: boolean;
 }
 
+export interface PushToTalkKeyEvent {
+  kind: 'down' | 'up';
+  code: string;
+  source: 'evdev' | 'before-input';
+}
+
 export interface LocalDictationModelInfo {
   id: string;
   label: string;
@@ -977,6 +983,7 @@ export interface SuperHarnessApi {
   startLocalDictationServer: (opts?: Partial<LocalDictationSettings>) => Promise<{ ok: boolean; error?: string }>;
   stopLocalDictationServer: () => Promise<{ ok: boolean }>;
   onLocalDictationState: (cb: (state: LocalDictationState) => void) => () => void;
+  onPushToTalkEvent?: (cb: (ev: PushToTalkKeyEvent) => void) => () => void;
   getMobileAccessInfo: () => Promise<MobileAccessInfo>;
   /** Starts pairing: a fresh one-time code plus the QR code that carries it. */
   openPairing: () => Promise<PairingSession | { error: string }>;

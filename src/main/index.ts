@@ -26,6 +26,7 @@ import { ControlServer } from './services/controlServer';
 import { LiveModelApplier } from './services/liveModelApplier';
 import { checkDictationServer, transcribeAudio } from './services/dictation';
 import { LocalDictationService } from './services/localDictation';
+import { PushToTalkMonitor } from './services/pushToTalkMonitor';
 import { PairingService } from './services/pairing';
 import { BonjourAdvertiser } from './services/bonjourAdvertiser';
 import { TailcatService } from './services/tailcatService';
@@ -375,6 +376,17 @@ void defaultDesktopName().then((name) => {
   void syncBonjour();
 });
 const bonjourAdvertiser = new BonjourAdvertiser();
+const pushToTalkMonitor = new PushToTalkMonitor({
+  isWindowFocused: () => Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()),
+  onEvent: (ev) => broadcastToRenderer('sh:ptt-event', ev),
+});
+function syncPushToTalk(): void {
+  const d = store.getState().settings.dictation;
+  pushToTalkMonitor.sync({
+    enabled: Boolean(d?.pushToTalk),
+    keyCode: d?.pushToTalkKey || 'CapsLock',
+  });
+}
 const tailcatService = new TailcatService({
   onChange: (st) => {
     if (st.phase === 'running') {
@@ -926,6 +938,7 @@ store.subscribe((state) => {
   broadcastToRenderer('sh:state-changed', state);
   controlServer.broadcastEvent('state', state);
   schedulePolling(state.settings.pollIntervalMs);
+  syncPushToTalk();
   void controlServer.syncMobileListener(state.settings.mobileApi).then(() => {
     void syncBonjour();
     void syncTailcat();
@@ -971,6 +984,19 @@ function createWindow(): void {
     desktopPresence.noteActivity();
     publishPhoneAlertsStatus();
     void refreshAndBroadcast();
+  });
+
+  // Cross-platform push-to-talk fallback (macOS/Windows/Linux without evdev input-group access).
+  // Fires before Blink/IME swallows the key when evdev is not already delivering hardware events.
+  mainWindow.webContents.on('before-input-event', (_event, input) => {
+    if (!pushToTalkMonitor.isEnabled() || pushToTalkMonitor.isNativeActive()) return;
+    const pttKey = pushToTalkMonitor.getActiveKeyCode();
+    if (!pttKey || input.code !== pttKey) return;
+    if (input.type === 'keyDown' && !input.isAutoRepeat) {
+      broadcastToRenderer('sh:ptt-event', { kind: 'down', code: input.code, source: 'before-input' });
+    } else if (input.type === 'keyUp') {
+      broadcastToRenderer('sh:ptt-event', { kind: 'up', code: input.code, source: 'before-input' });
+    }
   });
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith('http://') || url.startsWith('https://')) {
@@ -1518,6 +1544,7 @@ app.whenReady().then(async () => {
   await controlServer.syncMobileListener(store.getState().settings.mobileApi);
   void syncBonjour();
   void syncTailcat();
+  syncPushToTalk();
   registerIpcHandlers();
   createWindow();
   liveSync.start();
@@ -1553,6 +1580,7 @@ app.whenReady().then(async () => {
 });
 
 app.on('before-quit', () => {
+  pushToTalkMonitor.stop();
   tailcatService.stop();
   void localDictation.stop();
 });
@@ -1560,6 +1588,7 @@ app.on('before-quit', () => {
 app.on('window-all-closed', () => {
   if (pollTimer) clearInterval(pollTimer);
   if (usageTimer) clearInterval(usageTimer);
+  pushToTalkMonitor.stop();
   liveSync.stop();
   harnessUpdates.stop();
   void localDictation.stop();

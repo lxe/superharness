@@ -22,6 +22,8 @@ interface RegisteredComposer {
   textarea: () => HTMLTextAreaElement | null;
   isActive: () => boolean;
   toggle: () => void;
+  beginHold: () => void;
+  endHold: () => void;
 }
 
 /** Mounted composers, so the shortcut can find the one to record into. */
@@ -39,7 +41,7 @@ function pickShortcutTarget(): RegisteredComposer | null {
   if (focused) return focused;
   const last = lastFocusedComposerId ? composers.get(lastFocusedComposerId) : undefined;
   if (last && last.textarea()?.isConnected) return last;
-  return all.length === 1 ? all[0] : null;
+  return all[0] ?? null;
 }
 
 export const DictationProvider: React.FC<{
@@ -65,44 +67,77 @@ export const DictationProvider: React.FC<{
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [shortcut]);
 
-  // Push to talk: hold the key to record, release it to stop and transcribe. On macOS, Caps
-  // Lock reports one event per press (down when it turns on, up when it turns off), so there
-  // it behaves as press to start, press again to stop.
+  // Push to talk: hold the key to record, release it to stop and transcribe.
+  // Primary input on Electron comes from the main process (`evdev` on Linux when readable,
+  // bypassing Wayland/fcitx5/compose:caps IME swallowing; `before-input-event` otherwise).
+  // DOM keydown/keyup stays wired as a fallback (e.g. browser/Storybook) and prevents default
+  // key behavior while holding, deduplicated against main-process events via `held`.
   const pushToTalk = Boolean(settings?.pushToTalk);
   const pttKey = settings?.pushToTalkKey || DEFAULT_PUSH_TO_TALK_KEY;
   useEffect(() => {
     if (!pushToTalk) return;
     let held: RegisteredComposer | null = null;
-    const inRecorder = (e: KeyboardEvent) =>
-      Boolean((e.target as HTMLElement | null)?.closest?.('[data-shortcut-recorder]'));
-    const onDown = (e: KeyboardEvent) => {
-      if (e.code !== pttKey || e.repeat || inRecorder(e)) return;
+    let heldByNative = false;
+
+    const isRecordingShortcut = (target?: EventTarget | null) => {
+      const el = (target as HTMLElement | null) ?? (document.activeElement as HTMLElement | null);
+      return Boolean(el?.closest?.('[data-shortcut-recorder]'));
+    };
+
+    const triggerDown = (fromNative: boolean) => {
+      if (isRecordingShortcut()) return;
+      if (held) return;
       const target = pickShortcutTarget();
       if (!target) return;
-      e.preventDefault();
-      e.stopPropagation();
       target.textarea()?.focus();
-      if (!target.isActive()) target.toggle();
+      target.beginHold();
       held = target;
+      heldByNative = fromNative;
     };
-    const onUp = (e: KeyboardEvent) => {
-      if (e.code !== pttKey || inRecorder(e)) return;
+
+    const triggerUp = () => {
       const target = held ?? pickShortcutTarget();
       held = null;
+      heldByNative = false;
       if (!target) return;
+      target.endHold();
+    };
+
+    const offNative = window.superHarness?.onPushToTalkEvent?.((ev) => {
+      if (ev.code !== pttKey) return;
+      if (ev.kind === 'down') {
+        triggerDown(true);
+      } else if (ev.kind === 'up') {
+        triggerUp();
+      }
+    });
+
+    const onDown = (e: KeyboardEvent) => {
+      if (e.code !== pttKey || isRecordingShortcut(e.target)) return;
       e.preventDefault();
       e.stopPropagation();
-      if (target.isActive()) target.toggle();
+      if (e.repeat || heldByNative) return;
+      triggerDown(false);
     };
-    // Releasing the key in another window would leave it recording; stop when focus leaves.
+    const onUp = (e: KeyboardEvent) => {
+      if (e.code !== pttKey || isRecordingShortcut(e.target)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (heldByNative) return;
+      triggerUp();
+    };
+    // Releasing the key in another window would leave it recording; stop when focus leaves
+    // (for evdev, the main monitor also delivers the real physical release).
     const onBlur = () => {
-      if (held?.isActive()) held.toggle();
-      held = null;
+      if (!heldByNative && held) {
+        triggerUp();
+      }
     };
     window.addEventListener('keydown', onDown, true);
     window.addEventListener('keyup', onUp, true);
     window.addEventListener('blur', onBlur);
     return () => {
+      offNative?.();
       window.removeEventListener('keydown', onDown, true);
       window.removeEventListener('keyup', onUp, true);
       window.removeEventListener('blur', onBlur);
@@ -154,7 +189,8 @@ interface DictationButtonProps {
 
 export const DictationButton: React.FC<DictationButtonProps> = ({ textareaRef, value, onChange }) => {
   const { settings, openSetup } = useContext(DictationContext);
-  const configured = Boolean(settings?.baseUrl?.trim());
+  const configured =
+    (settings?.mode ?? 'local') === 'local' || Boolean(settings?.baseUrl?.trim());
   const shortcut = settings?.shortcut || DEFAULT_DICTATION_SHORTCUT;
   const id = useId();
 
@@ -162,6 +198,7 @@ export const DictationButton: React.FC<DictationButtonProps> = ({ textareaRef, v
   const [levels, setLevels] = useState<number[]>(() => Array(BAR_COUNT).fill(0));
   const phaseRef = useRef(phase);
   phaseRef.current = phase;
+  const releaseRequestedRef = useRef(false);
   const valueRef = useRef(value);
   valueRef.current = value;
   const onChangeRef = useRef(onChange);
@@ -232,9 +269,11 @@ export const DictationButton: React.FC<DictationButtonProps> = ({ textareaRef, v
       showNotice(err instanceof Error && err.name === 'NotAllowedError' ? 'Microphone access was denied.' : 'No microphone available.');
       return;
     }
-    if (phaseRef.current.kind !== 'starting') {
-      // Cancelled (Esc) while the microphone was opening.
+    if (phaseRef.current.kind !== 'starting' || releaseRequestedRef.current) {
+      // Cancelled (Esc) or push-to-talk key released while the microphone was opening.
+      releaseRequestedRef.current = false;
       stream.getTracks().forEach((t) => t.stop());
+      setPhase({ kind: 'idle' });
       return;
     }
     const mimeType = pickMimeType();
@@ -309,7 +348,25 @@ export const DictationButton: React.FC<DictationButtonProps> = ({ textareaRef, v
     if (rec.recorder.state !== 'inactive') rec.recorder.stop();
   }, []);
 
+  const beginHold = useCallback(() => {
+    releaseRequestedRef.current = false;
+    const p = phaseRef.current.kind;
+    if (p === 'idle' || p === 'notice') {
+      void start();
+    }
+  }, [start]);
+
+  const endHold = useCallback(() => {
+    const p = phaseRef.current.kind;
+    if (p === 'recording') {
+      stop(false);
+    } else if (p === 'starting') {
+      releaseRequestedRef.current = true;
+    }
+  }, [stop]);
+
   const toggle = useCallback(() => {
+    releaseRequestedRef.current = false;
     const p = phaseRef.current.kind;
     if (p === 'recording') stop(false);
     else if (p === 'starting') stop(true);
@@ -323,6 +380,8 @@ export const DictationButton: React.FC<DictationButtonProps> = ({ textareaRef, v
       textarea: () => textareaRef.current,
       isActive: () => phaseRef.current.kind === 'recording' || phaseRef.current.kind === 'starting',
       toggle,
+      beginHold,
+      endHold,
     });
     const el = textareaRef.current;
     const onFocus = () => {
@@ -334,7 +393,7 @@ export const DictationButton: React.FC<DictationButtonProps> = ({ textareaRef, v
       if (lastFocusedComposerId === id) lastFocusedComposerId = null;
       el?.removeEventListener('focus', onFocus);
     };
-  }, [id, textareaRef, toggle]);
+  }, [id, textareaRef, toggle, beginHold, endHold]);
 
   // Esc cancels a recording (before any other Escape handler sees it).
   const recordingish = phase.kind === 'recording' || phase.kind === 'starting';

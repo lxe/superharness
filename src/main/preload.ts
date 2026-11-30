@@ -107,6 +107,14 @@ const api: SuperHarnessApi = {
     ipcRenderer.on('sh:local-dictation-state', listener);
     return () => ipcRenderer.removeListener('sh:local-dictation-state', listener);
   },
+  onPushToTalkEvent: (cb: (ev: import('../shared/types').PushToTalkKeyEvent) => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      ev: import('../shared/types').PushToTalkKeyEvent
+    ) => cb(ev);
+    ipcRenderer.on('sh:ptt-event', listener);
+    return () => ipcRenderer.removeListener('sh:ptt-event', listener);
+  },
   getMobileAccessInfo: () => ipcRenderer.invoke('sh:mobile-info'),
   openPairing: () => ipcRenderer.invoke('sh:pairing-open'),
   closePairing: () => ipcRenderer.invoke('sh:pairing-close'),
