@@ -26,3 +26,17 @@ describe('the session list counts running background commands, like the chat vie
     expect(inspectClaudeTranscriptActivity(transcript([...launch, done]), true).backgroundTasks).toBe(0);
   });
 });
+
+describe('background commands quoted from elsewhere', () => {
+  it('text that only quotes a launch (in a normal tool result) does not count', () => {
+    const quoted = [
+      { type: 'assistant', timestamp: now, message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu9', name: 'Bash', input: { command: 'grep x other.jsonl' } }] } },
+      { type: 'user', timestamp: now, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu9', content: 'Command running in background with ID: zz9' }] } },
+    ];
+    expect(inspectClaudeTranscriptActivity(transcript(quoted), true).backgroundTasks).toBe(0);
+  });
+  it('a notification queued as a prompt ends the task', () => {
+    const queued = { type: 'queue-operation', operation: 'enqueue', timestamp: now, content: '<task-notification>\n<task-id>bk42</task-id>\n<status>completed</status></task-notification>' };
+    expect(inspectClaudeTranscriptActivity(transcript([...launch, queued]), true).backgroundTasks).toBe(0);
+  });
+});

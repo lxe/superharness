@@ -484,6 +484,8 @@ interface ClaudeBgScanState {
   partial: string;
   launchedAt: Map<string, number>;
   byToolUseId: Map<string, string>;
+  /** tool_use ids started with run_in_background: only their results count as launches. */
+  backgroundToolUseIds: Set<string>;
 }
 const claudeBgScanByFile = new Map<string, ClaudeBgScanState>();
 const CLAUDE_BG_FIRST_SCAN_BYTES = 2 * 1024 * 1024;
@@ -502,6 +504,7 @@ export function countClaudeBackgroundTasks(file: string, st: fs.Stats, now = Dat
       partial: '',
       launchedAt: new Map(),
       byToolUseId: new Map(),
+      backgroundToolUseIds: new Set(),
     };
     claudeBgScanByFile.set(file, state);
   }
@@ -520,21 +523,69 @@ export function countClaudeBackgroundTasks(file: string, st: fs.Stats, now = Dat
     state.partial = lines.pop() ?? '';
     state.offset = st.size;
     for (const line of lines) {
-      if (line.includes('task-notification')) {
-        for (const m of line.matchAll(/<task-id>\s*([A-Za-z0-9_-]+)\s*<\/task-id>/g)) state.launchedAt.delete(m[1]);
-        for (const m of line.matchAll(/<tool-use-id>\s*([A-Za-z0-9_-]+)\s*<\/tool-use-id>/g)) {
+      // Cheap substring checks first; only candidate lines are parsed. Matching raw text alone
+      // is not enough: a transcript can quote another chat's output ("Command running in
+      // background with ID: ..."), so a launch counts only when its tool result answers a
+      // tool call that was started with run_in_background.
+      const maybeLaunchCall = line.includes('"run_in_background":true');
+      const maybeLaunchResult =
+        line.includes('Command running in background with ID') || line.includes('Async agent launched');
+      const maybeNotification = line.includes('task-notification');
+      if (!maybeLaunchCall && !maybeLaunchResult && !maybeNotification) continue;
+      let obj: Record<string, unknown>;
+      try {
+        obj = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      if (obj.isSidechain === true) continue;
+      const msg = obj.message as Record<string, unknown> | undefined;
+      const content = msg?.content;
+      if (obj.type === 'assistant' && Array.isArray(content)) {
+        for (const item of content) {
+          const b = item as Record<string, unknown>;
+          const input = b?.input as Record<string, unknown> | undefined;
+          if (b?.type === 'tool_use' && typeof b.id === 'string' && input?.run_in_background === true) {
+            state.backgroundToolUseIds.add(b.id);
+          }
+        }
+        continue;
+      }
+      const texts: string[] = [];
+      if (obj.type === 'queue-operation' && typeof obj.content === 'string') texts.push(obj.content);
+      else if (obj.type !== 'user') continue;
+      if (typeof content === 'string') texts.push(content);
+      else if (Array.isArray(content)) {
+        for (const item of content) {
+          const b = item as Record<string, unknown>;
+          if (b?.type === 'text' && typeof b.text === 'string') texts.push(b.text);
+          if (b?.type !== 'tool_result' || typeof b.tool_use_id !== 'string') continue;
+          if (!state.backgroundToolUseIds.has(b.tool_use_id) || b.is_error) continue;
+          const resultText =
+            typeof b.content === 'string'
+              ? b.content
+              : Array.isArray(b.content)
+                ? b.content.map((x) => String((x as Record<string, unknown>)?.text ?? '')).join('\n')
+                : '';
+          const id =
+            resultText.match(/Command running in background with ID:\s*([A-Za-z0-9_-]+)/)?.[1] ||
+            (/Async agent launched/i.test(resultText)
+              ? resultText.match(/\bagentId:\s*([A-Za-z0-9_-]+)/)?.[1]
+              : undefined);
+          if (!id) continue;
+          const ts = Date.parse(String(obj.timestamp ?? ''));
+          state.launchedAt.set(id, Number.isFinite(ts) ? ts : st.mtimeMs);
+          state.byToolUseId.set(b.tool_use_id, id);
+        }
+      }
+      // Task notifications arrive as user text (a message or a queued prompt).
+      for (const text of texts) {
+        if (!/<task-notification\b/i.test(text)) continue;
+        for (const m of text.matchAll(/<task-id>\s*([A-Za-z0-9_-]+)\s*<\/task-id>/g)) state.launchedAt.delete(m[1]);
+        for (const m of text.matchAll(/<tool-use-id>\s*([A-Za-z0-9_-]+)\s*<\/tool-use-id>/g)) {
           const tid = state.byToolUseId.get(m[1]);
           if (tid) state.launchedAt.delete(tid);
         }
-      } else if (line.includes('Command running in background with ID') || line.includes('Async agent launched')) {
-        const id =
-          line.match(/Command running in background with ID:\s*([A-Za-z0-9_-]+)/)?.[1] ||
-          (line.includes('Async agent launched') ? line.match(/agentId:\s*([A-Za-z0-9_-]+)/)?.[1] : undefined);
-        if (!id) continue;
-        const ts = Date.parse(String(line.match(/"timestamp":"([^"]+)"/)?.[1] ?? ''));
-        state.launchedAt.set(id, Number.isFinite(ts) ? ts : st.mtimeMs);
-        const toolUseId = line.match(/"tool_use_id":"([^"]+)"/)?.[1];
-        if (toolUseId) state.byToolUseId.set(toolUseId, id);
       }
     }
   }
