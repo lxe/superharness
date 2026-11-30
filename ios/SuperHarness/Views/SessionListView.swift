@@ -745,10 +745,17 @@ public struct SessionListView: View {
                     .accessibilityLabel("Now showing \(notice)")
                     .accessibilityIdentifier("machine.notice")
                 }
-                // Every harness in one frosted-glass strip along the bottom edge, spread evenly
-                // across the width, for any number of harnesses.
-                HarnessSwitcherStrip(store: store, edgeToEdge: true)
+                #if canImport(UIKit)
+                if #available(iOS 26.0, *), store.dockHarnesses.count <= 5 {
+                    SHNativeHarnessTabBarHost(store: store)
+                } else {
+                    HarnessSwitcherStrip(store: store)
+                }
+                #else
+                HarnessSwitcherStrip(store: store)
+                #endif
             }
+            .padding(.horizontal, 12)
             .padding(.top, 6)
             .padding(.bottom, 0)
             .animation(.easeOut(duration: 0.2), value: store.machineSwitchNotice)
@@ -1571,24 +1578,13 @@ private struct SHNativeHarnessTabBar: UIViewRepresentable {
 
 // MARK: - Harness Switcher (fixed bottom Liquid Glass dock, matches desktop sidebar)
 
-private struct CapsuleGlassUnless: ViewModifier {
-    let disabled: Bool
-    func body(content: Content) -> some View {
-        if disabled { content } else { content.shGlassSurface(in: Capsule()) }
-    }
-}
-
 private struct HarnessSwitcherStrip: View {
     @Bindable var store: AppStore
-    /// Full-width glass along the bottom edge with the gauges spread evenly across it (the
-    /// list's dock); false keeps the capsule that hugs fixed-size gauges.
-    var edgeToEdge: Bool = false
-    @State private var stripWidth: CGFloat = 0
 
     /// A gauge being dragged: which harness, and where the finger is inside the strip.
     private struct DragState: Equatable {
         var harness: HarnessGroup
-        var x: CGFloat
+        var point: CGPoint
     }
 
     @State private var drag: DragState?
@@ -1603,73 +1599,109 @@ private struct HarnessSwitcherStrip: View {
     private static let cellSpacing: CGFloat = 4
     private static let stripPadding: CGFloat = 6
     private static let cellDiameter: CGFloat = 52
-    /// Six circular gauges still fit side by side on a phone; beyond that the dock scrolls.
-    /// There is no "All" gauge: with no harness selected nothing is highlighted and every
-    /// harness is shown, and tapping the selected gauge deselects it.
-    private static let maxFittedSlots = 6
+    /// At most five gauges per row. With more harnesses the dock wraps onto rows of even
+    /// length, a short last row centred, like the desktop dock (7 = 4 + 3). There is no "All"
+    /// gauge: with no harness selected every harness is shown, and tapping the selected gauge
+    /// deselects it.
+    private static let maxPerRow = 5
     private static let stripSpace = "harnessStrip"
 
     private var totalSlots: Int {
         max(1, store.dockHarnesses.count)
     }
 
-    private var needsHorizontalScroll: Bool {
-        !edgeToEdge && totalSlots > Self.maxFittedSlots
+    /// Gauges per row: all on one row up to five, otherwise spread evenly over the fewest rows.
+    private var columns: Int {
+        let rows = Int((Double(totalSlots) / Double(Self.maxPerRow)).rounded(.up))
+        return Int((Double(totalSlots) / Double(max(rows, 1))).rounded(.up))
     }
+
+    /// The docked harnesses split into rows.
+    private var rows: [[HarnessGroup]] {
+        let docked = store.dockHarnesses
+        return stride(from: 0, to: docked.count, by: columns).map { Array(docked[$0..<min($0 + columns, docked.count)]) }
+    }
+
+    private var isMultiRow: Bool { totalSlots > Self.maxPerRow }
 
     private var canSwipeMachines: Bool {
-        store.machines.count > 1 && !needsHorizontalScroll
+        store.machines.count > 1
     }
 
-    private var cellWidth: CGFloat {
-        guard edgeToEdge, stripWidth > 0 else { return Self.cellDiameter }
-        let spacing = Self.cellSpacing * CGFloat(max(totalSlots - 1, 0))
-        return max(Self.cellDiameter * 0.8, (stripWidth - 2 * Self.edgePadding - spacing) / CGFloat(totalSlots))
-    }
-    private static let edgePadding: CGFloat = 10
-    private var rowPadding: CGFloat { edgeToEdge ? Self.edgePadding : Self.stripPadding }
+    private var step: CGFloat { Self.cellDiameter + Self.cellSpacing }
 
     /// Centre of the cell at `slot` (the harness's index in the order), in strip coordinates.
-    private func cellCenter(slot: Int) -> CGFloat {
-        rowPadding + cellWidth / 2 + CGFloat(slot) * (cellWidth + Self.cellSpacing)
+    private func cellCenter(slot: Int) -> CGPoint {
+        let row = slot / columns
+        let col = slot % columns
+        let inRow = rows.indices.contains(row) ? rows[row].count : columns
+        let rowStart = Self.stripPadding + CGFloat(columns - inRow) * step / 2
+        return CGPoint(
+            x: rowStart + Self.cellDiameter / 2 + CGFloat(col) * step,
+            y: 6 + Self.cellDiameter / 2 + CGFloat(row) * step
+        )
     }
 
-    private var chipsRow: some View {
-        HStack(spacing: Self.cellSpacing) {
-            ForEach(Array(store.dockHarnesses.enumerated()), id: \.element) { index, group in
-                let isDragged = drag?.harness == group
-                harnessChip(group)
-                    .frame(width: edgeToEdge ? cellWidth : nil)
-                    // The shortcuts are attached to the gauge itself, so their arrow points at
-                    // the gauge that was held and not at the middle of the dock.
-                    .confirmationDialog(
-                        group.title,
-                        isPresented: Binding(
-                            get: { shortcutsHarness == group },
-                            set: { if !$0, shortcutsHarness == group { shortcutsHarness = nil } }
-                        ),
-                        titleVisibility: .visible
-                    ) {
-                        Button("New \(group.title) Session") { store.openDraftChat(for: group) }
-                        Button("\(group.title) Usage") { store.openUsageSheet(for: group) }
-                    } message: {
-                        Text("Hold and drag a gauge to reorder the harnesses.")
+    /// The slot under a point in strip coordinates.
+    private func slot(at p: CGPoint) -> Int {
+        let rowList = rows
+        guard !rowList.isEmpty else { return 0 }
+        let row = min(max(Int(((p.y - 6) / step).rounded(.down)), 0), rowList.count - 1)
+        let inRow = rowList[row].count
+        let rowStart = Self.stripPadding + CGFloat(columns - inRow) * step / 2
+        let col = min(max(Int(((p.x - rowStart) / step).rounded(.down)), 0), inRow - 1)
+        return row * columns + col
+    }
+
+    @ViewBuilder
+    private func chip(_ group: HarnessGroup, index: Int) -> some View {
+        let isDragged = drag?.harness == group
+        let center = cellCenter(slot: index)
+        harnessChip(group)
+            // The shortcuts are attached to the gauge itself, so their arrow points at
+            // the gauge that was held and not at the middle of the dock.
+            .confirmationDialog(
+                group.title,
+                isPresented: Binding(
+                    get: { shortcutsHarness == group },
+                    set: { if !$0, shortcutsHarness == group { shortcutsHarness = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("New \(group.title) Session") { store.openDraftChat(for: group) }
+                Button("\(group.title) Usage") { store.openUsageSheet(for: group) }
+            } message: {
+                Text("Hold and drag a gauge to reorder the harnesses.")
+            }
+            .scaleEffect(isDragged ? 1.14 : 1)
+            .shadow(color: .black.opacity(isDragged ? 0.45 : 0), radius: 8, y: 3)
+            .offset(
+                x: isDragged ? (drag?.point.x ?? 0) - center.x : 0,
+                y: isDragged ? (drag?.point.y ?? 0) - center.y : 0
+            )
+            .zIndex(isDragged ? 1 : 0)
+            .gesture(
+                HarnessHoldDragGesture(
+                    spaceName: Self.stripSpace,
+                    onChange: { p in drag = DragState(harness: group, point: p) },
+                    onEnd: { moved in
+                        drag = nil
+                        // Held and let go in place: offer the gauge's shortcuts.
+                        if moved < 10 { shortcutsHarness = group }
                     }
-                    .scaleEffect(isDragged ? 1.14 : 1)
-                    .shadow(color: .black.opacity(isDragged ? 0.45 : 0), radius: 8, y: 3)
-                    .offset(x: isDragged ? (drag?.x ?? 0) - cellCenter(slot: index) : 0)
-                    .zIndex(isDragged ? 1 : 0)
-                    .gesture(
-                        HarnessHoldDragGesture(
-                            spaceName: Self.stripSpace,
-                            onChange: { x in drag = DragState(harness: group, x: x) },
-                            onEnd: { moved in
-                                drag = nil
-                                // Held and let go in place: offer the gauge's shortcuts.
-                                if moved < 10 { shortcutsHarness = group }
-                            }
-                        )
-                    )
+                )
+            )
+    }
+
+    private var chipsGrid: some View {
+        let docked = store.dockHarnesses
+        return VStack(spacing: Self.cellSpacing) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                HStack(spacing: Self.cellSpacing) {
+                    ForEach(row, id: \.self) { group in
+                        chip(group, index: docked.firstIndex(of: group) ?? 0)
+                    }
+                }
             }
         }
         .animation(.easeInOut(duration: 0.18), value: store.dockHarnesses)
@@ -1677,52 +1709,19 @@ private struct HarnessSwitcherStrip: View {
     }
 
     var body: some View {
-        // Full-width Liquid Glass bottom dock. Distributes evenly up to 5 slots and scrolls
-        // horizontally automatically as more harnesses are added.
-        // The drag coordinate space is the padded row itself, not the dock: once the dock
-        // scrolls sideways, positions measured against the dock would be off by the scroll
-        // offset and a dragged gauge would land in the wrong slot.
-        Group {
-            if needsHorizontalScroll {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    chipsRow
-                        .padding(.horizontal, Self.stripPadding)
-                        .padding(.vertical, 6)
-                        .coordinateSpace(name: Self.stripSpace)
-                }
-                .frame(maxWidth: .infinity)
-            } else if edgeToEdge {
-                chipsRow
-                    .padding(.horizontal, Self.edgePadding)
-                    .padding(.top, 8)
-                    .padding(.bottom, 2)
-                    .frame(maxWidth: .infinity)
-                    .coordinateSpace(name: Self.stripSpace)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { stripWidth = $0 }
-            } else {
-                chipsRow
-                    .padding(.horizontal, Self.stripPadding)
-                    .padding(.vertical, 6)
-                    .coordinateSpace(name: Self.stripSpace)
-            }
-        }
-        .background {
-            if edgeToEdge {
-                // Frosted glass from edge to edge, running into the home-indicator area, with a
-                // hairline along its top like a system toolbar.
-                Rectangle()
-                    .fill(.clear)
-                    .shGlassSurface(in: Rectangle())
-                    .overlay(alignment: .top) { Rectangle().fill(SHColor.lineHairline).frame(height: 0.5) }
-                    .ignoresSafeArea(edges: .bottom)
-            }
-        }
-        // Otherwise the same plain Liquid Glass capsule as the top bar's pills, hugging the gauges.
-        .modifier(CapsuleGlassUnless(disabled: edgeToEdge))
+        // The pill dock for more than five harnesses (iOS's own tab bar handles five or fewer):
+        // centred rows of at most five gauges. The drag coordinate space is the padded grid
+        // itself, so a dragged gauge's position maps straight to a slot.
+        chipsGrid
+            .padding(.horizontal, Self.stripPadding)
+            .padding(.vertical, 6)
+            .coordinateSpace(name: Self.stripSpace)
+            // The same plain Liquid Glass pill as the top bar's, hugging the gauges; with
+            // several rows its ends round off like a pill's.
+            .shGlassSurface(in: RoundedRectangle(cornerRadius: isMultiRow ? 30 : Self.cellDiameter / 2 + 6, style: .continuous))
         .offset(x: machineSwipeOffset)
         // With two or more machines, a sideways swipe on the dock shows the next or previous
-        // machine. The dock follows the finger a little and springs back. A dock that scrolls
-        // sideways (more than six harnesses) keeps the swipe for scrolling.
+        // machine. The dock follows the finger a little and springs back.
         .simultaneousGesture(
             DragGesture(minimumDistance: 18)
                 .onChanged { value in
@@ -1746,10 +1745,9 @@ private struct HarnessSwitcherStrip: View {
             ignoreTapsUntil = Date().addingTimeInterval(0.5)
             guard let state else { return }
             // The harness slot under the finger takes the dragged gauge.
-            let raw = Int(((state.x - rowPadding) / (cellWidth + Self.cellSpacing)).rounded(.down))
             let docked = store.dockHarnesses
             guard !docked.isEmpty else { return }
-            let targetIndex = min(max(raw, 0), docked.count - 1)
+            let targetIndex = min(max(slot(at: state.point), 0), docked.count - 1)
             let target = docked[targetIndex]
             if target != state.harness {
                 store.moveHarness(state.harness, onto: target)
@@ -2395,13 +2393,13 @@ private struct SessionDragSource: ViewModifier {
 /// a quick swipe scroll the dock and only claims the touch once the hold has lasted.
 private struct HarnessHoldDragGesture: UIGestureRecognizerRepresentable {
     let spaceName: String
-    /// Finger position along the dock row while the gauge is held.
-    let onChange: (CGFloat) -> Void
-    /// Called when the finger lifts, with the farthest horizontal distance it travelled.
+    /// Finger position in the dock while the gauge is held.
+    let onChange: (CGPoint) -> Void
+    /// Called when the finger lifts, with the farthest distance it travelled.
     let onEnd: (CGFloat) -> Void
 
     final class Coordinator {
-        var startX: CGFloat = 0
+        var start: CGPoint = .zero
         var farthest: CGFloat = 0
     }
 
@@ -2415,15 +2413,16 @@ private struct HarnessHoldDragGesture: UIGestureRecognizerRepresentable {
     }
 
     func handleUIGestureRecognizerAction(_ recognizer: UILongPressGestureRecognizer, context: Context) {
-        let x = context.converter.location(in: .named(spaceName)).x
+        let p = context.converter.location(in: .named(spaceName))
         switch recognizer.state {
         case .began:
-            context.coordinator.startX = x
+            context.coordinator.start = p
             context.coordinator.farthest = 0
-            onChange(x)
+            onChange(p)
         case .changed:
-            context.coordinator.farthest = max(context.coordinator.farthest, abs(x - context.coordinator.startX))
-            onChange(x)
+            let moved = hypot(p.x - context.coordinator.start.x, p.y - context.coordinator.start.y)
+            context.coordinator.farthest = max(context.coordinator.farthest, moved)
+            onChange(p)
         case .ended:
             onEnd(context.coordinator.farthest)
         case .cancelled, .failed:
