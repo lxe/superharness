@@ -15,6 +15,7 @@ public enum SessionRowFormatting {
         "muse",
         "pi",
         "opencode",
+        "grok",
         "master",
         "super harness",
     ]

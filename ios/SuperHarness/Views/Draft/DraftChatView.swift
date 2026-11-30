@@ -275,6 +275,7 @@ public struct DraftChatView: View {
         case .muse: return "Headless exec, resumable"
         case .pi: return "Pi RPC session, steerable"
         case .opencode: return "OpenCode server session, steerable"
+        case .grok: return "Grok ACP session, steerable"
         }
     }
 

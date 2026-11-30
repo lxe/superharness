@@ -784,7 +784,7 @@ public enum SHMarkdownCache {
     }
 
     private static let bareURLRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: #"(?i)\b(?:https?|file|conversation|session|sh|super-harness|antigravity|agy|codex|claude|muse|pi|opencode)://[^\s<>"'\[\]]+"#
+        pattern: #"(?i)\b(?:https?|file|conversation|session|sh|super-harness|antigravity|agy|codex|claude|muse|pi|opencode|grok)://[^\s<>"'\[\]]+"#
     )
 
     private static func autolinkBareURLs(in attr: inout AttributedString) {

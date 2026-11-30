@@ -341,9 +341,9 @@ final class UnifiedModelsTests: XCTestCase {
     }
 
     func testHarnessOrderNormalizesAndMoves() throws {
-        XCTAssertEqual(HarnessOrder.normalized(nil), [.antigravity, .codex, .claude, .muse, .pi, .opencode])
-        XCTAssertEqual(HarnessOrder.normalized(["claude", "codex"]), [.claude, .codex, .antigravity, .muse, .pi, .opencode])
-        XCTAssertEqual(HarnessOrder.normalized(["Muse", "bogus", "muse", "claude"]), [.muse, .claude, .antigravity, .codex, .pi, .opencode])
+        XCTAssertEqual(HarnessOrder.normalized(nil), [.antigravity, .codex, .claude, .muse, .pi, .opencode, .grok])
+        XCTAssertEqual(HarnessOrder.normalized(["claude", "codex"]), [.claude, .codex, .antigravity, .muse, .pi, .opencode, .grok])
+        XCTAssertEqual(HarnessOrder.normalized(["Muse", "bogus", "muse", "claude"]), [.muse, .claude, .antigravity, .codex, .pi, .opencode, .grok])
 
         let order: [HarnessGroup] = [.antigravity, .codex, .claude, .muse]
         XCTAssertEqual(HarnessOrder.moving(.muse, onto: .antigravity, in: order), [.muse, .antigravity, .codex, .claude])
@@ -362,16 +362,16 @@ final class UnifiedModelsTests: XCTestCase {
         let store = AppStore(client: MockSuperHarnessClient(), keychain: InMemoryKeychainStore(), defaults: defaults, environment: [:])
         defer { store.stopEventStream() }
         await store.bootstrap()
-        XCTAssertEqual(store.harnessOrder, [.antigravity, .codex, .claude, .muse, .pi, .opencode])
+        XCTAssertEqual(store.harnessOrder, [.antigravity, .codex, .claude, .muse, .pi, .opencode, .grok])
 
         store.moveHarness(.claude, onto: .antigravity)
-        XCTAssertEqual(store.harnessOrder, [.claude, .antigravity, .codex, .muse, .pi, .opencode])
-        XCTAssertEqual(defaults.stringArray(forKey: "sh.harnessOrder") ?? [], ["claude", "antigravity", "codex", "muse", "pi", "opencode"])
+        XCTAssertEqual(store.harnessOrder, [.claude, .antigravity, .codex, .muse, .pi, .opencode, .grok])
+        XCTAssertEqual(defaults.stringArray(forKey: "sh.harnessOrder") ?? [], ["claude", "antigravity", "codex", "muse", "pi", "opencode", "grok"])
 
         // A second store on the same defaults starts with the saved order.
         let reopened = AppStore(client: MockSuperHarnessClient(), keychain: InMemoryKeychainStore(), defaults: defaults, environment: [:])
         defer { reopened.stopEventStream() }
-        XCTAssertEqual(reopened.harnessOrder, [.claude, .antigravity, .codex, .muse, .pi, .opencode])
+        XCTAssertEqual(reopened.harnessOrder, [.claude, .antigravity, .codex, .muse, .pi, .opencode, .grok])
     }
 
     func testDecodesAllUnifiedBlockVariantsIncludingVideoAndUnknownFallback() throws {
@@ -1128,7 +1128,7 @@ final class UnifiedModelsTests: XCTestCase {
         XCTAssertFalse(store.isHarnessEnabled(.muse))
         XCTAssertTrue(store.isHarnessEnabled(.claude))
         let sent = try await client.fetchBootstrap().state?.settings.enabledHarnesses
-        XCTAssertEqual(sent, ["antigravity": true, "codex": true, "claude": true, "muse": false, "pi": true, "opencode": true])
+        XCTAssertEqual(sent, ["antigravity": true, "codex": true, "claude": true, "muse": false, "pi": true, "opencode": true, "grok": true])
     }
 
     func testPinDragDropPositionAndGestureVerdicts() {

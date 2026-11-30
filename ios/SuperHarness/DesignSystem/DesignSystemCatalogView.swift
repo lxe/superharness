@@ -549,7 +549,7 @@ public struct DesignSystemCatalogView: View {
 
     // MARK: - Sample data
 
-    private static let harnessKinds: [HarnessKind] = [.codex, .claudeCli, .antigravity, .muse, .pi, .opencode, .master]
+    private static let harnessKinds: [HarnessKind] = [.codex, .claudeCli, .antigravity, .muse, .pi, .opencode, .grok, .master]
 
     private static func sampleSession(
         _ id: String,

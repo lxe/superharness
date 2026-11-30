@@ -26,6 +26,7 @@ public enum SHColor {
     public static let brandMuse = Color(hex: 0xA855F7)
     public static let brandPi = Color(hex: 0x22D3EE)
     public static let brandOpencode = Color(hex: 0xA3E635)
+    public static let brandGrok = Color(hex: 0xE879F9)
     /// The orchestrator's colour. Neutral: the app keeps purple out entirely.
     public static let brandMaster = Color(hex: 0xD3D7E0)
 
@@ -59,6 +60,7 @@ public enum SHColor {
         case .muse: return brandMuse
         case .pi: return brandPi
         case .opencode: return brandOpencode
+        case .grok: return brandGrok
         }
     }
 
@@ -70,6 +72,7 @@ public enum SHColor {
         case .muse: return brandMuse
         case .pi: return brandPi
         case .opencode: return brandOpencode
+        case .grok: return brandGrok
         }
     }
 
@@ -82,6 +85,7 @@ public enum SHColor {
         case .muse: return brandMuse
         case .pi: return brandPi
         case .opencode: return brandOpencode
+        case .grok: return brandGrok
         }
     }
 
@@ -227,6 +231,13 @@ public struct HarnessVisual: Sendable {
                 symbolName: "square.bottomhalf.filled",
                 color: SHColor.brandOpencode
             )
+        case .grok:
+            return HarnessVisual(
+                label: "Grok Build",
+                shortLabel: "Grok",
+                symbolName: "circle.slash",
+                color: SHColor.brandGrok
+            )
         }
     }
 
@@ -238,6 +249,7 @@ public struct HarnessVisual: Sendable {
         case .muse: return forKind(.muse)
         case .pi: return forKind(.pi)
         case .opencode: return forKind(.opencode)
+        case .grok: return forKind(.grok)
         }
     }
 }
@@ -267,6 +279,7 @@ public struct HarnessLogoView: View {
         case .muse: return "HarnessMuse"
         case .pi: return "HarnessPi"
         case .opencode: return "HarnessOpencode"
+        case .grok: return "HarnessGrok"
         case .master: return "HarnessMaster"
         }
     }
