@@ -5,6 +5,19 @@
  */
 
 export const DEFAULT_DICTATION_SHORTCUT = 'Ctrl+Shift+Space';
+/** Push-to-talk key (a KeyboardEvent.code): hold to record, release to transcribe. */
+export const DEFAULT_PUSH_TO_TALK_KEY = 'CapsLock';
+
+/** A readable name for a push-to-talk key code ("CapsLock" -> "Caps Lock", "AltRight" -> "Right Alt"). */
+export function pushToTalkKeyLabel(code: string): string {
+  const side = code.match(/^(Alt|Control|Shift|Meta)(Left|Right)$/);
+  if (side) return `${side[2]} ${side[1] === 'Control' ? 'Ctrl' : side[1] === 'Meta' ? 'Super' : side[1]}`;
+  if (code === 'CapsLock') return 'Caps Lock';
+  if (code === 'ScrollLock') return 'Scroll Lock';
+  if (code.startsWith('Key')) return code.slice(3);
+  if (code.startsWith('Digit')) return code.slice(5);
+  return code.replace(/([a-z])([A-Z])/g, '$1 $2');
+}
 
 const MODIFIER_CODES = new Set([
   'ControlLeft',

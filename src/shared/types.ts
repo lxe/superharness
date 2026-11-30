@@ -573,6 +573,10 @@ export interface DictationSettings {
   language?: string;
   /** Desktop shortcut that toggles recording in the focused composer (default Ctrl+Shift+Space). */
   shortcut?: string;
+  /** Desktop push to talk: hold `pushToTalkKey` to record, release to transcribe. */
+  pushToTalk?: boolean;
+  /** KeyboardEvent.code of the push-to-talk key (default 'CapsLock'). */
+  pushToTalkKey?: string;
   /** Settings for the built-in local dictation server when mode === 'local'. */
   local?: LocalDictationSettings;
 }

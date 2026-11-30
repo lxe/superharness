@@ -2,7 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useId, useRef
 import { Mic, Square } from 'lucide-react';
 import type { DictationSettings } from '../../shared/types';
 import { Button, IconButton, PopoverSurface, WorkingOrb } from '../ui';
-import { DEFAULT_DICTATION_SHORTCUT, matchesShortcut } from '../utils/shortcut';
+import { DEFAULT_DICTATION_SHORTCUT, DEFAULT_PUSH_TO_TALK_KEY, matchesShortcut } from '../utils/shortcut';
 
 /**
  * Desktop dictation: a mic button in each composer. Tap to record (live level bars and a stop
@@ -64,6 +64,50 @@ export const DictationProvider: React.FC<{
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [shortcut]);
+
+  // Push to talk: hold the key to record, release it to stop and transcribe. On macOS, Caps
+  // Lock reports one event per press (down when it turns on, up when it turns off), so there
+  // it behaves as press to start, press again to stop.
+  const pushToTalk = Boolean(settings?.pushToTalk);
+  const pttKey = settings?.pushToTalkKey || DEFAULT_PUSH_TO_TALK_KEY;
+  useEffect(() => {
+    if (!pushToTalk) return;
+    let held: RegisteredComposer | null = null;
+    const inRecorder = (e: KeyboardEvent) =>
+      Boolean((e.target as HTMLElement | null)?.closest?.('[data-shortcut-recorder]'));
+    const onDown = (e: KeyboardEvent) => {
+      if (e.code !== pttKey || e.repeat || inRecorder(e)) return;
+      const target = pickShortcutTarget();
+      if (!target) return;
+      e.preventDefault();
+      e.stopPropagation();
+      target.textarea()?.focus();
+      if (!target.isActive()) target.toggle();
+      held = target;
+    };
+    const onUp = (e: KeyboardEvent) => {
+      if (e.code !== pttKey || inRecorder(e)) return;
+      const target = held ?? pickShortcutTarget();
+      held = null;
+      if (!target) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (target.isActive()) target.toggle();
+    };
+    // Releasing the key in another window would leave it recording; stop when focus leaves.
+    const onBlur = () => {
+      if (held?.isActive()) held.toggle();
+      held = null;
+    };
+    window.addEventListener('keydown', onDown, true);
+    window.addEventListener('keyup', onUp, true);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onDown, true);
+      window.removeEventListener('keyup', onUp, true);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [pushToTalk, pttKey]);
 
   return (
     <DictationContext.Provider value={{ settings, openSetup }}>{children}</DictationContext.Provider>

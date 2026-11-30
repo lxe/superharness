@@ -46,7 +46,7 @@ import {
 import { DictationSettingsPane } from './DictationSettingsPane';
 import { ShortcutRecorder } from './ShortcutRecorder';
 import { MobileSettingsPane } from './MobileSettingsPane';
-import { DEFAULT_DICTATION_SHORTCUT } from '../utils/shortcut';
+import { DEFAULT_DICTATION_SHORTCUT, DEFAULT_PUSH_TO_TALK_KEY, pushToTalkKeyLabel } from '../utils/shortcut';
 import { HarnessLogo } from './HarnessLogo';
 import { SuperHarnessMark } from './SuperHarnessMark';
 import { HarnessUpdateAction, HarnessUpdateDetails, HarnessUpdateStatus } from './HarnessUpdateControls';
@@ -1273,6 +1273,7 @@ export const SettingsModal: React.FC<Props> = ({
                 settings={settings}
                 onUpdateSettings={onUpdateSettings}
                 extraRows={
+                  <>
                   <SettingsRow
                     label="Keyboard shortcut"
                     description="Starts and stops dictation in the composer you're typing in"
@@ -1288,6 +1289,42 @@ export const SettingsModal: React.FC<Props> = ({
                       />
                     }
                   />
+                  <SettingsRow
+                    label="Push to talk"
+                    description="Hold the key to dictate, release it to transcribe"
+                    control={
+                      <Switch
+                        checked={Boolean(settings.dictation?.pushToTalk)}
+                        label="Push to talk"
+                        onChange={(pushToTalk) =>
+                          onUpdateSettings({
+                            dictation: { ...(settings.dictation ?? { baseUrl: '' }), pushToTalk },
+                          })
+                        }
+                      />
+                    }
+                  />
+                  {settings.dictation?.pushToTalk && (
+                    <SettingsRow
+                      label="Push-to-talk key"
+                      description={
+                        (settings.dictation?.pushToTalkKey || DEFAULT_PUSH_TO_TALK_KEY) === 'CapsLock'
+                          ? 'Caps Lock still turns capitals on and off with each press'
+                          : 'Click, then press the key to use'
+                      }
+                      control={
+                        <PushToTalkKeyField
+                          value={settings.dictation?.pushToTalkKey || DEFAULT_PUSH_TO_TALK_KEY}
+                          onChange={(pushToTalkKey) =>
+                            onUpdateSettings({
+                              dictation: { ...(settings.dictation ?? { baseUrl: '' }), pushToTalkKey },
+                            })
+                          }
+                        />
+                      }
+                    />
+                  )}
+                  </>
                 }
               />
             )}
@@ -1460,3 +1497,31 @@ export const SettingsModal: React.FC<Props> = ({
     </div>
   );
 };
+
+/** Click, then press any single key (Caps Lock, Right Alt, F13...) to make it the push-to-talk key. */
+function PushToTalkKeyField({ value, onChange }: { value: string; onChange: (code: string) => void }) {
+  const [listening, setListening] = useState(false);
+  return (
+    <button
+      type="button"
+      data-shortcut-recorder
+      aria-label="Push-to-talk key"
+      onClick={() => setListening(true)}
+      onBlur={() => setListening(false)}
+      onKeyDown={(e) => {
+        if (!listening) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.code === 'Escape') {
+          setListening(false);
+          return;
+        }
+        if (e.code) onChange(e.code);
+        setListening(false);
+      }}
+      className="min-w-[9rem] h-8 px-3 rounded-lg bg-surface-subtle text-label text-ink-primary hover:bg-surface-raised transition-colors cursor-pointer"
+    >
+      {listening ? <span className="text-ink-muted">Press a key…</span> : pushToTalkKeyLabel(value)}
+    </button>
+  );
+}
