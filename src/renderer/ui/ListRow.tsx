@@ -29,6 +29,42 @@ export interface SectionHeaderProps {
   className?: string;
 }
 
+/**
+ * A sticky section header that, while stuck over scrolled rows, casts a short fade onto them.
+ * "Stuck" is detected the usual way: a 1px-shifted IntersectionObserver sees the header leave
+ * the scroll box's top edge.
+ */
+const StuckHeader: React.FC<{ className: string; children: React.ReactNode }> = ({ className, children }) => {
+  const ref = React.useRef<HTMLDivElement | null>(null);
+  const [stuck, setStuck] = React.useState(false);
+  React.useEffect(() => {
+    const el = ref.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return;
+    // The header sticks to its scroll box, not the window, so observe against that box.
+    let root: HTMLElement | null = el.parentElement;
+    while (root && !/(auto|scroll)/.test(getComputedStyle(root).overflowY)) root = root.parentElement;
+    const io = new IntersectionObserver(([entry]) => setStuck(entry.intersectionRatio < 1), {
+      root,
+      threshold: [1],
+      rootMargin: '-1px 0px 0px 0px',
+    });
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+  return (
+    <div ref={ref} className={className}>
+      {children}
+      <div
+        aria-hidden="true"
+        className={cn(
+          'pointer-events-none absolute inset-x-0 top-full h-4 bg-gradient-to-b from-surface-rail to-transparent transition-opacity duration-150',
+          stuck ? 'opacity-100' : 'opacity-0'
+        )}
+      />
+    </div>
+  );
+};
+
 export const SectionHeader: React.FC<SectionHeaderProps> = ({
   level = 1,
   variant = 'tree',
@@ -121,18 +157,12 @@ export const SectionHeader: React.FC<SectionHeaderProps> = ({
 
   if (isTopLevel && sticky) {
     return (
-      <div className="sticky top-0 z-20 -mx-2.5 bg-surface-rail">
-        {pillContent}
-      </div>
+      <StuckHeader className="sticky top-0 z-20 -mx-2.5 bg-surface-rail">{pillContent}</StuckHeader>
     );
   }
 
   if (!isTopLevel && sticky && level === 1) {
-    return (
-      <div className="sticky top-0 z-10 pt-2 bg-surface-rail">
-        {pillContent}
-      </div>
-    );
+    return <StuckHeader className="sticky top-0 z-10 pt-2 bg-surface-rail">{pillContent}</StuckHeader>;
   }
 
   return pillContent;

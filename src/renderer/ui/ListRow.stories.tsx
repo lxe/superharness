@@ -109,3 +109,33 @@ export const RowsWithSummaries: StoryObj = {
     </div>
   ),
 };
+
+/** Sticky section headers over a scrolled list: a short fade under a stuck header. */
+export const StickyHeadersScrolled: StoryObj = {
+  render: () => {
+    const ref = React.useRef<HTMLDivElement | null>(null);
+    React.useEffect(() => {
+      setTimeout(() => ref.current?.scrollTo({ top: 168 }), 50);
+    }, []);
+    const rows = (n: number, harness: 'claude' | 'codex') =>
+      Array.from({ length: n }, (_, i) => (
+        <NavRow
+          key={`${harness}${i}`}
+          icon={<HarnessLogo harness={harness} size={15} />}
+          title={`${harness === 'claude' ? 'Claude' : 'Codex'} thread ${i + 1}`}
+          subtitle="A one-line summary of what happened"
+          meta={<span className="text-[11.5px] tabular-nums text-ink-faint">{i + 2}h</span>}
+        />
+      ));
+    return (
+      <div className="w-[300px] bg-surface-rail rounded-2xl border border-line-hairline overflow-hidden">
+        <div ref={ref} className="h-[260px] overflow-y-auto px-2.5 pb-4">
+          <SectionHeader level={1} label="Super Harness" sticky onToggle={() => {}} />
+          {rows(5, 'claude')}
+          <SectionHeader level={1} label="Orble" sticky onToggle={() => {}} />
+          {rows(5, 'codex')}
+        </div>
+      </div>
+    );
+  },
+};
