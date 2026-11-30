@@ -165,9 +165,11 @@ export class ConfigStore {
         // Existing installs start with everything read, so the dot only marks new activity.
         readBaseline: typeof raw.readBaseline === 'number' ? raw.readBaseline : Date.now(),
         masterThread: raw.masterThread && Array.isArray(raw.masterThread.segments) ? raw.masterThread : { segments: [] },
+        // A Master Orchestrator run is a child of the app and ends with it, so a reply still
+        // marked streaming at load was cut off by a restart: it must not show Working forever.
         masterMessages:
           Array.isArray(raw.masterMessages) && raw.masterMessages.length > 0
-            ? raw.masterMessages
+            ? endInterruptedStreams(raw.masterMessages)
             : def.masterMessages,
       };
     } catch {
@@ -538,4 +540,13 @@ export class ConfigStore {
     this.state.linkedCliSessions[sessionId] = cliConversationId;
     this.save();
   }
+}
+
+/** Marks replies left streaming by a restart as finished, with a note that they were cut off. */
+export function endInterruptedStreams(messages: UnifiedMessage[]): UnifiedMessage[] {
+  return messages.map((m) =>
+    m.streaming
+      ? { ...m, streaming: false, error: m.error ?? 'Interrupted: Superharness restarted before this reply finished.' }
+      : m
+  );
 }
