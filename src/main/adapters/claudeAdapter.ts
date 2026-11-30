@@ -245,6 +245,8 @@ interface ClaudeActivityResult {
   /** Timestamp (ms) of the newest actual user/assistant conversation record in the JSONL. */
   lastMessageMs?: number;
   activeTool?: string;
+  /** Background commands or agents launched in the tail that have not reported back yet. */
+  backgroundTasks?: number;
 }
 
 const CLAUDE_BG_TASK_MAX_AGE_MS = 20 * 60 * 1000;
@@ -477,7 +479,74 @@ function extractTagContent(text: string, tag: string): string | null {
  * to accurately determine if the agent is mid-turn (API request in flight, streaming,
  * or executing a tool like Bash without a matching tool_result yet).
  */
-function inspectClaudeTranscriptActivity(
+interface ClaudeBgScanState {
+  offset: number;
+  partial: string;
+  launchedAt: Map<string, number>;
+  byToolUseId: Map<string, string>;
+}
+const claudeBgScanByFile = new Map<string, ClaudeBgScanState>();
+const CLAUDE_BG_FIRST_SCAN_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Background commands and agents a Claude chat launched that have not reported back yet
+ * (a tool result names the task id; a <task-notification> ends it). The chat view counts
+ * these as working, so the session list must too. Transcripts reach hundreds of MB, so this
+ * reads the last 2 MB once per file and afterwards only the bytes appended since.
+ */
+export function countClaudeBackgroundTasks(file: string, st: fs.Stats, now = Date.now()): number {
+  let state = claudeBgScanByFile.get(file);
+  if (!state || st.size < state.offset) {
+    state = {
+      offset: Math.max(0, st.size - CLAUDE_BG_FIRST_SCAN_BYTES),
+      partial: '',
+      launchedAt: new Map(),
+      byToolUseId: new Map(),
+    };
+    claudeBgScanByFile.set(file, state);
+  }
+  if (st.size > state.offset) {
+    const len = st.size - state.offset;
+    const buf = Buffer.alloc(len);
+    const fd = fs.openSync(file, 'r');
+    try {
+      fs.readSync(fd, buf, 0, len, state.offset);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const text = state.partial + buf.toString('utf8');
+    const lines = text.split('\n');
+    // On the first read the opening line is cut mid-way; on later reads the last one may be.
+    state.partial = lines.pop() ?? '';
+    state.offset = st.size;
+    for (const line of lines) {
+      if (line.includes('task-notification')) {
+        for (const m of line.matchAll(/<task-id>\s*([A-Za-z0-9_-]+)\s*<\/task-id>/g)) state.launchedAt.delete(m[1]);
+        for (const m of line.matchAll(/<tool-use-id>\s*([A-Za-z0-9_-]+)\s*<\/tool-use-id>/g)) {
+          const tid = state.byToolUseId.get(m[1]);
+          if (tid) state.launchedAt.delete(tid);
+        }
+      } else if (line.includes('Command running in background with ID') || line.includes('Async agent launched')) {
+        const id =
+          line.match(/Command running in background with ID:\s*([A-Za-z0-9_-]+)/)?.[1] ||
+          (line.includes('Async agent launched') ? line.match(/agentId:\s*([A-Za-z0-9_-]+)/)?.[1] : undefined);
+        if (!id) continue;
+        const ts = Date.parse(String(line.match(/"timestamp":"([^"]+)"/)?.[1] ?? ''));
+        state.launchedAt.set(id, Number.isFinite(ts) ? ts : st.mtimeMs);
+        const toolUseId = line.match(/"tool_use_id":"([^"]+)"/)?.[1];
+        if (toolUseId) state.byToolUseId.set(toolUseId, id);
+      }
+    }
+  }
+  // Same age rule as the chat view: a task counts while it or the transcript is recent.
+  let count = 0;
+  for (const launchedAt of state.launchedAt.values()) {
+    if (now - Math.max(launchedAt, st.mtimeMs) <= CLAUDE_BG_TASK_MAX_AGE_MS) count++;
+  }
+  return count;
+}
+
+export function inspectClaudeTranscriptActivity(
   transcriptPath: string | undefined,
   isLivePid: boolean
 ): ClaudeActivityResult {
@@ -492,8 +561,9 @@ function inspectClaudeTranscriptActivity(
   const lastMessageMs = readLastClaudeMessageMs(transcriptPath, st);
   const ageMs = Date.now() - st.mtimeMs;
   const msgAgeMs = lastMessageMs > 0 ? Math.max(0, Date.now() - lastMessageMs) : ageMs;
+  const backgroundTasks = isLivePid ? countClaudeBackgroundTasks(transcriptPath, st) : 0;
   if (ageMs > 15 * 60 * 1000 || msgAgeMs > 15 * 60 * 1000) {
-    return { working: false, mtimeMs: st.mtimeMs, lastMessageMs };
+    return { working: false, mtimeMs: st.mtimeMs, lastMessageMs, backgroundTasks };
   }
 
   try {
@@ -509,7 +579,6 @@ function inspectClaudeTranscriptActivity(
 
     const pendingTools = new Map<string, string>();
     let turnState: 'idle' | 'working' = 'idle';
-
     for (let i = startIdx; i < lines.length; i++) {
       const line = lines[i];
       if (!line.trim()) continue;
@@ -608,9 +677,9 @@ function inspectClaudeTranscriptActivity(
       (hasPendingTool && msgAgeMs < maxToolAge) ||
       (turnState === 'working' && msgAgeMs < maxIdleAge);
 
-    return { working, mtimeMs: st.mtimeMs, lastMessageMs, activeTool };
+    return { working, mtimeMs: st.mtimeMs, lastMessageMs, activeTool, backgroundTasks };
   } catch {
-    return { working: false, mtimeMs: st.mtimeMs, lastMessageMs };
+    return { working: false, mtimeMs: st.mtimeMs, lastMessageMs, backgroundTasks };
   }
 }
 
@@ -974,7 +1043,8 @@ export async function detectClaude(
           data.status === 'busy' ||
           busySessionIds.has(data.sessionId) ||
           activity.working ||
-          bgSubagents.active.length > 0;
+          bgSubagents.active.length > 0 ||
+          (activity.backgroundTasks ?? 0) > 0;
         const updatedAt =
           (activity.lastMessageMs ?? 0) > 0
             ? activity.lastMessageMs!
