@@ -53,7 +53,7 @@ describe('forked threads', () => {
     expect(canForkSession(session('claude:x'))).toBe(true);
     expect(canForkSession(session('pi:x'))).toBe(true);
     expect(canForkSession(session('antigravity:x'))).toBe(false);
-    expect(canForkSession({ ...session('codex:x'), tags: ['remote-host'] })).toBe(false);
+    expect(canForkSession({ ...session('claude:x'), tags: ['remote-host'] })).toBe(false);
     expect(canForkSession({ ...session('claude:x'), isSubagent: true })).toBe(false);
   });
 });

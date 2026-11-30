@@ -1,0 +1,315 @@
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { ImageAttachment, UnifiedSession } from '../../shared/types';
+import { loadRemoteHosts } from '../adapters/remoteClaude';
+import { CodexAppServerClient, type CodexAppServerItemBlockMapper } from './codexAppServerClient';
+
+/**
+ * Codex threads on other machines, found the way Codex finds them and reached through each
+ * machine's own Codex service.
+ *
+ * Discovery is Codex's remote control: every machine with remote control on enrolls with
+ * ChatGPT as a remote environment, and `GET /backend-api/wham/remote/control/environments`
+ * lists them (the list the Codex app shows). Controlling one through ChatGPT's relay needs the
+ * Codex app's TPM-held device key and is not open to other apps, so Superharness reaches a
+ * listed machine it can also SSH into by forwarding that machine's Codex app-server socket
+ * (`~/.codex/app-server-control/app-server-control.sock`) and speaking the same app-server
+ * protocol it uses locally. Threads stay in sync with the Codex app on that machine.
+ */
+
+export interface CodexRemoteEnvironment {
+  envId: string;
+  name: string;
+  hostName: string;
+  online: boolean;
+  busy: boolean;
+  os?: string;
+  installationId?: string;
+}
+
+const AUTH_PATH = path.join(os.homedir(), '.codex', 'auth.json');
+const ENV_URL = 'https://chatgpt.com/backend-api/wham/remote/control/environments?limit=100';
+const SSH_BASE = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=6'];
+
+/** Lists this account's Codex remote-control machines, with Codex's own login. */
+export async function fetchCodexRemoteEnvironments(): Promise<CodexRemoteEnvironment[]> {
+  const auth = JSON.parse(fs.readFileSync(AUTH_PATH, 'utf8')) as {
+    tokens?: { access_token?: string; account_id?: string };
+  };
+  const token = auth.tokens?.access_token;
+  if (!token) return [];
+  const res = await fetch(ENV_URL, {
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'ChatGPT-Account-Id': auth.tokens?.account_id ?? '',
+      originator: 'codex_cli_rs',
+      'User-Agent': 'codex_cli_rs',
+    },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) throw new Error(`Codex remote environments: HTTP ${res.status}`);
+  const body = (await res.json()) as { items?: Array<Record<string, unknown>> };
+  return (body.items ?? []).map((e) => ({
+    envId: String(e.env_id ?? ''),
+    name: String(e.display_name ?? e.name ?? e.host_name ?? ''),
+    hostName: String(e.host_name ?? e.name ?? ''),
+    online: e.online === true,
+    busy: e.busy === true,
+    os: typeof e.os === 'string' ? e.os : undefined,
+    installationId: typeof e.installation_id === 'string' ? e.installation_id : undefined,
+  }));
+}
+
+/** "lxebook-2021.local" and "lxebook-2021" are the same machine. */
+export function sameMachineName(a: string, b: string): boolean {
+  const norm = (s: string) => s.trim().toLowerCase().replace(/\.local\.?$/, '').replace(/\.$/, '');
+  return Boolean(a && b) && norm(a) === norm(b);
+}
+
+function sshOut(host: string, cmd: string, timeout = 8000): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile('ssh', [...SSH_BASE, host, cmd], { timeout }, (err, stdout) =>
+      err ? reject(err) : resolve(String(stdout).trim())
+    );
+  });
+}
+
+/** One machine: its SSH host, the forwarded socket, and a Codex client on it. */
+interface RemoteCodexHost {
+  host: string;
+  label: string;
+  env: CodexRemoteEnvironment;
+  localSock: string;
+  tunnel: ChildProcess | null;
+  client: CodexAppServerClient;
+  failedAt: number;
+}
+
+export class RemoteCodexHosts {
+  private hosts = new Map<string, RemoteCodexHost>();
+  /** SSH host -> its hostname (probed once; null when it couldn't be reached). */
+  private sshNames = new Map<string, string | null>();
+  private envs: CodexRemoteEnvironment[] = [];
+  private envsAt = 0;
+  private sessions: UnifiedSession[] = [];
+  private refreshing: Promise<void> | null = null;
+  private lastRefreshAt = 0;
+  private disposed = false;
+
+  constructor(
+    private readonly mapItemToBlocks: CodexAppServerItemBlockMapper,
+    private readonly onActivity: (threadId: string) => void,
+    private readonly maxThreadsPerHost = 60
+  ) {}
+
+  /** The Codex client for a remote session's machine (by its SSH host). */
+  clientFor(host: string): CodexAppServerClient | undefined {
+    return this.hosts.get(host)?.client;
+  }
+
+  /** Last known remote sessions; refreshes in the background at most every 15 s. */
+  cachedSessions(): UnifiedSession[] {
+    if (Date.now() - this.lastRefreshAt > 15_000) void this.refresh();
+    return this.sessions;
+  }
+
+  refresh(): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    if (this.refreshing) return this.refreshing;
+    this.lastRefreshAt = Date.now();
+    this.refreshing = this.refreshOnce()
+      .catch(() => undefined)
+      .finally(() => {
+        this.refreshing = null;
+      });
+    return this.refreshing;
+  }
+
+  private async refreshOnce(): Promise<void> {
+    if (Date.now() - this.envsAt > 60_000) {
+      try {
+        this.envs = await fetchCodexRemoteEnvironments();
+        this.envsAt = Date.now();
+      } catch {
+        // keep the last list
+      }
+    }
+    const localName = os.hostname();
+    const remoteEnvs = this.envs.filter((e) => e.online && !sameMachineName(e.hostName, localName));
+    const configured = loadRemoteHosts();
+    for (const h of configured) {
+      if (!this.sshNames.has(h.host)) {
+        try {
+          this.sshNames.set(h.host, await sshOut(h.host, 'hostname'));
+        } catch {
+          this.sshNames.set(h.host, null);
+        }
+      }
+    }
+    const wanted = new Set<string>();
+    for (const env of remoteEnvs) {
+      const match = configured.find((h) => sameMachineName(this.sshNames.get(h.host) ?? '', env.hostName));
+      if (!match) continue;
+      wanted.add(match.host);
+      if (!this.hosts.has(match.host)) {
+        const localSock = path.join(
+          os.tmpdir(),
+          `sh-codex-${crypto.createHash('sha1').update(match.host).digest('hex').slice(0, 10)}.sock`
+        );
+        this.hosts.set(match.host, {
+          host: match.host,
+          label: match.label || env.name,
+          env,
+          localSock,
+          tunnel: null,
+          client: new CodexAppServerClient(localSock, this.mapItemToBlocks, (threadId) => this.onActivity(threadId)),
+          failedAt: 0,
+        });
+      } else {
+        this.hosts.get(match.host)!.env = env;
+      }
+    }
+    for (const [host, h] of this.hosts) {
+      if (!wanted.has(host)) this.closeHost(h);
+    }
+    const all: UnifiedSession[] = [];
+    for (const h of this.hosts.values()) {
+      try {
+        await this.ensureTunnel(h);
+        await h.client.ensureConnected();
+        const threads = await h.client.listThreads({ limit: this.maxThreadsPerHost, sortKey: 'updated_at', archived: false });
+        for (const t of threads) all.push(this.toSession(h, t));
+      } catch {
+        h.failedAt = Date.now();
+        h.client.close();
+      }
+    }
+    this.sessions = all;
+  }
+
+  private async ensureTunnel(h: RemoteCodexHost): Promise<void> {
+    if (h.tunnel && h.tunnel.exitCode === null && fs.existsSync(h.localSock)) return;
+    if (h.failedAt && Date.now() - h.failedAt < 30_000 && !h.tunnel) {
+      throw new Error(`${h.label}: waiting before reconnecting`);
+    }
+    const home = await sshOut(h.host, 'printf %s "$HOME"');
+    const remoteSock = `${home}/.codex/app-server-control/app-server-control.sock`;
+    try {
+      fs.unlinkSync(h.localSock);
+    } catch {
+      // not there
+    }
+    const child = spawn(
+      'ssh',
+      [
+        ...SSH_BASE,
+        '-o', 'ExitOnForwardFailure=yes',
+        '-o', 'StreamLocalBindUnlink=yes',
+        '-o', 'ServerAliveInterval=15',
+        '-N',
+        '-L', `${h.localSock}:${remoteSock}`,
+        h.host,
+      ],
+      { stdio: 'ignore' }
+    );
+    h.tunnel = child;
+    child.on('exit', () => {
+      if (h.tunnel === child) {
+        h.tunnel = null;
+        h.failedAt = Date.now();
+        h.client.close();
+      }
+    });
+    for (let i = 0; i < 50 && !fs.existsSync(h.localSock); i++) {
+      if (child.exitCode !== null) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    if (!fs.existsSync(h.localSock)) throw new Error(`${h.label}: SSH forwarding did not come up`);
+  }
+
+  private toSession(h: RemoteCodexHost, t: Record<string, unknown>): UnifiedSession {
+    const id = String(t.id);
+    const cwd = typeof t.cwd === 'string' ? t.cwd : '';
+    const title =
+      (typeof t.name === 'string' && t.name.trim()) ||
+      (typeof t.preview === 'string' && t.preview.trim().slice(0, 90)) ||
+      'Codex Session';
+    const status = (t.status as { type?: string } | undefined)?.type;
+    const updatedAt = (typeof t.updatedAt === 'number' ? t.updatedAt : 0) * 1000;
+    const createdAt = (typeof t.createdAt === 'number' ? t.createdAt : 0) * 1000 || updatedAt;
+    const forkedFromId = typeof t.forkedFromId === 'string' ? t.forkedFromId : undefined;
+    return {
+      id: `codex:${id}`,
+      nativeId: id,
+      harness: 'codex',
+      harnessGroup: 'codex',
+      title,
+      preview: typeof t.preview === 'string' ? t.preview.slice(0, 140) : title,
+      cwd,
+      projectName: cwd ? path.basename(cwd) : h.label,
+      nativeSection: h.label,
+      nativeSectionOrder: 800,
+      model: typeof t.model === 'string' ? t.model : undefined,
+      reasoningEffort: typeof t.reasoningEffort === 'string' ? t.reasoningEffort : undefined,
+      status: status === 'active' ? 'running' : 'idle',
+      isLive: status === 'active',
+      isRemote: false,
+      transcriptPath: typeof t.path === 'string' ? t.path : undefined,
+      createdAt,
+      updatedAt,
+      pinned: false,
+      folderId: null,
+      tags: ['remote-host'],
+      hidden: false,
+      dispatchMode: 'codex-resume',
+      hostAddress: h.host,
+      hostLabel: h.label,
+      forkedFrom: forkedFromId ? { sessionId: `codex:${forkedFromId}`, title: '', at: createdAt } : undefined,
+    } as UnifiedSession;
+  }
+
+  /** Copies local attachment files to the machine so its Codex can read them. */
+  async uploadAttachments(host: string, attachments: ImageAttachment[]): Promise<ImageAttachment[]> {
+    const dir = '/tmp/superharness-attachments';
+    await sshOut(host, `mkdir -p ${dir}`);
+    const out: ImageAttachment[] = [];
+    for (const a of attachments) {
+      if (!a.path || !fs.existsSync(a.path)) {
+        out.push(a);
+        continue;
+      }
+      const remotePath = `${dir}/${path.basename(a.path)}`;
+      await new Promise<void>((resolve, reject) =>
+        execFile('scp', [...SSH_BASE, '-q', a.path, `${host}:${remotePath}`], { timeout: 60_000 }, (err) =>
+          err ? reject(err) : resolve()
+        )
+      );
+      out.push({ ...a, path: remotePath });
+    }
+    return out;
+  }
+
+  private closeHost(h: RemoteCodexHost): void {
+    h.client.close();
+    try {
+      h.tunnel?.kill('SIGTERM');
+    } catch {
+      // gone
+    }
+    h.tunnel = null;
+    try {
+      fs.unlinkSync(h.localSock);
+    } catch {
+      // not there
+    }
+    this.hosts.delete(h.host);
+  }
+
+  shutdown(): void {
+    this.disposed = true;
+    for (const h of [...this.hosts.values()]) this.closeHost(h);
+  }
+}

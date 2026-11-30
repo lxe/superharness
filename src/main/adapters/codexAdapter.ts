@@ -22,6 +22,7 @@ import {
   CodexAppServerClient,
   isCodexTurnInProgressStatus,
 } from '../services/codexAppServerClient';
+import { RemoteCodexHosts } from '../services/remoteCodex';
 import { querySqliteReadOnly } from '../utils/sqlite';
 import {
   CODEX_EFFORTS,
@@ -1313,6 +1314,13 @@ export function createCodexDriver(): HarnessDriver {
     }
   );
 
+  const remote = new RemoteCodexHosts(
+    (itemType, raw) => parseCodexItemToBlocks(itemType, raw),
+    (threadId) => {
+      activitySink?.(`codex:${threadId}`);
+    }
+  );
+
   /**
    * Makes sure the managed app-server daemon is listening, starting it when it is not. A
    * socket file left behind by a daemon that died counts as not running: `daemon start`
@@ -1361,21 +1369,30 @@ export function createCodexDriver(): HarnessDriver {
     id: 'codex',
     displayName: 'OpenAI Codex',
 
-    detect(processes, maxSessions, showArchived) {
-      return detectCodex(processes, maxSessions, showArchived, startedEfforts);
+    async detect(processes, maxSessions, showArchived) {
+      const local = await detectCodex(processes, maxSessions, showArchived, startedEfforts);
+      // Codex threads on this account's other remote-control machines that Superharness can
+      // reach over SSH (see services/remoteCodex). Local threads win on an id clash.
+      const localIds = new Set(local.sessions.map((s) => s.id));
+      const remoteSessions = remote.cachedSessions().filter((s) => !localIds.has(s.id));
+      return remoteSessions.length ? { ...local, sessions: [...local.sessions, ...remoteSessions] } : local;
     },
 
     async getTranscriptFingerprint(session) {
+      if (session.hostAddress) return `remote:${session.updatedAt}:${session.status}`;
       // Daemon push notifications advance the registry's activity generation, which is part of
       // the cache key, so a push is seen even before the SQLite projection catches up.
       return getCodexTranscriptFingerprint(session.nativeId, session.transcriptPath);
     },
 
     async loadTranscript(session, limit) {
+      const remoteHost = session.hostAddress;
+      const cx = remoteHost ? remote.clientFor(remoteHost) : appServer;
+      if (!cx) return remoteUnreachableTranscript(session);
       // Native mirror first: thread/items/list on the shared app-server
       // daemon (the API Codex Desktop renders). SQLite/rollout below stays
       // only as the offline cold fallback when no daemon can answer.
-      if (appServer.isSocketAvailable()) {
+      if (cx.isSocketAvailable()) {
         try {
           // Read without resuming first: items/list is store-backed on the
           // daemon, while resume would load (and potentially claim) a
@@ -1385,7 +1402,7 @@ export function createCodexDriver(): HarnessDriver {
           let cursor: string | null = null;
           let ordinal = 0;
           for (let page = 0; page < 4; page++) {
-            const res = await appServer.listItemsPage(session.nativeId, pageLimit, cursor);
+            const res = await cx.listItemsPage(session.nativeId, pageLimit, cursor);
             for (const entry of res.data) {
               const item = (entry.item ?? {}) as Record<string, unknown>;
               rowsDesc.push({
@@ -1402,27 +1419,27 @@ export function createCodexDriver(): HarnessDriver {
             if (!cursor) break;
           }
           if (rowsDesc.length > 0) {
-            void appServer.resumeThread(session.nativeId).catch(() => {});
+            void cx.resumeThread(session.nativeId).catch(() => {});
             const messagesAll = coalesceCodexItemRows(rowsDesc.reverse());
             let queuedMessages: QueuedMessageItem[] | undefined;
             try {
-              const q = await appServer.queueList(session.nativeId);
+              const q = await cx.queueList(session.nativeId);
               if (q.length > 0) queuedMessages = q;
             } catch {
               // queue stays undefined; transcript is unaffected
             }
             const rolloutActivity = inspectCodexRolloutActivity(session.transcriptPath, true);
             let daemonTurns: Array<Record<string, unknown>> = [];
-            if (!appServer.hasActiveTurn(session.nativeId)) {
+            if (!cx.hasActiveTurn(session.nativeId)) {
               try {
-                daemonTurns = await appServer.listTurns(session.nativeId, 3);
+                daemonTurns = await cx.listTurns(session.nativeId, 3);
               } catch {
                 // keep own/foreign/rollout signal
               }
             }
             const isWorking = resolveCodexWorkingState({
-              ownActiveTurn: appServer.hasOwnActiveTurn(session.nativeId),
-              foreignActiveTurn: appServer.hasForeignActiveTurn(session.nativeId),
+              ownActiveTurn: cx.hasOwnActiveTurn(session.nativeId),
+              foreignActiveTurn: cx.hasForeignActiveTurn(session.nativeId),
               daemonTurns,
               rolloutActivity,
             });
@@ -1456,6 +1473,7 @@ export function createCodexDriver(): HarnessDriver {
           // cold store fallback below.
         }
       }
+      if (remoteHost) return remoteUnreachableTranscript(session);
       return loadCodexTranscript(session.nativeId, session.transcriptPath, limit);
     },
 
@@ -1503,15 +1521,28 @@ export function createCodexDriver(): HarnessDriver {
       ctx: DispatchContext,
       opts?: { force?: boolean }
     ): Promise<SendMessageResult> {
-      const cwd = fs.existsSync(session.cwd) ? session.cwd : os.homedir();
+      // A remote thread's folder is on its own machine.
+      const cwd = session.hostAddress ? session.cwd : fs.existsSync(session.cwd) ? session.cwd : os.homedir();
       const runId = crypto.randomBytes(6).toString('hex');
       const hasImages = Boolean(attachments && attachments.length > 0);
+      const remoteHost = session.hostAddress;
+      const cx = remoteHost ? remote.clientFor(remoteHost) : appServer;
+      if (!cx) {
+        return { ok: false, error: `Your message was not delivered: Superharness can't reach Codex on ${session.hostLabel || remoteHost}. Check that it's on and reachable over SSH, then press Retry.` };
+      }
+      if (remoteHost && attachments?.length) {
+        try {
+          attachments = await remote.uploadAttachments(remoteHost, attachments);
+        } catch (err) {
+          return { ok: false, error: `Your attachments could not be copied to ${session.hostLabel || remoteHost}: ${err instanceof Error ? err.message : String(err)}` };
+        }
+      }
 
       // Sole transport: Codex's shared app-server daemon — the exact
       // JSON-RPC API Codex Desktop uses. There is deliberately no
       // `codex exec`/queue-CLI fallback: switching APIs on failure would
       // deliver through a different surface than the native UI.
-      if (!(await ensureDaemon())) {
+      if (!remoteHost && !(await ensureDaemon())) {
         return {
           ok: false,
           error:
@@ -1520,16 +1551,16 @@ export function createCodexDriver(): HarnessDriver {
       }
 
       if (opts?.force) {
-        const steered = await appServer.steerTurn(session.nativeId, prompt, attachments);
+        const steered = await cx.steerTurn(session.nativeId, prompt, attachments);
         if (steered) {
           ctx.triggerRefresh(300);
           return { ok: true, runId, dispatchedVia: 'Codex live steer' };
         }
         // A steer never stops the running turn: when Codex can't take it live, it goes into
         // Codex's own queue and runs after the turn.
-        if (appServer.hasActiveTurn?.(session.nativeId)) {
+        if (cx.hasActiveTurn?.(session.nativeId)) {
           try {
-            await appServer.queueAdd(session.nativeId, prompt, attachments);
+            await cx.queueAdd(session.nativeId, prompt, attachments);
             ctx.triggerRefresh(150);
             return { ok: true, runId, dispatchedVia: 'Codex queue (turn still running)' };
           } catch {
@@ -1539,7 +1570,7 @@ export function createCodexDriver(): HarnessDriver {
       }
 
       try {
-        await appServer.sendTurn({
+        await cx.sendTurn({
           shSessionId: session.id,
           nativeThreadId: session.nativeId,
           cwd,
@@ -1569,7 +1600,7 @@ export function createCodexDriver(): HarnessDriver {
           // owns the active turn. Deliver natively through the thread queue
           // so that owner runs it next — same queue Desktop renders.
           try {
-            await appServer.queueAdd(session.nativeId, prompt, attachments);
+            await cx.queueAdd(session.nativeId, prompt, attachments);
             ctx.emitStream({ sessionId: session.id, runId, kind: 'done' });
             ctx.triggerRefresh(200);
             ctx.triggerRefresh(1000);
@@ -1592,7 +1623,10 @@ export function createCodexDriver(): HarnessDriver {
       attachments: ImageAttachment[] | undefined,
       ctx: DispatchContext
     ): Promise<SendMessageResult | null> {
-      if (!(await ensureDaemon())) {
+      const remoteHost = session.hostAddress;
+      const cx = remoteHost ? remote.clientFor(remoteHost) : appServer;
+      if (!cx) return { ok: false, error: `Your message was not queued: Superharness can't reach Codex on ${session.hostLabel || remoteHost}.` };
+      if (!remoteHost && !(await ensureDaemon())) {
         return {
           ok: false,
           error:
@@ -1600,7 +1634,7 @@ export function createCodexDriver(): HarnessDriver {
         };
       }
       try {
-        await appServer.queueAdd(session.nativeId, prompt, attachments);
+        await cx.queueAdd(session.nativeId, prompt, attachments);
         ctx.triggerRefresh(150);
         ctx.triggerRefresh(800);
         return { ok: true, dispatchedVia: 'Codex queue (app-server)' };
@@ -1674,7 +1708,10 @@ export function createCodexDriver(): HarnessDriver {
       session?: UnifiedSession
     ): Promise<boolean | AbortRunResult> {
       if (!sessionId.startsWith('codex:')) return false;
-      if (!appServer.isSocketAvailable()) {
+      const remoteHost = session?.hostAddress;
+      const cx = remoteHost ? remote.clientFor(remoteHost) : appServer;
+      if (!cx) return { ok: false, error: `Cannot stop this Codex turn: Superharness can't reach Codex on ${session?.hostLabel || remoteHost}.` };
+      if (!cx.isSocketAvailable()) {
         return {
           ok: false,
           error: 'Cannot stop Codex turn: the Codex app-server daemon is not running.',
@@ -1682,7 +1719,7 @@ export function createCodexDriver(): HarnessDriver {
       }
       const nativeId = sessionId.slice('codex:'.length);
       const rolloutActivity = inspectCodexRolloutActivity(session?.transcriptPath, true);
-      const res = await appServer.interruptTurn(nativeId, {
+      const res = await cx.interruptTurn(nativeId, {
         rolloutActive: rolloutActivity.working,
         rolloutTurnId: rolloutActivity.activeTurnId,
       });
@@ -1693,12 +1730,15 @@ export function createCodexDriver(): HarnessDriver {
     },
 
     async moveSection(session: UnifiedSession, sectionName: string | null): Promise<boolean> {
-      if (!appServer.isSocketAvailable()) return false;
-      return appServer.moveThreadToSectionByName(session.nativeId, sectionName);
+      if (session.hostAddress) return false; // a remote machine's sections stay its own
+      const cx = appServer;
+      if (!cx.isSocketAvailable()) return false;
+      return cx.moveThreadToSectionByName(session.nativeId, sectionName);
     },
 
     shutdown(): void {
       appServer.close();
+      remote.shutdown();
     },
 
     async restartHosts(): Promise<string[]> {
@@ -1733,8 +1773,10 @@ export function createCodexDriver(): HarnessDriver {
     },
 
     async forkSession(session, ctx) {
+      const cx = session.hostAddress ? remote.clientFor(session.hostAddress) : appServer;
+      if (!cx) return { ok: false, error: `Superharness can't reach Codex on ${session.hostLabel || session.hostAddress}.` };
       try {
-        const threadId = await appServer.forkThread(session.nativeId);
+        const threadId = await cx.forkThread(session.nativeId);
         ctx.triggerRefresh(300);
         ctx.triggerRefresh(1500);
         return { ok: true, sessionId: `codex:${threadId}`, method: 'Codex thread/fork' };
@@ -1746,8 +1788,10 @@ export function createCodexDriver(): HarnessDriver {
     async archiveSession(
       session: UnifiedSession
     ): Promise<{ ok: boolean; method?: string; error?: string } | null> {
-      if (appServer.isSocketAvailable()) {
-        const ok = await appServer.archiveThread(session.nativeId);
+      const cx = session.hostAddress ? remote.clientFor(session.hostAddress) : appServer;
+      if (!cx) return null;
+      if (cx.isSocketAvailable()) {
+        const ok = await cx.archiveThread(session.nativeId);
         if (ok) return { ok: true, method: 'Codex app-server archive' };
       }
       // No daemon: fall back to Superharness local hide (dispatcher).
@@ -1786,4 +1830,28 @@ export function readCodexForkedFromId(rolloutPath: string | undefined): string |
   }
   codexForkCache.set(rolloutPath, found);
   return found ?? undefined;
+}
+
+/** A remote Codex thread whose machine can't be reached right now. */
+function remoteUnreachableTranscript(session: UnifiedSession): SessionTranscriptResult {
+  return {
+    sessionId: session.id,
+    messages: [
+      {
+        id: `remote-unreachable-${session.id}`,
+        role: 'system',
+        timestamp: Date.now(),
+        blocks: [
+          {
+            type: 'notice',
+            title: `Can't reach Codex on ${session.hostLabel || session.hostAddress}`,
+            detail: 'Superharness reads this thread from that machine over SSH. Check that it is on and reachable.',
+          },
+        ],
+      },
+    ],
+    totalCount: 1,
+    hasMore: false,
+    sourceMtimeMs: Date.now(),
+  };
 }

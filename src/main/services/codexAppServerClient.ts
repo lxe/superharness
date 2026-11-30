@@ -1047,6 +1047,13 @@ export class CodexAppServerClient {
     }
   }
 
+  /** One page of threads (thread/list), most recently updated first when asked. */
+  async listThreads(params: { limit?: number; sortKey?: 'created_at' | 'updated_at'; archived?: boolean } = {}): Promise<Array<Record<string, unknown>>> {
+    await this.ensureConnected();
+    const res = await this.request('thread/list', params);
+    return Array.isArray(res.data) ? (res.data as Array<Record<string, unknown>>) : [];
+  }
+
   /** Codex's native fork: a new thread that starts with this thread's history. */
   async forkThread(nativeThreadId: string): Promise<string> {
     await this.ensureConnected();

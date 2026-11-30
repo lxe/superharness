@@ -11,7 +11,8 @@ const FORKABLE = new Set(['claude', 'codex', 'muse', 'pi', 'opencode', 'grok']);
 export function canForkSession(s: Pick<UnifiedSession, 'harnessGroup' | 'tags' | 'isSubagent' | 'isRemote' | 'hostAddress'>): boolean {
   if (!FORKABLE.has(s.harnessGroup)) return false;
   if (s.isSubagent) return false;
-  // Sessions that live on another machine (SSH remote hosts) are forked there, not here.
-  if (s.tags?.includes('remote-host') || s.hostAddress) return false;
+  // Sessions on another machine (SSH remote hosts) are forked there, not here; Codex is the
+  // exception: Superharness talks to that machine's own Codex service, which forks it there.
+  if ((s.tags?.includes('remote-host') || s.hostAddress) && s.harnessGroup !== 'codex') return false;
   return true;
 }

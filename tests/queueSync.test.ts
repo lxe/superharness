@@ -193,7 +193,7 @@ describe('Persistent Superharness queue storage', () => {
     expect(paneSrc).toContain('if (!opts?.force && isBusyDispatchError(errText))');
     expect(acpSrc).toContain('if (isExternalAntigravityTurnActive(transcriptPath))');
     expect(codexClientSrc).toContain("'turn/steer'");
-    expect(codexAdapterSrc).toContain('appServer.steerTurn(session.nativeId, prompt, attachments)');
+    expect(codexAdapterSrc).toContain('cx.steerTurn(session.nativeId, prompt, attachments)');
     expect(claudeAdapterSrc).toContain("if (decision.action === 'block') {");
   });
 
