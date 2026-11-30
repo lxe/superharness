@@ -1588,6 +1588,10 @@ app.on('before-quit', () => {
   void localDictation.stop();
 });
 
+app.on('will-quit', () => {
+  pushToTalkMonitor.stop();
+});
+
 app.on('window-all-closed', () => {
   if (pollTimer) clearInterval(pollTimer);
   if (usageTimer) clearInterval(usageTimer);
