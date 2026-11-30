@@ -24,9 +24,40 @@ function harnessLabelForPin(session: UnifiedSession): string {
   return session.harnessGroup === 'master' ? 'harness' : HARNESS_TITLES[session.harnessGroup] ?? 'harness';
 }
 
+const MENU_VIEWPORT_MARGIN_PX = 12;
 const SUBMENU_GAP_PX = 4;
 const SUBMENU_CLOSE_DELAY_MS = 160;
 const SUBMENU_AIM_DWELL_MS = 280;
+
+/**
+ * Computes fixed viewport coordinates for a floating context menu so it never clips
+ * past the bottom, top, left, or right edge of the window. When opening downward from
+ * `y` would overflow the bottom edge, it flips upward above `y` and clamps cleanly.
+ */
+export function computeContextMenuPosition(
+  x: number,
+  y: number,
+  menuWidth: number,
+  menuHeight: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  margin = MENU_VIEWPORT_MARGIN_PX
+): { left: number; top: number } {
+  const maxLeft = Math.max(margin, viewportWidth - menuWidth - margin);
+  const maxTop = Math.max(margin, viewportHeight - menuHeight - margin);
+
+  const left =
+    x + menuWidth <= viewportWidth - margin
+      ? Math.max(margin, x)
+      : Math.max(margin, Math.min(x - menuWidth, maxLeft));
+
+  const top =
+    y + menuHeight <= viewportHeight - margin
+      ? Math.max(margin, y)
+      : Math.max(margin, Math.min(y - menuHeight, maxTop));
+
+  return { left, top };
+}
 
 type SubmenuId = 'section' | 'folder';
 
@@ -314,6 +345,8 @@ export const SidebarContextMenu: React.FC<SidebarContextMenuProps> = ({
   onArchiveMany,
   onFork,
 }) => {
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const [pos, setPos] = useState<{ left: number; top: number }>({ left: x, top: y });
   const [openSubmenu, setOpenSubmenu] = useState<SubmenuId | null>(null);
   const safeZoneRef = useRef<SafeTriangleZone | null>(null);
   const [creatingSection, setCreatingSection] = useState(false);
@@ -323,15 +356,31 @@ export const SidebarContextMenu: React.FC<SidebarContextMenuProps> = ({
   const showMoveSections = openSubmenu === 'section';
   const showMoveFolders = openSubmenu === 'folder';
 
+  const isSection = Boolean(sectionLabel);
+  const hasTmux = targets.some((t) => t.harness === 'claude-tmux' && t.tmuxSessionName);
+  const canMoveSection = Boolean(availableSections && availableSections.length > 0);
+
+  useLayoutEffect(() => {
+    const el = menuRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const next = computeContextMenuPosition(
+      x,
+      y,
+      rect.width,
+      rect.height,
+      window.innerWidth,
+      window.innerHeight
+    );
+    setPos((prev) => (prev.left === next.left && prev.top === next.top ? prev : next));
+  }, [x, y, targets.length, isSection, hasTmux, canMoveSection]);
+
   if (targets.length === 0) return null;
 
-  const isSection = Boolean(sectionLabel);
   const isMulti = !isSection && targets.length > 1;
   const single = targets[0];
-  const hasTmux = targets.some((t) => t.harness === 'claude-tmux' && t.tmuxSessionName);
   const allPinnedTop = targets.every((t) => t.pinnedToTop);
   const harnessPinnedTargets = targets.filter((t) => t.pinned);
-  const canMoveSection = Boolean(availableSections && availableSections.length > 0);
 
   const currentSingleSection =
     !isMulti && !single.pinned
@@ -393,9 +442,10 @@ export const SidebarContextMenu: React.FC<SidebarContextMenuProps> = ({
   if (isSection) {
     return (
       <PopoverSurface
+        ref={menuRef}
         width="md"
         onClose={onClose}
-        style={{ left: x, top: y }}
+        style={{ left: pos.left, top: pos.top }}
         onClick={(e) => e.stopPropagation()}
         className="fixed z-50 space-y-0.5"
       >
@@ -467,9 +517,10 @@ export const SidebarContextMenu: React.FC<SidebarContextMenuProps> = ({
 
   return (
     <PopoverSurface
+      ref={menuRef}
       width="md"
       onClose={onClose}
-      style={{ left: x, top: y }}
+      style={{ left: pos.left, top: pos.top }}
       onClick={(e) => e.stopPropagation()}
       className="fixed z-50 space-y-0.5"
     >

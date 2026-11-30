@@ -1581,11 +1581,9 @@ export const Sidebar: React.FC<Props> = React.memo(({
       unique.push(item);
     }
     if (unique.length === 0) return;
-    const maxY = window.innerHeight - 220;
-    const maxX = window.innerWidth - 230;
     setCtxMenu({
-      x: Math.max(8, Math.min(x, maxX)),
-      y: Math.max(8, Math.min(y, maxY)),
+      x,
+      y,
       sessions: unique,
       sectionLabel,
     });
@@ -1601,11 +1599,9 @@ export const Sidebar: React.FC<Props> = React.memo(({
         if (selectedIds.size > 0) setSelectedIds(new Set());
         targets = [s];
       }
-      const maxY = window.innerHeight - 280;
-      const maxX = window.innerWidth - 230;
       setCtxMenu({
-        x: Math.max(8, Math.min(x, maxX)),
-        y: Math.max(8, Math.min(y, maxY)),
+        x,
+        y,
         sessions: targets,
       });
     },
