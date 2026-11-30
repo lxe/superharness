@@ -77,3 +77,35 @@ export const SidebarTree: StoryObj = {
     );
   },
 };
+
+/** Rows with summaries on, as the iPhone list draws them: the summary runs the full row width. */
+export const RowsWithSummaries: StoryObj = {
+  render: () => (
+    <div className="w-[300px] p-2.5 bg-surface-rail rounded-2xl border border-line-hairline space-y-0.5">
+      <NavRow
+        icon={<HarnessLogo harness="muse" size={15} />}
+        title="What is this project and what does it do and what's the other one"
+        subtitle={<>{'✓ '}Filed seven superharness issues hardening HTML rendering</>}
+        meta={<span className="text-[11.5px] tabular-nums text-ink-faint">now</span>}
+        hoverActions={
+          <IconButton label="More" size="sm">
+            <MoreHorizontal className="w-4 h-4" />
+          </IconButton>
+        }
+      />
+      <NavRow
+        active
+        icon={<HarnessLogo harness="claude" size={15} />}
+        title="Orble supervisor agent coordination"
+        subtitle="Watching dal4 for three hours after the jailer switch"
+        meta={<span className="text-[11.5px] tabular-nums text-ink-faint">18m</span>}
+      />
+      <NavRow
+        icon={<HarnessLogo harness="codex" size={15} />}
+        title="Fix pairing QR on Windows"
+        subtitle="make the QR bigger and show the code under it"
+        meta={<span className="text-[11.5px] tabular-nums text-ink-faint">3d</span>}
+      />
+    </div>
+  ),
+};

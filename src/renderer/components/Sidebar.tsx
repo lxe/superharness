@@ -278,7 +278,7 @@ const SessionRow = React.memo(function SessionRow({
       subtitle={
         sub ? (
           <>
-            {sub.done && <span className="text-emerald-400/80">✓ </span>}
+            {sub.done && '✓ '}
             {sub.text}
           </>
         ) : undefined

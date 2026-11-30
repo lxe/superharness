@@ -183,80 +183,97 @@ export const NavRow: React.FC<NavRowProps> = ({
       ? undefined
       : titleOpacity;
 
-  return (
-      <div
-        title={tooltip ?? title}
-        className={cn(
-          'group relative flex gap-2 px-2.5 rounded-lg cursor-pointer transition-colors select-none',
-          subtitle ? 'items-start py-[6px]' : 'h-[34px] items-center',
-          selected
-            ? 'bg-indigo-500/20 text-ink-primary ring-1 ring-inset ring-indigo-400/40'
-            : active
-              ? 'bg-surface-raised text-ink-primary'
-              : secondaryActive
-                ? 'bg-surface-subtle text-ink-primary'
-                : 'text-ink-secondary hover:text-ink-primary hover:bg-surface-subtle',
-          className
-        )}
-        {...rest}
-      >
-        {icon && (
-          <span className={cn('relative shrink-0 inline-flex items-center', Boolean(subtitle) && 'h-[19px]')}>
-            {icon}
-            {unread && (
-              <span
-                aria-label="Unread"
-                title="New activity since you last opened this thread"
-                className="sh-unread-throb absolute -bottom-0.5 -right-0.5 w-2 h-2 rounded-full bg-amber-400 ring-[1.5px] ring-surface-rail shadow-[0_0_7px_rgba(251,191,36,0.85)]"
-              />
-            )}
-          </span>
-        )}
-        <span className="min-w-0 flex-1 flex flex-col">
+  const iconEl = icon && (
+    <span className="relative shrink-0 inline-flex items-center">
+      {icon}
+      {unread && (
         <span
-          className={cn(
-            'min-w-0 inline-flex items-center gap-1.5',
-            Boolean(hoverActions) && !meta && 'group-hover:pr-7',
-            Boolean(hoverActions) && Boolean(meta) && 'group-hover:pr-1'
-          )}
-        >
-          {!icon && unread && (
-            <span
-              aria-label="Unread"
-              title="New activity since you last opened this thread"
-              className="sh-unread-throb w-1.5 h-1.5 rounded-full bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.85)] shrink-0"
-            />
-          )}
-          {titleBadge && <span className="shrink-0 inline-flex items-center">{titleBadge}</span>}
-          <span
-            style={effectiveOpacity !== undefined ? { opacity: effectiveOpacity } : undefined}
-            className={cn(
-              'text-[14px] leading-[1.35] tracking-[-0.008em] truncate transition-opacity group-hover:!opacity-100',
-              working && 'sh-nav-title-shimmer font-medium'
-            )}
-          >
-            {title}
-          </span>
-        </span>
-        {subtitle && (
-          <span className="text-[12.5px] leading-[1.35] text-ink-muted truncate">{subtitle}</span>
+          aria-label="Unread"
+          title="New activity since you last opened this thread"
+          className="sh-unread-throb absolute -bottom-0.5 -right-0.5 w-2 h-2 rounded-full bg-amber-400 ring-[1.5px] ring-surface-rail shadow-[0_0_7px_rgba(251,191,36,0.85)]"
+        />
+      )}
+    </span>
+  );
+  const titleEl = (
+    <span
+      className={cn(
+        'min-w-0 flex-1 inline-flex items-center gap-1.5',
+        Boolean(hoverActions) && !meta && 'group-hover:pr-7',
+        Boolean(hoverActions) && Boolean(meta) && 'group-hover:pr-1'
+      )}
+    >
+      {!icon && unread && (
+        <span
+          aria-label="Unread"
+          title="New activity since you last opened this thread"
+          className="sh-unread-throb w-1.5 h-1.5 rounded-full bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.85)] shrink-0"
+        />
+      )}
+      {titleBadge && <span className="shrink-0 inline-flex items-center">{titleBadge}</span>}
+      <span
+        style={effectiveOpacity !== undefined ? { opacity: effectiveOpacity } : undefined}
+        className={cn(
+          'text-[14px] leading-[1.35] tracking-[-0.008em] truncate transition-opacity group-hover:!opacity-100',
+          working && 'sh-nav-title-shimmer font-medium'
         )}
-        </span>
-        {meta && (
-          <span
-            className={cn(
-              'shrink-0 inline-flex items-center justify-end gap-1.5 group-hover:opacity-0 transition-opacity',
-              Boolean(subtitle) && 'h-[19px]'
-            )}
-          >
-            {meta}
-          </span>
-        )}
-        {hoverActions && (
-          <div className="opacity-0 group-hover:opacity-100 flex items-center gap-0.5 absolute right-2 top-1/2 -translate-y-1/2 transition-opacity">
-            {hoverActions}
+      >
+        {title}
+      </span>
+    </span>
+  );
+  const metaEl = meta && (
+    <span className="shrink-0 inline-flex items-center justify-end gap-1.5 group-hover:opacity-0 transition-opacity">
+      {meta}
+    </span>
+  );
+  const hoverEl = hoverActions && (
+    <div className="opacity-0 group-hover:opacity-100 flex items-center gap-0.5 absolute right-0 top-1/2 -translate-y-1/2 transition-opacity">
+      {hoverActions}
+    </div>
+  );
+
+  return (
+    <div
+      title={tooltip ?? title}
+      className={cn(
+        'group relative px-2.5 rounded-lg cursor-pointer transition-colors select-none',
+        subtitle ? 'flex flex-col gap-0.5 py-[6px]' : 'flex gap-2 h-[34px] items-center',
+        selected
+          ? 'bg-indigo-500/20 text-ink-primary ring-1 ring-inset ring-indigo-400/40'
+          : active
+            ? 'bg-surface-raised text-ink-primary'
+            : secondaryActive
+              ? 'bg-surface-subtle text-ink-primary'
+              : 'text-ink-secondary hover:text-ink-primary hover:bg-surface-subtle',
+        className
+      )}
+      {...rest}
+    >
+      {subtitle ? (
+        <>
+          {/* Like the iPhone list: the icon, time and hover actions belong to the title line,
+              and the summary runs the full width of the row underneath. */}
+          <div className="relative flex items-center gap-2 min-w-0">
+            {iconEl}
+            {titleEl}
+            {metaEl}
+            {hoverEl}
           </div>
-        )}
-      </div>
+          <span className="text-[12.5px] leading-[1.35] text-ink-faint truncate">{subtitle}</span>
+        </>
+      ) : (
+        <>
+          {iconEl}
+          {titleEl}
+          {metaEl}
+          {hoverActions && (
+            <div className="opacity-0 group-hover:opacity-100 flex items-center gap-0.5 absolute right-2 top-1/2 -translate-y-1/2 transition-opacity">
+              {hoverActions}
+            </div>
+          )}
+        </>
+      )}
+    </div>
   );
 };
