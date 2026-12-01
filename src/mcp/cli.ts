@@ -4,6 +4,9 @@
  * or harness on this machine, over the same loopback Control API the Master Session uses.
  */
 
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { CONTROL_ENDPOINT_FILE, resolveControlEndpoint } from './controlEndpoint';
 
 const USAGE = `Usage: superharness <command> [options]
@@ -14,6 +17,8 @@ const USAGE = `Usage: superharness <command> [options]
   start <harness> [prompt...] [--cwd <dir>] [--title <t>] [--model <id>]
                                               Start a session (codex, claude-tmux, claude-cli,
                                               antigravity, muse, pi, opencode or grok)
+  web-token [--rotate]                        Print the web mode sign-in link; --rotate
+                                              replaces the token and signs browsers out
   api <METHOD> <path> [json]                  Call any Control API route directly
 
 Add --json to any command for the raw response.`;
@@ -170,6 +175,23 @@ async function main(): Promise<void> {
       })) as { sessionId?: string };
       ensureOk(result);
       print(result, () => result.sessionId ?? 'Started.');
+      return;
+    }
+    case 'web-token': {
+      if (flags.rotate) {
+        const result = (await api('POST', '/api/web/rotate-token')) as { url?: string };
+        ensureOk(result);
+        print(result, () => result.url ?? 'Rotated.');
+        return;
+      }
+      const file = path.join(os.homedir(), '.config', 'super-harness', 'web.json');
+      let data: { url?: string };
+      try {
+        data = JSON.parse(fs.readFileSync(file, 'utf8')) as { url?: string };
+      } catch {
+        throw new Error(`No ${file}: start Superharness with SUPER_HARNESS_WEB_PORT set.`);
+      }
+      print(data, () => data.url ?? '');
       return;
     }
     case 'api': {

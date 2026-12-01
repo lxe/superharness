@@ -159,6 +159,8 @@ export interface ControlServerHooks {
   watchSession?: (paneId: string, sessionId: string | null, limit?: number) => Promise<void>;
   getActiveWorkingSessionIds?: () => string[];
   restartApp?: (opts?: { build?: boolean }) => Promise<{ ok: boolean; error?: string }>;
+  /** Replaces the web mode token (loopback listener only). */
+  rotateWebToken?: () => { ok: boolean; url?: string; error?: string };
   refreshSummaries?: (opts: { force?: boolean; sessionIds?: string[] }) => Promise<unknown>;
   getSummaries?: () => Record<string, { text: string; updatedAt: number; at: number }>;
 }
@@ -1351,6 +1353,16 @@ export class ControlServer {
             ? body.sessionIds.filter((x: unknown): x is string => typeof x === 'string')
             : undefined;
           sendJson(await this.hooks.refreshSummaries({ force: Boolean(body.force), sessionIds }));
+          return;
+        }
+
+        // Loopback only (the `superharness` CLI on this machine), never from a phone.
+        if (!opts.mobile && req.method === 'POST' && url.pathname === '/api/web/rotate-token') {
+          if (!this.hooks.rotateWebToken) {
+            sendJson({ ok: false, error: 'Rotate hook not configured' }, 404);
+            return;
+          }
+          sendJson(this.hooks.rotateWebToken());
           return;
         }
 
