@@ -5,7 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import type { ImageAttachment, UnifiedSession } from '../../shared/types';
 import { loadRemoteHosts } from '../adapters/remoteClaude';
-import { CodexAppServerClient, type CodexAppServerItemBlockMapper } from './codexAppServerClient';
+import {
+  CODEX_ALL_USER_SOURCE_KINDS,
+  CodexAppServerClient,
+  type CodexAppServerItemBlockMapper,
+} from './codexAppServerClient';
 
 /**
  * Codex threads on other machines, found the way Codex finds them and reached through each
@@ -86,12 +90,50 @@ interface RemoteCodexHost {
   tunnel: ChildProcess | null;
   client: CodexAppServerClient;
   failedAt: number;
+  lastSessions: UnifiedSession[];
+  lastSeenAt: number;
+}
+
+/**
+ * Resolves which configured SSH hosts should be connected for remote Codex threads.
+ * Every host in `remote-hosts.json` (whose probed hostname isn't this local machine) is
+ * included directly over SSH even when ChatGPT's cloud `/environments` list is stale or
+ * omits the host; cloud environment metadata is merged in when available.
+ */
+export function resolveTargetRemoteCodexHosts(
+  configured: Array<{ host: string; label?: string }>,
+  sshHostnames: Map<string, string | null>,
+  envs: CodexRemoteEnvironment[],
+  localHostname: string
+): Array<{ host: string; label: string; env: CodexRemoteEnvironment }> {
+  const targets: Array<{ host: string; label: string; env: CodexRemoteEnvironment }> = [];
+  for (const h of configured) {
+    const probed = sshHostnames.get(h.host) ?? '';
+    if (probed && sameMachineName(probed, localHostname)) continue;
+    const matchedEnv = envs.find(
+      (e) =>
+        !sameMachineName(e.hostName, localHostname) &&
+        (sameMachineName(probed, e.hostName) ||
+          (h.label ? sameMachineName(h.label, e.hostName) || sameMachineName(h.label, e.name) : false))
+    );
+    const label = h.label || matchedEnv?.name || probed || h.host;
+    const env: CodexRemoteEnvironment = matchedEnv ?? {
+      envId: '',
+      name: label,
+      hostName: probed || h.host,
+      online: true,
+      busy: false,
+    };
+    targets.push({ host: h.host, label, env });
+  }
+  return targets;
 }
 
 export class RemoteCodexHosts {
   private hosts = new Map<string, RemoteCodexHost>();
-  /** SSH host -> its hostname (probed once; null when it couldn't be reached). */
+  /** SSH host -> its hostname (retried after 30s if a probe previously failed). */
   private sshNames = new Map<string, string | null>();
+  private sshProbeFailedAt = new Map<string, number>();
   private envs: CodexRemoteEnvironment[] = [];
   private envsAt = 0;
   private sessions: UnifiedSession[] = [];
@@ -138,56 +180,89 @@ export class RemoteCodexHosts {
       }
     }
     const localName = os.hostname();
-    const remoteEnvs = this.envs.filter((e) => e.online && !sameMachineName(e.hostName, localName));
     const configured = loadRemoteHosts();
+    const now = Date.now();
     for (const h of configured) {
-      if (!this.sshNames.has(h.host)) {
+      const existingName = this.sshNames.get(h.host);
+      const retryDue =
+        existingName === undefined ||
+        (existingName === null && now - (this.sshProbeFailedAt.get(h.host) ?? 0) > 30_000);
+      if (retryDue) {
         try {
           this.sshNames.set(h.host, await sshOut(h.host, 'hostname'));
+          this.sshProbeFailedAt.delete(h.host);
         } catch {
           this.sshNames.set(h.host, null);
+          this.sshProbeFailedAt.set(h.host, now);
         }
       }
     }
+    const targetHosts = resolveTargetRemoteCodexHosts(configured, this.sshNames, this.envs, localName);
     const wanted = new Set<string>();
-    for (const env of remoteEnvs) {
-      const match = configured.find((h) => sameMachineName(this.sshNames.get(h.host) ?? '', env.hostName));
-      if (!match) continue;
-      wanted.add(match.host);
-      if (!this.hosts.has(match.host)) {
+    for (const target of targetHosts) {
+      wanted.add(target.host);
+      if (!this.hosts.has(target.host)) {
         const localSock = path.join(
           os.tmpdir(),
-          `sh-codex-${crypto.createHash('sha1').update(match.host).digest('hex').slice(0, 10)}.sock`
+          `sh-codex-${crypto.createHash('sha1').update(target.host).digest('hex').slice(0, 10)}.sock`
         );
-        this.hosts.set(match.host, {
-          host: match.host,
-          label: match.label || env.name,
-          env,
+        this.hosts.set(target.host, {
+          host: target.host,
+          label: target.label,
+          env: target.env,
           localSock,
           tunnel: null,
           client: new CodexAppServerClient(localSock, this.mapItemToBlocks, (threadId) => this.onActivity(threadId)),
           failedAt: 0,
+          lastSessions: [],
+          lastSeenAt: 0,
         });
       } else {
-        this.hosts.get(match.host)!.env = env;
+        const existing = this.hosts.get(target.host)!;
+        existing.env = target.env;
+        existing.label = target.label;
       }
     }
     for (const [host, h] of this.hosts) {
       if (!wanted.has(host)) this.closeHost(h);
     }
+    const prevKey = this.sessions.map((s) => `${s.id}:${s.updatedAt}:${s.status}`).join(',');
     const all: UnifiedSession[] = [];
     for (const h of this.hosts.values()) {
       try {
         await this.ensureTunnel(h);
         await h.client.ensureConnected();
-        const threads = await h.client.listThreads({ limit: this.maxThreadsPerHost, sortKey: 'updated_at', archived: false });
-        for (const t of threads) all.push(this.toSession(h, t));
+        const threads = await h.client.listThreads({
+          limit: this.maxThreadsPerHost,
+          sortKey: 'updated_at',
+          archived: false,
+          sourceKinds: CODEX_ALL_USER_SOURCE_KINDS,
+        });
+        const hostSessions = threads.map((t) => this.toSession(h, t));
+        h.lastSessions = hostSessions;
+        h.lastSeenAt = Date.now();
+        h.failedAt = 0;
+        for (const s of hostSessions) all.push(s);
       } catch {
         h.failedAt = Date.now();
         h.client.close();
+        // Keep last-known threads visible (marked offline) instead of wiping them on a transient hiccup.
+        for (const s of h.lastSessions) {
+          all.push({
+            ...s,
+            status: 'idle',
+            isLive: false,
+            hostOffline: true,
+            hostLastSeenAt: h.lastSeenAt || undefined,
+          });
+        }
       }
     }
     this.sessions = all;
+    const nextKey = all.map((s) => `${s.id}:${s.updatedAt}:${s.status}`).join(',');
+    if (nextKey !== prevKey && all.length > 0) {
+      this.onActivity(all[0].nativeId);
+    }
   }
 
   private async ensureTunnel(h: RemoteCodexHost): Promise<void> {

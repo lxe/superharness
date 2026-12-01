@@ -261,6 +261,12 @@ export interface CodexAppServerItemBlockMapper {
  * (native `localImage` attachments, streaming deltas, `turn/interrupt`,
  * `thread/resume`, `thread/start`, `thread/archive`, and `thread/section/move`).
  */
+/**
+ * All user-facing Codex thread source kinds. Without `sourceKinds`, Codex `app-server`'s
+ * `thread/list` omits `exec` (remote-control / `codex exec`) and `appServer` threads.
+ */
+export const CODEX_ALL_USER_SOURCE_KINDS = ['cli', 'vscode', 'exec', 'appServer', 'unknown'] as const;
+
 export class CodexAppServerClient {
   private socket: Socket | null = null;
   private decoder = new WsFrameDecoder();
@@ -1048,7 +1054,14 @@ export class CodexAppServerClient {
   }
 
   /** One page of threads (thread/list), most recently updated first when asked. */
-  async listThreads(params: { limit?: number; sortKey?: 'created_at' | 'updated_at'; archived?: boolean } = {}): Promise<Array<Record<string, unknown>>> {
+  async listThreads(
+    params: {
+      limit?: number;
+      sortKey?: 'created_at' | 'updated_at';
+      archived?: boolean;
+      sourceKinds?: readonly string[];
+    } = {}
+  ): Promise<Array<Record<string, unknown>>> {
     await this.ensureConnected();
     const res = await this.request('thread/list', params);
     return Array.isArray(res.data) ? (res.data as Array<Record<string, unknown>>) : [];

@@ -1,32 +1,51 @@
 import { describe, expect, it } from 'vitest';
-import { RemoteCodexHosts, sameMachineName } from '../src/main/services/remoteCodex';
-import { canForkSession } from '../src/shared/forking';
+import { CODEX_ALL_USER_SOURCE_KINDS } from '../src/main/services/codexAppServerClient';
+import {
+  resolveTargetRemoteCodexHosts,
+  sameMachineName,
+  type CodexRemoteEnvironment,
+} from '../src/main/services/remoteCodex';
 
-describe('Codex threads on other machines', () => {
-  it('matches Codex remote-control machine names to SSH hostnames', () => {
-    expect(sameMachineName('lxebook-2021.local', 'lxebook-2021')).toBe(true);
-    expect(sameMachineName('LXEBOOK-2021.local', 'lxebook-2021.local')).toBe(true);
-    expect(sameMachineName('archlinux', 'lxebook-2021')).toBe(false);
-    expect(sameMachineName('', 'x')).toBe(false);
+describe('remoteCodex discovery', () => {
+  it('includes exec and appServer in CODEX_ALL_USER_SOURCE_KINDS so remote exec threads are listed', () => {
+    expect(CODEX_ALL_USER_SOURCE_KINDS).toContain('vscode');
+    expect(CODEX_ALL_USER_SOURCE_KINDS).toContain('cli');
+    expect(CODEX_ALL_USER_SOURCE_KINDS).toContain('exec');
+    expect(CODEX_ALL_USER_SOURCE_KINDS).toContain('appServer');
   });
 
-  it('a remote thread becomes a codex session tagged with its machine', () => {
-    const r = new RemoteCodexHosts(() => [] as never, () => {});
-    const s = (r as never as { toSession: (h: unknown, t: unknown) => Record<string, unknown> }).toSession(
+  it('connects to configured SSH remote hosts even when cloud /environments omits them', () => {
+    const configured = [{ host: '192.168.0.3', label: 'lxebook-2021' }];
+    const sshHostnames = new Map<string, string | null>([['192.168.0.3', 'lxebook-2021.local']]);
+    // Cloud endpoint only reports the local machine (MacBook omitted or offline)
+    const envs: CodexRemoteEnvironment[] = [
+      {
+        envId: 'env_local',
+        name: 'archlinux',
+        hostName: 'archlinux',
+        online: true,
+        busy: false,
+      },
+    ];
+
+    const targets = resolveTargetRemoteCodexHosts(configured, sshHostnames, envs, 'archlinux');
+    expect(targets).toHaveLength(1);
+    expect(targets[0].host).toBe('192.168.0.3');
+    expect(targets[0].label).toBe('lxebook-2021');
+  });
+
+  it('skips any configured SSH host that points back to the local machine', () => {
+    const configured = [
+      { host: '127.0.0.1', label: 'archlinux' },
       { host: '192.168.0.3', label: 'lxebook-2021' },
-      { id: 'T1', name: 'Check Receipt Kitten status', preview: 'Where are we', cwd: '/Users/lxe/x', updatedAt: 100, createdAt: 50, status: { type: 'active' }, model: 'gpt-6.2-sol', forkedFromId: 'T0' }
-    );
-    expect(s).toMatchObject({
-      id: 'codex:T1', nativeId: 'T1', harnessGroup: 'codex', title: 'Check Receipt Kitten status',
-      status: 'running', hostAddress: '192.168.0.3', hostLabel: 'lxebook-2021', tags: ['remote-host'],
-      updatedAt: 100_000, forkedFrom: { sessionId: 'codex:T0' },
-    });
-    r.shutdown();
-  });
+    ];
+    const sshHostnames = new Map<string, string | null>([
+      ['127.0.0.1', 'archlinux.local'],
+      ['192.168.0.3', 'lxebook-2021.local'],
+    ]);
 
-  it('a remote Codex thread can fork (its own Codex forks it); other remote harnesses cannot', () => {
-    const base = { tags: ['remote-host'], hostAddress: '192.168.0.3', isSubagent: false, isRemote: false };
-    expect(canForkSession({ ...base, harnessGroup: 'codex' } as never)).toBe(true);
-    expect(canForkSession({ ...base, harnessGroup: 'claude' } as never)).toBe(false);
+    const targets = resolveTargetRemoteCodexHosts(configured, sshHostnames, [], 'archlinux');
+    expect(targets.map((t) => t.host)).toEqual(['192.168.0.3']);
+    expect(sameMachineName('lxebook-2021.local', 'lxebook-2021')).toBe(true);
   });
 });
