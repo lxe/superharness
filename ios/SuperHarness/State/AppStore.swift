@@ -1660,7 +1660,14 @@ public final class AppStore {
                     hostWorkingSessionIds.insert(tr.sessionId)
                 }
             } else if hostWorkingSessionIds.contains(tr.sessionId) {
-                hostWorkingSessionIds.remove(tr.sessionId)
+                // Never let a stale pre-turn idle poll wipe working state before a newly
+                // dispatched steer message has even appeared in the persisted transcript.
+                let hasUnreconciledSteer = pendingOutgoingBySessionId[tr.sessionId]?.contains(where: {
+                    $0.mode == .steer && ($0.state == .sending || $0.state == .sent)
+                }) == true
+                if !hasUnreconciledSteer {
+                    hostWorkingSessionIds.remove(tr.sessionId)
+                }
             }
         }
         if let existing = transcriptsBySessionId[tr.sessionId] {

@@ -65,6 +65,11 @@ public struct ComposerView: View {
     /// Bumped when dictated text lands, so the text view scrolls to its end.
     @State private var scrollToEndToken: Int = 0
     @State private var focusInputToken: Int = 0
+    /// Debounced Stop button state so tapping Send turns immediately into Stop and brief
+    /// gaps in host working state never flash Stop <-> Send back and forth.
+    @State private var debouncedStopVisible: Bool = false
+    @State private var postSendHoldUntil: Date = .distantPast
+    @State private var stopDebounceTask: Task<Void, Never>? = nil
 
     /// Unified initializer shared by both live chat threads and the New Thread draft view.
     public init(
@@ -189,8 +194,18 @@ public struct ComposerView: View {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
     }
 
-    private var showsStopButton: Bool {
+    private var rawWantsStop: Bool {
         (isStreaming || isAgentBusy) && !hasContent && dictation.state == .idle
+    }
+
+    private var showsStopButton: Bool {
+        // Any typed text, attachment, or active dictation needs Send immediately.
+        guard !hasContent && dictation.state == .idle else { return false }
+        return debouncedStopVisible || rawWantsStop
+    }
+
+    private var stopSyncKey: String {
+        "\(rawWantsStop)|\(hasContent)|\(dictation.state == .idle)"
     }
 
     private static let effortSuffixes = ["-low", "-medium", "-high", "-xhigh", "-max"]
@@ -539,8 +554,20 @@ public struct ComposerView: View {
                 dictation.errorMessage = nil
             }
         }
+        .onAppear {
+            stopDebounceTask?.cancel()
+            stopDebounceTask = nil
+            postSendHoldUntil = .distantPast
+            debouncedStopVisible = rawWantsStop
+        }
+        .onChange(of: stopSyncKey) { _, _ in
+            reconcileStopButtonDebounce()
+        }
         .onDisappear {
             pendingSendMode = nil
+            stopDebounceTask?.cancel()
+            stopDebounceTask = nil
+            postSendHoldUntil = .distantPast
             if dictation.state == .recording {
                 dictation.cancel()
             }
@@ -704,6 +731,9 @@ public struct ComposerView: View {
         pendingSendMode = nil
         // A failed transcription leaves the composer text as it is and sends nothing.
         if ComposerDictation.shouldSendAfterFinalizing(text: text, hasAttachments: !attachments.isEmpty, errorMessage: dictation.errorMessage) {
+            if mode == .steer && allowsQueueMenu {
+                enterPostSendStopHold()
+            }
             onSend(mode)
         }
     }
@@ -712,6 +742,9 @@ public struct ComposerView: View {
     private func handleSendTap(_ mode: SendMode) {
         switch dictation.state {
         case .idle:
+            if mode == .steer && allowsQueueMenu {
+                enterPostSendStopHold()
+            }
             onSend(mode)
         case .recording:
             guard pendingSendMode == nil else { return }
@@ -723,6 +756,57 @@ public struct ComposerView: View {
         }
     }
 
+    private func enterPostSendStopHold() {
+        stopDebounceTask?.cancel()
+        stopDebounceTask = nil
+        postSendHoldUntil = Date().addingTimeInterval(ComposerStopButtonPolicy.postSendHoldSeconds)
+        debouncedStopVisible = true
+        scheduleReturnToSend(after: ComposerStopButtonPolicy.postSendHoldSeconds)
+    }
+
+    private func reconcileStopButtonDebounce() {
+        let action = ComposerStopButtonPolicy.nextAction(
+            currentlyShowingStop: debouncedStopVisible,
+            rawWantsStop: rawWantsStop,
+            hasContentOrDictating: hasContent || dictation.state != .idle,
+            now: Date(),
+            postSendHoldUntil: postSendHoldUntil
+        )
+        switch action {
+        case .holdStop:
+            stopDebounceTask?.cancel()
+            stopDebounceTask = nil
+            debouncedStopVisible = true
+        case .showSendImmediately:
+            stopDebounceTask?.cancel()
+            stopDebounceTask = nil
+            postSendHoldUntil = .distantPast
+            debouncedStopVisible = false
+        case .debounceBackToSend(let delay):
+            scheduleReturnToSend(after: delay)
+        case .staySend:
+            stopDebounceTask?.cancel()
+            stopDebounceTask = nil
+            debouncedStopVisible = false
+        }
+    }
+
+    private func scheduleReturnToSend(after delay: TimeInterval) {
+        stopDebounceTask?.cancel()
+        let nanos = UInt64(max(0.05, delay) * 1_000_000_000)
+        stopDebounceTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled else { return }
+            stopDebounceTask = nil
+            if rawWantsStop {
+                debouncedStopVisible = true
+            } else {
+                postSendHoldUntil = .distantPast
+                debouncedStopVisible = false
+            }
+        }
+    }
+
     private var isFinalizingDictationForSend: Bool { pendingSendMode != nil }
 
     /// Default tap immediately steers (`SendMode.steer`). Long-press opens a menu to Steer Now or Queue for Later.
@@ -731,6 +815,10 @@ public struct ComposerView: View {
         if showsStopButton {
             Button {
                 triggerHaptic(.medium)
+                stopDebounceTask?.cancel()
+                stopDebounceTask = nil
+                postSendHoldUntil = .distantPast
+                debouncedStopVisible = false
                 onAbort()
             } label: {
                 SHRoundControlLabel(systemImage: "stop.fill", symbolSize: 13, weight: .bold, isProminent: true)
@@ -1340,6 +1428,40 @@ private struct SHPasteableTextInput: View {
     }
 }
 #endif
+
+/// Debounces the composer's Send <-> Stop button transitions so brief host activity
+/// gaps right after sending or between tool calls never flash Stop -> Send -> Stop.
+public struct ComposerStopButtonPolicy: Sendable, Equatable {
+    public static let postSendHoldSeconds: TimeInterval = 3.0
+    public static let idleDebounceSeconds: TimeInterval = 1.4
+
+    public enum Action: Equatable, Sendable {
+        case holdStop
+        case showSendImmediately
+        case debounceBackToSend(delay: TimeInterval)
+        case staySend
+    }
+
+    public static func nextAction(
+        currentlyShowingStop: Bool,
+        rawWantsStop: Bool,
+        hasContentOrDictating: Bool,
+        now: Date,
+        postSendHoldUntil: Date
+    ) -> Action {
+        if hasContentOrDictating {
+            return currentlyShowingStop ? .showSendImmediately : .staySend
+        }
+        if rawWantsStop {
+            return .holdStop
+        }
+        guard currentlyShowingStop else {
+            return .staySend
+        }
+        let remainingHold = max(0, postSendHoldUntil.timeIntervalSince(now))
+        return .debounceBackToSend(delay: max(remainingHold, idleDebounceSeconds))
+    }
+}
 
 /// Pure rules for combining dictated text with the composer, kept out of the view for testing.
 enum ComposerDictation {

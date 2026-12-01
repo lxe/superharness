@@ -755,6 +755,9 @@ public enum SHCardMetrics {
     public static let iconColumn: CGFloat = 28
     public static let iconGap: CGFloat = 12
     public static let rowInset: CGFloat = 14
+    /// Generous vertical padding shared across the main Settings menu and every menu/settings card.
+    public static let rowVerticalPadding: CGFloat = 15
+    public static let rowMinHeight: CGFloat = 40
     public static var labelInset: CGFloat { rowInset + iconColumn + iconGap }
 }
 
@@ -801,9 +804,9 @@ public struct SHCardRowPadding: ViewModifier {
 
     public func body(content: Content) -> some View {
         content
-            .frame(minHeight: 40)
+            .frame(minHeight: SHCardMetrics.rowMinHeight)
             .padding(.horizontal, SHCardMetrics.rowInset)
-            .padding(.vertical, 6)
+            .padding(.vertical, SHCardMetrics.rowVerticalPadding)
     }
 }
 

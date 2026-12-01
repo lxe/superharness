@@ -358,55 +358,50 @@ public struct DraftChatView: View {
                     }
                 }
             } label: {
-                HStack(spacing: 12) {
+                HStack(spacing: SHCardMetrics.iconGap) {
                     optionIcon("folder")
                     Text("Project")
-                        .font(SHTypography.label)
-                        .foregroundStyle(SHColor.inkSecondary)
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(SHColor.inkPrimary)
                     Spacer(minLength: 8)
                     Text(projectDisplayName)
                         .font(SHTypography.label)
-                        .foregroundStyle(SHColor.inkPrimary)
+                        .foregroundStyle(SHColor.inkSecondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(SHColor.inkFaint)
                 }
-                .padding(.horizontal, 12)
-                .frame(height: 50)
+                .modifier(SHCardRowPadding())
                 .contentShape(Rectangle())
             }
             .accessibilityLabel("Select project")
             .accessibilityIdentifier("draft.project")
 
             if selectedHarness.harnessGroup == .claude {
-                Rectangle()
-                    .fill(SHColor.lineHairline)
-                    .frame(height: 1)
-                    .padding(.leading, 56)
+                SHCardDivider()
                 Toggle(isOn: $store.newThreadConfig.remoteControl) {
-                    HStack(spacing: 12) {
+                    HStack(spacing: SHCardMetrics.iconGap) {
                         optionIcon("antenna.radiowaves.left.and.right")
                         Text("Remote Control")
-                            .font(SHTypography.label)
-                            .foregroundStyle(SHColor.inkSecondary)
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(SHColor.inkPrimary)
                     }
                 }
                 .tint(SHColor.toggleOn)
-                .padding(.horizontal, 12)
-                .frame(height: 50)
+                .modifier(SHCardRowPadding())
                 .accessibilityLabel("Toggle remote control")
             }
         }
-        .shRaisedSurface(SHColor.surfaceSubtle, cornerRadius: SHRadius.lg, elevation: .tile)
+        .shRaisedSurface(SHColor.surfaceSubtle, cornerRadius: SHRadius.lg, elevation: .card)
     }
 
     private func optionIcon(_ systemName: String) -> some View {
         Image(systemName: systemName)
-            .font(.system(size: 14, weight: .medium))
-            .foregroundStyle(SHColor.inkMuted)
-            .frame(width: 32, height: 32)
+            .font(.system(size: 16, weight: .medium))
+            .foregroundStyle(SHColor.inkSecondary)
+            .frame(width: SHCardMetrics.iconColumn, height: SHCardMetrics.iconColumn)
     }
 
     // MARK: - Actions & Sync

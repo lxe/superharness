@@ -2172,4 +2172,74 @@ final class AppStoreTests: XCTestCase {
             )
         )
     }
+
+    func testComposerStopButtonPolicyDebouncesReturnToSendWithoutFlashing() {
+        let t0 = Date(timeIntervalSince1970: 1_000)
+
+        // 1. Turning busy switches to Stop immediately (cancelling any return timer).
+        XCTAssertEqual(
+            ComposerStopButtonPolicy.nextAction(
+                currentlyShowingStop: false,
+                rawWantsStop: true,
+                hasContentOrDictating: false,
+                now: t0,
+                postSendHoldUntil: .distantPast
+            ),
+            .holdStop
+        )
+
+        // 2. Right after Send, a brief false blip debounces for at least the remaining post-send hold (3.0s).
+        let holdUntil = t0.addingTimeInterval(ComposerStopButtonPolicy.postSendHoldSeconds)
+        if case .debounceBackToSend(let delay) = ComposerStopButtonPolicy.nextAction(
+            currentlyShowingStop: true,
+            rawWantsStop: false,
+            hasContentOrDictating: false,
+            now: t0.addingTimeInterval(0.2),
+            postSendHoldUntil: holdUntil
+        ) {
+            XCTAssertEqual(delay, 2.8, accuracy: 0.01)
+        } else {
+            XCTFail("Expected debounceBackToSend during post-send hold window")
+        }
+
+        // 3. When busy returns mid-debounce, stays on Stop cleanly (.holdStop cancels timer).
+        XCTAssertEqual(
+            ComposerStopButtonPolicy.nextAction(
+                currentlyShowingStop: true,
+                rawWantsStop: true,
+                hasContentOrDictating: false,
+                now: t0.addingTimeInterval(0.5),
+                postSendHoldUntil: holdUntil
+            ),
+            .holdStop
+        )
+
+        // 4. After the post-send window passes, going idle still debounces for idleDebounceSeconds (1.4s).
+        XCTAssertEqual(
+            ComposerStopButtonPolicy.nextAction(
+                currentlyShowingStop: true,
+                rawWantsStop: false,
+                hasContentOrDictating: false,
+                now: t0.addingTimeInterval(10.0),
+                postSendHoldUntil: holdUntil
+            ),
+            .debounceBackToSend(delay: ComposerStopButtonPolicy.idleDebounceSeconds)
+        )
+
+        // 5. Typing text, attaching media, or starting dictation returns to Send immediately.
+        XCTAssertEqual(
+            ComposerStopButtonPolicy.nextAction(
+                currentlyShowingStop: true,
+                rawWantsStop: true,
+                hasContentOrDictating: true,
+                now: t0.addingTimeInterval(0.3),
+                postSendHoldUntil: holdUntil
+            ),
+            .showSendImmediately
+        )
+
+        // 6. Unified menu card spacing matches the main Settings menu metrics.
+        XCTAssertEqual(SHCardMetrics.rowVerticalPadding, 15)
+        XCTAssertEqual(SHCardMetrics.labelInset, SHCardMetrics.rowInset + SHCardMetrics.iconColumn + SHCardMetrics.iconGap)
+    }
 }

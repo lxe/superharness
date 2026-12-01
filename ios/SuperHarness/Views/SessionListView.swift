@@ -2032,18 +2032,19 @@ private struct ManageFoldersSheet: View {
                     } else {
                         ForEach(ordered) { folder in
                             let count = store.sessions.filter { !$0.isMaster && !$0.hidden && $0.status != .archived && $0.folderId == folder.id }.count
-                            HStack(spacing: 10) {
+                            HStack(spacing: SHCardMetrics.iconGap) {
                                 Circle()
                                     .fill(Color(cssHex: folder.color))
                                     .frame(width: 10, height: 10)
                                 Text(folder.name)
-                                    .font(SHTypography.body)
+                                    .font(.system(size: 16, weight: .medium))
                                     .foregroundStyle(SHColor.inkPrimary)
                                 Spacer()
                                 Text("\(count)")
                                     .font(SHTypography.monoSmall)
                                     .foregroundStyle(SHColor.inkMuted)
                             }
+                            .padding(.vertical, 6)
                             .listRowBackground(SHColor.surfaceSubtle)
                             .swipeActions(edge: .trailing) {
                                 Button(role: .destructive) {

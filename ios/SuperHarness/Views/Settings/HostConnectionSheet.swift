@@ -97,8 +97,6 @@ public struct HostConnectionSheet: View {
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(SHColor.inkFaint)
                     }
-                    // The category rows are the menu itself: more height than a settings row.
-                    .padding(.vertical, 9)
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("settings.category.\(category.rawValue)")
@@ -216,15 +214,15 @@ public struct HostConnectionSheet: View {
                 guard !isActive else { return }
                 Task { await store.switchMachine(to: machine.id) }
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: Self.iconGap) {
                     Image(systemName: "desktopcomputer")
                         .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(SHColor.inkPrimary)
-                        .frame(width: Self.iconColumn, alignment: .center)
+                        .foregroundStyle(SHColor.inkSecondary)
+                        .frame(width: Self.iconColumn, height: Self.iconColumn)
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
                             Text(machine.displayName)
-                                .font(SHTypography.label)
+                                .font(.system(size: 16, weight: .medium))
                                 .foregroundStyle(SHColor.inkPrimary)
                                 .lineLimit(1)
                             if store.connectionMode != .demo {
@@ -237,7 +235,7 @@ public struct HostConnectionSheet: View {
                             }
                         }
                         Text(detail)
-                            .font(SHTypography.micro)
+                            .font(SHTypography.caption)
                             .foregroundStyle(isActive && testResult != nil && !isTesting ? testResultColor : SHColor.inkMuted)
                             .lineLimit(2)
                     }
@@ -254,7 +252,7 @@ public struct HostConnectionSheet: View {
                         }
                     }
                 }
-                .frame(minHeight: 40)
+                .frame(minHeight: SHCardMetrics.rowMinHeight)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -284,7 +282,7 @@ public struct HostConnectionSheet: View {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(SHColor.inkMuted)
-                    .frame(width: 36, height: 40)
+                    .frame(width: 36, height: SHCardMetrics.rowMinHeight)
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("\(machine.displayName) options")
@@ -292,7 +290,7 @@ public struct HostConnectionSheet: View {
         }
         .padding(.leading, Self.rowInset)
         .padding(.trailing, 6)
-        .padding(.vertical, 6)
+        .padding(.vertical, SHCardMetrics.rowVerticalPadding)
     }
 
     private var testResultColor: Color {
@@ -369,16 +367,12 @@ public struct HostConnectionSheet: View {
                     .accessibilityIdentifier("settings.listTextSize")
                 }
                 Toggle(isOn: $store.showSummaryPreviews) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Summary Previews")
-                            .font(SHTypography.label)
-                            .foregroundStyle(SHColor.inkPrimary)
-                        Text("Show one-line AI summaries instead of your last message")
-                            .font(SHTypography.micro)
-                            .foregroundStyle(SHColor.inkMuted)
-                    }
+                    SHCardRowLabel(
+                        title: "Summary Previews",
+                        detail: "Show one-line AI summaries instead of your last message"
+                    )
                 }
-                .tint(SHColor.accentInfo)
+                .tint(SHColor.toggleOn)
                 .accessibilityIdentifier("settings.showSummaryPreviews")
                 // Live sample row drawn at the chosen size and summary preference.
                 SessionListRow(
@@ -426,7 +420,7 @@ public struct HostConnectionSheet: View {
                     HarnessUpdateRow(store: store, group: group)
                         .padding(.leading, Self.labelInset)
                         .padding(.trailing, Self.rowInset)
-                        .padding(.bottom, 10)
+                        .padding(.bottom, 14)
                 }
             }
         }
