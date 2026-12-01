@@ -1,6 +1,6 @@
 // swift-tools-version: 6.0
-// Copyright (c) Tailscale Inc & contributors
-// SPDX-License-Identifier: BSD-3-Clause
+// Pure-Swift native Tailcat v0.8.0 client (WireGuard + DERP + Disco + userspace IPv6/TCP).
+// Zero Go runtime, zero gVisor netstack, zero xcframework dependencies.
 
 import PackageDescription
 
@@ -11,16 +11,13 @@ let package = Package(
         .library(name: "TailcatKit", targets: ["TailcatKit"]),
     ],
     targets: [
-        // Built via `ios/scripts/build-tailcat-xcframework.sh` from tailscale/tailcat v0.8.0.
-        .binaryTarget(name: "CTailcat", path: "CTailcat.xcframework"),
         .target(
             name: "TailcatKit",
-            dependencies: ["CTailcat"],
-            linkerSettings: [
-                .linkedFramework("CoreFoundation"),
-                .linkedFramework("Security"),
-                .linkedLibrary("resolv"),
-            ]
+            dependencies: []
+        ),
+        .testTarget(
+            name: "TailcatKitTests",
+            dependencies: ["TailcatKit"]
         ),
     ],
     swiftLanguageModes: [.v6]

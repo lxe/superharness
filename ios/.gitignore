@@ -8,5 +8,5 @@ DerivedData/
 .*-prompt.txt
 .agy-*
 
-# Built binary archive (rebuild with ios/scripts/build-tailcat-xcframework.sh)
+# Legacy Go/gVisor binary archive (replaced by pure-Swift TailcatKit; keep ignored for local cleanup)
 Packages/TailcatKit/CTailcat.xcframework/

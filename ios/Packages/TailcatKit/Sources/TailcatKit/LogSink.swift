@@ -1,9 +1,6 @@
-// Copyright (c) Tailscale Inc & contributors
-// SPDX-License-Identifier: BSD-3-Clause
-
 import os
 
-/// Receives Swift wrapper lifecycle messages. The C API discards Go logs.
+/// Receives TailcatKit lifecycle and diagnostic messages.
 public protocol LogSink: Sendable {
     func log(_ message: String)
 }
