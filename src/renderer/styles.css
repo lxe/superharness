@@ -519,24 +519,23 @@ body,
 
 /* Sculptural Superharness porcelain mark — 4-piece staggered isometric undulation */
 @keyframes sh-mark-float-0 {
-  0%, 100% { transform: translate(0px, 0px); opacity: 0.92; }
-  50% { transform: translate(0px, -0.38px); opacity: 1; }
+  0%, 100% { transform: translate3d(0px, 0px, 0); opacity: 0.92; }
+  50% { transform: translate3d(0px, -0.38px, 0); opacity: 1; }
 }
 @keyframes sh-mark-float-1 {
-  0%, 100% { transform: translate(0px, 0px); opacity: 0.86; }
-  50% { transform: translate(-0.32px, 0.2px); opacity: 1; }
+  0%, 100% { transform: translate3d(0px, 0px, 0); opacity: 0.86; }
+  50% { transform: translate3d(-0.32px, 0.2px, 0); opacity: 1; }
 }
 @keyframes sh-mark-float-2 {
-  0%, 100% { transform: translate(0px, 0px); opacity: 0.86; }
-  50% { transform: translate(0.32px, 0.2px); opacity: 1; }
+  0%, 100% { transform: translate3d(0px, 0px, 0); opacity: 0.86; }
+  50% { transform: translate3d(0.32px, 0.2px, 0); opacity: 1; }
 }
 @keyframes sh-mark-float-3 {
-  0%, 100% { transform: translate(0px, 0px); opacity: 0.84; }
-  50% { transform: translate(0px, 0.42px); opacity: 1; }
+  0%, 100% { transform: translate3d(0px, 0px, 0); opacity: 0.84; }
+  50% { transform: translate3d(0px, 0.42px, 0); opacity: 1; }
 }
 
 .sh-mark-piece {
-  transform-box: fill-box;
   transform-origin: center;
   will-change: transform, opacity;
 }
@@ -551,28 +550,27 @@ body,
 
 /* Kinetic WorkingOrb spinner mode — snappy choreographed 4-piece sculptural pulse */
 @keyframes sh-mark-spin-0 {
-  0%, 100% { transform: translate(0px, 0px) scale(1); opacity: 0.45; }
-  30% { transform: translate(0px, -0.75px) scale(1.06); opacity: 1; }
-  65% { transform: translate(0px, 0px) scale(1); opacity: 0.55; }
+  0%, 100% { transform: translate3d(0px, 0px, 0) scale(1); opacity: 0.45; }
+  30% { transform: translate3d(0px, -0.75px, 0) scale(1.06); opacity: 1; }
+  65% { transform: translate3d(0px, 0px, 0) scale(1); opacity: 0.55; }
 }
 @keyframes sh-mark-spin-1 {
-  0%, 100% { transform: translate(0px, 0px) scale(1); opacity: 0.45; }
-  30% { transform: translate(-0.65px, 0.38px) scale(1.05); opacity: 1; }
-  65% { transform: translate(0px, 0px) scale(1); opacity: 0.55; }
+  0%, 100% { transform: translate3d(0px, 0px, 0) scale(1); opacity: 0.45; }
+  30% { transform: translate3d(-0.65px, 0.38px, 0) scale(1.05); opacity: 1; }
+  65% { transform: translate3d(0px, 0px, 0) scale(1); opacity: 0.55; }
 }
 @keyframes sh-mark-spin-2 {
-  0%, 100% { transform: translate(0px, 0px) scale(1); opacity: 0.45; }
-  30% { transform: translate(0.65px, 0.38px) scale(1.05); opacity: 1; }
-  65% { transform: translate(0px, 0px) scale(1); opacity: 0.55; }
+  0%, 100% { transform: translate3d(0px, 0px, 0) scale(1); opacity: 0.45; }
+  30% { transform: translate3d(0.65px, 0.38px, 0) scale(1.05); opacity: 1; }
+  65% { transform: translate3d(0px, 0px, 0) scale(1); opacity: 0.55; }
 }
 @keyframes sh-mark-spin-3 {
-  0%, 100% { transform: translate(0px, 0px) scale(1); opacity: 0.45; }
-  30% { transform: translate(0px, 0.8px) scale(1.08); opacity: 1; }
-  65% { transform: translate(0px, 0px) scale(1); opacity: 0.55; }
+  0%, 100% { transform: translate3d(0px, 0px, 0) scale(1); opacity: 0.45; }
+  30% { transform: translate3d(0px, 0.8px, 0) scale(1.08); opacity: 1; }
+  65% { transform: translate3d(0px, 0px, 0) scale(1); opacity: 0.55; }
 }
 
 .sh-mark-spin-piece {
-  transform-box: fill-box;
   transform-origin: center;
   will-change: transform, opacity;
 }

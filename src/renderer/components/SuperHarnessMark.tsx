@@ -26,35 +26,63 @@ export const SuperHarnessMark: React.FC<SuperHarnessMarkProps> = ({
   const gradId = `sh-porcelain-${uid}`;
   const isSpinner = animated && mode === 'spinner';
 
+  if (animated) {
+    // Render each animated piece as its own compositable SVG layer so Chromium animates
+    // `transform` + `opacity` purely on the GPU compositor instead of triggering
+    // main-thread SVG group layout + paint every frame.
+    return (
+      <span
+        role="img"
+        aria-label="Superharness"
+        style={{ width: size, height: size }}
+        className={`relative inline-block shrink-0 ${isSpinner ? 'sh-mark-spinner' : 'sh-mark-animated'} ${className}`}
+      >
+        {PIECE_PATHS.map((d, idx) => (
+          <svg
+            key={idx}
+            width={size}
+            height={size}
+            viewBox="-2.4 -1.4 16.8 16.8"
+            fill="none"
+            aria-hidden="true"
+            className={`absolute inset-0 overflow-visible ${
+              isSpinner
+                ? `sh-mark-spin-piece sh-mark-spin-piece-${idx}`
+                : `sh-mark-piece sh-mark-piece-${idx}`
+            }`}
+          >
+            <defs>
+              <linearGradient
+                id={`${gradId}-${idx}`}
+                x1="1"
+                y1="0"
+                x2="11"
+                y2="14"
+                gradientUnits="userSpaceOnUse"
+              >
+                <stop offset="0%" stopColor="currentColor" stopOpacity="1" />
+                <stop offset="55%" stopColor="currentColor" stopOpacity={isSpinner ? '0.92' : '0.72'} />
+                <stop offset="100%" stopColor="currentColor" stopOpacity={isSpinner ? '0.78' : '0.48'} />
+              </linearGradient>
+            </defs>
+            <path d={d} fill={`url(#${gradId}-${idx})`} />
+          </svg>
+        ))}
+      </span>
+    );
+  }
+
   return (
     <svg
       width={size}
       height={size}
       viewBox="-2.4 -1.4 16.8 16.8"
       fill="none"
-      className={`shrink-0 overflow-visible ${animated ? (isSpinner ? 'sh-mark-spinner' : 'sh-mark-animated') : ''} ${className}`}
+      className={`shrink-0 overflow-visible ${className}`}
       aria-label="Superharness"
     >
-      <defs>
-        <linearGradient id={gradId} x1="1" y1="0" x2="11" y2="14" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="currentColor" stopOpacity="1" />
-          <stop offset="55%" stopColor="currentColor" stopOpacity={isSpinner ? '0.92' : '0.72'} />
-          <stop offset="100%" stopColor="currentColor" stopOpacity={isSpinner ? '0.78' : '0.48'} />
-        </linearGradient>
-      </defs>
       {PIECE_PATHS.map((d, idx) => (
-        <g
-          key={idx}
-          className={
-            animated
-              ? isSpinner
-                ? `sh-mark-spin-piece sh-mark-spin-piece-${idx}`
-                : `sh-mark-piece sh-mark-piece-${idx}`
-              : undefined
-          }
-        >
-          <path d={d} fill={animated ? `url(#${gradId})` : 'currentColor'} />
-        </g>
+        <path key={idx} d={d} fill="currentColor" />
       ))}
     </svg>
   );

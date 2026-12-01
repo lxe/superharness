@@ -506,7 +506,7 @@ export function SegmentedControl<T extends string>({
                             aria-hidden="true"
                             className="absolute -inset-[4px] pointer-events-none"
                             style={{
-                              mixBlendMode: 'plus-lighter',
+                              opacity: 0.82,
                               WebkitMaskImage: haloMask,
                               maskImage: haloMask,
                               WebkitMaskSize: '100% 100%',

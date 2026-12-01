@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef } from 'react';
 import type { HarnessGroup, UsageSnapshot } from '../../shared/types';
 import { cn } from './cn';
 import { useAnimationVisibilityRef } from './animationVisibility';
@@ -193,16 +193,16 @@ export const WorkingIndicator: React.FC<WorkingIndicatorProps> = ({
   className,
 }) => {
   const hostRef = useAnimationVisibilityRef<HTMLSpanElement>();
+  const timerRef = useRef<HTMLSpanElement | null>(null);
   const mountTimeRef = useRef<number>(Date.now());
   const originMs = startedAt && startedAt > 0 && startedAt <= Date.now() ? startedAt : mountTimeRef.current;
-  const [elapsedSec, setElapsedSec] = useState<number>(() =>
-    Math.max(0, Math.floor((Date.now() - originMs) / 1000))
-  );
 
   useEffect(() => {
     if (!showTimer) return;
     const update = () => {
-      setElapsedSec(Math.max(0, Math.floor((Date.now() - originMs) / 1000)));
+      if (timerRef.current) {
+        timerRef.current.textContent = formatWorkingElapsed((Date.now() - originMs) / 1000);
+      }
     };
     update();
     const id = window.setInterval(update, 1000);
@@ -225,8 +225,11 @@ export const WorkingIndicator: React.FC<WorkingIndicatorProps> = ({
           {focus || label || 'Working'}
         </span>
         {showTimer && (
-          <span className="shrink-0 text-micro font-mono font-normal tabular-nums text-ink-faint">
-            {formatWorkingElapsed(elapsedSec)}
+          <span
+            ref={timerRef}
+            className="shrink-0 text-micro font-mono font-normal tabular-nums text-ink-faint"
+          >
+            {formatWorkingElapsed((Date.now() - originMs) / 1000)}
           </span>
         )}
       </span>

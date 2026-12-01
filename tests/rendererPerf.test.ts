@@ -151,11 +151,19 @@ describe('segmentBlocks', () => {
 describe('GPU compositor & offscreen animation guards', () => {
   const root = path.resolve(__dirname, '..');
 
-  it('never uses <foreignObject> or <feGaussianBlur> inside working SegmentedControl gauge rings', () => {
+  it('never uses <foreignObject>, <feGaussianBlur>, or plus-lighter FBO readback inside SegmentedControl', () => {
     const src = fs.readFileSync(path.join(root, 'src/renderer/ui/SegmentedControl.tsx'), 'utf8');
     expect(src).not.toContain('<foreignObject');
     expect(src).not.toContain('<feGaussianBlur');
     expect(src).not.toContain('blur(1.8px)');
+    expect(src).not.toContain('plus-lighter');
+  });
+
+  it('animates SuperHarnessMark pieces on composited SVG layers rather than non-compositable SVG <g> groups', () => {
+    const src = fs.readFileSync(path.join(root, 'src/renderer/components/SuperHarnessMark.tsx'), 'utf8');
+    expect(src).not.toContain('<g');
+    const css = fs.readFileSync(path.join(root, 'src/renderer/styles.css'), 'utf8');
+    expect(css).not.toContain('transform-box: fill-box');
   });
 
   it('pauses sh-working-shimmer and sh-nav-title-shimmer when hidden, offscreen, or reduced-motion', () => {
