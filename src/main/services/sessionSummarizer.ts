@@ -6,6 +6,7 @@ import path from 'node:path';
 import type {
   SummarizerRunRecord,
   SummarizerUsageStats,
+  SummaryProvider,
   UnifiedMessage,
   UnifiedSession,
 } from '../../shared/types';
@@ -54,10 +55,15 @@ export interface SummaryRefreshResult {
 export interface SummarizerOptions {
   loadTranscript: (sessionId: string, limit: number) => Promise<{ messages: UnifiedMessage[] }>;
   getWorkingIds: () => string[];
-  getConfig: () => { enabled: boolean; model: string };
+  getConfig: () => { enabled: boolean; model: string; provider?: SummaryProvider };
   onUpdated: () => void;
   /** Injectable model call (tests). Receives the prompt, returns raw JSON text of `{items:[{n,s}]}`. */
   callModel?: (
+    prompt: string,
+    model: string
+  ) => Promise<{ text: string; costUsd?: number; usage?: Partial<SummarizerModelUsage> }>;
+  /** Optional local sidecar model call used when `getConfig().provider === 'local'`. */
+  callLocalModel?: (
     prompt: string,
     model: string
   ) => Promise<{ text: string; costUsd?: number; usage?: Partial<SummarizerModelUsage> }>;
@@ -92,10 +98,11 @@ const DAY_MS = 24 * 60 * 60_000;
 const USAGE_HISTORY_RETENTION_MS = 14 * DAY_MS;
 const MAX_USAGE_RUNS = 500;
 const BATCH = 12;
+const LOCAL_BATCH = 4;
 const PER_MSG_USER = 240;
 const PER_MSG_ASSISTANT = 360;
 const PER_THREAD = 1000;
-const MAX_SUMMARY = 110;
+const MAX_SUMMARY = 90;
 
 interface PersistedUsageFile {
   totalRuns: number;
@@ -146,6 +153,13 @@ export const SUMMARY_SYSTEM_PROMPT = [
 ].join(' ');
 
 const clip = (t: string, n: number): string => (t.length > n ? `${t.slice(0, n - 1)}…` : t);
+const clipWordBoundary = (t: string, n: number): string => {
+  if (t.length <= n) return t;
+  const slice = t.slice(0, n - 1);
+  const lastSpace = slice.lastIndexOf(' ');
+  const cut = lastSpace > Math.floor(n * 0.5) ? slice.slice(0, lastSpace) : slice;
+  return `${cut.trimEnd()}…`;
+};
 const oneLine = (t: string): string => t.replace(/\s+/g, ' ').trim();
 
 /** Conversation text of one message (user + assistant text blocks only; no tools or thinking). */
@@ -208,7 +222,7 @@ export function parseSummaryReply(raw: string): Map<number, string> {
     const r = it as { n?: unknown; s?: unknown };
     if (typeof r.n !== 'number' || typeof r.s !== 'string') continue;
     const s = cleanUserPreview(r.s.replace(/\.$/, ''));
-    if (s) out.set(r.n, clip(s, MAX_SUMMARY));
+    if (s) out.set(r.n, clipWordBoundary(s, MAX_SUMMARY));
   }
   return out;
 }
@@ -474,7 +488,8 @@ export class SessionSummarizer {
       const want = new Set(opts.sessionIds);
       pending = this.latest.filter((s) => want.has(s.id));
     }
-    const batch = pending.slice(0, BATCH);
+    const batchLimit = cfg.provider === 'local' ? LOCAL_BATCH : BATCH;
+    const batch = pending.slice(0, batchLimit);
     if (batch.length === 0) return { ok: true, summarized: 0, pending: 0 };
 
     const threads: Array<{
@@ -522,10 +537,15 @@ export class SessionSummarizer {
 
     let reply: { text: string; costUsd?: number; usage?: Partial<SummarizerModelUsage> };
     try {
-      reply = await (this.opts.callModel ?? callClaude)(buildPrompt(threads), cfg.model);
+      const caller =
+        cfg.provider === 'local'
+          ? (this.opts.callLocalModel ?? this.opts.callModel ?? callClaude)
+          : (this.opts.callModel ?? callClaude);
+      reply = await caller(buildPrompt(threads), cfg.model);
     } catch (e) {
       return { ok: false, summarized: 0, pending: pending.length, error: (e as Error).message };
     }
+    const effectiveCostUsd = cfg.provider === 'local' ? (reply.costUsd ?? 0) : reply.costUsd;
     const parsed = parseSummaryReply(reply.text);
     const at = this.now();
     const runRecord: SummarizerRunRecord = {
@@ -536,7 +556,7 @@ export class SessionSummarizer {
       cacheReadTokens: Math.max(0, Number(reply.usage?.cacheReadTokens || 0)),
       cacheCreationTokens: Math.max(0, Number(reply.usage?.cacheCreationTokens || 0)),
       outputTokens: Math.max(0, Number(reply.usage?.outputTokens || 0)),
-      costUsd: Math.max(0, Number(reply.costUsd || 0)),
+      costUsd: Math.max(0, Number(effectiveCostUsd || 0)),
     };
     this.recordUsageRun(runRecord);
     const runTokens = totalTokensOf(runRecord);
@@ -561,7 +581,7 @@ export class SessionSummarizer {
       ok: summarized > 0,
       summarized,
       pending: Math.max(0, pending.length - summarized - skippedUnchanged),
-      costUsd: reply.costUsd,
+      costUsd: effectiveCostUsd,
       tokens: runTokens > 0 ? runTokens : undefined,
     };
   }

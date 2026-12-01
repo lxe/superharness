@@ -79,6 +79,17 @@ describe('parseSummaryReply', () => {
   it('returns nothing for garbage', () => {
     expect(parseSummaryReply('no json here').size).toBe(0);
   });
+
+  it('clips summaries to <= 90 chars on a word boundary', () => {
+    const long =
+      'Refactoring the authentication middleware and session token rotation pipeline across desktop and mobile';
+    const m = parseSummaryReply(JSON.stringify({ items: [{ n: 1, s: long }] }));
+    const s = m.get(1);
+    expect(s).toBeDefined();
+    expect(s!.length).toBeLessThanOrEqual(90);
+    expect(s!.endsWith('…')).toBe(true);
+    expect(s).toBe('Refactoring the authentication middleware and session token rotation pipeline across…');
+  });
 });
 
 describe('SessionSummarizer', () => {
@@ -212,5 +223,58 @@ describe('SessionSummarizer', () => {
     expect(cleared.totalRuns).toBe(0);
     expect(cleared.last24hTokens).toBe(0);
     expect(cleared.totalCostUsd).toBe(0);
+  });
+
+  it('routes provider: local in batches of 4 with costUsd: 0', async () => {
+    const now = 9_000_000;
+    const filePath = tmpFile();
+    const localPrompts: string[] = [];
+    let claudeCalls = 0;
+    const s = new SessionSummarizer({
+      filePath,
+      now: () => now,
+      getWorkingIds: () => [],
+      getConfig: () => ({ enabled: true, model: 'lfm2.5-350m-sh-v11-q8_0', provider: 'local' }),
+      onUpdated: () => {},
+      loadTranscript: async (id) => ({
+        messages: [msg('user', `handle ${id}`, now - 60_000), msg('assistant', 'done', now - 50_000)],
+      }),
+      callModel: async () => {
+        claudeCalls++;
+        return { text: '{"items":[]}', costUsd: 0.01 };
+      },
+      callLocalModel: async (prompt) => {
+        localPrompts.push(prompt);
+        return {
+          text: JSON.stringify({
+            items: [
+              { n: 1, s: 'Done: handled thread 1' },
+              { n: 2, s: 'Done: handled thread 2' },
+              { n: 3, s: 'Done: handled thread 3' },
+              { n: 4, s: 'Done: handled thread 4' },
+            ],
+          }),
+          costUsd: 0,
+          usage: { inputTokens: 420, outputTokens: 64 },
+        };
+      },
+    });
+    s.noteSessions([
+      session('c:1', now - 30_000),
+      session('c:2', now - 31_000),
+      session('c:3', now - 32_000),
+      session('c:4', now - 33_000),
+      session('c:5', now - 34_000),
+      session('c:6', now - 35_000),
+    ]);
+    s.dispose();
+
+    const r = await s.refresh();
+    expect(claudeCalls).toBe(0);
+    expect(localPrompts).toHaveLength(1);
+    expect(localPrompts[0]).toContain('## 4.');
+    expect(localPrompts[0]).not.toContain('## 5.');
+    expect(r).toMatchObject({ ok: true, summarized: 4, pending: 2, costUsd: 0 });
+    expect(s.getUsageStats().totalCostUsd).toBe(0);
   });
 });
