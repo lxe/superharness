@@ -63,10 +63,10 @@ Switching between conversations — including 500 MB+ Claude JSONL files and mul
 
 ## 5. Renderer Structure & Design System
 
-- **Tokens & Primitives (`src/renderer/ui/`)**: Semantic CSS variables (`tokens.css`) and reusable components (`Button`, `IconButton`, `Badge`, `Input`, `Select`, `Textarea`, `Menu`, `PopoverSurface`, `Modal`, `Drawer`, `CollapsibleCard`, `DisclosureRow`, `ProgressBar`, `StatTile`, `SegmentedControl`, `SectionHeader`, `NavRow`, `Switch`, `SettingsGroup`, `SettingsRow`) documented in Storybook 8.
+- **Tokens & Primitives (`src/renderer/ui/`)**: Semantic CSS variables (`tokens.css`) and reusable components (`Button`, `IconButton`, `Badge`, `Input`, `Select`, `Textarea`, `Menu`, `PopoverSurface`, `Modal`, `Drawer`, `CollapsibleCard`, `DisclosureRow`, `ProgressBar`, `StatTile`, `SegmentedControl`, `SectionHeader`, `NavRow`, `Switch`, `SettingsGroup`, `SettingsRow`, `WorkingOrb` for the working row's current step) documented in Storybook 8.
 - **Cohesive Feature Views (`src/renderer/components/`)**:
   - `Sidebar` + `SidebarContextMenu` + pure `utils/sidebarGrouping.ts`
   - `SessionPane` + `SessionHeader` + `LiveStepsBar` + `QueuedMessagesTray` + `SessionComposer`
   - `CoalescedBlockView` (`UserMessageView`, `AssistantMessageView`, `CollapsedTraceGroup`)
   - `DraftSessionPane`, `SettingsModal`, `HarnessUsageHoverCard`, `FilePreviewDrawer`, `HarnessLogo`
-  - `WorkingOrb` (the working row's current step), `DictationButton` + `ShortcutRecorder` (dictation and push to talk), `MobileSettingsPane` (pairing, Tailcat), `BrandGlyph` (one-color harness and Superharness logos)
+  - `DictationButton` + `ShortcutRecorder` (dictation and push to talk), `MobileSettingsPane` (pairing, Tailcat), `BrandGlyph` (one-color harness and Superharness logos)
