@@ -33,9 +33,6 @@ struct SuperHarnessApp: App {
                     if newPhase == .active || newPhase == .background {
                         store.syncAppIconBadge()
                     }
-                    if newPhase == .active {
-                        Task { await store.handleSceneActive() }
-                    }
                     if newPhase == .background {
                         PushNotificationCoordinator.shared.scheduleBackgroundRefresh()
                     }

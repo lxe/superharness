@@ -242,6 +242,19 @@ public final class AppStore {
     public private(set) var activeTransport: MobileTransport = .tailcat
     @ObservationIgnored private var tailcatProxy: TailcatLoopbackProxy?
     @ObservationIgnored private var didInitialTransportNegotiation = false
+    @ObservationIgnored private var wasInBackground = false
+    @ObservationIgnored private var isReconnectingTransport = false
+
+    /// True on cold launch before `bootstrap()` has negotiated Tailscale vs Tailcat transport
+    /// and pointed `client` at the live endpoint. Requests fired before this completes would hit
+    /// a stale URL (such as a dead previous loopback port) and flash false host-unreachable errors.
+    var needsInitialTransportNegotiation: Bool {
+        connectionMode == .live
+            && !hasInjectedClient
+            && !didInitialTransportNegotiation
+            && activeMachine != nil
+            && !bearerToken.isEmpty
+    }
     /// A short line shown above the dock for a moment after the machine changes.
     public private(set) var machineSwitchNotice: String?
     /// The pairing screen shown as a sheet, to pair one more machine.
@@ -812,7 +825,9 @@ public final class AppStore {
         if connectionMode == .live, !hasInjectedClient, !didInitialTransportNegotiation,
            let machine = activeMachine, !bearerToken.isEmpty {
             didInitialTransportNegotiation = true
+            isReconnectingTransport = true
             await configureLiveTransport(for: machine, token: bearerToken)
+            isReconnectingTransport = false
         }
 
         do {
@@ -834,7 +849,9 @@ public final class AppStore {
                 startEventStream()
             }
             if let sid = selectedSessionId {
+                sessionNotices.removeValue(forKey: sid)
                 await client.watchSession(sessionId: sid, limit: transcriptLimit(for: sid))
+                await loadTranscript(for: sid)
             }
             startBackgroundPrefetch()
             Task { [weak self] in
@@ -942,6 +959,7 @@ public final class AppStore {
         case .active:
             await handleSceneBecameActive()
         case .background:
+            wasInBackground = true
             flushDrafts()
             stopAutoReconnectLoop()
             freezeList()
@@ -954,12 +972,23 @@ public final class AppStore {
 
     public func handleSceneBecameActive() async {
         isSceneActive = true
+        let resumedFromBackground = wasInBackground
+        wasInBackground = false
         startListThawTimeout()
         if connectionMode == .live {
+            // Re-establish Tailcat cleanly ONLY when waking from a real background suspension
+            // (never during initial cold-launch bootstrap or transient .inactive dips), and finish
+            // reconnecting BEFORE resync/SSE fire so in-flight requests aren't killed mid-flight.
+            if resumedFromBackground, !isBootstrapping, let proxy = tailcatProxy {
+                isReconnectingTransport = true
+                stopEventStream()
+                await proxy.reconnect()
+                isReconnectingTransport = false
+            }
             if !hasBootstrapped {
                 thawList()
                 await bootstrap(quiet: !sessions.isEmpty)
-            } else {
+            } else if !isBootstrapping {
                 await resync()
                 if sseTask == nil {
                     startEventStream()
@@ -967,13 +996,13 @@ public final class AppStore {
             }
             // A resync that was skipped (one already running) or failed must not leave the
             // app offline with nothing retrying.
-            if connectionHealth != .connected { startAutoReconnectLoop() }
+            if connectionHealth != .connected && !isBootstrapping { startAutoReconnectLoop() }
         } else if hasBootstrapped {
             await resync()
         }
         // A refresh that was already running when the app came back thaws the list itself
         // when it finishes; the timeout covers one that never does.
-        if !isResyncing { thawList() }
+        if !isResyncing && !isBootstrapping { thawList() }
     }
 
     public func refreshUsage(force: Bool = true) async {
@@ -1122,7 +1151,13 @@ public final class AppStore {
     }
 
     private func attemptAutoReconnect() async {
-        guard connectionMode == .live, isSceneActive, connectionHealth != .connected else { return }
+        guard connectionMode == .live, isSceneActive, connectionHealth != .connected,
+              !needsInitialTransportNegotiation, !isBootstrapping, !isReconnectingTransport else { return }
+        if let proxy = tailcatProxy, case .offline = connectionHealth {
+            isReconnectingTransport = true
+            await proxy.reconnect()
+            isReconnectingTransport = false
+        }
         if !hasBootstrapped {
             await bootstrap(quiet: true)
         } else {
@@ -1131,10 +1166,15 @@ public final class AppStore {
     }
 
     public func triggerImmediateReconnectIfOffline() {
-        guard connectionMode == .live, isSceneActive, connectionHealth != .connected else { return }
-        startEventStream()
+        guard connectionMode == .live, isSceneActive,
+              case .offline = connectionHealth,
+              !needsInitialTransportNegotiation, !isBootstrapping, !isReconnectingTransport else { return }
         Task { [weak self] in
-            await self?.attemptAutoReconnect()
+            guard let self else { return }
+            await self.attemptAutoReconnect()
+            if self.connectionHealth == .connected && self.sseTask == nil {
+                self.startEventStream()
+            }
         }
         startAutoReconnectLoop()
     }
@@ -2296,6 +2336,12 @@ public final class AppStore {
         } else if case .session = detailRoute {
             detailRoute = nil
         }
+        // Defer network watch/fetch while initial transport negotiation (e.g. cold-launch
+        // push tap before Tailcat starts) or background-wake tunnel reconnect is in progress;
+        // bootstrap() / resync() will immediately watch and load `selectedSessionId` once ready.
+        if needsInitialTransportNegotiation || isReconnectingTransport {
+            return
+        }
         let activeClient = client
         let activeLimit = sessionId.map { transcriptLimit(for: $0) } ?? Self.initialTranscriptLimit
         // Start watch and transcript fetch concurrently so opening a thread does not pay an
@@ -2327,7 +2373,7 @@ public final class AppStore {
             selectSession(matched.id)
         } else {
             pendingInitialSessionId = trimmed
-            if hasBootstrapped {
+            if hasBootstrapped && !needsInitialTransportNegotiation && !isReconnectingTransport && !isBootstrapping {
                 Task { await refresh() }
             }
         }
@@ -2635,8 +2681,14 @@ public final class AppStore {
             do {
                 let result = try await activeClient.fetchTranscript(sessionId: sessionId, limit: resolvedLimit)
                 _ = self.applyTranscriptUpdate(result)
+                self.sessionNotices.removeValue(forKey: sessionId)
             } catch {
                 if self.handleAuthFailure(error) { return }
+                // Suppress transient socket errors while initial Tailcat startup or foreground
+                // reconnect is in flight; bootstrap/resync reloads this transcript once ready.
+                if self.needsInitialTransportNegotiation || self.isReconnectingTransport || self.isBootstrapping {
+                    return
+                }
                 self.reportSessionError(error, sessionId: sessionId)
             }
         }
@@ -4447,13 +4499,8 @@ public final class AppStore {
     /// Re-initializes the Tailcat tunnel promptly after iOS wakes from suspension so stale
     /// sockets are dropped immediately instead of waiting on TCP timeouts.
     public func handleSceneActive() async {
-        guard connectionMode == .live, !needsPairing else { return }
-        if let proxy = tailcatProxy {
-            await proxy.reconnect()
-            if sseTask != nil {
-                startEventStream()
-            }
-        }
+        guard connectionMode == .live, !needsPairing, wasInBackground, !isBootstrapping else { return }
+        await handleSceneBecameActive()
     }
 
     /// Unpair chosen by the person: tell the desktop to drop this phone, then forget the

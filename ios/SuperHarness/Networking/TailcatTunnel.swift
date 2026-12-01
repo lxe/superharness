@@ -109,6 +109,7 @@ public actor TailcatLoopbackProxy {
         }
         let tcClient = try TailcatClient(address: parsedAddr)
         self.client = tcClient
+        Task { _ = try? await tcClient.ping(timeout: .seconds(10)) }
 
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
@@ -162,6 +163,8 @@ public actor TailcatLoopbackProxy {
     /// so stale DERP/UDP sockets are dropped immediately instead of waiting for TCP timeouts.
     public func reconnect() async {
         #if canImport(TailcatKit)
+        for task in activeTasks.values { task.cancel() }
+        activeTasks.removeAll()
         let oldClient = self.client
         self.client = nil
         if let oldClient {
@@ -169,7 +172,10 @@ public actor TailcatLoopbackProxy {
         }
         guard !tailcatAddress.isEmpty, tailcatAddress.hasPrefix("tc"),
               let parsedAddr = TailcatAddress(rawValue: tailcatAddress) else { return }
-        self.client = try? TailcatClient(address: parsedAddr)
+        if let fresh = try? TailcatClient(address: parsedAddr) {
+            self.client = fresh
+            Task { _ = try? await fresh.ping(timeout: .seconds(10)) }
+        }
         #endif
     }
 

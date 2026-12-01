@@ -289,10 +289,10 @@ final class UserspaceTCPStack: @unchecked Sendable {
         }
     }
 
-    /// Shuts down all TCP connections cleanly.
-    func closeAll() {
-        queue.async { [weak self] in
-            guard let self else { return }
+    /// Shuts down all TCP connections synchronously, emitting RST packets before transport teardown.
+    @discardableResult
+    func closeAll() -> Int {
+        queue.sync {
             self.closed = true
             let allPorts = Array(self.connections.keys)
             for port in allPorts {
@@ -300,6 +300,7 @@ final class UserspaceTCPStack: @unchecked Sendable {
             }
             self.connections.removeAll()
             self.stopTimerLocked()
+            return allPorts.count
         }
     }
 

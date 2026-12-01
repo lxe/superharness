@@ -77,4 +77,69 @@ final class TailcatTransportTests: XCTestCase {
         XCTAssertEqual(info.detectedTransport, .tailcat)
         XCTAssertFalse((info.hostId ?? "").isEmpty)
     }
+
+    @MainActor
+    func testColdLaunchPushTapBeforeTransportNegotiationDoesNotFlashHostError() async throws {
+        let suiteName = "TailcatTransportTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let sessionId = "antigravity:push-cold-launch-test"
+        let cachedSession = UnifiedSession(
+            id: sessionId,
+            nativeId: "push-cold-launch-test",
+            harness: .antigravity,
+            title: "Push Thread",
+            status: .idle,
+            updatedAt: Date().timeIntervalSince1970 * 1000
+        )
+        let machine = PairedMachine(
+            id: "host-tc",
+            name: "Arch Box",
+            urlString: "http://127.0.0.1:9", // Unreachable dead port (simulates stale loopback URL on cold launch)
+            tailcatAddress: "tcDUMMY",
+            remotePort: 47890,
+            transport: .tailcat
+        )
+        defaults.set(true, forKey: "sh.didLaunch")
+        defaults.set(ConnectionMode.live.rawValue, forKey: "sh.connectionMode")
+        defaults.set(machine.urlString, forKey: "sh.hostURL")
+        defaults.set(PairedMachines.encode([machine]), forKey: "sh.machines")
+        defaults.set(machine.id, forKey: "sh.activeMachineId")
+
+        let keychain = InMemoryKeychainStore()
+        try keychain.saveToken("test-token", for: "desktop-control-server")
+
+        let store = AppStore(client: nil, keychain: keychain, defaults: defaults)
+        store.sessions = [cachedSession]
+        XCTAssertTrue(store.needsInitialTransportNegotiation)
+
+        // Simulate PushNotificationCoordinator.configure() firing BEFORE bootstrap() starts Tailcat.
+        store.openSessionFromNotification(sessionId)
+        XCTAssertEqual(store.selectedSessionId, sessionId)
+        XCTAssertEqual(store.detailRoute, .session(sessionId))
+
+        // Allow any erroneously spawned Task to settle; no host-unreachable notice should appear.
+        try? await Task.sleep(for: .milliseconds(150))
+        XCTAssertNil(store.sessionNotices[sessionId], "Cold-launch push tap must not hit dead pre-negotiation URL")
+        XCTAssertNil(store.lastError)
+    }
+
+    @MainActor
+    func testBootstrapLoadsSelectedPushTranscriptAndClearsSessionNotice() async throws {
+        let mock = MockSuperHarnessClient()
+        let sessionId = "antigravity:agy-ios-companion"
+        let suiteName = "TailcatTransportTests.bootstrap.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = AppStore(client: mock, keychain: InMemoryKeychainStore(), defaults: defaults)
+        store.selectSession(sessionId)
+        store.reportSessionError("Could not connect to the server.", sessionId: sessionId)
+        XCTAssertNotNil(store.sessionNotices[sessionId])
+
+        await store.bootstrap()
+        XCTAssertNil(store.sessionNotices[sessionId], "Successful bootstrap should clear stale session notice for the open thread")
+        XCTAssertNotNil(store.transcriptsBySessionId[sessionId], "Bootstrap should immediately load transcript for the push-opened thread")
+    }
 }

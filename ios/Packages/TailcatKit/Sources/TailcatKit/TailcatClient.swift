@@ -188,16 +188,26 @@ public actor TailcatClient {
         handshakeWaiters.removeAll()
         for w in pendingHS { w.resume(throwing: TailcatError.closed) }
 
-        let (tcp, udp, derp) = fastPath.lock.withLock {
-            fastPath.closed = true
-            let res = (fastPath.tcpStack, fastPath.directUDP, fastPath.derpClient)
+        // Emit TCP RSTs while DERP/UDP are still open so the remote tailcat server closes its
+        // forwarded sockets immediately instead of holding half-open connections.
+        let tcp = fastPath.lock.withLock { () -> UserspaceTCPStack? in
+            let stack = fastPath.tcpStack
             fastPath.tcpStack = nil
+            return stack
+        }
+        let abortedCount = tcp?.closeAll() ?? 0
+        if abortedCount > 0 {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+
+        let (udp, derp) = fastPath.lock.withLock {
+            fastPath.closed = true
+            let res = (fastPath.directUDP, fastPath.derpClient)
             fastPath.directUDP = nil
             fastPath.derpClient = nil
             fastPath.wgSession = nil
             return res
         }
-        tcp?.closeAll()
         udp?.close()
         derp?.close()
         logger.log("TailcatClient: closed")
