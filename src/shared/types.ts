@@ -707,13 +707,75 @@ export interface SuperHarnessSettings {
   apps: ExternalAppsSettings;
   mobileApi?: MobileApiSettings;
   dictation?: DictationSettings;
+  /** Optional local 350M CPU helper sidecar (llama-server + LFM2.5-350M-Q8_0). */
+  localHelper?: LocalHelperSettings;
   /** Background one-line thread summaries for list rows (default: enabled, Claude Haiku). */
   summaries?: SummarySettings;
 }
 
+export type SummaryProvider = 'claude' | 'local';
+
 export interface SummarySettings {
   enabled: boolean;
   model: string;
+  /** Summary backend: 'claude' (default) or 'local' (built-in 350M CPU sidecar). */
+  provider?: SummaryProvider;
+}
+
+export type LocalHelperServerPhase = 'stopped' | 'starting' | 'ready' | 'error';
+
+export interface LocalHelperSettings {
+  /** Enable the local 350M CPU helper sidecar. */
+  enabled?: boolean;
+  /** Model ID from LOCAL_HELPER_MODEL_CATALOG (default 'lfm2.5-350m-sh-v11-q8_0'). */
+  modelId?: string;
+  /** Optional explicit path to the llama-server binary (defaults to PATH lookup). */
+  binaryPath?: string;
+  /** Optional loopback port (0 or omitted picks a free port automatically). */
+  port?: number;
+  /** CPU threads passed to llama-server (-t, default 4). */
+  threads?: number;
+  /** Context window size passed to llama-server (-c, default 8192). */
+  ctxSize?: number;
+  /** Idle auto-stop timeout in milliseconds (default 600_000 / 10 minutes). */
+  idleStopMs?: number;
+}
+
+export interface LocalHelperModelInfo {
+  id: string;
+  label: string;
+  description: string;
+  filename: string;
+  sizeBytes: number;
+  sha256: string;
+  recommended: boolean;
+  downloaded: boolean;
+  localPath?: string;
+  downloadedBytes?: number;
+}
+
+export interface LocalHelperDownloadState {
+  modelId: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+}
+
+export interface LocalHelperState {
+  models: LocalHelperModelInfo[];
+  phase: LocalHelperServerPhase;
+  statusMessage?: string;
+  error?: string;
+  activeModelId?: string;
+  port?: number;
+  baseUrl?: string;
+  download?: LocalHelperDownloadState;
+  binaryPath?: string;
+}
+
+export interface LocalHelperSafetyVerdict {
+  decision: 'ALLOW' | 'CONFIRM' | 'BLOCK';
+  reason: string;
 }
 
 export interface SummarizerRunRecord {

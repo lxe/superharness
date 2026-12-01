@@ -28,6 +28,7 @@ import { ControlServer } from './services/controlServer';
 import { LiveModelApplier } from './services/liveModelApplier';
 import { checkDictationServer, transcribeAudio } from './services/dictation';
 import { LocalDictationService } from './services/localDictation';
+import { LocalHelperService } from './services/localHelper';
 import {
   BeforeInputPushToTalkTracker,
   PushToTalkMonitor,
@@ -55,7 +56,7 @@ import {
   openSessionInHarness,
   readFilePreview,
 } from './services/systemLauncher';
-import { SessionSummarizer } from './services/sessionSummarizer';
+import { SessionSummarizer, SUMMARY_SYSTEM_PROMPT } from './services/sessionSummarizer';
 import { UsageService } from './services/usageService';
 import { ConfigStore } from './store/configStore';
 import { HarnessUpdateService } from './services/harnessUpdates';
@@ -799,6 +800,11 @@ async function refreshAndBroadcast() {
   return refreshInFlight;
 }
 
+const localHelper = new LocalHelperService();
+localHelper.subscribe((state) => {
+  broadcastToRenderer('sh:local-helper-state', state);
+});
+
 // One-line "doing now" summaries for list rows, written in batches by a small model at idle times.
 const sessionSummarizer = new SessionSummarizer({
   loadTranscript: (sessionId, limit) => registry.getTranscript(sessionId, limit),
@@ -806,7 +812,27 @@ const sessionSummarizer = new SessionSummarizer({
   getConfig: () => ({
     enabled: store.getState().settings.summaries?.enabled ?? true,
     model: store.getState().settings.summaries?.model || 'claude-haiku-5-5',
+    provider: store.getState().settings.summaries?.provider,
   }),
+  callLocalModel: async (prompt) => {
+    const settings = store.getState().settings.localHelper;
+    const res = await localHelper.chatCompletion(SUMMARY_SYSTEM_PROMPT, prompt, {
+      settings,
+      maxTokens: 320,
+    });
+    return {
+      text: res.text,
+      costUsd: 0,
+      usage: res.usage
+        ? {
+            inputTokens: res.usage.inputTokens,
+            cacheReadTokens: 0,
+            cacheCreationTokens: 0,
+            outputTokens: res.usage.outputTokens,
+          }
+        : undefined,
+    };
+  },
   onUpdated: () => {
     void refreshAndBroadcast();
   },
@@ -1501,6 +1527,25 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle('sh:local-dictation-stop', async () => localDictation.stop());
 
+  ipcMain.handle('sh:local-helper-state', async () => localHelper.getState());
+  ipcMain.handle('sh:local-helper-download', async (_ev, modelId?: string) =>
+    localHelper.downloadModel(modelId)
+  );
+  ipcMain.handle('sh:local-helper-cancel-download', async () =>
+    localHelper.cancelDownload()
+  );
+  ipcMain.handle('sh:local-helper-delete-model', async (_ev, modelId?: string) =>
+    localHelper.deleteModel(modelId)
+  );
+  ipcMain.handle(
+    'sh:local-helper-start',
+    async (_ev, opts?: Partial<import('../shared/types').LocalHelperSettings>) => {
+      const saved = store.getState().settings.localHelper;
+      return localHelper.start({ ...saved, ...opts });
+    }
+  );
+  ipcMain.handle('sh:local-helper-stop', async () => localHelper.stop());
+
   // Pairing codes go to the renderer only (shown in Settings → Mobile); never logged.
   ipcMain.handle('sh:mobile-info', async (): Promise<MobileAccessInfo> => ({
     hostId: pairingService.hostId(),
@@ -1763,6 +1808,7 @@ app.on('before-quit', () => {
   pushToTalkMonitor.dispose();
   tailcatService.stop();
   void localDictation.stop();
+  void localHelper.stop();
 });
 
 app.on('will-quit', () => {
@@ -1776,6 +1822,7 @@ app.on('window-all-closed', () => {
   liveSync.stop();
   harnessUpdates.stop();
   void localDictation.stop();
+  void localHelper.stop();
   dispatcher.shutdown();
   bonjourAdvertiser.stop();
   controlServer.close();

@@ -260,7 +260,7 @@ export function slimStateForBootstrap<T extends { settings?: SuperHarnessSetting
 }
 
 /** Settings a phone may not change through POST /api/settings. */
-const HOST_ONLY_SETTING_KEYS = ['mobileApi', 'dictation'] as const;
+const HOST_ONLY_SETTING_KEYS = ['mobileApi', 'dictation', 'localHelper'] as const;
 
 const MEDIA_MIME_TYPES: Record<string, string> = {
   '.png': 'image/png',
