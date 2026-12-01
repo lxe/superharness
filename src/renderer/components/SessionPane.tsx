@@ -1044,8 +1044,10 @@ export const SessionPane: React.FC<Props> = ({
       {/* Main Scroll Canvas */}
       <div
         ref={scrollRef}
+        tabIndex={-1}
+        data-select-scope="transcript"
         onScroll={handleScroll}
-        className="flex-1 overflow-y-auto px-6 py-6"
+        className="flex-1 overflow-y-auto px-6 py-6 focus:outline-none focus-visible:shadow-none"
       >
         <div className="max-w-[740px] mx-auto space-y-6 pb-12">
           {totalCount > messages.length && (

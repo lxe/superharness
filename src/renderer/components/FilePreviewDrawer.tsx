@@ -104,8 +104,10 @@ export const FilePreviewDrawer: React.FC<Props> = ({
 
   return (
     <aside
+      tabIndex={-1}
+      data-select-scope-root="true"
       style={{ width }}
-      className="max-w-[calc(100%-320px)] shrink-0 h-full flex flex-col border-l border-line-subtle bg-surface-rail"
+      className="max-w-[calc(100%-320px)] shrink-0 h-full flex flex-col border-l border-line-subtle bg-surface-rail focus:outline-none focus-visible:shadow-none"
     >
       <div className="sh-drag-region h-12 px-4 border-b border-line-hairline flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
@@ -185,7 +187,11 @@ export const FilePreviewDrawer: React.FC<Props> = ({
         )}
       </div>
 
-      <div className="flex-1 overflow-auto bg-surface-canvas/40">
+      <div
+        tabIndex={-1}
+        data-select-scope="preview"
+        className="flex-1 overflow-auto bg-surface-canvas/40 focus:outline-none focus-visible:shadow-none"
+      >
         {loading ? (
           <div className="py-16 flex items-center justify-center gap-2 text-caption text-ink-faint">
             <WorkingOrb tone="master" size="md" />

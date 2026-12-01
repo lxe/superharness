@@ -4,9 +4,11 @@ import '@fontsource-variable/inter';
 import { App } from './App';
 import { installWindowVisibilityPause } from './ui/animationVisibility';
 import { installAnimationClock } from './ui/animationClock';
+import { installScopedSelectAll } from './utils/scopedSelectAll';
 import './styles.css';
 
 installWindowVisibilityPause();
+installScopedSelectAll();
 
 interface ErrorBoundaryState {
   error: Error | null;
