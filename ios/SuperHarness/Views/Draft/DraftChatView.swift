@@ -217,7 +217,7 @@ public struct DraftChatView: View {
             .padding(.bottom, SHSpacing.sm)
             .padding(.top, SHSpacing.xs)
         }
-        .navigationTitle("New Chat")
+        .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             // The route's harness applies once per visit; after that the user's pick on this page wins.
@@ -378,21 +378,6 @@ public struct DraftChatView: View {
             }
             .accessibilityLabel("Select project")
             .accessibilityIdentifier("draft.project")
-
-            if selectedHarness.harnessGroup == .claude {
-                SHCardDivider()
-                Toggle(isOn: $store.newThreadConfig.remoteControl) {
-                    HStack(spacing: SHCardMetrics.iconGap) {
-                        optionIcon("antenna.radiowaves.left.and.right")
-                        Text("Remote Control")
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(SHColor.inkPrimary)
-                    }
-                }
-                .tint(SHColor.toggleOn)
-                .modifier(SHCardRowPadding())
-                .accessibilityLabel("Toggle remote control")
-            }
         }
         .shRaisedSurface(SHColor.surfaceSubtle, cornerRadius: SHRadius.lg, elevation: .card)
     }
@@ -460,6 +445,24 @@ public struct DraftChatView: View {
         ) ?? ""
     }
 
+    /// Builds the session start request from the current New Chat configuration.
+    /// Claude threads always launch with Remote Control enabled by default.
+    public static func makeStartRequest(
+        config: NewThreadDraftConfig,
+        defaultCwd: String,
+        prompt: String?
+    ) -> StartSessionRequest {
+        let cwd = config.projectPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        return StartSessionRequest(
+            harness: config.harness,
+            cwd: cwd.isEmpty ? defaultCwd : cwd,
+            prompt: prompt,
+            model: config.modelId.isEmpty ? nil : config.modelId,
+            reasoningEffort: config.reasoning.isEmpty ? nil : config.reasoning,
+            remoteControl: config.harness.harnessGroup == .claude ? true : nil
+        )
+    }
+
     private func startAndSend() async {
         let trimmedPrompt = promptText.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let pendingAttachments = attachments
@@ -468,15 +471,10 @@ public struct DraftChatView: View {
         isStarting = true
         defer { isStarting = false }
 
-        let config = store.newThreadConfig
-        let cwd = config.projectPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        let req = StartSessionRequest(
-            harness: config.harness,
-            cwd: cwd.isEmpty ? store.settings.defaultNewSessionCwd : cwd,
-            prompt: trimmedPrompt.isEmpty ? nil : trimmedPrompt,
-            model: config.modelId.isEmpty ? nil : config.modelId,
-            reasoningEffort: config.reasoning.isEmpty ? nil : config.reasoning,
-            remoteControl: (config.harness.harnessGroup == .claude && config.remoteControl) ? true : nil
+        let req = Self.makeStartRequest(
+            config: store.newThreadConfig,
+            defaultCwd: store.settings.defaultNewSessionCwd,
+            prompt: trimmedPrompt.isEmpty ? nil : trimmedPrompt
         )
 
         // The draft is cleared only once the host has accepted the new session.

@@ -4941,7 +4941,7 @@ public struct NewThreadDraftConfig: Codable, Sendable, Equatable {
         projectPath: String = "",
         modelId: String = "",
         reasoning: String = "",
-        remoteControl: Bool = false
+        remoteControl: Bool = true
     ) {
         self.harness = harness
         self.projectPath = projectPath

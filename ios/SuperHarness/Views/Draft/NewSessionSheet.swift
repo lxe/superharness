@@ -11,7 +11,7 @@ public struct NewSessionSheet: View {
     @State private var selectedReasoning: String = ""
     @State private var titleText: String = ""
     @State private var promptText: String = ""
-    @State private var remoteControl: Bool = false
+    @State private var remoteControl: Bool = true
     @State private var tmuxSessionName: String = ""
     @State private var isCreating: Bool = false
 

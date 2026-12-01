@@ -2242,4 +2242,38 @@ final class AppStoreTests: XCTestCase {
         XCTAssertEqual(SHCardMetrics.rowVerticalPadding, 15)
         XCTAssertEqual(SHCardMetrics.labelInset, SHCardMetrics.rowInset + SHCardMetrics.iconColumn + SHCardMetrics.iconGap)
     }
+
+    func testNewClaudeChatAlwaysEnablesRemoteControlByDefault() {
+        XCTAssertTrue(NewThreadDraftConfig().remoteControl)
+
+        let legacyDisabledClaude = NewThreadDraftConfig(
+            harness: .claudeTmux,
+            projectPath: "/tmp/project",
+            modelId: "opus",
+            reasoning: "high",
+            remoteControl: false
+        )
+        let claudeReq = DraftChatView.makeStartRequest(
+            config: legacyDisabledClaude,
+            defaultCwd: "~",
+            prompt: "Hello"
+        )
+        XCTAssertEqual(claudeReq.remoteControl, true)
+        XCTAssertEqual(claudeReq.cwd, "/tmp/project")
+
+        let codexConfig = NewThreadDraftConfig(
+            harness: .codex,
+            projectPath: "",
+            modelId: "gpt-5.4",
+            reasoning: "high",
+            remoteControl: true
+        )
+        let codexReq = DraftChatView.makeStartRequest(
+            config: codexConfig,
+            defaultCwd: "/tmp/default",
+            prompt: "Hi"
+        )
+        XCTAssertNil(codexReq.remoteControl)
+        XCTAssertEqual(codexReq.cwd, "/tmp/default")
+    }
 }
