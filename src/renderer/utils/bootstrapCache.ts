@@ -40,36 +40,114 @@ export function loadBootstrapCache(): CachedBootstrapSnapshot | null {
   }
 }
 
-export function saveBootstrapCache(
-  harnesses: HarnessDetection[],
-  sessions: UnifiedSession[]
-): void {
-  if (sessions.length === 0) return;
+let lastSavedBootstrapSig = '';
+let pendingBootstrapPayload: CachedBootstrapSnapshot | null = null;
+let bootstrapFlushTimer: number | null = null;
+let bootstrapUnloadWired = false;
+const BOOTSTRAP_SAVE_THROTTLE_MS = 15_000;
+
+function writeBootstrapSnapshotNow(payload: CachedBootstrapSnapshot): void {
   try {
-    // Keep pinned, live, and most recently updated sessions within a lean storage budget.
-    const ranked = [...sessions]
-      .sort((a, b) => {
-        if (Boolean(a.pinnedToTop) !== Boolean(b.pinnedToTop)) return a.pinnedToTop ? -1 : 1;
-        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-        if (a.isLive !== b.isLive) return a.isLive ? -1 : 1;
-        return b.updatedAt - a.updatedAt;
-      })
-      .slice(0, MAX_CACHED_SESSIONS);
-    // The cache is shown before discovery finishes; working and background states from the
-    // last run would be stale by then, so they are not kept.
-    const settled = ranked.map((s) =>
-      s.status === 'running' || s.isLive || s.backgroundTasks
-        ? { ...s, status: s.status === 'running' ? ('idle' as const) : s.status, isLive: false, backgroundTasks: undefined }
-        : s
-    );
-    const payload: CachedBootstrapSnapshot = {
-      harnesses,
-      sessions: settled,
-      savedAt: Date.now(),
-    };
     localStorage.setItem(BOOTSTRAP_CACHE_KEY, JSON.stringify(payload));
   } catch {
     // ignore storage quota errors
+  }
+}
+
+function flushPendingBootstrapCache(): void {
+  if (bootstrapFlushTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(bootstrapFlushTimer);
+    bootstrapFlushTimer = null;
+  }
+  const payload = pendingBootstrapPayload;
+  pendingBootstrapPayload = null;
+  if (payload) writeBootstrapSnapshotNow(payload);
+}
+
+function ensureBootstrapUnloadFlush(): void {
+  if (bootstrapUnloadWired || typeof window === 'undefined') return;
+  bootstrapUnloadWired = true;
+  window.addEventListener('pagehide', flushPendingBootstrapCache);
+}
+
+function computeBootstrapSignature(
+  harnesses: HarnessDetection[],
+  sessions: UnifiedSession[]
+): string {
+  let sig = `${harnesses.length}|${sessions.length}`;
+  for (const h of harnesses) {
+    sig += `|${h.id}:${h.installed ? 1 : 0}:${h.activeSessionCount}:${h.totalSessionCount}`;
+  }
+  for (const s of sessions) {
+    sig += `|${s.id}:${s.updatedAt}:${s.pinned ? 1 : 0}:${s.pinnedToTop ? 1 : 0}:${s.title.length}`;
+  }
+  return sig;
+}
+
+export function resetBootstrapCacheMemoForTests(): void {
+  lastSavedBootstrapSig = '';
+  pendingBootstrapPayload = null;
+  if (bootstrapFlushTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(bootstrapFlushTimer);
+    bootstrapFlushTimer = null;
+  }
+}
+
+export function saveBootstrapCache(
+  harnesses: HarnessDetection[],
+  sessions: UnifiedSession[],
+  opts?: { immediate?: boolean }
+): void {
+  if (sessions.length === 0) return;
+  // Keep pinned, live, and most recently updated sessions within a lean storage budget.
+  const ranked = [...sessions]
+    .sort((a, b) => {
+      if (Boolean(a.pinnedToTop) !== Boolean(b.pinnedToTop)) return a.pinnedToTop ? -1 : 1;
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      if (a.isLive !== b.isLive) return a.isLive ? -1 : 1;
+      return b.updatedAt - a.updatedAt;
+    })
+    .slice(0, MAX_CACHED_SESSIONS);
+  // The cache is shown before discovery finishes; working and background states from the
+  // last run would be stale by then, so they are not kept.
+  const settled = ranked.map((s) =>
+    s.status === 'running' || s.isLive || s.backgroundTasks
+      ? { ...s, status: s.status === 'running' ? ('idle' as const) : s.status, isLive: false, backgroundTasks: undefined }
+      : s
+  );
+
+  const sig = computeBootstrapSignature(harnesses, settled);
+  if (sig === lastSavedBootstrapSig) return;
+  lastSavedBootstrapSig = sig;
+
+  const payload: CachedBootstrapSnapshot = {
+    harnesses,
+    sessions: settled,
+    savedAt: Date.now(),
+  };
+
+  if (opts?.immediate || typeof window === 'undefined') {
+    pendingBootstrapPayload = null;
+    writeBootstrapSnapshotNow(payload);
+    return;
+  }
+
+  ensureBootstrapUnloadFlush();
+  pendingBootstrapPayload = payload;
+  if (bootstrapFlushTimer === null) {
+    bootstrapFlushTimer = window.setTimeout(() => {
+      bootstrapFlushTimer = null;
+      const run = () => {
+        const next = pendingBootstrapPayload;
+        pendingBootstrapPayload = null;
+        if (next) writeBootstrapSnapshotNow(next);
+      };
+      if (typeof window.requestIdleCallback === 'function') {
+        window.requestIdleCallback(run, { timeout: 2000 });
+      } else {
+        run();
+      }
+    }, BOOTSTRAP_SAVE_THROTTLE_MS);
   }
 }
 

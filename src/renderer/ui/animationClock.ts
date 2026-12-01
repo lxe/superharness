@@ -23,14 +23,23 @@
  */
 
 const FPS = 30;
+const PAINT_ANIM_FPS = 16;
 const STEP_MS = 1000 / FPS;
-const SWEEP_MS = 1000;
+const SWEEP_MS = 5000;
 
 const handled = new WeakSet<Animation>();
 
 function isAppAnimation(a: Animation): boolean {
   const name = (a as CSSAnimation).animationName;
   return typeof name === 'string' && name.startsWith('sh-');
+}
+
+function stepMsForAnimation(a: Animation): number {
+  const name = (a as CSSAnimation).animationName;
+  // `sh-nav-shimmer-sweep` animates `background-position` on `background-clip: text`
+  // (a main-thread paint animation), so stepping at 16 fps stays smooth across its 2.2s
+  // cycle while cutting main-thread repaints nearly in half.
+  return name === 'sh-nav-shimmer-sweep' ? 1000 / PAINT_ANIM_FPS : STEP_MS;
 }
 
 function quantize(a: Animation): void {
@@ -40,12 +49,13 @@ function quantize(a: Animation): void {
   const duration = Number(timing.duration);
   if (timing.iterations !== Infinity || !Number.isFinite(duration) || duration <= 0) return;
 
+  const stepMs = stepMsForAnimation(a);
   if (!handled.has(a)) {
     handled.add(a);
-    effect.updateTiming({ easing: `steps(${Math.max(1, Math.round(duration / STEP_MS))}, end)` });
+    effect.updateTiming({ easing: `steps(${Math.max(1, Math.round(duration / stepMs))}, end)` });
   }
   if (a.playState === 'running' && typeof a.startTime === 'number') {
-    const snapped = Math.round(a.startTime / STEP_MS) * STEP_MS;
+    const snapped = Math.round(a.startTime / stepMs) * stepMs;
     if (Math.abs(snapped - a.startTime) > 0.5) a.startTime = snapped;
   }
 }

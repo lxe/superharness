@@ -195,6 +195,34 @@ function gaugeIconSize(icon: React.ReactNode): number | null {
 }
 const GAUGE_CIRCUMFERENCE = 2 * Math.PI * GAUGE_RADIUS;
 
+const GAUGE_TRACK_MASK = `url("data:image/svg+xml,${encodeURIComponent(
+  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36"><circle cx="18" cy="18" r="${GAUGE_RADIUS}" fill="none" stroke="#fff" stroke-width="3"/></svg>`
+)}")`;
+
+const gaugeArcMaskCache = new Map<number, { arcMask: string; haloMask: string }>();
+
+/**
+ * Builds cached static SVG data-URI CSS masks for the working gauge ring sweep and halo.
+ * Using CSS `mask-image` on plain HTML layers lets Chromium GPU-composite `.sh-gauge-aurora`
+ * (`transform: rotate`) without SVG foreign-object masking or per-frame blur filters.
+ */
+function getGaugeArcMasks(pct: number): { arcMask: string; haloMask: string } {
+  const key = Math.round(Math.max(0, Math.min(100, pct)));
+  let cached = gaugeArcMaskCache.get(key);
+  if (!cached) {
+    const offset = +(GAUGE_CIRCUMFERENCE * (1 - key / 100)).toFixed(2);
+    const circ = +GAUGE_CIRCUMFERENCE.toFixed(2);
+    const arcSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36"><circle cx="18" cy="18" r="${GAUGE_RADIUS}" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-dasharray="${circ}" stroke-dashoffset="${offset}" transform="rotate(-90 18 18)"/></svg>`;
+    const haloSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-4 -4 44 44"><circle cx="18" cy="18" r="${GAUGE_RADIUS}" fill="none" stroke="#fff" stroke-opacity="0.22" stroke-width="7.4" stroke-linecap="round" stroke-dasharray="${circ}" stroke-dashoffset="${offset}" transform="rotate(-90 18 18)"/><circle cx="18" cy="18" r="${GAUGE_RADIUS}" fill="none" stroke="#fff" stroke-opacity="0.34" stroke-width="5.2" stroke-linecap="round" stroke-dasharray="${circ}" stroke-dashoffset="${offset}" transform="rotate(-90 18 18)"/><circle cx="18" cy="18" r="${GAUGE_RADIUS}" fill="none" stroke="#fff" stroke-opacity="0.52" stroke-width="3.4" stroke-linecap="round" stroke-dasharray="${circ}" stroke-dashoffset="${offset}" transform="rotate(-90 18 18)"/></svg>`;
+    cached = {
+      arcMask: `url("data:image/svg+xml,${encodeURIComponent(arcSvg)}")`,
+      haloMask: `url("data:image/svg+xml,${encodeURIComponent(haloSvg)}")`,
+    };
+    gaugeArcMaskCache.set(key, cached);
+  }
+  return cached;
+}
+
 export function SegmentedControl<T extends string>({
   items,
   value,
@@ -233,7 +261,6 @@ export function SegmentedControl<T extends string>({
   const hasAnyProgress = items.some((i) => i.progress !== undefined);
   const [dragId, setDragId] = React.useState<T | null>(null);
   const [overId, setOverId] = React.useState<T | null>(null);
-  const gaugeUid = React.useId().replace(/:/g, '');
   const dragIdRef = React.useRef<T | null>(null);
   const overIdRef = React.useRef<T | null>(null);
   const pendingDragRef = React.useRef<{ id: T; startX: number; startY: number; pointerId: number } | null>(null);
@@ -446,108 +473,75 @@ export function SegmentedControl<T extends string>({
                 )}
 
                 {/* 3. Working pulse (mirrors iOS SHRadialGauge):
-                    single unified SVG so track swell, soft halo, and brightened arc ALWAYS mount together in 100% lockstep */}
+                    pure GPU-composited HTML layers with cached static SVG mask-images (no
+                    SVG foreign-object masking and no per-frame blur filters). */}
                 {item.working && (() => {
                   const { trackPulse, brightPulse } = getGaugePulseGradients(palette.stroke);
-                  const safeItemId = `${gaugeUid}-${String(item.id).replace(/[^a-zA-Z0-9_-]/g, '')}`;
-                  const trackMaskId = `sh-track-mask-${safeItemId}`;
-                  const arcMaskId = `sh-arc-mask-${safeItemId}`;
-                  const haloMaskId = `sh-halo-mask-${safeItemId}`;
-                  const haloBlurId = `sh-halo-blur-${safeItemId}`;
+                  const { arcMask, haloMask } = getGaugeArcMasks(displayPct);
                   return (
-                    <svg
-                      aria-hidden="true"
-                      viewBox="0 0 36 36"
-                      overflow="visible"
-                      className="absolute inset-0 w-full h-full pointer-events-none"
-                    >
-                      <defs>
-                        <filter id={haloBlurId} x="-50%" y="-50%" width="200%" height="200%">
-                          <feGaussianBlur stdDeviation="1.5" />
-                        </filter>
-                        <mask id={trackMaskId} maskUnits="userSpaceOnUse" x="-6" y="-6" width="48" height="48">
-                          <circle
-                            cx="18"
-                            cy="18"
-                            r={GAUGE_RADIUS}
-                            fill="none"
-                            stroke="#fff"
-                            strokeWidth="3.0"
-                          />
-                        </mask>
-                        <mask id={arcMaskId} maskUnits="userSpaceOnUse" x="-6" y="-6" width="48" height="48">
-                          <circle
-                            cx="18"
-                            cy="18"
-                            r={GAUGE_RADIUS}
-                            fill="none"
-                            stroke="#fff"
-                            strokeWidth="3.0"
-                            strokeLinecap="round"
-                            strokeDasharray={GAUGE_CIRCUMFERENCE}
-                            strokeDashoffset={dashOffset}
-                            transform="rotate(-90 18 18)"
-                          />
-                        </mask>
-                        <mask id={haloMaskId} maskUnits="userSpaceOnUse" x="-8" y="-8" width="52" height="52">
-                          <circle
-                            cx="18"
-                            cy="18"
-                            r={GAUGE_RADIUS}
-                            fill="none"
-                            stroke="#fff"
-                            strokeWidth="6.6"
-                            strokeLinecap="round"
-                            strokeDasharray={GAUGE_CIRCUMFERENCE}
-                            strokeDashoffset={dashOffset}
-                            transform="rotate(-90 18 18)"
-                            filter={`url(#${haloBlurId})`}
-                          />
-                        </mask>
-                      </defs>
-
+                    <>
                       {/* Faint hue-matched swell travelling round the track */}
-                      <g mask={`url(#${trackMaskId})`}>
-                        <foreignObject x="0" y="0" width="36" height="36">
-                          <div
-                            className="sh-gauge-aurora w-full h-full rounded-full"
-                            style={{ background: trackPulse }}
-                          />
-                        </foreignObject>
-                      </g>
-
-                      {/* Soft additive halo in the brightened hue, confined to the usage arc */}
-                      <g
-                        mask={`url(#${haloMaskId})`}
+                      <div
+                        aria-hidden="true"
+                        className="absolute inset-0 pointer-events-none"
                         style={{
-                          mixBlendMode: 'plus-lighter',
-                          opacity: displayPct > 0 ? 1 : 0,
+                          WebkitMaskImage: GAUGE_TRACK_MASK,
+                          maskImage: GAUGE_TRACK_MASK,
+                          WebkitMaskSize: '100% 100%',
+                          maskSize: '100% 100%',
+                          WebkitMaskRepeat: 'no-repeat',
+                          maskRepeat: 'no-repeat',
                         }}
                       >
-                        <foreignObject x="-4" y="-4" width="44" height="44">
-                          <div
-                            className="sh-gauge-aurora w-full h-full rounded-full"
-                            style={{
-                              background: brightPulse,
-                              filter: 'blur(1.8px)',
-                            }}
-                          />
-                        </foreignObject>
-                      </g>
+                        <div
+                          className="sh-gauge-aurora w-full h-full rounded-full"
+                          style={{ background: trackPulse }}
+                        />
+                      </div>
 
-                      {/* Brightened usage arc itself */}
-                      <g
-                        mask={`url(#${arcMaskId})`}
-                        style={{ opacity: displayPct > 0 ? 1 : 0 }}
-                      >
-                        <foreignObject x="0" y="0" width="36" height="36">
+                      {displayPct > 0 && (
+                        <>
+                          {/* Soft additive halo in the brightened hue, confined to the usage arc */}
                           <div
-                            className="sh-gauge-aurora w-full h-full rounded-full"
-                            style={{ background: brightPulse }}
-                          />
-                        </foreignObject>
-                      </g>
-                    </svg>
+                            aria-hidden="true"
+                            className="absolute -inset-[4px] pointer-events-none"
+                            style={{
+                              mixBlendMode: 'plus-lighter',
+                              WebkitMaskImage: haloMask,
+                              maskImage: haloMask,
+                              WebkitMaskSize: '100% 100%',
+                              maskSize: '100% 100%',
+                              WebkitMaskRepeat: 'no-repeat',
+                              maskRepeat: 'no-repeat',
+                            }}
+                          >
+                            <div
+                              className="sh-gauge-aurora w-full h-full rounded-full"
+                              style={{ background: brightPulse }}
+                            />
+                          </div>
+
+                          {/* Brightened usage arc itself */}
+                          <div
+                            aria-hidden="true"
+                            className="absolute inset-0 pointer-events-none"
+                            style={{
+                              WebkitMaskImage: arcMask,
+                              maskImage: arcMask,
+                              WebkitMaskSize: '100% 100%',
+                              maskSize: '100% 100%',
+                              WebkitMaskRepeat: 'no-repeat',
+                              maskRepeat: 'no-repeat',
+                            }}
+                          >
+                            <div
+                              className="sh-gauge-aurora w-full h-full rounded-full"
+                              style={{ background: brightPulse }}
+                            />
+                          </div>
+                        </>
+                      )}
+                    </>
                   );
                 })()}
 

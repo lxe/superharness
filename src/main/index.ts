@@ -588,17 +588,18 @@ const emitStream = (ev: StreamEvent) => {
   broadcastActivityIfChanged();
 };
 
-// Mobile SSE: send only sessions that actually changed (full list is ~75 KB and
-// re-rendering it several times per turn made the phone stutter).
+// Mobile SSE + Desktop IPC dedup: compute changed sessions/harnesses once so neither
+// the phone nor the Electron renderer wastes CPU re-cloning and reconciling unchanged lists.
 let lastMobileSessionJsonById = new Map<string, string>();
 let lastMobileSessionOrder = '';
 let lastMobileHarnessesJson = '';
+let rendererNeedsFullSessionsBroadcast = true;
 
 function broadcastSessionsDeltaToMobile(
   harnesses: Awaited<ReturnType<HarnessRegistry['discover']>>['harnesses'],
   sessions: Awaited<ReturnType<HarnessRegistry['discover']>>['sessions'],
   activeWorkingSessionIds: string[]
-): void {
+): boolean {
   const nextById = new Map<string, string>();
   const upserts: typeof sessions = [];
   for (const s of sessions) {
@@ -611,21 +612,25 @@ function broadcastSessionsDeltaToMobile(
   const orderChanged = order !== lastMobileSessionOrder;
   const harnessesJson = JSON.stringify(harnesses);
   const harnessesChanged = harnessesJson !== lastMobileHarnessesJson;
-  if (upserts.length === 0 && removedIds.length === 0 && !orderChanged && !harnessesChanged) return;
+  if (upserts.length === 0 && removedIds.length === 0 && !orderChanged && !harnessesChanged) {
+    return false;
+  }
   const isFirstBaseline = lastMobileSessionJsonById.size === 0;
   lastMobileSessionJsonById = nextById;
   lastMobileSessionOrder = order;
   lastMobileHarnessesJson = harnessesJson;
   // Clients always bootstrap (or resync after a host restart) before applying deltas,
   // so the very first snapshot after launch never needs to be pushed as a giant delta.
-  if (isFirstBaseline) return;
-  controlServerRef?.broadcastEvent('sessions_delta', {
-    upserts,
-    removedIds,
-    order: orderChanged ? sessions.map((s) => s.id) : undefined,
-    harnesses: harnessesChanged ? harnesses : undefined,
-    activeWorkingSessionIds,
-  });
+  if (!isFirstBaseline) {
+    controlServerRef?.broadcastEvent('sessions_delta', {
+      upserts,
+      removedIds,
+      order: orderChanged ? sessions.map((s) => s.id) : undefined,
+      harnesses: harnessesChanged ? harnesses : undefined,
+      activeWorkingSessionIds,
+    });
+  }
+  return true;
 }
 
 // Drop duplicate transcript pushes (desktop + mobile panes watching the same session).
@@ -677,8 +682,15 @@ async function refreshAndBroadcast() {
       const decorated = { ...result, sessions };
       sessionSummarizer.noteSessions(sessions);
       void claudeTmuxRecords.noteSessions(sessions).catch(() => {});
-      broadcastToRenderer('sh:sessions-updated', decorated);
-      broadcastSessionsDeltaToMobile(result.harnesses, sessions, activeWorkingSessionIds);
+      const changed = broadcastSessionsDeltaToMobile(
+        result.harnesses,
+        sessions,
+        activeWorkingSessionIds
+      );
+      if (changed || rendererNeedsFullSessionsBroadcast) {
+        rendererNeedsFullSessionsBroadcast = false;
+        broadcastToRenderer('sh:sessions-updated', decorated);
+      }
       lastBroadcastWorkingKey = activeWorkingSessionIds.join(',');
       return decorated;
     })
@@ -1082,6 +1094,7 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('sh:bootstrap', async () => {
+    rendererNeedsFullSessionsBroadcast = false;
     const { harnesses, sessions } = await registry.discoverOrJoin();
     // Warm model/project catalog in the background so New Conversation opens instantaneously
     void catalogService.getCatalog(sessions);

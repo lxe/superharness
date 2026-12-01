@@ -29,6 +29,7 @@ export class LiveSyncService {
   private safetyTimer: NodeJS.Timeout | null = null;
   private globalRescanTimer: NodeJS.Timeout | null = null;
   private globalWatchedSig = '';
+  private lastGlobalRefreshAt = 0;
   private lastExternalGlobalAt = 0;
 
   constructor(
@@ -132,10 +133,15 @@ export class LiveSyncService {
 
   private scheduleGlobalRefresh(): void {
     if (this.globalDebounce) clearTimeout(this.globalDebounce);
+    // Keep fast 250ms leading response after quiet periods, while capping sustained
+    // fs.watch storms during active agent writes to at most one full discovery per 1.2s.
+    const elapsed = Date.now() - this.lastGlobalRefreshAt;
+    const delayMs = elapsed >= 1200 ? 250 : Math.max(250, 1200 - elapsed);
     this.globalDebounce = setTimeout(() => {
       this.globalDebounce = null;
+      this.lastGlobalRefreshAt = Date.now();
       this.onSessionsDirty();
-    }, 250);
+    }, delayMs);
   }
 
   async watchPane(paneId: string, sessionId: string | null, limit = 60): Promise<void> {

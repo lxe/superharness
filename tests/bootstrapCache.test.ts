@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import {
   loadBootstrapCache,
   loadTranscriptSnapshot,
+  resetBootstrapCacheMemoForTests,
   saveBootstrapCache,
   saveTranscriptSnapshot,
 } from '../src/renderer/utils/bootstrapCache';
@@ -47,6 +48,7 @@ function makeSession(id: string, overrides: Partial<UnifiedSession> = {}): Unifi
 
 describe('bootstrapCache', () => {
   beforeEach(() => {
+    resetBootstrapCacheMemoForTests();
     const mock = makeStorageMock();
     (globalThis as unknown as { localStorage: Storage }).localStorage = mock as unknown as Storage;
   });

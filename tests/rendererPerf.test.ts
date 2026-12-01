@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { SessionTranscriptResult, UnifiedBlock } from '../src/shared/types';
 import {
@@ -143,5 +145,30 @@ describe('segmentBlocks', () => {
     if (segs[2].kind === 'trace') expect(segs[2].blocks).toHaveLength(1);
     expect(segs[3]).toMatchObject({ kind: 'single', block: { type: 'question' } });
     expect(segs[4]).toMatchObject({ kind: 'single', block: { type: 'image' } });
+  });
+});
+
+describe('GPU compositor & offscreen animation guards', () => {
+  const root = path.resolve(__dirname, '..');
+
+  it('never uses <foreignObject> or <feGaussianBlur> inside working SegmentedControl gauge rings', () => {
+    const src = fs.readFileSync(path.join(root, 'src/renderer/ui/SegmentedControl.tsx'), 'utf8');
+    expect(src).not.toContain('<foreignObject');
+    expect(src).not.toContain('<feGaussianBlur');
+    expect(src).not.toContain('blur(1.8px)');
+  });
+
+  it('pauses sh-working-shimmer and sh-nav-title-shimmer when hidden, offscreen, or reduced-motion', () => {
+    const css = fs.readFileSync(path.join(root, 'src/renderer/styles.css'), 'utf8');
+    expect(css).toContain('.sh-window-hidden .sh-working-shimmer');
+    expect(css).toContain('.sh-window-hidden .sh-nav-title-shimmer');
+    expect(css).toContain("[data-sh-offscreen='true'] .sh-nav-title-shimmer");
+    expect(css).toContain("[data-sh-offscreen='true'] .sh-working-shimmer");
+    expect(css).not.toContain('.sh-working-shimmer::after');
+  });
+
+  it('wires useAnimationVisibilityRef on animated ListRow items so offscreen rows pause', () => {
+    const src = fs.readFileSync(path.join(root, 'src/renderer/ui/ListRow.tsx'), 'utf8');
+    expect(src).toContain('useAnimationVisibilityRef');
   });
 });

@@ -631,36 +631,55 @@ body,
 /* Pause infinite CSS animations when the Electron window is hidden or a row is offscreen */
 .sh-window-hidden .sh-orb-sphere,
 .sh-window-hidden .sh-orb-shade,
+.sh-window-hidden .sh-orb-swirl,
+.sh-window-hidden .sh-orb-counter,
+.sh-window-hidden .sh-orb-core,
+.sh-window-hidden .sh-orb-halo,
+.sh-window-hidden .sh-gauge-halo,
 .sh-window-hidden .sh-gauge-aurora,
 .sh-window-hidden .sh-gauge-arc-shimmer,
 .sh-window-hidden .sh-mark-piece,
 .sh-window-hidden .sh-mark-spin-piece,
 .sh-window-hidden .sh-unread-throb,
 .sh-window-hidden .sh-skeleton::after,
-.sh-window-hidden .sh-working-shimmer::after,
+.sh-window-hidden .sh-working-shimmer,
+.sh-window-hidden .sh-nav-title-shimmer,
 [data-sh-offscreen='true'] .sh-orb-sphere,
 [data-sh-offscreen='true'] .sh-orb-shade,
+[data-sh-offscreen='true'] .sh-orb-swirl,
+[data-sh-offscreen='true'] .sh-orb-counter,
+[data-sh-offscreen='true'] .sh-orb-core,
+[data-sh-offscreen='true'] .sh-orb-halo,
+[data-sh-offscreen='true'] .sh-gauge-halo,
 [data-sh-offscreen='true'] .sh-gauge-aurora,
 [data-sh-offscreen='true'] .sh-gauge-arc-shimmer,
 [data-sh-offscreen='true'] .sh-mark-piece,
 [data-sh-offscreen='true'] .sh-mark-spin-piece,
 [data-sh-offscreen='true'] .sh-unread-throb,
 [data-sh-offscreen='true'] .sh-skeleton::after,
-[data-sh-offscreen='true'] .sh-working-shimmer::after,
-[data-sh-offscreen='true'].sh-working-shimmer::after {
+[data-sh-offscreen='true'] .sh-working-shimmer,
+[data-sh-offscreen='true'].sh-working-shimmer,
+[data-sh-offscreen='true'] .sh-nav-title-shimmer,
+[data-sh-offscreen='true'].sh-nav-title-shimmer {
   animation-play-state: paused !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .sh-orb-sphere,
   .sh-orb-shade,
+  .sh-orb-swirl,
+  .sh-orb-counter,
+  .sh-orb-core,
+  .sh-orb-halo,
+  .sh-gauge-halo,
   .sh-gauge-aurora,
   .sh-gauge-arc-shimmer,
   .sh-mark-piece,
   .sh-mark-spin-piece,
   .sh-unread-throb,
   .sh-skeleton::after,
-  .sh-working-shimmer::after {
+  .sh-working-shimmer,
+  .sh-nav-title-shimmer {
     animation-play-state: paused !important;
   }
 }

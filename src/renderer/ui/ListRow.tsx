@@ -1,6 +1,7 @@
 import React from 'react';
 import { ChevronDown, ChevronRight, Plus } from 'lucide-react';
 import { cn } from './cn';
+import { useAnimationVisibilityRef } from './animationVisibility';
 import type { HarnessGroup } from '../../shared/types';
 import type { WorkingOrbTone } from './WorkingOrb';
 
@@ -122,9 +123,11 @@ export const SectionHeader: React.FC<SectionHeaderProps> = ({
   className,
 }) => {
   const isTopLevel = variant === 'separator';
+  const headerVisRef = useAnimationVisibilityRef<HTMLDivElement>(working);
 
   const pillContent = (
     <div
+      ref={headerVisRef}
       data-harness-separator={variant === 'separator' ? 'true' : undefined}
       data-reorder-section-id={reorderSectionId}
       onContextMenu={onContextMenu}
@@ -245,6 +248,7 @@ export const NavRow: React.FC<NavRowProps> = ({
   className,
   ...rest
 }) => {
+  const rowVisRef = useAnimationVisibilityRef<HTMLDivElement>(unread || working);
   const effectiveOpacity =
     active || secondaryActive || selected || working || titleOpacity === undefined
       ? undefined
@@ -302,6 +306,7 @@ export const NavRow: React.FC<NavRowProps> = ({
 
   return (
     <div
+      ref={rowVisRef}
       title={tooltip ?? title}
       className={cn(
         'group relative px-2.5 rounded-lg cursor-pointer transition-colors select-none',

@@ -44,12 +44,17 @@ function getSharedObserver(): IntersectionObserver | null {
  * Tracks whether a mounted animated container is inside the viewport via a shared
  * `IntersectionObserver` and toggles `data-sh-offscreen="true"` directly on the DOM node
  * (zero React state churn) so CSS pauses offscreen animations automatically.
+ * Pass `enabled = false` on static rows to avoid registering unnecessary observer entries.
  */
-export function useAnimationVisibilityRef<T extends HTMLElement>(): RefObject<T | null> {
+export function useAnimationVisibilityRef<T extends HTMLElement>(enabled = true): RefObject<T | null> {
   const ref = useRef<T | null>(null);
   useEffect(() => {
-    installWindowVisibilityPause();
     const el = ref.current;
+    if (!enabled) {
+      if (el?.dataset.shOffscreen) delete el.dataset.shOffscreen;
+      return;
+    }
+    installWindowVisibilityPause();
     const obs = getSharedObserver();
     if (!el || !obs) return;
     obs.observe(el);
@@ -57,6 +62,6 @@ export function useAnimationVisibilityRef<T extends HTMLElement>(): RefObject<T 
       obs.unobserve(el);
       if (el.dataset.shOffscreen) delete el.dataset.shOffscreen;
     };
-  }, []);
+  }, [enabled]);
   return ref;
 }
