@@ -2342,4 +2342,29 @@ final class AppStoreTests: XCTestCase {
         store.searchQuery = "Handoff Relay"
         XCTAssertEqual(store.filteredNonMasterSessions.map(\.id), [parent.id])
     }
+
+    func testTopPinnedRowMappingTranslatesFlatDragToParentIndices() {
+        // Layout: [P0, C0a, C0b, P1, P2, C2a]
+        let flags = [true, false, false, true, true, false]
+
+        // Move P0 (flat 0) after P1 (flat 4) -> parent [0] to parent dest 2
+        let m1 = TopPinnedRowMapping.parentMove(isParentFlags: flags, fromOffsets: IndexSet(integer: 0), toOffset: 4)
+        XCTAssertEqual(m1.fromOffsets, IndexSet(integer: 0))
+        XCTAssertEqual(m1.toOffset, 2)
+
+        // Move P2 (flat 4) to top (flat 0) -> parent [2] to parent dest 0
+        let m2 = TopPinnedRowMapping.parentMove(isParentFlags: flags, fromOffsets: IndexSet(integer: 4), toOffset: 0)
+        XCTAssertEqual(m2.fromOffsets, IndexSet(integer: 2))
+        XCTAssertEqual(m2.toOffset, 0)
+
+        // Drop P2 (flat 4) inside P0's children (flat 2) -> lands cleanly right after P0 (parent dest 1)
+        let m3 = TopPinnedRowMapping.parentMove(isParentFlags: flags, fromOffsets: IndexSet(integer: 4), toOffset: 2)
+        XCTAssertEqual(m3.fromOffsets, IndexSet(integer: 2))
+        XCTAssertEqual(m3.toOffset, 1)
+
+        // Move P0 (flat 0) to bottom (flat 6) -> parent [0] to parent dest 3
+        let m4 = TopPinnedRowMapping.parentMove(isParentFlags: flags, fromOffsets: IndexSet(integer: 0), toOffset: 6)
+        XCTAssertEqual(m4.fromOffsets, IndexSet(integer: 0))
+        XCTAssertEqual(m4.toOffset, 3)
+    }
 }

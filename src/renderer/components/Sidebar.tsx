@@ -208,6 +208,7 @@ interface SessionRowApi {
   hoverStart: (s: UnifiedSession) => void;
   hoverEnd: () => void;
   toggleChildren: (parentId: string, currentlyExpanded: boolean) => void;
+  archive: (s: UnifiedSession) => void;
 }
 
 interface SessionRowProps {
@@ -384,19 +385,35 @@ const SessionRow = React.memo(function SessionRow({
         ) : undefined
       }
       hoverActions={
-        <button
-          type="button"
-          aria-label="Conversation actions"
-          title="Conversation actions"
-          className="w-6 h-6 inline-flex items-center justify-center text-ink-muted hover:text-ink-primary transition-colors cursor-pointer focus:outline-none focus-visible:shadow-none"
-          onClick={(e) => {
-            e.stopPropagation();
-            const rect = e.currentTarget.getBoundingClientRect();
-            apiRef.current.openMenu(s, rect.right - 220, rect.bottom + 4);
-          }}
-        >
-          <MoreHorizontal className="w-3.5 h-3.5" />
-        </button>
+        <div className="inline-flex items-center gap-0.5">
+          {isChild && (
+            <button
+              type="button"
+              aria-label={`Close ${s.title}`}
+              title="Close sub-thread"
+              className="w-6 h-6 inline-flex items-center justify-center text-ink-muted hover:text-ink-primary transition-colors cursor-pointer focus:outline-none focus-visible:shadow-none"
+              onClick={(e) => {
+                e.stopPropagation();
+                apiRef.current.archive(s);
+              }}
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+          <button
+            type="button"
+            aria-label="Conversation actions"
+            title="Conversation actions"
+            className="w-6 h-6 inline-flex items-center justify-center text-ink-muted hover:text-ink-primary transition-colors cursor-pointer focus:outline-none focus-visible:shadow-none"
+            onClick={(e) => {
+              e.stopPropagation();
+              const rect = e.currentTarget.getBoundingClientRect();
+              apiRef.current.openMenu(s, rect.right - 220, rect.bottom + 4);
+            }}
+          >
+            <MoreHorizontal className="w-3.5 h-3.5" />
+          </button>
+        </div>
       }
       onClick={(e) => apiRef.current.click(s, e)}
       onMouseEnter={() => apiRef.current.hoverStart(s)}
@@ -1728,6 +1745,9 @@ export const Sidebar: React.FC<Props> = React.memo(({
     hoverEnd: cancelHoverPrefetch,
     toggleChildren: (parentId, currentlyExpanded) => {
       setChildExpandedOverrides((prev) => ({ ...prev, [parentId]: !currentlyExpanded }));
+    },
+    archive: (s) => {
+      onArchiveSession(s, false);
     },
   };
 

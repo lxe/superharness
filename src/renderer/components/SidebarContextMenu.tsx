@@ -379,6 +379,7 @@ export const SidebarContextMenu: React.FC<SidebarContextMenuProps> = ({
 
   const isMulti = !isSection && targets.length > 1;
   const single = targets[0];
+  const allSubagents = targets.every((t) => Boolean(t.isSubagent));
   const allPinnedTop = targets.every((t) => t.pinnedToTop);
   const harnessPinnedTargets = targets.filter((t) => t.pinned);
 
@@ -570,33 +571,35 @@ export const SidebarContextMenu: React.FC<SidebarContextMenuProps> = ({
         </MenuItem>
       )}
 
-      <MenuItem
-        icon={
-          <Pin
-            className={`w-3.5 h-3.5 ${allPinnedTop ? 'text-amber-400' : 'text-ink-muted'}`}
-          />
-        }
-        onClick={() => {
-          onOrganize(
-            targets.map((t) => ({
-              type: allPinnedTop ? 'unpin_top' : 'pin_top',
-              sessionId: t.id,
-            }))
-          );
-          if (isMulti) onClearSelection();
-          onClose();
-        }}
-      >
-        {isMulti
-          ? allPinnedTop
-            ? `Unpin ${targets.length} from top`
-            : `Pin ${targets.length} to Superharness top`
-          : single.pinnedToTop
-            ? 'Unpin from top'
-            : 'Pin to Superharness top'}
-      </MenuItem>
+      {!allSubagents && (
+        <MenuItem
+          icon={
+            <Pin
+              className={`w-3.5 h-3.5 ${allPinnedTop ? 'text-amber-400' : 'text-ink-muted'}`}
+            />
+          }
+          onClick={() => {
+            onOrganize(
+              targets.map((t) => ({
+                type: allPinnedTop ? 'unpin_top' : 'pin_top',
+                sessionId: t.id,
+              }))
+            );
+            if (isMulti) onClearSelection();
+            onClose();
+          }}
+        >
+          {isMulti
+            ? allPinnedTop
+              ? `Unpin ${targets.length} from top`
+              : `Pin ${targets.length} to Superharness top`
+            : single.pinnedToTop
+              ? 'Unpin from top'
+              : 'Pin to Superharness top'}
+        </MenuItem>
+      )}
 
-      {harnessPinnedTargets.length > 0 && (
+      {!allSubagents && harnessPinnedTargets.length > 0 && (
         <MenuItem
           icon={<PinOff className="w-3.5 h-3.5 text-amber-400" />}
           onClick={() => {
@@ -640,7 +643,7 @@ export const SidebarContextMenu: React.FC<SidebarContextMenuProps> = ({
         </MenuItem>
       )}
 
-      {canMoveSection && (
+      {!allSubagents && canMoveSection && (
         <MenuSubmenu
           id="section"
           icon={<BrandGlyph brand={single.harnessGroup} />}
@@ -707,68 +710,70 @@ export const SidebarContextMenu: React.FC<SidebarContextMenuProps> = ({
         </MenuSubmenu>
       )}
 
-      <MenuSubmenu
-        id="folder"
-        icon={<BrandGlyph brand="superharness" />}
-        label={isMulti ? `Move ${targets.length} to folder` : 'Move to folder'}
-        open={showMoveFolders}
-        safeZoneRef={safeZoneRef}
-        onSelectSubmenu={setOpenSubmenu}
-      >
-        {sortedFolders.map((f) => (
+      {!allSubagents && (
+        <MenuSubmenu
+          id="folder"
+          icon={<BrandGlyph brand="superharness" />}
+          label={isMulti ? `Move ${targets.length} to folder` : 'Move to folder'}
+          open={showMoveFolders}
+          safeZoneRef={safeZoneRef}
+          onSelectSubmenu={setOpenSubmenu}
+        >
+          {sortedFolders.map((f) => (
+            <MenuItem
+              key={f.id}
+              icon={<Folder className="w-3.5 h-3.5" style={{ color: f.color }} />}
+              rightSlot={
+                currentSingleFolder === f.id ? (
+                  <Check className="w-3.5 h-3.5 text-ink-primary" />
+                ) : undefined
+              }
+              onClick={() => moveTargetsToFolder(f.id)}
+            >
+              <span className="truncate">{f.name}</span>
+            </MenuItem>
+          ))}
+
           <MenuItem
-            key={f.id}
-            icon={<Folder className="w-3.5 h-3.5" style={{ color: f.color }} />}
+            icon={<Inbox className="w-3.5 h-3.5 text-ink-muted" />}
             rightSlot={
-              currentSingleFolder === f.id ? (
+              currentSingleFolder === null ? (
                 <Check className="w-3.5 h-3.5 text-ink-primary" />
               ) : undefined
             }
-            onClick={() => moveTargetsToFolder(f.id)}
+            onClick={() => moveTargetsToFolder(null)}
           >
-            <span className="truncate">{f.name}</span>
+            Unfiled
           </MenuItem>
-        ))}
 
-        <MenuItem
-          icon={<Inbox className="w-3.5 h-3.5 text-ink-muted" />}
-          rightSlot={
-            currentSingleFolder === null ? (
-              <Check className="w-3.5 h-3.5 text-ink-primary" />
-            ) : undefined
-          }
-          onClick={() => moveTargetsToFolder(null)}
-        >
-          Unfiled
-        </MenuItem>
-
-        {creatingFolder ? (
-          <div className="px-1.5 py-1 flex items-center gap-1">
-            <Input
-              autoFocus
-              inputSize="sm"
-              value={newFolderName}
-              onChange={(e) => setNewFolderName(e.target.value)}
-              onKeyDown={(e) => {
-                e.stopPropagation();
-                if (e.key === 'Enter') commitNewFolder();
-                if (e.key === 'Escape') {
-                  setCreatingFolder(false);
-                  setNewFolderName('');
-                }
-              }}
-              placeholder="Folder name…"
-            />
-          </div>
-        ) : (
-          <MenuItem
-            icon={<Plus className="w-3.5 h-3.5 text-ink-muted" />}
-            onClick={() => setCreatingFolder(true)}
-          >
-            New folder…
-          </MenuItem>
-        )}
-      </MenuSubmenu>
+          {creatingFolder ? (
+            <div className="px-1.5 py-1 flex items-center gap-1">
+              <Input
+                autoFocus
+                inputSize="sm"
+                value={newFolderName}
+                onChange={(e) => setNewFolderName(e.target.value)}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (e.key === 'Enter') commitNewFolder();
+                  if (e.key === 'Escape') {
+                    setCreatingFolder(false);
+                    setNewFolderName('');
+                  }
+                }}
+                placeholder="Folder name…"
+              />
+            </div>
+          ) : (
+            <MenuItem
+              icon={<Plus className="w-3.5 h-3.5 text-ink-muted" />}
+              onClick={() => setCreatingFolder(true)}
+            >
+              New folder…
+            </MenuItem>
+          )}
+        </MenuSubmenu>
+      )}
 
       <MenuDivider />
       <MenuItem
@@ -780,13 +785,17 @@ export const SidebarContextMenu: React.FC<SidebarContextMenuProps> = ({
           onArchiveMany(targets, false);
         }}
       >
-        {isMulti
-          ? `Archive ${targets.length} sessions`
-          : single.harness === 'codex'
-            ? 'Archive in Codex'
-            : single.harness === 'claude-desktop'
-              ? 'Archive in Claude'
-              : 'Archive'}
+        {allSubagents
+          ? isMulti
+            ? `Close ${targets.length} sub-threads`
+            : 'Close sub-thread'
+          : isMulti
+            ? `Archive ${targets.length} sessions`
+            : single.harness === 'codex'
+              ? 'Archive in Codex'
+              : single.harness === 'claude-desktop'
+                ? 'Archive in Claude'
+                : 'Archive'}
       </MenuItem>
 
       {hasTmux && (

@@ -579,43 +579,28 @@ public struct SessionListView: View {
             // Globally Pinned-to-Top section (headless — no header)
             let topPinned = store.pinnedToTopSessions
             if !topPinned.isEmpty {
+                let topPinnedRows = buildTopPinnedRows(from: topPinned)
                 Section {
-                    ForEach(topPinned) { session in
-                        let children = store.childSessions(for: session.id)
-                        let expanded = shouldExpandChildren(for: session.id, children: children)
-                        if expanded && !children.isEmpty {
-                            VStack(alignment: .leading, spacing: 2) {
-                                sessionRowLabelButton(session, isPinned: true)
-                                ForEach(children) { child in
-                                    sessionRowLabelButton(child, isChild: true)
-                                        .contextMenu {
-                                            sessionContextMenuItems(for: child, isChild: true)
-                                        }
-                                }
-                            }
-                            .modifier(PinnedRowFrameReporter(sessionId: session.id) { frame in
-                                pinnedRowFrameBox.frames[session.id] = frame
-                            })
-                            .opacity(pinDrag?.sessionId == session.id ? 0.35 : 1)
-                            .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
-                            .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                                leadingSwipeActions(for: session, isChild: false)
-                            }
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                trailingSwipeActions(for: session)
-                            }
-                            .contextMenu {
-                                sessionContextMenuItems(for: session, isChild: false)
-                            }
-                        } else {
+                    ForEach(topPinnedRows) { item in
+                        switch item {
+                        case .parent(let session, _):
                             sessionRowButton(session, isPinned: true)
+                        case .child(let child):
+                            sessionRowButton(child, isChild: true)
+                                .moveDisabled(true)
                         }
                     }
-                    // Hold a pinned chat and drag it to reorder the pins.
+                    // Hold a pinned chat and drag it to reorder the pins; children stay disabled
+                    // from individual moves and automatically follow their parent.
                     .onMove { offsets, destination in
-                        store.movePinned(fromOffsets: offsets, toOffset: destination)
+                        let mapped = TopPinnedRowMapping.parentMove(
+                            isParentFlags: topPinnedRows.map(\.isParent),
+                            fromOffsets: offsets,
+                            toOffset: destination
+                        )
+                        if !mapped.fromOffsets.isEmpty {
+                            store.movePinned(fromOffsets: mapped.fromOffsets, toOffset: mapped.toOffset)
+                        }
                     }
                 }
             }
@@ -1066,6 +1051,40 @@ public struct SessionListView: View {
         } label: {
             Label("Archive Session", systemImage: "archivebox")
         }
+    }
+
+    /// Flattens top-pinned parents and their expanded children into individual list rows so
+    /// every child row supports native swipe actions while drag-reordering operates on parents.
+    private enum TopPinnedRowItem: Identifiable {
+        case parent(UnifiedSession, parentIndex: Int)
+        case child(UnifiedSession)
+
+        var id: String {
+            switch self {
+            case .parent(let s, _): return s.id
+            case .child(let s): return s.id
+            }
+        }
+
+        var isParent: Bool {
+            if case .parent = self { return true }
+            return false
+        }
+    }
+
+    private func buildTopPinnedRows(from parents: [UnifiedSession]) -> [TopPinnedRowItem] {
+        var rows: [TopPinnedRowItem] = []
+        rows.reserveCapacity(parents.count)
+        for (idx, session) in parents.enumerated() {
+            rows.append(.parent(session, parentIndex: idx))
+            let children = store.childSessions(for: session.id)
+            if shouldExpandChildren(for: session.id, children: children) {
+                for child in children {
+                    rows.append(.child(child))
+                }
+            }
+        }
+        return rows
     }
 
     /// Renders a parent thread row followed immediately by its expanded child subagent threads.
@@ -2619,5 +2638,30 @@ private struct HarnessHoldDragGesture: UIGestureRecognizerRepresentable {
         default:
             break
         }
+    }
+}
+
+/// Maps `.onMove` offsets over a flattened list of pinned parents + expanded child rows
+/// back into parent-only indices so dragging a pinned parent reorders parents cleanly while
+/// every child remains an individually swipeable list row.
+enum TopPinnedRowMapping {
+    nonisolated static func parentMove(
+        isParentFlags: [Bool],
+        fromOffsets: IndexSet,
+        toOffset: Int
+    ) -> (fromOffsets: IndexSet, toOffset: Int) {
+        var parentOffsets = IndexSet()
+        var parentIdx = 0
+        for (flatIdx, isParent) in isParentFlags.enumerated() {
+            if isParent {
+                if fromOffsets.contains(flatIdx) {
+                    parentOffsets.insert(parentIdx)
+                }
+                parentIdx += 1
+            }
+        }
+        let clampedDest = max(0, min(toOffset, isParentFlags.count))
+        let parentDest = isParentFlags.prefix(clampedDest).reduce(0) { $0 + ($1 ? 1 : 0) }
+        return (parentOffsets, parentDest)
     }
 }

@@ -770,9 +770,13 @@ export const App: React.FC = () => {
       if (res.ok) {
         showToast(`Archived "${session.title}" (${res.method || 'done'})`);
         if (activeSessionId === session.id) {
-          const next = sessions.find(
-            (s) => s.id !== session.id && !s.isSubagent && s.harness !== 'master'
-          );
+          const parentTarget =
+            session.isSubagent && session.parentSessionId
+              ? sessions.find((s) => s.id === session.parentSessionId)
+              : undefined;
+          const next =
+            parentTarget ??
+            sessions.find((s) => s.id !== session.id && !s.isSubagent && s.harness !== 'master');
           setActiveSessionId(next?.id || 'master:root');
         }
         if (splitSessionId === session.id) {
