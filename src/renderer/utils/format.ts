@@ -14,12 +14,96 @@ const COPY_BTN_ICONS =
   '<svg class="sh-code-copy-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>' +
   '<svg class="sh-code-check-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>';
 
+function normalizePosixPath(input: string): string {
+  const isAbs = input.startsWith('/');
+  const parts = input.split('/');
+  const out: string[] = [];
+  for (const seg of parts) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (out.length > 0 && out[out.length - 1] !== '..') out.pop();
+      else if (!isAbs) out.push('..');
+    } else {
+      out.push(seg);
+    }
+  }
+  return (isAbs ? '/' : '') + out.join('/');
+}
+
+/**
+ * Resolves a markdown image `href` (remote URL, `file://`, absolute local path, or relative
+ * path against an optional markdown file directory) to a renderer-loadable `src` URL.
+ */
+export function resolveMarkdownImageSrc(
+  rawHref: string,
+  baseDir?: string
+): { src: string; localPath?: string } {
+  const trimmed = (rawHref || '').trim();
+  if (!trimmed) return { src: '' };
+  if (/^(?:https?:|data:|blob:|sh-media:)/i.test(trimmed)) {
+    return { src: trimmed };
+  }
+  if (/^file:\/\//i.test(trimmed)) {
+    let stripped = trimmed.replace(/^file:\/\//i, '');
+    try {
+      stripped = decodeURIComponent(stripped);
+    } catch {
+      // keep raw
+    }
+    return { src: mediaUrlForPath(stripped), localPath: stripped };
+  }
+  let decoded = trimmed;
+  try {
+    decoded = decodeURIComponent(trimmed);
+  } catch {
+    // keep raw
+  }
+  if (decoded.startsWith('/') || decoded.startsWith('~/')) {
+    return { src: mediaUrlForPath(decoded), localPath: decoded };
+  }
+  if (baseDir && baseDir.trim()) {
+    const joined = normalizePosixPath(`${baseDir.replace(/\/+$/, '')}/${decoded}`);
+    return { src: mediaUrlForPath(joined), localPath: joined };
+  }
+  return { src: trimmed };
+}
+
+let activeMarkdownBaseDir: string | undefined;
+
 const markdownParser = new Marked({
   breaks: true,
   gfm: true,
   renderer: {
     code({ text, lang }: Tokens.Code): string {
       const rawLang = (lang || '').trim().split(/\s+/)[0] || '';
+      if (rawLang.toLowerCase() === 'carousel') {
+        const slides = text
+          .split(/^\s*<!--\s*slide\s*-->\s*$/im)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (slides.length > 0) {
+          const renderedSlides = slides
+            .map((slide, idx) => {
+              const inner = markdownParser.parse(slide, { async: false }) as string;
+              return (
+                `<div class="sh-md-carousel-slide" data-slide-index="${idx}">` +
+                inner +
+                `</div>`
+              );
+            })
+            .join('');
+          const countLabel = slides.length === 1 ? '1 slide' : `${slides.length} slides`;
+          return (
+            `<div class="sh-md-carousel" data-slide-count="${slides.length}">` +
+            `<div class="sh-md-carousel-header">` +
+            `<span class="sh-md-carousel-count">${countLabel}</span>` +
+            `<span class="sh-md-carousel-hint">Scroll slides · Click image to zoom</span>` +
+            `</div>` +
+            `<div class="sh-md-carousel-track">${renderedSlides}</div>` +
+            `</div>\n`
+          );
+        }
+      }
       const safeLang = rawLang ? escapeHtmlAttr(rawLang) : '';
       const safeCode = escapeHtmlAttr(text);
       const langClass = safeLang ? ` class="language-${safeLang}"` : '';
@@ -39,6 +123,25 @@ const markdownParser = new Marked({
         `<button type="button" class="sh-code-copy sh-code-copy-float" data-sh-copy-code="true" aria-label="Copy code" title="Copy">${COPY_BTN_ICONS}</button>` +
         `<pre><code>${safeCode}</code></pre>` +
         `</div>\n`
+      );
+    },
+    image({ href, title, text }: Tokens.Image): string {
+      const { src, localPath } = resolveMarkdownImageSrc(href || '', activeMarkdownBaseDir);
+      if (!src) return '';
+      const caption = (text || title || '').trim();
+      const safeSrc = escapeHtmlAttr(src);
+      const safeAlt = escapeHtmlAttr(caption);
+      const name = caption || (localPath ? localPath.split('/').pop() || 'Image' : 'Image');
+      const safeName = escapeHtmlAttr(name);
+      const pathAttr = localPath ? ` data-sh-preview-path="${escapeHtmlAttr(localPath)}"` : '';
+      const captionHtml = caption
+        ? `<figcaption class="sh-md-figcaption">${safeAlt}</figcaption>`
+        : '';
+      return (
+        `<figure class="sh-md-figure">` +
+        `<img class="sh-md-img" src="${safeSrc}" alt="${safeAlt}" data-sh-preview-src="${safeSrc}" data-sh-preview-name="${safeName}"${pathAttr} loading="lazy" />` +
+        captionHtml +
+        `</figure>`
       );
     },
   },
@@ -90,22 +193,26 @@ export function getMarkdownCacheSize(): number {
   return markdownHtmlCache.size;
 }
 
-export function renderMarkdownHtml(md: string): string {
-  const cacheable = md.length <= MARKDOWN_CACHE_MAX_INPUT;
+export function renderMarkdownHtml(md: string, opts?: { baseDir?: string }): string {
+  const baseDir = opts?.baseDir?.trim() || undefined;
+  const cacheKey = baseDir ? `${baseDir}\0${md}` : md;
+  const cacheable = cacheKey.length <= MARKDOWN_CACHE_MAX_INPUT;
   if (cacheable) {
-    const cached = markdownHtmlCache.get(md);
+    const cached = markdownHtmlCache.get(cacheKey);
     if (cached !== undefined) {
       // Promote to MRU
-      markdownHtmlCache.delete(md);
-      markdownHtmlCache.set(md, cached);
+      markdownHtmlCache.delete(cacheKey);
+      markdownHtmlCache.set(cacheKey, cached);
       return cached;
     }
   }
+  const prevBaseDir = activeMarkdownBaseDir;
+  activeMarkdownBaseDir = baseDir;
   try {
     const safe = md.replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '');
     const html = markdownParser.parse(safe, { async: false }) as string;
     if (cacheable) {
-      markdownHtmlCache.set(md, html);
+      markdownHtmlCache.set(cacheKey, html);
       if (markdownHtmlCache.size > MARKDOWN_CACHE_MAX) {
         const oldest = markdownHtmlCache.keys().next().value;
         if (oldest !== undefined) markdownHtmlCache.delete(oldest);
@@ -114,6 +221,8 @@ export function renderMarkdownHtml(md: string): string {
     return html;
   } catch {
     return md;
+  } finally {
+    activeMarkdownBaseDir = prevBaseDir;
   }
 }
 

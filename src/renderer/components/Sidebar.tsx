@@ -349,10 +349,22 @@ const SessionRow = React.memo(function SessionRow({
           </>
         ) : undefined
       }
-      meta={
-        s.hostAddress || backgroundOnly || (s.updatedAt && !isWorking) ? (
+      meta={(() => {
+        const waitingInput = s.status === 'waiting_input' && !isWorking;
+        if (!waitingInput && !s.hostAddress && !backgroundOnly && !(s.updatedAt && !isWorking)) {
+          return undefined;
+        }
+        return (
           <>
-            {backgroundOnly ? (
+            {waitingInput ? (
+              <span
+                className="text-amber-400"
+                title="Waiting for your input"
+                data-waiting-input="true"
+              >
+                <HelpCircle className="w-3.5 h-3.5" />
+              </span>
+            ) : backgroundOnly ? (
               <span
                 className="text-ink-muted"
                 title={`${s.backgroundTasks} background task${s.backgroundTasks === 1 ? '' : 's'} running`}
@@ -387,8 +399,8 @@ const SessionRow = React.memo(function SessionRow({
               )
             ) : null}
           </>
-        ) : undefined
-      }
+        );
+      })()}
       hoverActions={
         <div className="inline-flex items-center gap-0.5">
           {isChild && (

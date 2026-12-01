@@ -690,6 +690,19 @@ async function refreshAndBroadcast() {
         liveWorkingSessionIds.delete(id);
         liveWorkingAddedAt.delete(id);
       }
+      // If discovery explicitly reports a session is awaiting interactive user input (and it was
+      // not just dispatched moments ago), clear any stale working marker so the `?` indicator shows.
+      for (const s of result.sessions) {
+        if (
+          s.status === 'waiting_input' &&
+          !activeStreamingSessionIds.has(s.id) &&
+          liveWorkingSessionIds.has(s.id) &&
+          now - (liveWorkingAddedAt.get(s.id) ?? 0) > 3000
+        ) {
+          liveWorkingSessionIds.delete(s.id);
+          liveWorkingAddedAt.delete(s.id);
+        }
+      }
       const activeSet = new Set<string>([...activeStreamingSessionIds, ...liveWorkingSessionIds]);
       const sessions = result.sessions.map((s) =>
         !s.id.startsWith('master:') && activeSet.has(s.id) ? { ...s, status: 'running' as const } : s
@@ -834,7 +847,11 @@ const controlServer = new ControlServer(
       if (sessionId === 'master:root' && masterEngineRef) {
         return masterEngineRef.handlePrompt(prompt, attachments);
       }
-      return dispatcher.sendToSession(sessionId, prompt, attachments, opts);
+      const res = await dispatcher.sendToSession(sessionId, prompt, attachments, opts);
+      if (res.ok && !res.queued) {
+        markSessionDispatched(sessionId);
+      }
+      return res;
     },
     onMessageSent: (sessionId) => {
       markSessionDispatched(sessionId);
@@ -1251,7 +1268,11 @@ function registerIpcHandlers(): void {
       if (sessionId === 'master:root') {
         return masterEngine.handlePrompt(prompt, attachments);
       }
-      return dispatcher.sendToSession(sessionId, prompt, attachments, opts);
+      const res = await dispatcher.sendToSession(sessionId, prompt, attachments, opts);
+      if (res.ok && !res.queued) {
+        markSessionDispatched(sessionId);
+      }
+      return res;
     }
   );
 

@@ -628,7 +628,7 @@ public struct UnifiedBlockView: View, Equatable {
             WebSearchBlockView(query: query, url: url)
                 .equatable()
         case .question(let questions, let answered):
-            QuestionBlockView(questions: questions, answered: answered ?? false, onSelectOption: onAnswerQuestion)
+            QuestionBlockView(questions: questions, answered: answered ?? false, onSubmit: onAnswerQuestion)
         case .notice(let title, let detail):
             NoticeBlockView(title: title, detail: detail)
                 .equatable()
@@ -775,76 +775,101 @@ public struct ImageLightboxView: View {
     public let payload: LightboxPayload
     public let onLoadMedia: ((String) async -> Data?)?
     @Environment(\.dismiss) private var dismiss
-    @State private var previewURL: URL?
+    #if canImport(UIKit)
+    @State private var displayImage: UIImage?
+    #endif
+    @State private var shareFileURL: URL?
     @State private var tempURLsToCleanup: [URL] = []
+    @State private var showChrome: Bool = true
+    @State private var dragProgress: CGFloat = 0
     @State private var isLoadingRemote = false
     @State private var loadFailed = false
 
     public init(payload: LightboxPayload, onLoadMedia: ((String) async -> Data?)? = nil) {
         self.payload = payload
         self.onLoadMedia = onLoadMedia
+        #if canImport(UIKit)
         if let inlineData = DataURLImageDecoder.decodeData(payload.dataUrl),
-           let url = SHQuickLookFileWriter.writeTemporaryPreview(
-               data: inlineData,
-               title: payload.title,
-               path: payload.path
-           ) {
-            _previewURL = State(initialValue: url)
-            _tempURLsToCleanup = State(initialValue: [url])
+           let img = UIImage(data: inlineData) {
+            _displayImage = State(initialValue: img)
+            if let url = SHQuickLookFileWriter.writeTemporaryPreview(
+                data: inlineData,
+                title: payload.title,
+                path: payload.path
+            ) {
+                _shareFileURL = State(initialValue: url)
+                _tempURLsToCleanup = State(initialValue: [url])
+            }
+        } else if let path = payload.path, let cached = SHMediaImageCache.shared.image(for: path) {
+            _displayImage = State(initialValue: cached)
         }
+        #endif
     }
 
     public var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
-            #if canImport(UIKit) && canImport(QuickLook)
-            if let previewURL {
-                SHQuickLookViewer(
-                    fileURL: previewURL,
-                    title: payload.title,
-                    onDismiss: { dismiss() }
+            Color.black
+                .opacity(max(0.0, 1.0 - dragProgress * 0.85))
+                .ignoresSafeArea()
+
+            #if canImport(UIKit)
+            if let displayImage {
+                SHZoomableImageView(
+                    image: displayImage,
+                    onSingleTap: {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showChrome.toggle()
+                        }
+                    },
+                    onDragProgress: { progress in
+                        dragProgress = progress
+                    },
+                    onDismiss: {
+                        dismiss()
+                    }
                 )
                 .ignoresSafeArea()
+                .accessibilityIdentifier("lightbox.image")
+            } else if isLoadingRemote || !loadFailed {
+                SHActivityPulse(tint: SHColor.inkPrimary, size: 22)
             } else {
-                NavigationStack {
-                    ZStack {
-                        Color.black.ignoresSafeArea()
-                        if isLoadingRemote || !loadFailed {
-                            SHActivityPulse(tint: SHColor.inkPrimary, size: 22)
-                        } else {
-                            VStack(spacing: 10) {
-                                Image(systemName: "photo")
-                                    .font(.system(size: 36))
-                                    .foregroundStyle(SHColor.inkMuted)
-                                Text(payload.path ?? payload.title)
-                                    .font(SHTypography.monoSmall)
-                                    .foregroundStyle(SHColor.inkMuted)
-                                    .multilineTextAlignment(.center)
-                                    .padding(.horizontal)
-                            }
-                        }
-                    }
-                    .toolbar {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button("Done") { dismiss() }
-                                .foregroundStyle(SHColor.inkPrimary)
-                        }
+                VStack(spacing: 10) {
+                    Image(systemName: "photo")
+                        .font(.system(size: 36))
+                        .foregroundStyle(SHColor.inkMuted)
+                    Text(payload.path ?? payload.title)
+                        .font(SHTypography.monoSmall)
+                        .foregroundStyle(SHColor.inkMuted)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal)
+                }
+                .onTapGesture {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showChrome.toggle()
                     }
                 }
             }
             #endif
         }
+        .overlay(alignment: .top) {
+            if showChrome {
+                chromeHeader
+                    .opacity(max(0.0, 1.0 - dragProgress * 2.5))
+                    .transition(.opacity)
+            }
+        }
+        .statusBarHidden(!showChrome)
+        .presentationBackground(.clear)
+        .accessibilityIdentifier("lightbox.container")
         .task(id: payload.path) {
             #if canImport(UIKit)
             guard let path = payload.path, !path.isEmpty,
                   let loader = onLoadMedia else {
-                if previewURL == nil { loadFailed = true }
+                if displayImage == nil { loadFailed = true }
                 return
             }
             isLoadingRemote = true
             defer { isLoadingRemote = false }
-            // Fetch raw bytes (validated via UIImage decode) so QuickLook renders full-resolution
-            // original PNG/JPEG/HEIC without re-encoding.
             let loadedData = await MediaRetryLoader.load(
                 path: path,
                 loader: loader,
@@ -852,15 +877,18 @@ public struct ImageLightboxView: View {
                     UIImage(data: data) != nil ? data : nil
                 }
             )
-            if let loadedData,
-               let nextURL = SHQuickLookFileWriter.writeTemporaryPreview(
-                   data: loadedData,
-                   title: payload.title,
-                   path: path
-               ) {
-                tempURLsToCleanup.append(nextURL)
-                previewURL = nextURL
-            } else if previewURL == nil {
+            if let loadedData, let img = UIImage(data: loadedData) {
+                SHMediaImageCache.shared.store(img, for: path)
+                displayImage = img
+                if let url = SHQuickLookFileWriter.writeTemporaryPreview(
+                    data: loadedData,
+                    title: payload.title,
+                    path: path
+                ) {
+                    tempURLsToCleanup.append(url)
+                    shareFileURL = url
+                }
+            } else if displayImage == nil {
                 loadFailed = true
             }
             #endif
@@ -872,87 +900,63 @@ public struct ImageLightboxView: View {
             tempURLsToCleanup.removeAll()
         }
     }
-}
 
-#if canImport(UIKit) && canImport(QuickLook)
-/// Hosts Apple's native `QLPreviewController` inside a `UINavigationController` so images get
-/// native iOS pinch-to-zoom in/out, unrestricted panning, auto-hiding chrome, Live Text,
-/// Share, and Markup.
-private struct SHQuickLookViewer: UIViewControllerRepresentable {
-    let fileURL: URL
-    let title: String
-    let onDismiss: () -> Void
+    private var chromeHeader: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: SHSpacing.md) {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(SHColor.inkPrimary)
+                        .frame(width: SHLayout.controlSize, height: SHLayout.controlSize)
+                        .shGlassSurface(in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close")
+                .accessibilityIdentifier("lightbox.close")
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(fileURL: fileURL, title: title, onDismiss: onDismiss)
-    }
+                Text(payload.title)
+                    .font(SHTypography.label)
+                    .foregroundStyle(SHColor.inkPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: .infinity)
+                    .accessibilityIdentifier("lightbox.title")
 
-    func makeUIViewController(context: Context) -> UINavigationController {
-        let preview = QLPreviewController()
-        preview.dataSource = context.coordinator
-        preview.delegate = context.coordinator
-        preview.navigationItem.leftBarButtonItem = UIBarButtonItem(
-            barButtonSystemItem: .done,
-            target: context.coordinator,
-            action: #selector(Coordinator.handleDone)
+                if let shareFileURL {
+                    ShareLink(item: shareFileURL) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(SHColor.inkPrimary)
+                            .frame(width: SHLayout.controlSize, height: SHLayout.controlSize)
+                            .shGlassSurface(in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Share")
+                    .accessibilityIdentifier("lightbox.share")
+                } else {
+                    Color.clear
+                        .frame(width: SHLayout.controlSize, height: SHLayout.controlSize)
+                }
+            }
+            .padding(.horizontal, SHSpacing.lg)
+            .padding(.top, SHSpacing.sm)
+            .padding(.bottom, SHSpacing.md)
+        }
+        .background(
+            LinearGradient(
+                colors: [Color.black.opacity(0.68), Color.black.opacity(0.28), Color.clear],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .ignoresSafeArea(edges: .top)
         )
-        let nav = UINavigationController(rootViewController: preview)
-        nav.overrideUserInterfaceStyle = .dark
-        nav.view.backgroundColor = .black
-        context.coordinator.previewController = preview
-        return nav
-    }
-
-    func updateUIViewController(_ uiViewController: UINavigationController, context: Context) {
-        context.coordinator.onDismiss = onDismiss
-        context.coordinator.update(fileURL: fileURL, title: title)
-    }
-
-    final class PreviewItem: NSObject, QLPreviewItem, @unchecked Sendable {
-        let previewItemURL: URL?
-        let previewItemTitle: String?
-
-        init(url: URL, title: String) {
-            self.previewItemURL = url
-            self.previewItemTitle = title
-        }
-    }
-
-    final class Coordinator: NSObject, QLPreviewControllerDataSource, QLPreviewControllerDelegate {
-        private var item: PreviewItem
-        var onDismiss: () -> Void
-        weak var previewController: QLPreviewController?
-
-        init(fileURL: URL, title: String, onDismiss: @escaping () -> Void) {
-            self.item = PreviewItem(url: fileURL, title: title)
-            self.onDismiss = onDismiss
-        }
-
-        func update(fileURL: URL, title: String) {
-            guard item.previewItemURL != fileURL || item.previewItemTitle != title else { return }
-            item = PreviewItem(url: fileURL, title: title)
-            previewController?.reloadData()
-            previewController?.refreshCurrentPreviewItem()
-        }
-
-        @objc func handleDone() {
-            onDismiss()
-        }
-
-        nonisolated func numberOfPreviewItems(in controller: QLPreviewController) -> Int {
-            1
-        }
-
-        nonisolated func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> any QLPreviewItem {
-            MainActor.assumeIsolated { item }
-        }
-
-        nonisolated func previewControllerDidDismiss(_ controller: QLPreviewController) {
-            MainActor.assumeIsolated { onDismiss() }
-        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("lightbox.chrome")
     }
 }
-#endif
 
 #if canImport(UIKit)
 /// Idiomatic iOS `UIScrollView`-backed image viewer matching Apple Photos physics:
@@ -1784,79 +1788,233 @@ private struct WebSearchBlockView: View, Equatable {
 
 // MARK: - 8. Interactive Question Block
 
-private struct QuestionBlockView: View {
+struct QuestionBlockView: View {
     let questions: [QuestionItem]
     let answered: Bool
-    let onSelectOption: (String) -> Void
+    let onSubmit: (String) -> Void
+
+    @State private var selections: [Int: [String]] = [:]
+    @State private var hasSubmitted: Bool = false
+
+    private var selectableIndices: [Int] {
+        questions.indices.filter { !questions[$0].options.isEmpty }
+    }
+
+    private var answeredSelectionCount: Int {
+        selectableIndices.filter { !(selections[$0]?.isEmpty ?? true) }.count
+    }
+
+    private var allSelectablePicked: Bool {
+        !selectableIndices.isEmpty && answeredSelectionCount == selectableIndices.count
+    }
+
+    private var canSubmit: Bool {
+        !answered && !hasSubmitted && allSelectablePicked
+    }
+
+    private func isOptionSelected(_ option: String, at qIdx: Int, item: QuestionItem) -> Bool {
+        if answered {
+            guard let ans = item.answer?.trimmingCharacters(in: .whitespacesAndNewlines), !ans.isEmpty else {
+                return false
+            }
+            if ans == option { return true }
+            if item.multiSelect == true {
+                let parts = ans.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                return parts.contains(option)
+            }
+            return false
+        }
+        return selections[qIdx]?.contains(option) == true
+    }
+
+    private func toggleOption(_ option: String, at qIdx: Int, item: QuestionItem) {
+        guard !answered && !hasSubmitted else { return }
+        #if canImport(UIKit)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        #endif
+        if item.multiSelect == true {
+            var current = selections[qIdx] ?? []
+            if let existing = current.firstIndex(of: option) {
+                current.remove(at: existing)
+            } else {
+                current.append(option)
+            }
+            selections[qIdx] = current
+        } else {
+            selections[qIdx] = [option]
+        }
+    }
+
+    private func formattedSubmission() -> String {
+        let lines: [String] = questions.enumerated().compactMap { idx, item in
+            guard let picks = selections[idx], !picks.isEmpty else { return nil }
+            let joined = picks.joined(separator: ", ")
+            return "\(item.question): \(joined)"
+        }
+        return lines.joined(separator: "\n")
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: SHSpacing.md) {
+        let optionRadius = SHRadius.concentric(SHRadius.lg, inset: 14)
+        if answered {
+            answeredSummaryBody
+        } else {
+            interactiveBody(optionRadius: optionRadius)
+        }
+    }
+
+    private var answeredSummaryBody: some View {
+        VStack(alignment: .leading, spacing: SHSpacing.sm) {
             HStack(spacing: 6) {
-                Image(systemName: answered ? "checkmark.bubble.fill" : "questionmark.bubble.fill")
-                    .font(.system(size: 13))
-                    .foregroundStyle(answered ? SHColor.statusSuccess : SHColor.statusWarning)
-                Text(answered ? "Answered" : "Input Requested")
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(SHColor.statusSuccess)
+                Text("Answered")
                     .font(SHTypography.micro.weight(.semibold))
-                    .foregroundStyle(answered ? SHColor.statusSuccess : SHColor.statusWarning)
+                    .foregroundStyle(SHColor.statusSuccess)
+                Spacer(minLength: 4)
             }
 
             ForEach(Array(questions.enumerated()), id: \.offset) { _, item in
-                VStack(alignment: .leading, spacing: SHSpacing.sm) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(item.question)
-                        .font(SHTypography.label.weight(.semibold))
-                        .foregroundStyle(SHColor.inkPrimary)
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(item.options, id: \.self) { option in
-                            let isChosen = item.answer == option
-                            Button {
-                                guard !answered else { return }
-                                onSelectOption(option)
-                            } label: {
-                                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                    Image(systemName: isChosen ? "checkmark.circle.fill" : "circle")
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(isChosen ? SHColor.statusSuccess : SHColor.inkMuted)
-                                    Text(option)
-                                        .font(SHTypography.caption.weight(.medium))
-                                        .foregroundStyle(isChosen ? SHColor.inkPrimary : SHColor.inkSecondary)
-                                        .multilineTextAlignment(.leading)
-                                    Spacer()
-                                }
-                                .padding(.horizontal, 13)
-                                .padding(.vertical, 10)
-                                .background(isChosen ? SHColor.statusSuccess.opacity(0.14) : SHColor.surfaceRaised)
-                                .clipShape(RoundedRectangle(cornerRadius: SHRadius.concentric(SHRadius.lg, inset: 14), style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(answered)
-                        }
-                        if answered,
-                           let customAnswer = item.answer?.trimmingCharacters(in: .whitespacesAndNewlines),
-                           !customAnswer.isEmpty,
-                           !item.options.contains(customAnswer) {
-                            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(SHColor.statusSuccess)
-                                Text(customAnswer)
-                                    .font(SHTypography.caption.weight(.medium))
-                                    .foregroundStyle(SHColor.inkPrimary)
-                                    .multilineTextAlignment(.leading)
-                                Spacer()
-                            }
-                            .padding(.horizontal, 13)
-                            .padding(.vertical, 10)
-                            .background(SHColor.statusSuccess.opacity(0.14))
-                            .clipShape(RoundedRectangle(cornerRadius: SHRadius.concentric(SHRadius.lg, inset: 14), style: .continuous))
+                        .font(SHTypography.caption.weight(.semibold))
+                        .foregroundStyle(SHColor.inkSecondary)
+                    if let ans = item.answer?.trimmingCharacters(in: .whitespacesAndNewlines), !ans.isEmpty {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(SHColor.statusSuccess)
+                            Text(ans)
+                                .font(SHTypography.caption.weight(.medium))
+                                .foregroundStyle(SHColor.inkPrimary)
+                                .multilineTextAlignment(.leading)
                         }
                     }
                 }
             }
         }
-        .padding(14)
-        // Raised like the other chat cards; the amber "Input Requested" label marks it, not an outline.
+        .padding(12)
         .shRaisedSurface(SHColor.surfacePopover, cornerRadius: SHRadius.lg)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("question.card.answered")
+    }
+
+    private func interactiveBody(optionRadius: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: SHSpacing.md) {
+            HStack(spacing: 6) {
+                Image(systemName: "questionmark.circle.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(SHColor.statusWarning)
+                Text(questions.count == 1 ? "Question" : "\(questions.count) Questions")
+                    .font(SHTypography.micro.weight(.semibold))
+                    .foregroundStyle(SHColor.statusWarning)
+                Spacer(minLength: 4)
+                if selectableIndices.count > 1 {
+                    Text("\(answeredSelectionCount)/\(selectableIndices.count)")
+                        .font(SHTypography.micro.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(allSelectablePicked ? SHColor.statusSuccess : SHColor.inkMuted)
+                        .accessibilityIdentifier("question.progress")
+                }
+            }
+
+            ForEach(Array(questions.enumerated()), id: \.offset) { qIdx, item in
+                VStack(alignment: .leading, spacing: SHSpacing.sm) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.question)
+                            .font(SHTypography.label.weight(.semibold))
+                            .foregroundStyle(SHColor.inkPrimary)
+                        if item.multiSelect == true {
+                            Text("Select all that apply")
+                                .font(SHTypography.micro)
+                                .foregroundStyle(SHColor.inkMuted)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(Array(item.options.enumerated()), id: \.offset) { oIdx, option in
+                            let isChosen = isOptionSelected(option, at: qIdx, item: item)
+                            Button {
+                                toggleOption(option, at: qIdx, item: item)
+                            } label: {
+                                HStack(alignment: .center, spacing: 10) {
+                                    Image(systemName: isChosen
+                                          ? "checkmark.circle.fill"
+                                          : (item.multiSelect == true ? "square" : "circle"))
+                                        .font(.system(size: isChosen ? 20 : 18, weight: isChosen ? .semibold : .regular))
+                                        .foregroundStyle(isChosen ? SHColor.statusSuccess : SHColor.inkMuted.opacity(0.65))
+                                        .frame(width: 22, height: 22)
+                                    Text(option)
+                                        .font(SHTypography.caption.weight(isChosen ? .semibold : .medium))
+                                        .foregroundStyle(isChosen ? SHColor.inkPrimary : SHColor.inkSecondary)
+                                        .multilineTextAlignment(.leading)
+                                    Spacer(minLength: 4)
+                                }
+                                .padding(.horizontal, 13)
+                                .padding(.vertical, 11)
+                                .background(
+                                    isChosen
+                                        ? SHColor.statusSuccess.opacity(0.16)
+                                        : SHColor.surfaceRaised
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: optionRadius, style: .continuous)
+                                        .strokeBorder(
+                                            isChosen ? SHColor.statusSuccess.opacity(0.55) : Color.clear,
+                                            lineWidth: 1.25
+                                        )
+                                )
+                                .clipShape(RoundedRectangle(cornerRadius: optionRadius, style: .continuous))
+                                .contentShape(RoundedRectangle(cornerRadius: optionRadius, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(hasSubmitted)
+                            .accessibilityIdentifier("question.option.\(qIdx).\(oIdx)")
+                            .accessibilityValue(isChosen ? "selected" : "unselected")
+                        }
+                    }
+                }
+            }
+
+            if !selectableIndices.isEmpty {
+                let remaining = max(0, selectableIndices.count - answeredSelectionCount)
+                Button {
+                    guard canSubmit else { return }
+                    let reply = formattedSubmission()
+                    guard !reply.isEmpty else { return }
+                    #if canImport(UIKit)
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    #endif
+                    hasSubmitted = true
+                    onSubmit(reply)
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: canSubmit ? "checkmark.circle.fill" : "circle.dashed")
+                            .font(.system(size: 15, weight: .semibold))
+                        Text(
+                            hasSubmitted
+                                ? "Submitting…"
+                                : canSubmit
+                                    ? (questions.count > 1 ? "Submit Answers" : "Submit")
+                                    : (remaining == 1 ? "Select 1 choice" : "Select \(remaining) more")
+                        )
+                        .font(SHTypography.label.weight(.semibold))
+                    }
+                    .foregroundStyle(canSubmit ? Color.black.opacity(0.92) : SHColor.inkMuted)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .background(canSubmit ? SHColor.statusSuccess : SHColor.surfaceRaised)
+                    .clipShape(RoundedRectangle(cornerRadius: optionRadius, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSubmit)
+                .accessibilityIdentifier("question.submit")
+            }
+        }
+        .padding(14)
+        .shRaisedSurface(SHColor.surfacePopover, cornerRadius: SHRadius.lg)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("question.card.active")
     }
 }
 

@@ -114,8 +114,11 @@ export function resolveMuseSessionStatus(input: {
   now: number;
   /** Turn-boundary verdict from the transcript tail, when readable. */
   transcriptWorking?: boolean | null;
-}): 'running' | 'idle' {
+  /** True when the latest turn paused on an unanswered `request_user_input` question. */
+  transcriptAwaitingQuestion?: boolean;
+}): 'running' | 'waiting_input' | 'idle' {
   if (input.latestSegmentTerminated === 1) return 'idle';
+  if (input.transcriptAwaitingQuestion) return 'waiting_input';
   if (input.transcriptWorking === false) return 'idle';
   const fresh = input.now - input.updatedAt < 90_000;
   if (input.transcriptWorking === true) {
@@ -127,23 +130,35 @@ export function resolveMuseSessionStatus(input: {
   return input.isLiveRegistered ? 'running' : 'idle';
 }
 
-/**
- * Cheap turn-boundary probe over the transcript tail: true when the latest
- * user prompt has no following `terminal` record, false when the last turn
- * terminated, null when the tail holds neither marker (caller falls back to
- * segment/freshness heuristics). String-scans only — no JSON.parse — so
- * discovery stays fast; frames that wrap records (permission transactions)
- * never carry these markers.
- */
-export function museTranscriptIsWorking(transcriptPath: string): boolean | null {
+export function museTranscriptTailState(transcriptPath: string): {
+  working: boolean | null;
+  awaitingQuestion: boolean;
+} {
   const tail = readJsonlTailLines(transcriptPath, 256 * 1024);
-  if (!tail) return null;
-  let verdict: boolean | null = null;
+  if (!tail) return { working: null, awaitingQuestion: false };
+  let working: boolean | null = null;
+  let awaitingQuestion = false;
   for (const line of tail.lines) {
-    if (line.includes('"kind":"terminal"')) verdict = false;
-    if (line.includes('runtime.user_intent.accepted')) verdict = true;
+    if (line.includes('"kind":"terminal"')) {
+      working = false;
+      awaitingQuestion = false;
+    }
+    if (line.includes('runtime.user_intent.accepted')) {
+      working = true;
+      awaitingQuestion = false;
+    }
+    if (line.includes('"request_user_input"')) {
+      awaitingQuestion = true;
+    }
+    if (line.includes('tool_result_batch_committed')) {
+      awaitingQuestion = false;
+    }
   }
-  return verdict;
+  return { working: awaitingQuestion ? false : working, awaitingQuestion };
+}
+
+export function museTranscriptIsWorking(transcriptPath: string): boolean | null {
+  return museTranscriptTailState(transcriptPath).working;
 }
 
 export interface MuseLiveSession {
@@ -623,8 +638,11 @@ export function parseMuseJsonlLines(
 
   const totalCount = messages.length;
   const sliced = totalCount > limit ? messages.slice(totalCount - limit) : messages;
+  const awaitingQuestion = Array.from(pendingByCallId.values()).some(
+    (b) => b.type === 'question' && !b.answered
+  );
   const isWorking =
-    lastUserSeq > lastTerminalSeq && Date.now() - sourceMtimeMs < 90_000;
+    !awaitingQuestion && lastUserSeq > lastTerminalSeq && Date.now() - sourceMtimeMs < 90_000;
 
   const liveActivity: LiveActivityState = {
     isWorking,
@@ -754,17 +772,18 @@ export async function detectMuse(
     const live = liveSessions.get(row.nativeId);
     const isLive = Boolean(live) || now - row.updatedAt < 10 * 60 * 1000;
     // Only pay the tail probe for sessions that could plausibly be working.
-    const transcriptWorking =
+    const tailState =
       row.transcriptPath &&
       (Boolean(live) || row.latestSegmentTerminated === 0 || now - row.updatedAt < 90_000)
-        ? museTranscriptIsWorking(row.transcriptPath)
-        : null;
+        ? museTranscriptTailState(row.transcriptPath)
+        : { working: null, awaitingQuestion: false };
     const status = resolveMuseSessionStatus({
       isLiveRegistered: Boolean(live),
       latestSegmentTerminated: row.latestSegmentTerminated,
       updatedAt: row.updatedAt,
       now,
-      transcriptWorking,
+      transcriptWorking: tailState.working,
+      transcriptAwaitingQuestion: tailState.awaitingQuestion,
     });
     const hasWorkspaceProject = row.cwd !== os.homedir();
     const projName = projectNameFromCwd(row.cwd);

@@ -39,6 +39,7 @@ import {
   AssistantMessageView,
   CoalescedBlockView,
   CollapsedTraceGroup,
+  InteractiveQuestionCard,
   isTraceBlock,
   UserMessageView,
 } from './CoalescedBlockView';
@@ -199,6 +200,7 @@ export const SessionPane: React.FC<Props> = ({
   } | null>(null);
   const [confirmRestartInTmux, setConfirmRestartInTmux] = useState(false);
   const [restartInTmuxBusy, setRestartInTmuxBusy] = useState(false);
+  const [submittedQuestionKeys, setSubmittedQuestionKeys] = useState<Set<string>>(() => new Set());
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -553,8 +555,37 @@ export const SessionPane: React.FC<Props> = ({
 
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
 
+  const activeQuestion = useMemo(() => {
+    for (let mi = messages.length - 1; mi >= 0; mi--) {
+      const msg = messages[mi];
+      if (msg.role === 'user') return null;
+      if (msg.role !== 'assistant') continue;
+      for (let bi = msg.blocks.length - 1; bi >= 0; bi--) {
+        const block = msg.blocks[bi];
+        if (block.type !== 'question') continue;
+        const isAnswered =
+          Boolean(block.answered) ||
+          block.questions.some((q) => Boolean(q.answer && q.answer.trim().length > 0));
+        if (isAnswered || block.questions.length === 0) continue;
+        const sig = block.questions.map((q) => q.question).join('|');
+        return {
+          key: `${msg.id}::${sig}`,
+          messageId: msg.id,
+          blockIndex: bi,
+          questions: block.questions,
+        };
+      }
+    }
+    return null;
+  }, [messages]);
+
+  const showActiveQuestion = Boolean(
+    activeQuestion && !submittedQuestionKeys.has(activeQuestion.key)
+  );
+
   useEffect(() => {
     setShowScrollToBottom(false);
+    setSubmittedQuestionKeys(new Set());
   }, [session?.id]);
 
   const handleScroll = () => {
@@ -1146,6 +1177,9 @@ export const SessionPane: React.FC<Props> = ({
                 <AssistantMessageView
                   key={msg.id}
                   msg={msg}
+                  suppressedQuestionBlockIndex={
+                    activeQuestion?.messageId === msg.id ? activeQuestion.blockIndex : undefined
+                  }
                   onOpenPath={stableOpenPath}
                   onOpenSessionLink={stableOpenSessionLink}
                   onQuickReply={stableQuickReply}
@@ -1263,6 +1297,22 @@ export const SessionPane: React.FC<Props> = ({
             <div className="rounded-xl border border-rose-500/25 bg-rose-500/[0.06] px-4 py-3 text-caption text-rose-300 font-mono whitespace-pre-wrap">
               {streamError}
             </div>
+          )}
+
+          {/* Active interactive question pinned as the very last item in the scroll canvas */}
+          {!isMaster && showActiveQuestion && activeQuestion && (
+            <InteractiveQuestionCard
+              key={activeQuestion.key}
+              questions={activeQuestion.questions}
+              onQuickReply={(reply) => {
+                setSubmittedQuestionKeys((prev) => {
+                  const next = new Set(prev);
+                  next.add(activeQuestion.key);
+                  return next;
+                });
+                stableQuickReply(reply);
+              }}
+            />
           )}
         </div>
       </div>

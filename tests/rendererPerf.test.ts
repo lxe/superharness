@@ -144,6 +144,28 @@ describe('renderMarkdownHtml LRU cache', () => {
     expect(xssLang).not.toContain('"onclick=');
     expect(xssLang).toContain('&quot;onclick=alert(1)');
   });
+
+  it('renders local markdown images and carousel blocks into previewable sh-media figures', () => {
+    clearMarkdownCache();
+    const md = [
+      '![Hero shot](./hero.png)',
+      '',
+      '````carousel',
+      '![Dark UI](/home/lxe/brain/dark.png)',
+      '<!-- slide -->',
+      '![Light UI](file:///home/lxe/brain/light.png)',
+      '````',
+    ].join('\n');
+
+    const html = renderMarkdownHtml(md, { baseDir: '/home/lxe/brain' });
+    expect(html).toContain('sh-media://local?path=%2Fhome%2Flxe%2Fbrain%2Fhero.png');
+    expect(html).toContain('sh-media://local?path=%2Fhome%2Flxe%2Fbrain%2Fdark.png');
+    expect(html).toContain('sh-media://local?path=%2Fhome%2Flxe%2Fbrain%2Flight.png');
+    expect(html).toContain('class="sh-md-carousel" data-slide-count="2"');
+    expect(html).toContain('data-slide-index="0"');
+    expect(html).toContain('data-slide-index="1"');
+    expect(html).toContain('<figcaption class="sh-md-figcaption">Dark UI</figcaption>');
+  });
 });
 
 describe('segmentBlocks', () => {

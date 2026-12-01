@@ -374,4 +374,135 @@ final class LiveE2ETests: XCTestCase {
         waitForExpectations(timeout: 5)
         XCTAssertFalse(low.exists, "popover closed")
     }
+
+    /// Regression: tapping a chat image must open the viewer with chrome visible by default,
+    /// single-tapping the image toggles chrome off and back on, and closing returns cleanly
+    /// to the chat transcript (never leaving a blank screen).
+    func testImageLightboxOpensWithChromeTogglesAndDismissesBackToChat() throws {
+        let shotDir = ProcessInfo.processInfo.environment["SH_LIGHTBOX_SHOTS_DIR"] ?? ""
+        func saveShot(_ name: String) {
+            guard !shotDir.isEmpty else { return }
+            let url = URL(fileURLWithPath: shotDir).appendingPathComponent(name)
+            try? XCUIScreen.main.screenshot().pngRepresentation.write(to: url)
+        }
+
+        let app = XCUIApplication()
+        app.launchEnvironment["SH_CONNECTION_MODE"] = "demo"
+        app.launchEnvironment["SH_INITIAL_SESSION_ID"] = "antigravity:agy-ios-companion"
+        app.launch()
+
+        let composer = app.descendants(matching: .any)["composer.input"].firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 8.0), "Chat composer should be visible on launch")
+
+        // Find and tap the image attachment thumbnail in the transcript.
+        let thumb = app.buttons["attachment.thumb.obsidian-reference.png"].firstMatch
+        if !thumb.waitForExistence(timeout: 3.0) {
+            app.swipeDown()
+        }
+        XCTAssertTrue(thumb.waitForExistence(timeout: 5.0), "Image thumbnail should be visible in chat")
+        saveShot("01-chat-before.png")
+        thumb.tap()
+
+        // 1. Opens WITH chrome visible (close button & title visible immediately).
+        let closeBtn = app.buttons["lightbox.close"].firstMatch
+        XCTAssertTrue(closeBtn.waitForExistence(timeout: 4.0), "Lightbox must open with chrome visible (close button present)")
+        let titleLabel = app.staticTexts["lightbox.title"].firstMatch
+        XCTAssertTrue(titleLabel.exists, "Lightbox title chrome should be visible on open")
+        saveShot("02-lightbox-open-with-chrome.png")
+
+        // 2. Single-tap the center of the image -> hides chrome.
+        let center = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        center.tap()
+        let chromeHidden = NSPredicate(format: "exists == false")
+        expectation(for: chromeHidden, evaluatedWith: closeBtn)
+        waitForExpectations(timeout: 3.0)
+        saveShot("03-lightbox-chrome-hidden.png")
+
+        // 3. Single-tap again -> restores chrome.
+        center.tap()
+        XCTAssertTrue(closeBtn.waitForExistence(timeout: 3.0), "Second tap must restore lightbox chrome")
+        saveShot("04-lightbox-chrome-restored.png")
+
+        // 4. Closing via the close button returns cleanly to the chat (never a blank screen).
+        closeBtn.tap()
+        XCTAssertTrue(composer.waitForExistence(timeout: 4.0), "Closing lightbox must return straight back to the chat composer")
+        XCTAssertTrue(thumb.waitForExistence(timeout: 4.0), "Chat transcript must remain intact after dismissing lightbox")
+        XCTAssertFalse(closeBtn.exists, "Lightbox must be dismissed")
+        saveShot("05-chat-after-dismiss.png")
+    }
+
+    /// Regression: interactive questions must show a yellow `?` badge on the session row, stay
+    /// pinned at the very bottom of the scrollable transcript (below any prose), persist tapped
+    /// selections with a prominent green checkmark until Submit is tapped, and dismiss immediately
+    /// upon submitting all choices.
+    func testQuestionPanelAtBottomPersistsGreenCheckmarkAndDismissesOnSubmit() throws {
+        let app = XCUIApplication()
+        app.launchEnvironment["SH_CONNECTION_MODE"] = "demo"
+        let shotDir = ProcessInfo.processInfo.environment["SH_QUESTION_SHOTS_DIR"]
+        app.launch()
+
+        func saveShot(_ name: String) {
+            guard let dir = shotDir, !dir.isEmpty else { return }
+            let shot = XCUIScreen.main.screenshot()
+            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            try? shot.pngRepresentation.write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent(name)))
+        }
+
+        // 1. Session list displays the `?` waiting-input indicator on the waiting session.
+        let waitingBadge = app.images["row.waitingInput.codex:cx-control-server"].firstMatch
+        XCTAssertTrue(waitingBadge.waitForExistence(timeout: 10.0), "Waiting-input `?` badge must appear on session row")
+        saveShot("01-list-question-badge.png")
+
+        // 2. Open the waiting session.
+        let rowTitle = app.staticTexts["Add Tailscale bind & /api/bootstrap"].firstMatch
+        XCTAssertTrue(rowTitle.waitForExistence(timeout: 5.0))
+        rowTitle.tap()
+
+        // 3. Question card appears at the bottom of the scroll area, below the trailing prose.
+        let card = app.descendants(matching: .any)["question.card.active"].firstMatch
+        XCTAssertTrue(card.waitForExistence(timeout: 8.0), "Active question card must render in transcript")
+        let prose = app.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS %@", "Pick both options below")
+        ).firstMatch
+        if prose.waitForExistence(timeout: 3.0) {
+            XCTAssertGreaterThan(
+                card.frame.minY,
+                prose.frame.minY,
+                "Question card must sit BELOW the assistant's prose at the bottom of the scroll area"
+            )
+        }
+        saveShot("02-question-card-bottom.png")
+
+        // 4. Selecting the first choice persists with selected state (green checkmark) and does NOT auto-submit.
+        let opt0 = app.buttons["question.option.0.0"].firstMatch
+        XCTAssertTrue(opt0.waitForExistence(timeout: 4.0))
+        opt0.tap()
+        let opt0Selected = NSPredicate(format: "value == %@", "selected")
+        expectation(for: opt0Selected, evaluatedWith: opt0)
+        waitForExpectations(timeout: 3.0)
+        XCTAssertTrue(card.exists, "Selecting a single choice must keep the question card open until Submit")
+        let submitBtn = app.buttons["question.submit"].firstMatch
+        XCTAssertTrue(submitBtn.exists, "Submit button must be visible")
+        XCTAssertFalse(submitBtn.isEnabled, "Submit button stays disabled while another question is unanswered")
+        saveShot("03-first-choice-green-check.png")
+
+        // 5. Select the second question's choice -> Submit enables.
+        let opt1 = app.buttons["question.option.1.0"].firstMatch
+        XCTAssertTrue(opt1.waitForExistence(timeout: 4.0))
+        opt1.tap()
+        let opt1Selected = NSPredicate(format: "value == %@", "selected")
+        expectation(for: opt1Selected, evaluatedWith: opt1)
+        waitForExpectations(timeout: 3.0)
+        let submitEnabled = NSPredicate(format: "isEnabled == true")
+        expectation(for: submitEnabled, evaluatedWith: submitBtn)
+        waitForExpectations(timeout: 3.0)
+        saveShot("04-all-choices-ready-submit.png")
+
+        // 6. Tap Submit -> panel disappears immediately and user's submitted choices appear in chat.
+        submitBtn.tap()
+        let cardGone = NSPredicate(format: "exists == false")
+        expectation(for: cardGone, evaluatedWith: card)
+        waitForExpectations(timeout: 4.0)
+        saveShot("05-after-submit-dismissed.png")
+    }
 }

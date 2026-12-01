@@ -27,6 +27,45 @@ public struct SessionDetailView: View {
     @State private var currentBottomSafeArea: CGFloat = 0
     @State private var homeIndicatorInset: CGFloat = 0
     @State private var frozenKeyboardInset: CGFloat = 0
+    @State private var submittedQuestionKeys: Set<String> = []
+
+    /// Active unanswered interactive question pinned to the bottom of the scroll area.
+    struct ActivePendingQuestion: Equatable {
+        let key: String
+        let messageId: String
+        let blockIndex: Int
+        let questions: [QuestionItem]
+    }
+
+    static func extractActivePendingQuestion(
+        from messages: [UnifiedMessage]
+    ) -> ActivePendingQuestion? {
+        for message in messages.reversed() {
+            if message.role == .user {
+                // User already replied (or has a pending reply) after any earlier question.
+                return nil
+            }
+            guard message.role == .assistant else { continue }
+            for (bIdx, block) in message.blocks.enumerated().reversed() {
+                if case .question(let questions, let answered) = block {
+                    let isAnswered = (answered == true) || questions.contains(where: {
+                        let ans = $0.answer?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        return !ans.isEmpty
+                    })
+                    guard !isAnswered, !questions.isEmpty else { continue }
+                    let sig = questions.map(\.question).joined(separator: "|")
+                    let key = "\(message.id)::\(sig)"
+                    return ActivePendingQuestion(
+                        key: key,
+                        messageId: message.id,
+                        blockIndex: bIdx,
+                        questions: questions
+                    )
+                }
+            }
+        }
+        return nil
+    }
 
     static func capturedKeyboardInset(totalBottomSafeArea: CGFloat, homeIndicatorInset: CGFloat) -> CGFloat {
         max(0, totalBottomSafeArea - homeIndicatorInset)
@@ -113,6 +152,7 @@ public struct SessionDetailView: View {
 
         // Explicitly queued messages ("Queue for Later") held until the active turn ends.
         let filteredQueued = store.queuedMessages(for: session.id)
+        let activeQuestion = Self.extractActivePendingQuestion(from: messages)
 
         ZStack(alignment: .bottom) {
             ZStack(alignment: .bottomTrailing) {
@@ -148,11 +188,13 @@ public struct SessionDetailView: View {
                             } else {
                                 ForEach(visibleMessages) { message in
                                     let pendingState = store.pendingDeliveryState(for: session.id, messageId: message.id)
+                                    let suppressedQIdx = activeQuestion?.messageId == message.id ? activeQuestion?.blockIndex : nil
                                     MessageBubbleView(
                                         message: message,
                                         sessionId: session.id,
                                         harness: harnessKind,
                                         pendingDeliveryState: pendingState,
+                                        suppressedQuestionBlockIndex: suppressedQIdx,
                                         onAnswerQuestion: { answer in
                                             store.submitMessage(for: session.id, text: answer, attachments: [], mode: .steer)
                                             sendTrigger += 1
@@ -193,6 +235,21 @@ public struct SessionDetailView: View {
                             // Manually queued tray inside transcript (never native steering echoes).
                             if !filteredQueued.isEmpty {
                                 QueuedMessagesTrayView(items: filteredQueued)
+                            }
+
+                            // Active interactive question pinned as the very last item in the scroll
+                            // area so prose stays scrollable above and selecting/submitting is effortless.
+                            if let active = activeQuestion, !submittedQuestionKeys.contains(active.key) {
+                                QuestionBlockView(
+                                    questions: active.questions,
+                                    answered: false,
+                                    onSubmit: { answer in
+                                        submittedQuestionKeys.insert(active.key)
+                                        store.submitMessage(for: session.id, text: answer, attachments: [], mode: .steer)
+                                        sendTrigger += 1
+                                    }
+                                )
+                                .id(active.key)
                             }
 
                             // Dynamic bottom clearance so last message clears the floating composer
@@ -970,6 +1027,7 @@ private struct MessageBubbleView: View, Equatable {
     let sessionId: String
     let harness: HarnessKind
     let pendingDeliveryState: PendingOutgoingMessage.DeliveryState?
+    var suppressedQuestionBlockIndex: Int? = nil
     let onAnswerQuestion: (String) -> Void
     let onTapImage: (LightboxPayload) -> Void
     let onLoadMedia: ((String) async -> Data?)?
@@ -981,6 +1039,7 @@ private struct MessageBubbleView: View, Equatable {
             && lhs.sessionId == rhs.sessionId
             && lhs.harness == rhs.harness
             && lhs.pendingDeliveryState == rhs.pendingDeliveryState
+            && lhs.suppressedQuestionBlockIndex == rhs.suppressedQuestionBlockIndex
     }
 
     var body: some View {
@@ -1105,14 +1164,24 @@ private struct MessageBubbleView: View, Equatable {
 
     @ViewBuilder
     private var assistantMessageView: some View {
-        let segments = CoalescedSegment.coalesce(message.blocks)
-        let timestampLabel: String? = message.timestamp > 0 ? UsageMetrics.formatUpdatedAgo(message.timestamp) : nil
-        let lastTraceIndex: Int? = segments.indices.last { idx in
-            if case .traceGroup = segments[idx] { return true }
-            return false
-        }
-        VStack(alignment: .leading, spacing: metrics.blockGap) {
-            assistantSegmentsContent(segments: segments, timestampLabel: timestampLabel, lastTraceIndex: lastTraceIndex)
+        let renderedBlocks: [UnifiedBlock] = {
+            guard let suppressedIdx = suppressedQuestionBlockIndex else { return message.blocks }
+            return message.blocks.enumerated().compactMap { idx, block in
+                idx == suppressedIdx ? nil : block
+            }
+        }()
+        if renderedBlocks.isEmpty {
+            EmptyView()
+        } else {
+            let segments = CoalescedSegment.coalesce(renderedBlocks)
+            let timestampLabel: String? = message.timestamp > 0 ? UsageMetrics.formatUpdatedAgo(message.timestamp) : nil
+            let lastTraceIndex: Int? = segments.indices.last { idx in
+                if case .traceGroup = segments[idx] { return true }
+                return false
+            }
+            VStack(alignment: .leading, spacing: metrics.blockGap) {
+                assistantSegmentsContent(segments: segments, timestampLabel: timestampLabel, lastTraceIndex: lastTraceIndex)
+            }
         }
     }
 

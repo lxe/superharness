@@ -47,6 +47,8 @@ public enum SHMarkdownBlock: Sendable, Equatable, Identifiable {
     case heading(id: Int, level: Int, text: String)
     case paragraph(id: Int, text: String)
     case codeBlock(id: Int, language: String, code: String)
+    case image(id: Int, alt: String, source: String)
+    case carousel(id: Int, slides: [[SHMarkdownBlock]])
     case blockquote(id: Int, blocks: [SHMarkdownBlock])
     case unorderedList(id: Int, items: [SHMarkdownListItem])
     case orderedList(id: Int, items: [SHMarkdownListItem])
@@ -58,6 +60,8 @@ public enum SHMarkdownBlock: Sendable, Equatable, Identifiable {
         case .heading(let id, _, _),
              .paragraph(let id, _),
              .codeBlock(let id, _, _),
+             .image(let id, _, _),
+             .carousel(let id, _),
              .blockquote(let id, _),
              .unorderedList(let id, _),
              .orderedList(let id, _),
@@ -97,7 +101,7 @@ public enum SHMarkdownParser {
                 continue
             }
 
-            // 1. Fenced code block (3+ backticks or 3+ tildes)
+            // 1. Fenced code block (3+ backticks or 3+ tildes) — including `carousel` blocks
             if let fence = parseFenceOpen(trimmed) {
                 var codeLines: [String] = []
                 i += 1
@@ -110,7 +114,24 @@ public enum SHMarkdownParser {
                     codeLines.append(lines[i])
                     i += 1
                 }
-                blocks.append(.codeBlock(id: takeId(), language: fence.language, code: codeLines.joined(separator: "\n")))
+                let rawBody = codeLines.joined(separator: "\n")
+                if fence.language.lowercased() == "carousel" {
+                    let slides = splitCarouselSlides(rawBody)
+                        .map { parse($0) }
+                        .filter { !$0.isEmpty }
+                    if !slides.isEmpty {
+                        blocks.append(.carousel(id: takeId(), slides: slides))
+                        continue
+                    }
+                }
+                blocks.append(.codeBlock(id: takeId(), language: fence.language, code: rawBody))
+                continue
+            }
+
+            // 1b. Standalone markdown image: ![alt](path-or-url)
+            if let img = parseStandaloneImage(trimmed) {
+                blocks.append(.image(id: takeId(), alt: img.alt, source: img.source))
+                i += 1
                 continue
             }
 
@@ -258,6 +279,7 @@ public enum SHMarkdownParser {
                 let nextTrim = next.trimmingCharacters(in: .whitespaces)
                 if nextTrim.isEmpty { break }
                 if parseFenceOpen(nextTrim) != nil { break }
+                if parseStandaloneImage(nextTrim) != nil { break }
                 if isThematicBreak(nextTrim) { break }
                 if parseATXHeading(nextTrim) != nil { break }
                 if nextTrim.hasPrefix(">") { break }
@@ -305,6 +327,68 @@ public enum SHMarkdownParser {
     private static func isFenceClose(_ trimmed: String, char: Character, minLength: Int) -> Bool {
         guard trimmed.count >= minLength else { return false }
         return trimmed.allSatisfy { $0 == char }
+    }
+
+    /// Splits a ````carousel` body into individual markdown slides separated by `<!-- slide -->`.
+    private static func splitCarouselSlides(_ body: String) -> [String] {
+        let lines = body.components(separatedBy: "\n")
+        var slides: [String] = []
+        var current: [String] = []
+        for line in lines {
+            let t = line.trimmingCharacters(in: .whitespaces).lowercased()
+            if t.hasPrefix("<!--") && t.hasSuffix("-->") {
+                let inner = t.dropFirst(4).dropLast(3).trimmingCharacters(in: .whitespaces)
+                if inner == "slide" {
+                    let joined = current.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !joined.isEmpty { slides.append(joined) }
+                    current.removeAll(keepingCapacity: true)
+                    continue
+                }
+            }
+            current.append(line)
+        }
+        let trailing = current.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trailing.isEmpty { slides.append(trailing) }
+        return slides
+    }
+
+    /// Matches a standalone markdown image line `![alt](source)` (optional angle brackets or title).
+    static func parseStandaloneImage(_ trimmed: String) -> (alt: String, source: String)? {
+        guard trimmed.hasPrefix("!["), trimmed.hasSuffix(")") else { return nil }
+        // Find matching `](` after `![` supporting escaped `\]` inside alt text.
+        var idx = trimmed.index(trimmed.startIndex, offsetBy: 2)
+        var alt = ""
+        var foundCloseBracket = false
+        while idx < trimmed.endIndex {
+            let ch = trimmed[idx]
+            if ch == "\\" {
+                let next = trimmed.index(after: idx)
+                if next < trimmed.endIndex {
+                    alt.append(trimmed[next])
+                    idx = trimmed.index(after: next)
+                    continue
+                }
+            }
+            if ch == "]" {
+                foundCloseBracket = true
+                idx = trimmed.index(after: idx)
+                break
+            }
+            alt.append(ch)
+            idx = trimmed.index(after: idx)
+        }
+        guard foundCloseBracket, idx < trimmed.endIndex, trimmed[idx] == "(" else { return nil }
+        let innerStart = trimmed.index(after: idx)
+        let innerEnd = trimmed.index(before: trimmed.endIndex)
+        guard innerStart < innerEnd else { return nil }
+        var dest = String(trimmed[innerStart..<innerEnd]).trimmingCharacters(in: .whitespaces)
+        if dest.hasPrefix("<"), let closeAngle = dest.firstIndex(of: ">") {
+            dest = String(dest[dest.index(after: dest.startIndex)..<closeAngle])
+        } else if let quoteIdx = dest.firstIndex(where: { $0 == "\"" || $0 == "'" }) {
+            dest = String(dest[..<quoteIdx]).trimmingCharacters(in: .whitespaces)
+        }
+        guard !dest.isEmpty, !dest.contains("\n") else { return nil }
+        return (alt.trimmingCharacters(in: .whitespaces), dest)
     }
 
     private static func isThematicBreak(_ trimmed: String) -> Bool {
@@ -887,7 +971,7 @@ private struct SHMarkdownBlockListView: View {
             return true
         case .unorderedList(_, let items):
             return items.allSatisfy { $0.taskChecked == nil }
-        case .codeBlock, .blockquote, .table, .thematicBreak:
+        case .codeBlock, .image, .carousel, .blockquote, .table, .thematicBreak:
             return false
         }
     }
@@ -968,6 +1052,12 @@ private struct SHMarkdownBlockListView: View {
 
         case .codeBlock(_, let language, let code):
             SHCodeFenceCard(language: language, code: code)
+
+        case .image(_, let alt, let source):
+            SHMarkdownImageView(alt: alt, source: source)
+
+        case .carousel(_, let slides):
+            SHMarkdownCarouselView(slides: slides)
 
         case .blockquote(_, let nested):
             SHMarkdownBlockListView(blocks: nested, isUserBubble: false)
@@ -2199,5 +2289,265 @@ public enum SHCodeSyntaxHighlighter {
         default:
             return []
         }
+    }
+}
+
+// MARK: - Markdown Inline Images & Carousels
+
+public enum SHMarkdownResolvedMedia: Equatable, Sendable {
+    case localPath(String)
+    case remoteURL(URL)
+}
+
+public enum SHMarkdownMediaResolver {
+    nonisolated public static func resolve(_ rawSource: String, baseDirectory: String? = nil) -> SHMarkdownResolvedMedia? {
+        let trimmed = rawSource.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            guard let url = URL(string: trimmed) else { return nil }
+            return .remoteURL(url)
+        }
+        if lower.hasPrefix("file://") {
+            if let url = URL(string: trimmed), !url.path.isEmpty {
+                return .localPath(url.path)
+            }
+            let stripped = String(trimmed.dropFirst("file://".count))
+            let decoded = stripped.removingPercentEncoding ?? stripped
+            return decoded.isEmpty ? nil : .localPath(decoded)
+        }
+        let decoded = trimmed.removingPercentEncoding ?? trimmed
+        if decoded.hasPrefix("/") || decoded.hasPrefix("~/") {
+            return .localPath(decoded)
+        }
+        if let base = baseDirectory, !base.isEmpty {
+            let joined = (base as NSString).appendingPathComponent(decoded)
+            return .localPath((joined as NSString).standardizingPath)
+        }
+        return .localPath(decoded)
+    }
+}
+
+public struct SHMarkdownMediaContext: Sendable {
+    public var baseDirectory: String?
+    public var loadImageData: (@MainActor @Sendable (_ path: String, _ maxWidth: Int?) async -> Data?)?
+    public var onOpenImage: (@MainActor @Sendable (_ path: String, _ caption: String?) -> Void)?
+
+    public init(
+        baseDirectory: String? = nil,
+        loadImageData: (@MainActor @Sendable (_ path: String, _ maxWidth: Int?) async -> Data?)? = nil,
+        onOpenImage: (@MainActor @Sendable (_ path: String, _ caption: String?) -> Void)? = nil
+    ) {
+        self.baseDirectory = baseDirectory
+        self.loadImageData = loadImageData
+        self.onOpenImage = onOpenImage
+    }
+}
+
+private struct SHMarkdownMediaContextKey: EnvironmentKey {
+    static let defaultValue = SHMarkdownMediaContext()
+}
+
+public extension EnvironmentValues {
+    var shMarkdownMedia: SHMarkdownMediaContext {
+        get { self[SHMarkdownMediaContextKey.self] }
+        set { self[SHMarkdownMediaContextKey.self] = newValue }
+    }
+}
+
+private struct SHMarkdownImageView: View {
+    let alt: String
+    let source: String
+    @Environment(\.shMarkdownMedia) private var media
+
+    #if canImport(UIKit)
+    @State private var loadedImage: UIImage? = nil
+    #endif
+    @State private var isLoading: Bool = false
+    @State private var didFail: Bool = false
+
+    private var resolved: SHMarkdownResolvedMedia? {
+        SHMarkdownMediaResolver.resolve(source, baseDirectory: media.baseDirectory)
+    }
+
+    private var cacheKey: String {
+        switch resolved {
+        case .localPath(let p): return p
+        case .remoteURL(let u): return u.absoluteString
+        case nil: return source
+        }
+    }
+
+    private var localPathForTap: String? {
+        if case .localPath(let p) = resolved { return p }
+        return nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: SHSpacing.xs + 2) {
+            imageSurface
+            if !alt.isEmpty {
+                Text(alt)
+                    .font(SHTypography.micro)
+                    .foregroundStyle(SHColor.inkMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 2)
+            }
+        }
+        .task(id: cacheKey) {
+            await loadIfNeeded()
+        }
+    }
+
+    @ViewBuilder
+    private var imageSurface: some View {
+        #if canImport(UIKit)
+        let displayImage = SHMediaImageCache.shared.image(for: cacheKey) ?? loadedImage
+        if let displayImage {
+            Button {
+                if let path = localPathForTap {
+                    media.onOpenImage?(path, alt.isEmpty ? nil : alt)
+                }
+            } label: {
+                ZStack {
+                    SHColor.surfaceCode
+                    Image(uiImage: displayImage)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: 360)
+                }
+                .frame(maxWidth: .infinity)
+                .clipShape(RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous)
+                        .stroke(SHColor.lineHairline, lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(localPathForTap == nil)
+            .accessibilityLabel(alt.isEmpty ? "Open image preview" : alt)
+        } else if didFail {
+            HStack(spacing: SHSpacing.sm) {
+                Image(systemName: "photo")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(SHColor.inkFaint)
+                Text(alt.isEmpty ? (cacheKey as NSString).lastPathComponent : alt)
+                    .font(SHTypography.micro)
+                    .foregroundStyle(SHColor.inkMuted)
+                    .lineLimit(2)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, SHSpacing.md)
+            .padding(.vertical, SHSpacing.sm + 2)
+            .background(SHColor.surfaceCode, in: RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous)
+                    .stroke(SHColor.lineHairline, lineWidth: 1)
+            )
+        } else {
+            ZStack {
+                SHColor.surfaceCode
+                ProgressView()
+                    .tint(SHColor.inkMuted)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 180)
+            .clipShape(RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous)
+                    .stroke(SHColor.lineHairline, lineWidth: 1)
+            )
+        }
+        #else
+        EmptyView()
+        #endif
+    }
+
+    @MainActor
+    private func loadIfNeeded() async {
+        #if canImport(UIKit)
+        if let cached = SHMediaImageCache.shared.image(for: cacheKey) {
+            loadedImage = cached
+            didFail = false
+            return
+        }
+        guard let resolved else {
+            didFail = true
+            return
+        }
+        isLoading = true
+        didFail = false
+        defer { isLoading = false }
+        switch resolved {
+        case .localPath(let path):
+            guard let loader = media.loadImageData else {
+                didFail = true
+                return
+            }
+            if let data = await loader(path, 1200), let img = UIImage(data: data) {
+                SHMediaImageCache.shared.store(img, for: path)
+                loadedImage = img
+            } else {
+                didFail = true
+            }
+        case .remoteURL(let url):
+            if let (data, _) = try? await URLSession.shared.data(from: url), let img = UIImage(data: data) {
+                SHMediaImageCache.shared.store(img, for: url.absoluteString)
+                loadedImage = img
+            } else {
+                didFail = true
+            }
+        }
+        #endif
+    }
+}
+
+private struct SHMarkdownCarouselView: View {
+    let slides: [[SHMarkdownBlock]]
+    @State private var activeSlide: Int? = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: SHSpacing.sm) {
+            if slides.count > 1 {
+                HStack(spacing: SHSpacing.xs) {
+                    Image(systemName: "photo.on.rectangle.angled")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(SHColor.inkMuted)
+                    Text("\((activeSlide ?? 0) + 1) / \(slides.count)")
+                        .font(SHTypography.micro.monospacedDigit().weight(.medium))
+                        .foregroundStyle(SHColor.inkSecondary)
+                    Spacer()
+                    Text("Swipe slides · Tap to zoom")
+                        .font(SHTypography.micro)
+                        .foregroundStyle(SHColor.inkFaint)
+                }
+                .padding(.horizontal, 2)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: SHSpacing.sm) {
+                    ForEach(Array(slides.enumerated()), id: \.offset) { idx, slideBlocks in
+                        SHMarkdownBlockListView(blocks: slideBlocks, isUserBubble: false)
+                            .padding(SHSpacing.sm)
+                            .background(
+                                SHColor.surfaceRaised,
+                                in: RoundedRectangle(cornerRadius: SHRadius.xl, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: SHRadius.xl, style: .continuous)
+                                    .stroke(SHColor.lineHairline, lineWidth: 1)
+                            )
+                            .containerRelativeFrame(.horizontal) { width, _ in
+                                max(240, width - (slides.count > 1 ? 26 : 0))
+                            }
+                            .id(idx)
+                    }
+                }
+                .scrollTargetLayout()
+            }
+            .scrollTargetBehavior(.viewAligned)
+            .scrollPosition(id: $activeSlide)
+        }
+        .padding(.vertical, 2)
     }
 }

@@ -262,6 +262,8 @@ private struct SHAttachmentThumbTile: View {
                 }
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(item.name)
+            .accessibilityIdentifier("attachment.thumb.\(item.name)")
 
             if let onRemove {
                 Button {

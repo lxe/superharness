@@ -747,7 +747,8 @@ export function createOpencodeDriver(client = new OpencodeServerClient()): Harne
       const messages = parseOpencodeMessages(raw);
       const totalCount = messages.length;
       const sliced = totalCount > limit ? messages.slice(totalCount - limit) : messages;
-      const isWorking = running.has(session.nativeId);
+      const isWaiting = waiting.has(session.nativeId);
+      const isWorking = running.has(session.nativeId) && !isWaiting;
       return {
         sessionId: session.id,
         messages: sliced,
@@ -756,7 +757,7 @@ export function createOpencodeDriver(client = new OpencodeServerClient()): Harne
         sourceMtimeMs: session.updatedAt,
         liveActivity: {
           isWorking,
-          focus: isWorking ? waiting.get(session.nativeId) ?? opencodeFocus(sliced) : undefined,
+          focus: isWorking ? opencodeFocus(sliced) : undefined,
           lastEventAt: session.updatedAt,
         },
         stats: opencodeSessionStats(info, raw),

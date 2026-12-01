@@ -1,7 +1,4 @@
 import AVKit
-#if canImport(QuickLook)
-import QuickLook
-#endif
 import SwiftUI
 
 public struct RootView: View {
@@ -91,28 +88,52 @@ public struct RootView: View {
             }
             return .systemAction
         })
+        .environment(\.shMarkdownMedia, markdownMediaContext)
         .sheet(item: $store.filePreviewTarget) { target in
             FilePreviewSheet(store: store, initialTarget: target)
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
         }
-        // Tapped videos open in the native system player (AVPlayerViewController), and tapped
-        // images open in the native iOS QuickLook viewer (QLPreviewController) with full
-        // pinch-in/out zoom, unrestricted panning, swipe-down dismiss, Live Text, Share & Markup.
-        .onChange(of: store.lightboxPayload?.id) { _, _ in
-            guard let payload = store.lightboxPayload else { return }
-            store.lightboxPayload = nil
-            if payload.isVideo {
-                guard let path = payload.path, let stream = store.mediaStreamRequest(path: path) else { return }
-                SHVideoPlayerPresenter.present(url: stream.url, headers: stream.headers)
-            } else {
-                #if canImport(UIKit) && canImport(QuickLook)
-                SHQuickLookPresenter.shared.present(payload: payload) { path in
-                    await store.loadMediaData(path: path)
-                }
-                #endif
+        // Tapped images open in our native SwiftUI full-screen cover (with chrome shown by default,
+        // single-tap to toggle chrome, pinch-zoom/pan, and clean swipe/button dismiss straight back
+        // to the chat without disrupting SwiftUI's NavigationStack).
+        .fullScreenCover(item: imageLightboxBinding) { payload in
+            ImageLightboxView(payload: payload) { path in
+                await store.loadMediaData(path: path)
             }
         }
+        // Tapped videos open in the native system player (AVPlayerViewController).
+        .onChange(of: store.lightboxPayload?.id) { _, _ in
+            guard let payload = store.lightboxPayload, payload.isVideo else { return }
+            store.lightboxPayload = nil
+            guard let path = payload.path, let stream = store.mediaStreamRequest(path: path) else { return }
+            SHVideoPlayerPresenter.present(url: stream.url, headers: stream.headers)
+        }
+    }
+
+    private var markdownMediaContext: SHMarkdownMediaContext {
+        SHMarkdownMediaContext(
+            baseDirectory: nil,
+            loadImageData: { [store] path, maxWidth in
+                await store.loadMediaData(path: path, maxWidth: maxWidth)
+            },
+            onOpenImage: { [store] path, caption in
+                let title = (caption?.isEmpty == false ? caption! : (path as NSString).lastPathComponent)
+                store.lightboxPayload = LightboxPayload(title: title, dataUrl: nil, path: path)
+            }
+        )
+    }
+
+    private var imageLightboxBinding: Binding<LightboxPayload?> {
+        Binding(
+            get: {
+                guard store.filePreviewTarget == nil else { return nil }
+                return store.lightboxPayload.flatMap { $0.isVideo ? nil : $0 }
+            },
+            set: { next in
+                if next == nil { store.lightboxPayload = nil }
+            }
+        )
     }
 
     // MARK: - iPad NavigationSplitView
@@ -377,134 +398,6 @@ enum SHVideoPlayerPresenter {
     }
 }
 
-#if canImport(UIKit) && canImport(QuickLook)
-/// Presents Apple's native `QLPreviewController` directly modally for tapped chat images so
-/// pinch-to-zoom in/out, unrestricted dragging/panning, auto-hiding chrome, swipe-down dismiss,
-/// Live Text, Share, and Markup work identically to Apple Photos / Mail / Files.
-@MainActor
-final class SHQuickLookPresenter: NSObject, QLPreviewControllerDataSource, QLPreviewControllerDelegate {
-    static let shared = SHQuickLookPresenter()
-
-    private final class PreviewItem: NSObject, QLPreviewItem, @unchecked Sendable {
-        let previewItemURL: URL?
-        let previewItemTitle: String?
-
-        init(url: URL, title: String) {
-            self.previewItemURL = url
-            self.previewItemTitle = title
-        }
-    }
-
-    private var activeItem: PreviewItem?
-    private var activeTempURLs: [URL] = []
-    private var loadTask: Task<Void, Never>?
-    private weak var presentedController: QLPreviewController?
-
-    func present(payload: LightboxPayload, loadMedia: @escaping (String) async -> Data?) {
-        loadTask?.cancel()
-        loadTask = nil
-
-        if presentedController == nil || presentedController?.presentingViewController == nil {
-            cleanupTemp()
-        }
-
-        // If an inline preview dataUrl is available, present immediately and upgrade to full-res in place.
-        var presentedInline = false
-        if let inlineData = DataURLImageDecoder.decodeData(payload.dataUrl),
-           let tempURL = SHQuickLookFileWriter.writeTemporaryPreview(
-               data: inlineData,
-               title: payload.title,
-               path: payload.path
-           ) {
-            presentedInline = showQuickLook(fileURL: tempURL, title: payload.title, isUpgrade: false)
-        }
-
-        guard let path = payload.path, !path.isEmpty else { return }
-        loadTask = Task { @MainActor [weak self] in
-            let fullData = await MediaRetryLoader.load(
-                path: path,
-                loader: loadMedia,
-                decode: { data -> Data? in
-                    UIImage(data: data) != nil ? data : nil
-                }
-            )
-            guard let self, !Task.isCancelled, let fullData else { return }
-            guard let fullURL = SHQuickLookFileWriter.writeTemporaryPreview(
-                data: fullData,
-                title: payload.title,
-                path: path
-            ) else { return }
-            _ = self.showQuickLook(fileURL: fullURL, title: payload.title, isUpgrade: presentedInline)
-        }
-    }
-
-    @discardableResult
-    private func showQuickLook(fileURL: URL, title: String, isUpgrade: Bool) -> Bool {
-        if let existing = presentedController,
-           existing.presentingViewController != nil,
-           !existing.isBeingDismissed {
-            activeTempURLs.append(fileURL)
-            activeItem = PreviewItem(url: fileURL, title: title)
-            existing.reloadData()
-            existing.refreshCurrentPreviewItem()
-            return true
-        }
-
-        // If we already presented the inline preview and the user dismissed it before full-res
-        // finished loading, do not pop the viewer back open.
-        if isUpgrade {
-            SHQuickLookFileWriter.cleanup(fileURL)
-            return false
-        }
-
-        activeTempURLs.append(fileURL)
-        activeItem = PreviewItem(url: fileURL, title: title)
-
-        let controller = QLPreviewController()
-        controller.dataSource = self
-        controller.delegate = self
-        controller.overrideUserInterfaceStyle = .dark
-        guard let presenter = SHVideoPlayerPresenter.topViewController() else {
-            cleanupTemp()
-            return false
-        }
-        presentedController = controller
-        presenter.present(controller, animated: true)
-        return true
-    }
-
-    private func cleanupTemp() {
-        let urls = activeTempURLs
-        activeTempURLs.removeAll()
-        activeItem = nil
-        for url in urls {
-            SHQuickLookFileWriter.cleanup(url)
-        }
-    }
-
-    nonisolated func numberOfPreviewItems(in controller: QLPreviewController) -> Int {
-        MainActor.assumeIsolated { activeItem == nil ? 0 : 1 }
-    }
-
-    nonisolated func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> any QLPreviewItem {
-        MainActor.assumeIsolated {
-            activeItem ?? PreviewItem(url: URL(fileURLWithPath: "/dev/null"), title: "")
-        }
-    }
-
-    nonisolated func previewControllerDidDismiss(_ controller: QLPreviewController) {
-        MainActor.assumeIsolated {
-            if presentedController === controller {
-                loadTask?.cancel()
-                loadTask = nil
-                presentedController = nil
-                cleanupTemp()
-            }
-        }
-    }
-}
-#endif
-
 // MARK: - Mobile Host File Preview Sheet
 
 private struct FilePreviewSheet: View {
@@ -521,6 +414,7 @@ private struct FilePreviewSheet: View {
     @State private var showRawMarkdown: Bool = false
     @State private var wrapLines: Bool = false
     @State private var copiedFeedback: String? = nil
+    @State private var inlineLightboxPayload: LightboxPayload? = nil
 
     private var activeTarget: FilePreviewTarget {
         navStack.last ?? initialTarget
@@ -604,6 +498,11 @@ private struct FilePreviewSheet: View {
         }
         .task(id: activeTarget.id) {
             await loadActiveTarget()
+        }
+        .fullScreenCover(item: $inlineLightboxPayload) { payload in
+            ImageLightboxView(payload: payload) { path in
+                await store.loadMediaData(path: path)
+            }
         }
     }
 
@@ -693,6 +592,16 @@ private struct FilePreviewSheet: View {
             case "markdown" where !showRawMarkdown:
                 ScrollView {
                     SHMarkdownView(text: preview.content ?? "", isUserBubble: false)
+                        .environment(\.shMarkdownMedia, SHMarkdownMediaContext(
+                            baseDirectory: (activeTarget.path as NSString).deletingLastPathComponent,
+                            loadImageData: { [store] path, maxWidth in
+                                await store.loadMediaData(path: path, maxWidth: maxWidth)
+                            },
+                            onOpenImage: { path, caption in
+                                let title = (caption?.isEmpty == false ? caption! : (path as NSString).lastPathComponent)
+                                inlineLightboxPayload = LightboxPayload(title: title, dataUrl: nil, path: path)
+                            }
+                        ))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, SHLayout.screenPad)
                         .padding(.vertical, 14)

@@ -2090,6 +2090,7 @@ struct SessionListRow: View, Equatable {
                         .foregroundStyle(SHColor.statusWarning)
                         .frame(height: trailingSlotHeight)
                         .accessibilityLabel("Question pending")
+                        .accessibilityIdentifier("row.waitingInput.\(session.id)")
                 } else if !isChild, !isBusy, let tasks = session.backgroundTasks, tasks > 0 {
                     // The turn ended but a background command or agent still runs: a clock,
                     // not the working shimmer.

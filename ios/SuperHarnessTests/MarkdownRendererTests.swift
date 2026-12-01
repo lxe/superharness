@@ -163,4 +163,56 @@ final class MarkdownRendererTests: XCTestCase {
         let hostOnly = SHMarkdownCache.inlineAttributedString(for: "served at `archlinux.tail6026.ts.net:8451`", isUserBubble: false)
         XCTAssertTrue(hostOnly.runs.compactMap(\.link).isEmpty)
     }
+
+    func testParsesStandaloneMarkdownImagesAndCarouselSlides() {
+        let md = """
+        # Mobile UI Screenshots
+
+        ![Standalone shot](/home/lxe/shots/hero.png)
+
+        ````carousel
+        ![Credential entry (Dark)](/home/lxe/brain/ui-cred-dark.png)
+        <!-- slide -->
+        ![Credential entry (Light)](file:///home/lxe/brain/ui-cred-light.png)
+        <!-- slide -->
+        ```bash
+        echo "code slide"
+        ```
+        ````
+        """
+        let blocks = SHMarkdownParser.parse(md)
+        XCTAssertEqual(blocks.count, 3)
+        guard case .heading(_, 1, "Mobile UI Screenshots") = blocks[0] else {
+            return XCTFail("Expected heading")
+        }
+        guard case .image(_, "Standalone shot", "/home/lxe/shots/hero.png") = blocks[1] else {
+            return XCTFail("Expected standalone image block")
+        }
+        guard case .carousel(_, let slides) = blocks[2] else {
+            return XCTFail("Expected carousel block")
+        }
+        XCTAssertEqual(slides.count, 3)
+        guard case .image(_, "Credential entry (Dark)", "/home/lxe/brain/ui-cred-dark.png") = slides[0].first else {
+            return XCTFail("Expected first carousel slide image")
+        }
+        guard case .image(_, "Credential entry (Light)", "file:///home/lxe/brain/ui-cred-light.png") = slides[1].first else {
+            return XCTFail("Expected second carousel slide image")
+        }
+        guard case .codeBlock(_, "bash", "echo \"code slide\"") = slides[2].first else {
+            return XCTFail("Expected third carousel slide code block")
+        }
+
+        XCTAssertEqual(
+            SHMarkdownMediaResolver.resolve("file:///home/lxe/brain/ui-cred-light.png"),
+            .localPath("/home/lxe/brain/ui-cred-light.png")
+        )
+        XCTAssertEqual(
+            SHMarkdownMediaResolver.resolve("./ui-cred-dark.png", baseDirectory: "/home/lxe/brain"),
+            .localPath("/home/lxe/brain/ui-cred-dark.png")
+        )
+        XCTAssertEqual(
+            SHMarkdownMediaResolver.resolve("https://example.com/a.png"),
+            .remoteURL(URL(string: "https://example.com/a.png")!)
+        )
+    }
 }

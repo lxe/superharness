@@ -14,6 +14,7 @@ import {
 import type { FilePreviewData } from '../../shared/types';
 import { Badge, Button, IconButton, WorkingOrb } from '../ui';
 import { mediaUrlForPath, renderMarkdownHtml } from '../utils/format';
+import { ImageLightbox, type PreviewImageItem } from './ImageLightbox';
 
 export interface PreviewTarget {
   path: string;
@@ -44,6 +45,9 @@ export const FilePreviewDrawer: React.FC<Props> = ({
   const [loading, setLoading] = useState(true);
   const [mdMode, setMdMode] = useState<'rendered' | 'source'>('rendered');
   const [copied, setCopied] = useState(false);
+  const [lightbox, setLightbox] = useState<{ images: PreviewImageItem[]; index: number } | null>(
+    null
+  );
   const highlightRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -72,29 +76,73 @@ export const FilePreviewDrawer: React.FC<Props> = ({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !lightbox) onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
-
-  const renderedMd = useMemo(() => {
-    if (data?.kind === 'markdown' && data.content) {
-      return renderMarkdownHtml(data.content);
-    }
-    return '';
-  }, [data]);
-
-  const lines = useMemo(() => {
-    if (!data?.content) return [];
-    return data.content.split('\n');
-  }, [data?.content]);
+  }, [onClose, lightbox]);
 
   const parentDir = useMemo(() => {
     const cleaned = target.path.replace(/\/+$/, '');
     const idx = cleaned.lastIndexOf('/');
     return idx > 0 ? cleaned.slice(0, idx) : '/';
   }, [target.path]);
+
+  const renderedMd = useMemo(() => {
+    if (data?.kind === 'markdown' && data.content) {
+      return renderMarkdownHtml(data.content, { baseDir: parentDir });
+    }
+    return '';
+  }, [data, parentDir]);
+
+  const lines = useMemo(() => {
+    if (!data?.content) return [];
+    return data.content.split('\n');
+  }, [data?.content]);
+
+  const handleMarkdownClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const el = e.target as HTMLElement | null;
+    const imgEl = el?.closest?.<HTMLImageElement>('img[data-sh-preview-src]');
+    if (imgEl) {
+      e.preventDefault();
+      e.stopPropagation();
+      const allImgs = Array.from(
+        e.currentTarget.querySelectorAll<HTMLImageElement>('img[data-sh-preview-src]')
+      );
+      const images: PreviewImageItem[] = allImgs.map((node) => ({
+        src: node.dataset.shPreviewSrc || node.src,
+        name: node.dataset.shPreviewName || node.alt || undefined,
+        path: node.dataset.shPreviewPath || undefined,
+      }));
+      const clickedIndex = Math.max(0, allImgs.indexOf(imgEl));
+      if (images.length > 0) {
+        setLightbox({ images, index: clickedIndex });
+      }
+      return;
+    }
+
+    const linkEl = el?.closest?.<HTMLAnchorElement>('a[href]');
+    if (linkEl) {
+      const href = linkEl.getAttribute('href') || '';
+      if (/^file:\/\//i.test(href)) {
+        e.preventDefault();
+        e.stopPropagation();
+        const [withoutHash, hash] = href.split('#');
+        let filePath = withoutHash.replace(/^file:\/\//i, '');
+        try {
+          filePath = decodeURIComponent(filePath);
+        } catch {
+          // keep raw
+        }
+        const lineMatch = hash?.match(/^L(\d+)(?:-L?(\d+))?$/i);
+        onNavigate({
+          path: filePath,
+          startLine: lineMatch ? Number(lineMatch[1]) : undefined,
+          endLine: lineMatch && lineMatch[2] ? Number(lineMatch[2]) : undefined,
+        });
+      }
+    }
+  };
 
   const handleCopy = () => {
     void navigator.clipboard.writeText(target.path);
@@ -204,7 +252,13 @@ export const FilePreviewDrawer: React.FC<Props> = ({
             <img
               src={mediaUrlForPath(data.path)}
               alt={data.name}
-              className="max-w-full max-h-[75vh] rounded-xl border border-line-subtle object-contain bg-black/30"
+              onClick={() =>
+                setLightbox({
+                  images: [{ src: mediaUrlForPath(data.path), name: data.name, path: data.path }],
+                  index: 0,
+                })
+              }
+              className="max-w-full max-h-[75vh] rounded-xl border border-line-subtle object-contain bg-black/30 cursor-zoom-in"
             />
           </div>
         ) : data?.kind === 'directory' ? (
@@ -243,7 +297,11 @@ export const FilePreviewDrawer: React.FC<Props> = ({
             ))}
           </div>
         ) : data?.kind === 'markdown' && mdMode === 'rendered' ? (
-          <div className="sh-markdown p-5" dangerouslySetInnerHTML={{ __html: renderedMd }} />
+          <div
+            className="sh-markdown p-5"
+            onClick={handleMarkdownClick}
+            dangerouslySetInnerHTML={{ __html: renderedMd }}
+          />
         ) : data?.kind === 'binary' ? (
           <div className="p-8 text-center space-y-3">
             <div className="text-body text-ink-secondary">Binary file preview not available</div>
@@ -279,6 +337,13 @@ export const FilePreviewDrawer: React.FC<Props> = ({
           </div>
         )}
       </div>
+      {lightbox && (
+        <ImageLightbox
+          images={lightbox.images}
+          initialIndex={lightbox.index}
+          onClose={() => setLightbox(null)}
+        />
+      )}
     </aside>
   );
 };

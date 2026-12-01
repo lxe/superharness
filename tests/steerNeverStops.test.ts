@@ -55,5 +55,11 @@ describe('a steer never stops a running turn', () => {
     // A steer Muse accepts but drops because the turn already ended is resent as a new turn.
     expect(src('adapters/museAdapter.ts')).toMatch(/steerLanded\([\s\S]{0,400}sendTurn/);
     expect(src('services/agyAcpClient.ts')).not.toMatch(/if \(force\) \{\s*await this\.cancel/);
+    // Sending a steer into Antigravity Desktop via SendUserCascadeMessage must never emit a
+    // synthetic `kind: 'done'` (which makes clients flash a running turn as stopped/interrupted)
+    // and may only call `cancelInvocation` when genuinely blocked inside `awaitingQuestion`.
+    const agySrc = src('adapters/antigravityAdapter.ts');
+    expect(agySrc).not.toMatch(/lsClient\.sendUserMessage\([\s\S]{0,220}kind:\s*'done'/);
+    expect(agySrc).toMatch(/if \(isWaitingQuestion\) \{\s*await lsClient\.cancelInvocation/);
   });
 });

@@ -668,9 +668,19 @@ public actor MockSuperHarnessClient: SuperHarnessClientProtocol {
                                         multiSelect: false,
                                         answer: nil
                                     ),
+                                    QuestionItem(
+                                        question: "Should new pairings require explicit desktop approval?",
+                                        options: [
+                                            "Yes, require approval (Recommended)",
+                                            "Auto-approve on tailnet",
+                                        ],
+                                        multiSelect: false,
+                                        answer: nil
+                                    ),
                                 ],
                                 answered: false
                             ),
+                            .text(text: "Pick both options below — the active question card stays pinned at the bottom of the transcript until you tap Submit."),
                         ],
                         harnessMeta: MessageHarnessMeta(model: "gpt-6.2-sol", sourceKind: .agent)
                     ),
@@ -980,12 +990,18 @@ public actor MockSuperHarnessClient: SuperHarnessClientProtocol {
         let userMsg = UnifiedMessage(role: .user, timestamp: now, blocks: userBlocks)
         transcript.messages.append(userMsg)
 
-        // Mark any unanswered question block as answered
+        // Mark any unanswered question block as answered, matching `<Question>: <Answer>` lines.
+        let replyLines = message.split(separator: "\n").map(String.init)
         for idx in transcript.messages.indices {
             for bIdx in transcript.messages[idx].blocks.indices {
                 if case .question(var qs, let answered) = transcript.messages[idx].blocks[bIdx], answered != true {
-                    if !qs.isEmpty {
-                        qs[0].answer = message
+                    for qIdx in qs.indices {
+                        let prefix = "\(qs[qIdx].question):"
+                        if let line = replyLines.first(where: { $0.hasPrefix(prefix) }) {
+                            qs[qIdx].answer = String(line.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                        } else if qIdx == 0 && qs.count == 1 {
+                            qs[qIdx].answer = message
+                        }
                     }
                     transcript.messages[idx].blocks[bIdx] = .question(questions: qs, answered: true)
                 }

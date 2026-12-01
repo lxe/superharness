@@ -5,8 +5,10 @@ import {
   Bell,
   Bot,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Circle,
   FileCode2,
   FileText,
   Globe,
@@ -15,6 +17,7 @@ import {
   ImageOff,
   Play,
   RotateCcw,
+  Square,
   Terminal,
   Wrench,
   X,
@@ -342,75 +345,140 @@ const AgentEmbedFrame: React.FC<AgentEmbedFrameProps> = React.memo(
   }
 );
 
-const InteractiveQuestionCard: React.FC<{
+export const InteractiveQuestionCard: React.FC<{
   questions: Extract<UnifiedBlock, { type: 'question' }>['questions'];
   onQuickReply?: (text: string) => void;
 }> = ({ questions, onQuickReply }) => {
-  const [selected, setSelected] = useState<Record<number, string>>({});
+  const [selected, setSelected] = useState<Record<number, string[]>>({});
   const [submitted, setSubmitted] = useState(false);
-  const isMulti = questions.length > 1;
-  const allAnswered = questions.every((q, qi) => q.options.length === 0 || Boolean(selected[qi]));
+
+  const selectableIndices = useMemo(
+    () => questions.map((q, qi) => (q.options.length > 0 ? qi : -1)).filter((qi) => qi >= 0),
+    [questions]
+  );
+  const answeredCount = selectableIndices.filter((qi) => (selected[qi]?.length ?? 0) > 0).length;
+  const allAnswered = selectableIndices.length > 0 && answeredCount === selectableIndices.length;
+
+  const toggleOption = (qi: number, opt: string, multiSelect?: boolean) => {
+    if (submitted) return;
+    setSelected((prev) => {
+      if (multiSelect) {
+        const cur = prev[qi] ?? [];
+        const next = cur.includes(opt) ? cur.filter((x) => x !== opt) : [...cur, opt];
+        return { ...prev, [qi]: next };
+      }
+      return { ...prev, [qi]: [opt] };
+    });
+  };
 
   const handleSubmitAll = () => {
     if (!onQuickReply || submitted || !allAnswered) return;
     const lines = questions
-      .map((q, qi) => (selected[qi] ? `${q.question}: ${selected[qi]}` : null))
+      .map((q, qi) => {
+        const picks = selected[qi];
+        return picks && picks.length > 0 ? `${q.question}: ${picks.join(', ')}` : null;
+      })
       .filter((x): x is string => Boolean(x));
     if (lines.length === 0) return;
     setSubmitted(true);
     onQuickReply(lines.join('\n'));
   };
 
+  const remaining = Math.max(0, selectableIndices.length - answeredCount);
+
   return (
-    <div className="my-3 rounded-xl border border-line-subtle bg-surface-subtle/60 p-4 space-y-3.5">
-      <div className="flex items-center gap-1.5 text-caption text-ink-muted">
-        <HelpCircle className="w-3.5 h-3.5 text-ink-faint shrink-0" />
-        <span>
-          {questions.length} {questions.length === 1 ? 'question' : 'questions'}
-        </span>
+    <div
+      data-question-card="true"
+      className="my-3 rounded-xl border border-line-subtle bg-surface-subtle/75 p-4 space-y-4"
+    >
+      <div className="flex items-center justify-between gap-2 text-caption">
+        <div className="flex items-center gap-1.5 text-amber-400 font-medium">
+          <HelpCircle className="w-4 h-4 shrink-0" />
+          <span>
+            {questions.length === 1 ? 'Question' : `${questions.length} Questions`}
+          </span>
+        </div>
+        {selectableIndices.length > 1 && (
+          <span
+            className={`text-micro tabular-nums font-medium ${
+              allAnswered ? 'text-emerald-400' : 'text-ink-muted'
+            }`}
+          >
+            {answeredCount}/{selectableIndices.length}
+          </span>
+        )}
       </div>
-      <div className="space-y-3.5">
-        {questions.map((q, qi) => (
-          <div key={qi} className="space-y-1.5">
-            <div className="text-label font-medium text-ink-primary">{q.question}</div>
-            {q.options.length > 0 && (
-              <div className="flex flex-wrap gap-1.5 pt-0.5">
-                {q.options.map((opt, oi) => {
-                  const isPicked = selected[qi] === opt;
-                  return (
-                    <Button
-                      key={oi}
-                      size="sm"
-                      variant={isPicked ? 'primary' : 'secondary'}
-                      disabled={submitted}
-                      onClick={() => {
-                        if (!isMulti) {
-                          setSubmitted(true);
-                          onQuickReply?.(`${q.question}: ${opt}`);
-                        } else {
-                          setSelected((prev) => ({ ...prev, [qi]: opt }));
-                        }
-                      }}
-                      className="text-left font-normal"
-                    >
-                      {opt}
-                    </Button>
-                  );
-                })}
+
+      <div className="space-y-4">
+        {questions.map((q, qi) => {
+          const picks = selected[qi] ?? [];
+          return (
+            <div key={qi} className="space-y-2">
+              <div className="space-y-0.5">
+                <div className="text-label font-semibold text-ink-primary">{q.question}</div>
+                {q.multiSelect && (
+                  <div className="text-micro text-ink-muted">Select all that apply</div>
+                )}
               </div>
-            )}
-          </div>
-        ))}
+              {q.options.length > 0 && (
+                <div className="flex flex-col gap-1.5">
+                  {q.options.map((opt, oi) => {
+                    const isPicked = picks.includes(opt);
+                    return (
+                      <button
+                        key={oi}
+                        type="button"
+                        disabled={submitted}
+                        data-question-option={`${qi}-${oi}`}
+                        aria-pressed={isPicked}
+                        onClick={() => toggleOption(qi, opt, q.multiSelect)}
+                        className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-lg border text-left text-caption transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-default ${
+                          isPicked
+                            ? 'border-emerald-400/55 bg-emerald-500/15 text-ink-primary font-medium'
+                            : 'border-line-hairline bg-surface-raised/65 hover:bg-surface-hover text-ink-secondary'
+                        }`}
+                      >
+                        {isPicked ? (
+                          <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
+                        ) : q.multiSelect ? (
+                          <Square className="w-[18px] h-[18px] text-ink-faint shrink-0" />
+                        ) : (
+                          <Circle className="w-[18px] h-[18px] text-ink-faint shrink-0" />
+                        )}
+                        <span className="min-w-0 flex-1 leading-snug">{opt}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })}
       </div>
-      {isMulti && (
+
+      {selectableIndices.length > 0 && (
         <div className="pt-1 flex justify-end">
           <Button
             size="sm"
             variant="primary"
             disabled={!allAnswered || submitted}
             onClick={handleSubmitAll}
+            data-question-submit="true"
+            className={
+              allAnswered && !submitted
+                ? '!bg-emerald-500 hover:!bg-emerald-400 !text-black font-semibold'
+                : undefined
+            }
           >
-            {submitted ? 'Submitting…' : 'Submit answers'}
+            {submitted
+              ? 'Submitting…'
+              : allAnswered
+                ? questions.length > 1
+                  ? 'Submit answers'
+                  : 'Submit'
+                : remaining === 1
+                  ? 'Select 1 choice'
+                  : `Select ${remaining} more`}
           </Button>
         </div>
       )}
@@ -1372,6 +1440,7 @@ export const UserMessageView: React.FC<UserMessageViewProps> = React.memo(
 
 interface AssistantMessageViewProps {
   msg: UnifiedMessage;
+  suppressedQuestionBlockIndex?: number;
   onOpenPath?: (filePath: string, opts?: { startLine?: number; endLine?: number }) => void;
   onOpenSessionLink?: (href: string) => void;
   onQuickReply?: (text: string) => void;
@@ -1379,8 +1448,18 @@ interface AssistantMessageViewProps {
 }
 
 export const AssistantMessageView: React.FC<AssistantMessageViewProps> = React.memo(
-  ({ msg, onOpenPath, onOpenSessionLink, onQuickReply, onPreviewImage }) => {
-    const segments = useMemo(() => segmentBlocks(msg.blocks), [msg.blocks]);
+  ({ msg, suppressedQuestionBlockIndex, onOpenPath, onOpenSessionLink, onQuickReply, onPreviewImage }) => {
+    const blocksToRender = useMemo(
+      () =>
+        suppressedQuestionBlockIndex === undefined
+          ? msg.blocks
+          : msg.blocks.filter((_, idx) => idx !== suppressedQuestionBlockIndex),
+      [msg.blocks, suppressedQuestionBlockIndex]
+    );
+    const segments = useMemo(() => segmentBlocks(blocksToRender), [blocksToRender]);
+    if (segments.length === 0 && !msg.streaming && !msg.error) {
+      return null;
+    }
     return (
       <div className="space-y-2.5">
         {segments.map((seg, idx) =>

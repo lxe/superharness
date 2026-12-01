@@ -242,6 +242,8 @@ function findClaudeTranscriptPath(cliSessionId: string, cwd?: string): string | 
 
 interface ClaudeActivityResult {
   working: boolean;
+  /** True when the turn is paused waiting for an interactive AskUserQuestion reply. */
+  awaitingInput?: boolean;
   mtimeMs: number;
   /** Timestamp (ms) of the newest actual user/assistant conversation record in the JSONL. */
   lastMessageMs?: number;
@@ -656,6 +658,7 @@ export function inspectClaudeTranscriptActivity(
     const startIdx = st.size > readLen ? 1 : 0;
 
     const pendingTools = new Map<string, string>();
+    const pendingQuestionIds = new Set<string>();
     let turnState: 'idle' | 'working' = 'idle';
     for (let i = startIdx; i < lines.length; i++) {
       const line = lines[i];
@@ -676,6 +679,7 @@ export function inspectClaudeTranscriptActivity(
         if (sub === 'stop_hook_summary' || sub === 'turn_duration') {
           turnState = 'idle';
           pendingTools.clear();
+          pendingQuestionIds.clear();
         }
       } else if (type === 'assistant') {
         const msg = obj.message as Record<string, unknown> | undefined;
@@ -687,7 +691,11 @@ export function inspectClaudeTranscriptActivity(
             if (!item || typeof item !== 'object') continue;
             const b = item as Record<string, unknown>;
             if (b.type === 'tool_use' && typeof b.id === 'string') {
-              pendingTools.set(b.id, claudeToolFocus(String(b.name || 'tool'), b.input));
+              const toolName = String(b.name || 'tool');
+              pendingTools.set(b.id, claudeToolFocus(toolName, b.input));
+              if (toolName === 'AskUserQuestion') {
+                pendingQuestionIds.add(b.id);
+              }
               sawToolUse = true;
             }
           }
@@ -703,6 +711,7 @@ export function inspectClaudeTranscriptActivity(
           // drop any orphaned/background tool_use IDs from earlier turns so
           // "Working · Running Bash" never gets stuck after Claude finishes.
           pendingTools.clear();
+          pendingQuestionIds.clear();
           turnState = 'idle';
         } else {
           turnState = 'working';
@@ -725,6 +734,7 @@ export function inspectClaudeTranscriptActivity(
             const b = item as Record<string, unknown>;
             if (b.type === 'tool_result' && typeof b.tool_use_id === 'string') {
               pendingTools.delete(b.tool_use_id);
+              pendingQuestionIds.delete(b.tool_use_id);
               sawToolResult = true;
             } else if (b.type === 'text' && typeof b.text === 'string') {
               texts.push(b.text);
@@ -741,21 +751,24 @@ export function inspectClaudeTranscriptActivity(
           !isClaudeLocalCommandText(rawUserText)
         ) {
           pendingTools.clear();
+          pendingQuestionIds.clear();
           turnState = 'working';
         }
       }
     }
 
     const activeTool = Array.from(pendingTools.values()).pop();
+    const awaitingInput = pendingQuestionIds.size > 0;
     const hasPendingTool = pendingTools.size > 0;
     const maxIdleAge = isLivePid ? 3 * 60 * 1000 : 45 * 1000;
     const maxToolAge = isLivePid ? 15 * 60 * 1000 : 5 * 60 * 1000;
 
     const working =
-      (hasPendingTool && msgAgeMs < maxToolAge) ||
-      (turnState === 'working' && msgAgeMs < maxIdleAge);
+      !awaitingInput &&
+      ((hasPendingTool && msgAgeMs < maxToolAge) ||
+        (turnState === 'working' && msgAgeMs < maxIdleAge));
 
-    return { working, mtimeMs: st.mtimeMs, lastMessageMs, activeTool, backgroundTasks };
+    return { working, awaitingInput, mtimeMs: st.mtimeMs, lastMessageMs, activeTool, backgroundTasks };
   } catch {
     return { working: false, mtimeMs: st.mtimeMs, lastMessageMs, backgroundTasks };
   }
@@ -1138,7 +1151,7 @@ export async function detectClaude(
         // Background commands and agents keep going after the turn ends: busy with only those
         // left is not the chat working; the list marks it with a clock from this count.
         const backgroundTasks = claudeIdle ? 0 : bgSubagents.active.length + (activity.backgroundTasks ?? 0);
-        const isRunning = activity.working || (claudeBusy && backgroundTasks === 0);
+        const isRunning = !activity.awaitingInput && (activity.working || (claudeBusy && backgroundTasks === 0));
         const updatedAt =
           (activity.lastMessageMs ?? 0) > 0
             ? activity.lastMessageMs!
@@ -1173,7 +1186,7 @@ export async function detectClaude(
           reasoningEffort: launchFlags.effort,
           runningModel: launchFlags.model,
           runningReasoningEffort: launchFlags.effort,
-          status: isRunning ? 'running' : 'idle',
+          status: activity.awaitingInput ? 'waiting_input' : isRunning ? 'running' : 'idle',
           isLive: true,
           isRemote: Boolean(data.bridgeSessionId),
           remoteId: data.bridgeSessionId || undefined,
@@ -1243,8 +1256,14 @@ export async function detectClaude(
       permissionMode: data.permissionMode,
       gitBranch: branch,
       model: data.model || undefined,
-      status: data.isArchived ? 'archived' : isRunning ? 'running' : 'idle',
-      isLive: isRunning,
+      status: data.isArchived
+        ? 'archived'
+        : activity.awaitingInput
+          ? 'waiting_input'
+          : isRunning
+            ? 'running'
+            : 'idle',
+      isLive: isRunning || Boolean(activity.awaitingInput),
       isRemote: false,
       transcriptPath,
       createdAt: normalizeTimestamp(data.createdAt ?? item.mtime),
@@ -1325,8 +1344,8 @@ export async function detectClaude(
         nativeSectionOrder: 9999,
         model: meta.model,
         forkedFrom: meta.forkedFrom,
-        status: activity.working ? 'running' : 'idle',
-        isLive: activity.working,
+        status: activity.awaitingInput ? 'waiting_input' : activity.working ? 'running' : 'idle',
+        isLive: activity.working || Boolean(activity.awaitingInput),
         isRemote: false,
         transcriptPath: jf.file,
         createdAt: jf.mtime,
@@ -2186,11 +2205,20 @@ export function parseClaudeJsonlLines(
 
   // A background task running after the turn ended is not the agent working; it shows as
   // runningTasks (the thread's "N tasks running" row, a clock in the list) instead.
+  // Likewise, when the trailing assistant message is waiting on an unanswered AskUserQuestion,
+  // the session is awaiting user input (`waiting_input`), not actively working.
+  const lastMsg = messages[messages.length - 1];
+  const hasTrailingUnansweredQuestion = Boolean(
+    lastMsg?.role === 'assistant' &&
+      lastMsg.blocks.some((b) => b.type === 'question' && !b.answered)
+  );
   const isWorking =
-    tailActivity.working ||
-    (meta?.pidStatus === 'busy' && !runningTasks?.length) ||
-    (nowMs - sourceMtimeMs < 30_000 &&
-      (pendingToolNames.size > 0 || Boolean(latestSteps?.some((s) => s.status === 'in_progress'))));
+    !hasTrailingUnansweredQuestion &&
+    !tailActivity.awaitingInput &&
+    (tailActivity.working ||
+      (meta?.pidStatus === 'busy' && !runningTasks?.length) ||
+      (nowMs - sourceMtimeMs < 30_000 &&
+        (pendingToolNames.size > 0 || Boolean(latestSteps?.some((s) => s.status === 'in_progress')))));
   // Claude delivers every message typed during a turn into that same turn at the next tool
   // call, which is steering, so show those messages in the chat at once instead of in a
   // queue tray that they would leave seconds later.

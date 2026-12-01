@@ -694,7 +694,6 @@ export class RemoteAntigravityMirror {
             inlineData: fs.readFileSync(att.path).toString('base64'),
           });
         }
-        ctx.emitStream({ sessionId: session.id, runId, kind: 'start' });
         const payload = JSON.stringify({
           action: 'send',
           cascadeId: e.sessionId,
@@ -705,7 +704,6 @@ export class RemoteAntigravityMirror {
         const wrappedScript = `PAYLOAD_JSON = ${JSON.stringify(payload)}\nimport io, sys\nsys.stdin = io.StringIO(PAYLOAD_JSON)\n${REMOTE_HUB_RPC_SCRIPT}`;
         const rpcOut = await ssh(e.host, 'python3 -', { input: wrappedScript, timeout: 25000 });
         const rpcRes = JSON.parse(rpcOut.trim() || '{}') as { ok?: boolean; error?: string };
-        ctx.emitStream({ sessionId: session.id, runId, kind: 'done' });
         if (!rpcRes.ok) {
           return {
             ok: false,
@@ -721,7 +719,6 @@ export class RemoteAntigravityMirror {
           dispatchedVia: `Antigravity Desktop hub over SSH → ${e.label}`,
         };
       } catch (err) {
-        ctx.emitStream({ sessionId: session.id, runId, kind: 'done' });
         return {
           ok: false,
           error: `Sending to Antigravity Desktop on ${e.label} failed: ${err instanceof Error ? err.message : String(err)}`,

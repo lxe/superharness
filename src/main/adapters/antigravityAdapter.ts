@@ -66,26 +66,34 @@ const headerInfoCache = new Map<
 >();
 const terminalTailCache = new Map<
   string,
-  { mtimeMs: number; isTerminal: boolean; lastStepActive: boolean; lastModel?: string }
+  {
+    mtimeMs: number;
+    isTerminal: boolean;
+    lastStepActive: boolean;
+    awaitingQuestion: boolean;
+    lastModel?: string;
+  }
 >();
 
-function inspectAntigravityTail(
+export function inspectAntigravityTail(
   trPath: string | undefined,
   mtimeMs: number,
   nowMs: number = Date.now()
-): { isTerminal: boolean; hasActiveTail: boolean; lastModel?: string } {
-  if (!trPath) return { isTerminal: false, hasActiveTail: false };
+): { isTerminal: boolean; hasActiveTail: boolean; awaitingQuestion: boolean; lastModel?: string } {
+  if (!trPath) return { isTerminal: false, hasActiveTail: false, awaitingQuestion: false };
   const ageMs = nowMs - mtimeMs;
   const cached = terminalTailCache.get(trPath);
   if (cached && cached.mtimeMs === mtimeMs) {
     return {
-      isTerminal: ageMs > 4_000 && cached.isTerminal,
-      hasActiveTail: ageMs < 35_000 && cached.lastStepActive,
+      isTerminal: cached.awaitingQuestion || (ageMs > 4_000 && cached.isTerminal),
+      hasActiveTail: !cached.awaitingQuestion && ageMs < 35_000 && cached.lastStepActive,
+      awaitingQuestion: cached.awaitingQuestion,
       lastModel: cached.lastModel,
     };
   }
   let isTerminal = false;
   let lastStepActive = false;
+  let awaitingQuestion = false;
   let lastModel: string | undefined;
   try {
     const st = fs.statSync(trPath);
@@ -144,23 +152,28 @@ function inspectAntigravityTail(
             }
             const toolCalls = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
             pendingBgIsDaemon.length = 0;
+            let calledAskQuestion = false;
             for (const tc of toolCalls) {
               if (!tc || typeof tc !== 'object') continue;
               const t = tc as Record<string, unknown>;
               const name = String(t.name || '');
               const argsObj = (t.args ?? {}) as Record<string, unknown>;
-              if (name === 'manage_task' && String(argsObj.Action ?? '').replace(/^"|"$/g, '') === 'kill') {
+              if (name === 'ask_question') {
+                calledAskQuestion = true;
+              } else if (name === 'manage_task' && String(argsObj.Action ?? '').replace(/^"|"$/g, '') === 'kill') {
                 const tid = String(argsObj.TaskId ?? '').replace(/^"|"$/g, '');
                 if (tid) activeTailTasks.delete(tid);
               } else if (name === 'run_command' || name === 'schedule') {
                 pendingBgIsDaemon.push(String(argsObj.IsDaemon) === 'true');
               }
             }
-            lastParsedIsTerminal = status === 'DONE' && toolCalls.length === 0;
-            lastStepActive = status === 'RUNNING' || toolCalls.length > 0;
+            awaitingQuestion = calledAskQuestion;
+            lastParsedIsTerminal = (status === 'DONE' && toolCalls.length === 0) || calledAskQuestion;
+            lastStepActive = !calledAskQuestion && (status === 'RUNNING' || toolCalls.length > 0);
             foundLastStep = true;
             continue;
           } else if (stepType === 'GENERIC' && typeof obj.content === 'string') {
+            awaitingQuestion = false;
             if (status === 'RUNNING') {
               const taskMatch = obj.content.match(
                 /Tool is running as a background task with task id:\s*([a-zA-Z0-9_-]+\/task-\d+)/
@@ -173,6 +186,8 @@ function inspectAntigravityTail(
                 });
               }
             }
+          } else if (stepType === 'USER_INPUT') {
+            awaitingQuestion = false;
           }
 
           lastParsedIsTerminal = false;
@@ -188,43 +203,49 @@ function inspectAntigravityTail(
       }
 
       if (foundLastStep && lastParsedIsTerminal) {
-        let hasActiveNonDaemonTask = false;
-        for (const task of activeTailTasks.values()) {
-          if (task.isDaemon) continue;
-          if (task.logPath) {
-            try {
-              const logMtime = fs.statSync(task.logPath).mtimeMs;
-              if (nowMs - logMtime <= 180_000) {
-                hasActiveNonDaemonTask = true;
-                break;
+        if (awaitingQuestion) {
+          isTerminal = true;
+        } else {
+          let hasActiveNonDaemonTask = false;
+          for (const task of activeTailTasks.values()) {
+            if (task.isDaemon) continue;
+            if (task.logPath) {
+              try {
+                const logMtime = fs.statSync(task.logPath).mtimeMs;
+                if (nowMs - logMtime <= 180_000) {
+                  hasActiveNonDaemonTask = true;
+                  break;
+                }
+              } catch {
+                // Missing log file: fall back to transcript recency window
+                if (nowMs - mtimeMs <= 180_000) {
+                  hasActiveNonDaemonTask = true;
+                  break;
+                }
               }
-            } catch {
-              // Missing log file: fall back to transcript recency window
-              if (nowMs - mtimeMs <= 180_000) {
-                hasActiveNonDaemonTask = true;
-                break;
-              }
+            } else if (nowMs - mtimeMs <= 180_000) {
+              hasActiveNonDaemonTask = true;
+              break;
             }
-          } else if (nowMs - mtimeMs <= 180_000) {
-            hasActiveNonDaemonTask = true;
-            break;
           }
-        }
-        isTerminal = !hasActiveNonDaemonTask;
-        if (hasActiveNonDaemonTask) {
-          // Do not cache `false` indefinitely — re-check log freshness on subsequent polls
-          return { isTerminal: false, hasActiveTail: true, lastModel };
+          isTerminal = !hasActiveNonDaemonTask;
+          if (hasActiveNonDaemonTask) {
+            // Do not cache `false` indefinitely — re-check log freshness on subsequent polls
+            return { isTerminal: false, hasActiveTail: true, awaitingQuestion: false, lastModel };
+          }
         }
       }
     }
   } catch {
     isTerminal = false;
     lastStepActive = false;
+    awaitingQuestion = false;
   }
-  terminalTailCache.set(trPath, { mtimeMs, isTerminal, lastStepActive, lastModel });
+  terminalTailCache.set(trPath, { mtimeMs, isTerminal, lastStepActive, awaitingQuestion, lastModel });
   return {
-    isTerminal: ageMs > 4_000 && isTerminal,
-    hasActiveTail: ageMs < 35_000 && lastStepActive,
+    isTerminal: awaitingQuestion || (ageMs > 4_000 && isTerminal),
+    hasActiveTail: !awaitingQuestion && ageMs < 35_000 && lastStepActive,
+    awaitingQuestion,
     lastModel,
   };
 }
@@ -752,12 +773,14 @@ export async function detectAntigravity(
     const preview =
       cleanTextPreview(summary?.preview || header.preview, 140) || 'Antigravity conversation';
     const tailState = inspectAntigravityTail(d.transcriptPath, d.mtime);
+    const isWaitingInput = tailState.awaitingQuestion;
     const isRunning =
+      !isWaitingInput &&
       !tailState.isTerminal &&
       (summary?.status === 'CASCADE_RUN_STATUS_RUNNING' ||
         tailState.hasActiveTail ||
         (summary?.status !== 'CASCADE_RUN_STATUS_IDLE' && Date.now() - d.mtime < 20_000));
-    const isLive = Boolean(isRunning) || Date.now() - d.mtime < 10 * 60 * 1000;
+    const isLive = Boolean(isRunning || isWaitingInput) || Date.now() - d.mtime < 10 * 60 * 1000;
 
     const hasWorkspaceProject = cwd !== os.homedir();
     const projName = hasWorkspaceProject ? projectNameFromCwd(cwd) : 'Antigravity';
@@ -781,7 +804,13 @@ export async function detectAntigravity(
       nativeSection,
       nativeSectionOrder,
       model: tailState.lastModel,
-      status: summary?.killed ? 'archived' : isRunning ? 'running' : 'idle',
+      status: summary?.killed
+        ? 'archived'
+        : isWaitingInput
+          ? 'waiting_input'
+          : isRunning
+            ? 'running'
+            : 'idle',
       isLive,
       isRemote: daemonRunning,
       transcriptPath: d.transcriptPath,
@@ -924,6 +953,20 @@ export function parseAntigravityJsonlLines(
         }
       }
     }
+    if (!matchedIndexed && cleanedText) {
+      // Also match `<Question>: <Answer>` lines sent by Superharness Desktop/iOS
+      for (const q of qBlock.questions) {
+        const prefix = `${q.question}:`;
+        const line = answerLines.find((ln) => ln.trim().startsWith(prefix));
+        if (line) {
+          const val = line.trim().slice(prefix.length).trim();
+          if (val) {
+            q.answer = val;
+            matchedIndexed = true;
+          }
+        }
+      }
+    }
     if (!matchedIndexed && cleanedText && qBlock.questions.length === 1) {
       qBlock.questions[0].answer = cleanedText;
     }
@@ -1040,7 +1083,7 @@ export function parseAntigravityJsonlLines(
       currentAssistant = null;
       pendingOutputBlocks.length = 0;
       if (pendingQuestionBlock) {
-        pendingQuestionBlock.answered = true;
+        applyAntigravityQuestionAnswers(pendingQuestionBlock, content);
         pendingQuestionBlock = null;
       }
       lastPlannerHadToolCalls = false;
@@ -1106,6 +1149,7 @@ export function parseAntigravityJsonlLines(
       const toolCalls = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
       lastPlannerHadToolCalls = toolCalls.length > 0;
       pendingBgCmdMeta = [];
+      const deferredQuestionBlocks: Array<Extract<UnifiedBlock, { type: 'question' }>> = [];
 
       for (const tc of toolCalls) {
         if (!tc || typeof tc !== 'object') continue;
@@ -1172,7 +1216,7 @@ export function parseAntigravityJsonlLines(
                 };
               }),
             };
-            blocks.push(qBlock);
+            deferredQuestionBlocks.push(qBlock);
             pendingQuestionBlock = qBlock;
             continue;
           }
@@ -1220,6 +1264,11 @@ export function parseAntigravityJsonlLines(
       if (typeof obj.content === 'string' && obj.content.trim()) {
         blocks.push(...extractLocalMarkdownImageBlocks(obj.content));
       }
+      // Always place ask_question cards AFTER the planner's prose so the question panel sits
+      // at the bottom of the turn rather than above the text introducing it.
+      if (deferredQuestionBlocks.length > 0) {
+        blocks.push(...deferredQuestionBlocks);
+      }
       if (blocks.length > 0) {
         if (!currentAssistant) {
           currentAssistant = {
@@ -1264,7 +1313,8 @@ export function parseAntigravityJsonlLines(
   });
 
   const hasActiveNonDaemonTask = runningTasksList.some((task) => !task.isDaemon);
-  const isWorking = baseWorking || hasActiveNonDaemonTask;
+  const awaitingUserQuestion = Boolean(pendingQuestionBlock && !pendingQuestionBlock.answered);
+  const isWorking = !awaitingUserQuestion && (baseWorking || hasActiveNonDaemonTask);
 
   const liveActivity: LiveActivityState = {
     isWorking,
@@ -1692,11 +1742,21 @@ export function createAntigravityDriver(): HarnessDriver {
       // both parent and subagent rows shimmer immediately before SQLite catches up.
       if (lsClient.isHubAvailable()) {
         for (const s of local.sessions) {
-          if (s.originApp === 'antigravity-cli' || s.status === 'archived') continue;
+          if (
+            s.originApp === 'antigravity-cli' ||
+            s.status === 'archived' ||
+            s.status === 'waiting_input'
+          ) {
+            continue;
+          }
           const observed = lsClient.getObservedStatus(s.nativeId);
           if (observed && observed !== 'CASCADE_RUN_STATUS_IDLE') {
             const trPath = resolveAntigravityTranscriptPath(s.nativeId, s.transcriptPath);
-            if (!isAntigravityTranscriptTerminal(trPath, s.updatedAt)) {
+            const tail = inspectAntigravityTail(trPath, s.updatedAt);
+            if (tail.awaitingQuestion) {
+              s.status = 'waiting_input';
+              s.isLive = true;
+            } else if (!tail.isTerminal) {
               s.status = 'running';
               s.isLive = true;
             }
@@ -1751,10 +1811,11 @@ export function createAntigravityDriver(): HarnessDriver {
             res.liveActivity?.runningTasks?.some((t) => !t.isDaemon)
           );
           const hubSaysWorking = status !== 'CASCADE_RUN_STATUS_IDLE';
-          const terminalReply = resolved
-            ? isAntigravityTranscriptTerminal(resolved, res.sourceMtimeMs)
-            : false;
-          const isWorking = hasActiveNonDaemonTask || (hubSaysWorking && !terminalReply);
+          const tail = resolved
+            ? inspectAntigravityTail(resolved, res.sourceMtimeMs)
+            : { isTerminal: false, hasActiveTail: false, awaitingQuestion: false };
+          const isWorking =
+            !tail.awaitingQuestion && (hasActiveNonDaemonTask || (hubSaysWorking && !tail.isTerminal));
           res.liveActivity = {
             ...(res.liveActivity ?? { isWorking }),
             isWorking,
@@ -1824,14 +1885,26 @@ export function createAntigravityDriver(): HarnessDriver {
       if (originApp === 'antigravity-app' && lsClient.isHubAvailable()) {
         try {
           ensureLsSubscription(session.nativeId);
-          ctx.emitStream({ sessionId: session.id, runId, kind: 'start' });
+          // Only cancel a blocked cascade when the very last transcript step is genuinely an
+          // unanswered interactive `ask_question` tool call waiting for input — never cancel a
+          // running turn on steer.
+          const trPath = resolveAntigravityTranscriptPath(session.nativeId, session.transcriptPath);
+          const isWaitingQuestion = Boolean(
+            trPath && inspectAntigravityTail(trPath, Date.now()).awaitingQuestion
+          );
+          if (isWaitingQuestion) {
+            await lsClient.cancelInvocation(session.nativeId).catch(() => {});
+          }
+          // Do NOT emit synthetic stream start/done around SendUserCascadeMessage: the RPC
+          // returns as soon as the steer/message is accepted into the cascade, NOT when the
+          // agent's turn finishes. Emitting `done` here immediately clears working/streaming
+          // state on iOS & Desktop and makes a running turn appear interrupted.
           await lsClient.sendUserMessage({
             cascadeId: session.nativeId,
             text: prompt,
             attachments,
             modelSlug: session.model,
           });
-          ctx.emitStream({ sessionId: session.id, runId, kind: 'done' });
           ctx.triggerRefresh(400);
           ctx.triggerRefresh(1800);
           return {
@@ -1894,15 +1967,12 @@ export function createAntigravityDriver(): HarnessDriver {
           const promptText = req.prompt?.trim() || '';
           const hasAttachments = Boolean(req.attachments && req.attachments.length > 0);
           if (promptText || hasAttachments) {
-            const runId = crypto.randomBytes(6).toString('hex');
-            ctx.emitStream({ sessionId: shId, runId, kind: 'start' });
             await lsClient.sendUserMessage({
               cascadeId: nativeId,
               text: promptText,
               attachments: req.attachments,
               modelSlug: req.model,
             });
-            ctx.emitStream({ sessionId: shId, runId, kind: 'done' });
           }
           ctx.triggerRefresh(800);
           ctx.triggerRefresh(2500);
