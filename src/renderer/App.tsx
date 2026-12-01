@@ -200,6 +200,47 @@ export const App: React.FC = () => {
     };
   }, [resizingSidebar, sidebarWidth]);
 
+  const [previewWidth, setPreviewWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('sh:previewWidth'));
+      if (Number.isFinite(saved) && saved >= 320 && saved <= 1400) return saved;
+    } catch {
+      // ignore
+    }
+    return 520;
+  });
+  const previewWidthRef = useRef(previewWidth);
+  previewWidthRef.current = previewWidth;
+  const [resizingPreview, setResizingPreview] = useState(false);
+
+  useEffect(() => {
+    if (!resizingPreview) return;
+    const onMove = (e: MouseEvent) => {
+      const maxWidth = Math.max(320, window.innerWidth - sidebarWidth - 320);
+      const next = Math.max(320, Math.min(maxWidth, Math.round(window.innerWidth - e.clientX)));
+      previewWidthRef.current = next;
+      setPreviewWidth(next);
+    };
+    const onUp = () => {
+      setResizingPreview(false);
+      try {
+        localStorage.setItem('sh:previewWidth', String(previewWidthRef.current));
+      } catch {
+        // ignore
+      }
+    };
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [resizingPreview, sidebarWidth]);
+
   const [showSettings, setShowSettings] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab | undefined>(undefined);
   const openDictationSetup = useCallback(() => {
@@ -1215,14 +1256,34 @@ export const App: React.FC = () => {
         )}
 
         {previewTarget && (
-          <FilePreviewDrawer
-            target={previewTarget}
-            onClose={() => setPreviewTarget(null)}
-            onNavigate={(next) => setPreviewTarget(next)}
-            onLaunchExternal={(p, mode, line) =>
-              void handleOpenPath(p, { mode, startLine: line })
-            }
-          />
+          <>
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize preview panel"
+              onMouseDown={() => setResizingPreview(true)}
+              onDoubleClick={() => {
+                setPreviewWidth(520);
+                try {
+                  localStorage.setItem('sh:previewWidth', '520');
+                } catch {
+                  // ignore
+                }
+              }}
+              className={`sh-no-drag w-1.5 -ml-1 -mr-0.5 shrink-0 cursor-col-resize transition-colors z-10 ${
+                resizingPreview ? 'bg-zinc-400/50' : 'bg-transparent hover:bg-white/[0.14]'
+              }`}
+            />
+            <FilePreviewDrawer
+              target={previewTarget}
+              width={previewWidth}
+              onClose={() => setPreviewTarget(null)}
+              onNavigate={(next) => setPreviewTarget(next)}
+              onLaunchExternal={(p, mode, line) =>
+                void handleOpenPath(p, { mode, startLine: line })
+              }
+            />
+          </>
         )}
 
         {toast && (

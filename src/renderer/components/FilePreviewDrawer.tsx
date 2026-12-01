@@ -23,6 +23,7 @@ export interface PreviewTarget {
 
 interface Props {
   target: PreviewTarget;
+  width?: number;
   onClose: () => void;
   onNavigate: (next: PreviewTarget) => void;
   onLaunchExternal: (
@@ -34,6 +35,7 @@ interface Props {
 
 export const FilePreviewDrawer: React.FC<Props> = ({
   target,
+  width = 520,
   onClose,
   onNavigate,
   onLaunchExternal,
@@ -101,7 +103,10 @@ export const FilePreviewDrawer: React.FC<Props> = ({
   };
 
   return (
-    <aside className="w-[520px] max-w-[50vw] shrink-0 h-full flex flex-col border-l border-line-subtle bg-surface-rail">
+    <aside
+      style={{ width }}
+      className="max-w-[calc(100%-320px)] shrink-0 h-full flex flex-col border-l border-line-subtle bg-surface-rail"
+    >
       <div className="sh-drag-region h-12 px-4 border-b border-line-hairline flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           {data?.isDirectory ? (
