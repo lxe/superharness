@@ -10,6 +10,7 @@ export type ProgressTone =
   | 'pi'
   | 'opencode'
   | 'grok'
+  | 'acp'
   | 'warning'
   | 'danger'
   | 'auto';
@@ -34,7 +35,7 @@ export function resolveProgressFillClass(
   muted = false
 ): string {
   if (value === null) return 'bg-zinc-600/40';
-  if (!estimated && (tone === 'auto' || tone === 'antigravity' || tone === 'codex' || tone === 'claude' || tone === 'muse' || tone === 'pi' || tone === 'opencode' || tone === 'grok')) {
+  if (!estimated && (tone === 'auto' || tone === 'antigravity' || tone === 'codex' || tone === 'claude' || tone === 'muse' || tone === 'pi' || tone === 'opencode' || tone === 'grok' || tone === 'acp')) {
     if (value >= 95) return 'bg-status-danger';
     if (value >= 80) return 'bg-status-warning';
   }
@@ -53,6 +54,8 @@ export function resolveProgressFillClass(
       return muted ? 'bg-brand-opencode/60' : 'bg-brand-opencode';
     case 'grok':
       return muted ? 'bg-brand-grok/60' : 'bg-brand-grok';
+    case 'acp':
+      return muted ? 'bg-brand-acp/60' : 'bg-brand-acp';
     case 'warning':
       return 'bg-status-warning';
     case 'danger':

@@ -1,8 +1,8 @@
-import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import type { ImageAttachment, QueuedMessageItem, StreamEvent, UnifiedBlock } from '../../shared/types';
 import { toolCallFocus } from '../adapters/toolFocus';
+import { AcpConnection, asRecord, buildAcpPromptBlocks, pickAllowOption } from './acpConnection';
 
 /**
  * Superharness's own Grok Build host: one long-lived `grok agent stdio` process speaking the
@@ -20,11 +20,11 @@ import { toolCallFocus } from '../adapters/toolFocus';
  *  - `session/set_model` and `session/set_config_option` (`reasoning_effort`) change the
  *    model and effort of a loaded session; `session/cancel` stops the turn.
  *  - Extension notifications arrive with a leading underscore (`_x.ai/...`).
- * The host closes after five idle minutes and respawns on the next message.
+ * The host closes after five idle minutes and respawns on the next message. The process,
+ * JSON-RPC, timeouts and permission answers are the shared AcpConnection's.
  */
 
 const HOST_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
-const RESPONSE_TIMEOUT_MS = 30_000;
 
 export interface GrokTurnHooks {
   shSessionId: string;
@@ -58,13 +58,6 @@ export interface GrokRetryState {
   maxRetries: number;
 }
 
-interface PendingResponse {
-  method: string;
-  resolve: (data: Record<string, unknown>) => void;
-  reject: (err: Error) => void;
-  timer: NodeJS.Timeout | null;
-}
-
 interface GrokSessionState {
   nativeId: string;
   cwd: string;
@@ -84,9 +77,6 @@ interface GrokSessionState {
   updatesPath?: string;
 }
 
-const asRecord = (v: unknown): Record<string, unknown> =>
-  v && typeof v === 'object' ? (v as Record<string, unknown>) : {};
-
 export function fileStamp(filePath?: string): string | undefined {
   if (!filePath) return undefined;
   try {
@@ -97,33 +87,8 @@ export function fileStamp(filePath?: string): string | undefined {
   }
 }
 
-/** ACP prompt content: the text, then attachments as base64 image blocks (unreadable files skipped). */
-export function buildGrokPromptBlocks(text: string, attachments?: ImageAttachment[]): Array<Record<string, unknown>> {
-  const blocks: Array<Record<string, unknown>> = [];
-  if (text) blocks.push({ type: 'text', text });
-  for (const att of attachments ?? []) {
-    try {
-      blocks.push({
-        type: 'image',
-        data: fs.readFileSync(att.path).toString('base64'),
-        mimeType: att.mimeType?.startsWith('image/') ? att.mimeType : 'image/png',
-      });
-    } catch {
-      // Attachment vanished; the text still goes through.
-    }
-  }
-  return blocks;
-}
-
-/** The answer Superharness gives a Grok permission prompt: allow once (it has no approval UI). */
-export function pickGrokPermissionOption(params: Record<string, unknown>): string | undefined {
-  const options = (Array.isArray(params.options) ? params.options : []).map(asRecord);
-  const pick =
-    options.find((o) => o.kind === 'allow_once') ??
-    options.find((o) => typeof o.kind === 'string' && o.kind.startsWith('allow')) ??
-    options[0];
-  return typeof pick?.optionId === 'string' ? pick.optionId : undefined;
-}
+/** ACP prompt content, permission answers: shared with the generic ACP harness. */
+export { buildAcpPromptBlocks as buildGrokPromptBlocks, pickAllowOption as pickGrokPermissionOption };
 
 /** Live overlay block for a tool call Grok just announced (`tool_call` update). */
 export function grokLiveToolBlock(update: Record<string, unknown>): UnifiedBlock {
@@ -138,12 +103,8 @@ export function grokLiveToolBlock(update: Record<string, unknown>): UnifiedBlock
 }
 
 export class GrokAcpHost {
-  private proc: ChildProcess | null = null;
+  private conn: AcpConnection | null = null;
   private ready: Promise<void> | null = null;
-  private stdoutBuf = '';
-  private stderrTail = '';
-  private nextId = 1;
-  private pending = new Map<number, PendingResponse>();
   private sessions = new Map<string, GrokSessionState>();
   private idleTimer: NodeJS.Timeout | null = null;
   private bin = 'grok';
@@ -152,7 +113,7 @@ export class GrokAcpHost {
 
   /** Pid of the host process, so discovery never mistakes it for a terminal. */
   pid(): number | undefined {
-    return this.proc && !this.proc.killed ? this.proc.pid : undefined;
+    return this.conn?.pid;
   }
 
   has(nativeId: string): boolean {
@@ -191,32 +152,20 @@ export class GrokAcpHost {
   }
 
   private async ensureHost(bin: string): Promise<void> {
-    if (this.proc && !this.proc.killed && this.ready) return this.ready;
+    // `ready` is set before the first await, so two callers racing here share one process.
+    if (this.ready) return this.ready;
     this.bin = bin;
     this.ready = (async () => {
-      const proc = spawn(bin, this.spawnArgs, { cwd: os.homedir(), env: { ...process.env }, stdio: ['pipe', 'pipe', 'pipe'] });
-      this.proc = proc;
-      this.stdoutBuf = '';
-      this.stderrTail = '';
-      proc.stdout?.on('data', (chunk: Buffer) => {
-        this.stdoutBuf += chunk.toString('utf8');
-        let nl: number;
-        while ((nl = this.stdoutBuf.indexOf('\n')) >= 0) {
-          const line = this.stdoutBuf.slice(0, nl).replace(/\r$/, '');
-          this.stdoutBuf = this.stdoutBuf.slice(nl + 1);
-          if (line.trim()) this.handleLine(line);
-        }
+      const conn = await AcpConnection.open({
+        command: bin,
+        args: this.spawnArgs,
+        cwd: os.homedir(),
+        label: 'Grok',
+        onNotification: (method, params) => this.handleNotification(method, params),
+        onExit: (c, reason) => this.onExit(c, reason),
       });
-      proc.stderr?.on('data', (chunk: Buffer) => {
-        this.stderrTail = (this.stderrTail + chunk.toString('utf8')).slice(-2000);
-      });
-      proc.on('error', (err) => this.onExit(proc, err));
-      proc.on('close', () => this.onExit(proc));
-      const init = await this.request('initialize', {
-        protocolVersion: 1,
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-        clientInfo: { name: 'super-harness', version: '1' },
-      });
+      this.conn = conn;
+      const init = conn.init;
       const meta = asRecord(init._meta);
       const methods = (Array.isArray(init.authMethods) ? init.authMethods : []).map(asRecord);
       const methodId =
@@ -238,21 +187,16 @@ export class GrokAcpHost {
     try {
       await this.ready;
     } catch (err) {
+      this.ready = null;
       this.shutdown();
       throw err;
     }
   }
 
-  private onExit(proc: ChildProcess, err?: Error): void {
-    if (this.proc !== proc) return;
-    this.proc = null;
+  private onExit(conn: AcpConnection, reason: string): void {
+    if (this.conn !== conn) return;
+    this.conn = null;
     this.ready = null;
-    const reason = err?.message || this.stderrTail.trim().split('\n').pop() || 'grok exited';
-    for (const p of this.pending.values()) {
-      if (p.timer) clearTimeout(p.timer);
-      p.reject(new Error(reason));
-    }
-    this.pending.clear();
     for (const s of this.sessions.values()) {
       const hooks = s.hooks;
       if (hooks && s.inflight > 0) {
@@ -266,72 +210,9 @@ export class GrokAcpHost {
     this.idleTimer = null;
   }
 
-  private send(obj: Record<string, unknown>): void {
-    try {
-      this.proc?.stdin?.write(`${JSON.stringify({ jsonrpc: '2.0', ...obj })}\n`);
-    } catch {
-      // Host is closing; the exit handler settles everything.
-    }
-  }
-
-  private request(method: string, params: Record<string, unknown>, timeoutMs: number | null = RESPONSE_TIMEOUT_MS): Promise<Record<string, unknown>> {
-    const id = this.nextId++;
-    return new Promise((resolve, reject) => {
-      if (!this.proc) {
-        reject(new Error('Grok host is not running'));
-        return;
-      }
-      const timer =
-        timeoutMs === null
-          ? null
-          : setTimeout(() => {
-              this.pending.delete(id);
-              reject(new Error(`Grok did not answer ${method} within ${timeoutMs / 1000}s`));
-            }, timeoutMs);
-      this.pending.set(id, { method, resolve, reject, timer });
-      this.send({ id, method, params });
-    });
-  }
-
-  private handleLine(line: string): void {
-    let msg: Record<string, unknown>;
-    try {
-      msg = JSON.parse(line) as Record<string, unknown>;
-    } catch {
-      return;
-    }
-    const method = typeof msg.method === 'string' ? msg.method.replace(/^_/, '') : '';
-    if (!method && typeof msg.id === 'number') {
-      const p = this.pending.get(msg.id);
-      if (!p) return;
-      this.pending.delete(msg.id);
-      if (p.timer) clearTimeout(p.timer);
-      if (msg.error) {
-        const e = asRecord(msg.error);
-        const data = typeof e.data === 'string' ? `: ${e.data}` : '';
-        p.reject(new Error(`${String(e.message ?? 'error')}${data}`));
-      } else p.resolve(asRecord(msg.result));
-      return;
-    }
-    if (method && msg.id !== undefined) {
-      this.answerServerRequest(msg.id, method, asRecord(msg.params));
-      return;
-    }
-    if (method) this.handleNotification(method, asRecord(msg.params));
-  }
-
-  /** Grok asks the client: permission prompts are allowed once, everything else declined. */
-  private answerServerRequest(id: unknown, method: string, params: Record<string, unknown>): void {
-    if (method === 'session/request_permission') {
-      const optionId = pickGrokPermissionOption(params);
-      if (optionId) {
-        this.send({ id, result: { outcome: { outcome: 'selected', optionId } } });
-        return;
-      }
-      this.send({ id, result: { outcome: { outcome: 'cancelled' } } });
-      return;
-    }
-    this.send({ id, error: { code: -32601, message: `Superharness does not handle ${method}` } });
+  private request(method: string, params: Record<string, unknown>, timeoutMs?: number | null): Promise<Record<string, unknown>> {
+    if (!this.conn) return Promise.reject(new Error('Grok host is not running'));
+    return this.conn.request(method, params, timeoutMs);
   }
 
   private handleNotification(method: string, params: Record<string, unknown>): void {
@@ -511,7 +392,7 @@ export class GrokAcpHost {
   ): Promise<'started' | 'steered' | 'queued'> {
     const s = this.sessions.get(nativeId);
     if (!s) throw new Error('Grok session is not open in Superharness');
-    const blocks = buildGrokPromptBlocks(text, attachments);
+    const blocks = buildAcpPromptBlocks(text, attachments);
     if (s.inflight > 0 && !opts?.queue) {
       await this.request('_x.ai/interject', { sessionId: nativeId, text, content: blocks });
       return 'steered';
@@ -566,8 +447,8 @@ export class GrokAcpHost {
 
   cancel(nativeId: string): boolean {
     const s = this.sessions.get(nativeId);
-    if (!s || s.inflight === 0 || !this.proc) return false;
-    this.send({ method: 'session/cancel', params: { sessionId: nativeId } });
+    if (!s || s.inflight === 0 || !this.conn) return false;
+    this.conn.notify('session/cancel', { sessionId: nativeId });
     return true;
   }
 
@@ -576,36 +457,23 @@ export class GrokAcpHost {
     const s = this.sessions.get(nativeId);
     if (!s || s.inflight > 0) return;
     this.sessions.delete(nativeId);
-    if (this.proc) void this.request('session/close', { sessionId: nativeId }).catch(() => undefined);
+    if (this.conn) void this.request('session/close', { sessionId: nativeId }).catch(() => undefined);
     if (this.sessions.size === 0) this.scheduleIdleClose();
   }
 
   /** Closes the host when nothing runs in it; returns how many open sessions it held. */
   closeIdle(): number {
-    if (!this.proc || this.activeTurnCount() > 0) return 0;
+    if (!this.conn || this.activeTurnCount() > 0) return 0;
     const n = this.sessions.size;
     this.shutdown();
     return Math.max(n, 1);
   }
 
   shutdown(): void {
-    const proc = this.proc;
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.idleTimer = null;
-    if (!proc) return;
-    try {
-      proc.stdin?.end();
-    } catch {
-      // ignore
-    }
-    setTimeout(() => {
-      try {
-        if (!proc.killed) proc.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
-    }, 2000).unref?.();
-    this.onExit(proc);
+    // Closing runs onExit right away, which settles open turns and forgets the sessions.
+    this.conn?.close();
   }
 }
 

@@ -10,19 +10,19 @@ import type { UnifiedSession } from '../src/shared/types';
 describe('harness order', () => {
   it('completes a saved order and ignores junk', () => {
     expect(normalizeHarnessOrder(undefined)).toEqual(DEFAULT_HARNESS_ORDER);
-    expect(normalizeHarnessOrder(['claude', 'bogus', 'claude', 'codex'])).toEqual(['claude', 'codex', 'antigravity', 'muse', 'pi', 'opencode', 'grok']);
+    expect(normalizeHarnessOrder(['claude', 'bogus', 'claude', 'codex'])).toEqual(['claude', 'codex', 'antigravity', 'muse', 'pi', 'opencode', 'grok', 'acp']);
   });
   it('moves a dragged harness onto the target position', () => {
-    expect(moveHarness([], 'muse', 'antigravity')).toEqual(['muse', 'antigravity', 'codex', 'claude', 'pi', 'opencode', 'grok']);
-    expect(moveHarness(['antigravity', 'codex', 'claude', 'muse'], 'antigravity', 'claude')).toEqual(['codex', 'claude', 'antigravity', 'muse', 'pi', 'opencode', 'grok']);
-    expect(moveHarness(['codex'], 'codex', 'codex')).toEqual(['codex', 'antigravity', 'claude', 'muse', 'pi', 'opencode', 'grok']);
+    expect(moveHarness([], 'muse', 'antigravity')).toEqual(['muse', 'antigravity', 'codex', 'claude', 'pi', 'opencode', 'grok', 'acp']);
+    expect(moveHarness(['antigravity', 'codex', 'claude', 'muse'], 'antigravity', 'claude')).toEqual(['codex', 'claude', 'antigravity', 'muse', 'pi', 'opencode', 'grok', 'acp']);
+    expect(moveHarness(['codex'], 'codex', 'codex')).toEqual(['codex', 'antigravity', 'claude', 'muse', 'pi', 'opencode', 'grok', 'acp']);
   });
   it('appends Pi to an order saved before Pi existed, and lets it be dragged', () => {
-    expect(normalizeHarnessOrder(['muse', 'claude', 'codex', 'antigravity'])).toEqual(['muse', 'claude', 'codex', 'antigravity', 'pi', 'opencode', 'grok']);
-    expect(moveHarness(['muse', 'claude', 'codex', 'antigravity'], 'pi', 'muse')).toEqual(['pi', 'muse', 'claude', 'codex', 'antigravity', 'opencode', 'grok']);
+    expect(normalizeHarnessOrder(['muse', 'claude', 'codex', 'antigravity'])).toEqual(['muse', 'claude', 'codex', 'antigravity', 'pi', 'opencode', 'grok', 'acp']);
+    expect(moveHarness(['muse', 'claude', 'codex', 'antigravity'], 'pi', 'muse')).toEqual(['pi', 'muse', 'claude', 'codex', 'antigravity', 'opencode', 'grok', 'acp']);
   });
   it('appends Grok to an order saved before Grok existed', () => {
-    expect(normalizeHarnessOrder(['pi', 'muse', 'claude', 'codex', 'antigravity', 'opencode'])).toEqual(['pi', 'muse', 'claude', 'codex', 'antigravity', 'opencode', 'grok']);
+    expect(normalizeHarnessOrder(['pi', 'muse', 'claude', 'codex', 'antigravity', 'opencode'])).toEqual(['pi', 'muse', 'claude', 'codex', 'antigravity', 'opencode', 'grok', 'acp']);
   });
   it('orders the All view harness sections by the saved order', () => {
     const s = (id: string, g: string) =>

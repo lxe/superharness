@@ -129,7 +129,7 @@ const BASE_SETTINGS: SuperHarnessSettings = {
   sidebarGroupBy: 'native',
   showArchived: false,
   showHidden: false,
-  enabledHarnesses: { codex: true, claude: true, antigravity: true, muse: true, pi: true, opencode: true, grok: true },
+  enabledHarnesses: { codex: true, claude: true, antigravity: true, muse: true, pi: true, opencode: true, grok: true, acp: true },
   master: { harness: 'claude', model: '', cwd: '~', autoApplyActions: true },
   defaultNewSessionCwd: '~',
   apps: {

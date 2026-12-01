@@ -9,6 +9,7 @@ export const HARNESS_TITLES: Record<HarnessGroup, string> = {
   pi: 'Pi',
   opencode: 'OpenCode',
   grok: 'Grok',
+  acp: 'ACP agents',
 };
 
 export function isHarnessGroup(v: unknown): v is HarnessGroup {

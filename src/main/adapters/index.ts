@@ -1,3 +1,4 @@
+import { createAcpDriver } from './acpAdapter';
 import { createAntigravityDriver } from './antigravityAdapter';
 import { createClaudeDriver } from './claudeAdapter';
 import { createCodexDriver } from './codexAdapter';
@@ -22,5 +23,6 @@ export function createDefaultDrivers(): HarnessDriver[] {
     createPiDriver(),
     createOpencodeDriver(),
     createGrokDriver(),
+    createAcpDriver(),
   ];
 }

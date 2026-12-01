@@ -30,6 +30,7 @@ export function harnessGroupForStartRequest(harness: StartSessionRequest['harnes
     case 'pi':
     case 'opencode':
     case 'grok':
+    case 'acp':
       return harness;
     case 'claude-tmux':
     case 'claude-cli':

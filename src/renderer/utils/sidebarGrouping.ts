@@ -15,7 +15,8 @@ export type SidebarFilterTab =
   | 'muse'
   | 'pi'
   | 'opencode'
-  | 'grok';
+  | 'grok'
+  | 'acp';
 
 export interface SubSection {
   id: string;
@@ -132,7 +133,8 @@ export function isSingleHarnessFilter(filter: SidebarFilterTab): filter is Harne
     filter === 'muse' ||
     filter === 'pi' ||
     filter === 'opencode' ||
-    filter === 'grok'
+    filter === 'grok' ||
+    filter === 'acp'
   );
 }
 
@@ -144,6 +146,7 @@ const HARNESS_DEFS: Array<{ id: HarnessGroup; label: string }> = [
   { id: 'pi', label: 'Pi' },
   { id: 'opencode', label: 'OpenCode' },
   { id: 'grok', label: 'Grok' },
+  { id: 'acp', label: 'ACP agents' },
 ];
 
 /** Default harness order; lxe can rearrange it (settings.harnessOrder). */
