@@ -112,6 +112,7 @@ describe('Sidebar child thread grouping and expansion', () => {
     parentSessionId: parent.id,
     status: 'running',
     isLive: true,
+    createdAt: 2000,
     updatedAt: 4000,
   });
   const childIdle = makeSession({
@@ -120,12 +121,13 @@ describe('Sidebar child thread grouping and expansion', () => {
     isSubagent: true,
     parentSessionId: parent.id,
     status: 'idle',
+    createdAt: 1000,
     updatedAt: 6000,
   });
 
-  it('groups child threads under their parent with running children sorted first', () => {
-    const map = buildChildSessionsMap([parent, childIdle, childRunning]);
-    expect(map.get(parent.id)?.map((s) => s.id)).toEqual([childRunning.id, childIdle.id]);
+  it('groups child threads under their parent in stable creation order without rearranging on status/sort', () => {
+    const map = buildChildSessionsMap([parent, childRunning, childIdle]);
+    expect(map.get(parent.id)?.map((s) => s.id)).toEqual([childIdle.id, childRunning.id]);
   });
 
   it('auto-expands parents with <=3 children, running/unread/active children, and respects manual collapse', () => {

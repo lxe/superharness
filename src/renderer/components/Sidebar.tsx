@@ -1803,7 +1803,7 @@ export const Sidebar: React.FC<Props> = React.memo(({
         {parentRow}
         <div
           data-child-threads-for={s.id}
-          className="ml-5 pb-0.5 space-y-0.5"
+          className="pb-0.5 space-y-0.5"
         >
           {children.map((child) =>
             renamingId === child.id ? (
@@ -1830,7 +1830,9 @@ export const Sidebar: React.FC<Props> = React.memo(({
                 isPrimary={activeSessionId === child.id}
                 isSplit={splitSessionId === child.id}
                 isMultiSelected={selectedIds.has(child.id)}
-                isBeingDragged={Boolean(activeDrag?.sessions.some((d) => d.id === child.id))}
+                isBeingDragged={Boolean(
+                  activeDrag?.sessions.some((d) => d.id === s.id || d.id === child.id)
+                )}
                 workingTone={resolveHarnessOrbTone(child.harnessGroup, usage)}
                 apiRef={rowApiRef}
                 showSummary={showListSummaries}

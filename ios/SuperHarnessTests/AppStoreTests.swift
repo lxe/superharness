@@ -2301,6 +2301,7 @@ final class AppStoreTests: XCTestCase {
             projectName: "agent-browser",
             status: .running,
             isLive: true,
+            createdAt: 2000,
             updatedAt: 4000,
             isSubagent: true,
             parentSessionId: parent.id
@@ -2315,20 +2316,21 @@ final class AppStoreTests: XCTestCase {
             projectName: "agent-browser",
             status: .idle,
             isLive: false,
+            createdAt: 1000,
             updatedAt: 6000,
             isSubagent: true,
             parentSessionId: parent.id
         )
 
-        store.sessions = [parent, idleChild, runningChild]
+        store.sessions = [parent, runningChild, idleChild]
 
         // Subagents must not appear as top-level rows or inflate top-level counts.
         XCTAssertEqual(store.filteredNonMasterSessions.map(\.id), [parent.id])
         XCTAssertEqual(store.activeCount(for: .antigravity), 1)
 
-        // Child threads nest under their parent with busy children ordered first.
+        // Child threads nest under their parent in stable creation order (never rearranging on busy/sort).
         let children = store.childSessions(for: parent.id)
-        XCTAssertEqual(children.map(\.id), [runningChild.id, idleChild.id])
+        XCTAssertEqual(children.map(\.id), [idleChild.id, runningChild.id])
         XCTAssertEqual(store.parentSession(for: runningChild)?.id, parent.id)
 
         // Section working shimmer propagates when a nested child thread is busy.

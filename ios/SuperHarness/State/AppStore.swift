@@ -1954,10 +1954,8 @@ public final class AppStore {
         }
         for key in map.keys {
             map[key]?.sort { a, b in
-                let aBusy = isSessionBusy(a.id)
-                let bBusy = isSessionBusy(b.id)
-                if aBusy != bBusy { return aBusy }
-                return a.updatedAt > b.updatedAt
+                if a.createdAt != b.createdAt { return a.createdAt < b.createdAt }
+                return a.id < b.id
             }
         }
         return map

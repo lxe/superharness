@@ -267,10 +267,8 @@ export function buildChildSessionsMap(
   }
   for (const list of map.values()) {
     list.sort((a, b) => {
-      const aRun = a.status === 'running' ? 1 : 0;
-      const bRun = b.status === 'running' ? 1 : 0;
-      if (aRun !== bRun) return bRun - aRun;
-      return b.updatedAt - a.updatedAt;
+      if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+      return a.id.localeCompare(b.id);
     });
   }
   return map;

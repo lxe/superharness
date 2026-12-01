@@ -600,8 +600,7 @@ public struct SessionListView: View {
                                             )
                                             .equatable()
                                             .environment(\.shListTextScale, store.listTextSize.scale)
-                                            .padding(.leading, 10)
-                                            .padding(.trailing, 8)
+                                            .padding(.horizontal, 8)
                                             .padding(.vertical, 7)
                                             .contentShape(RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous))
                                         }
@@ -609,7 +608,6 @@ public struct SessionListView: View {
                                         .accessibilityIdentifier("row.child.\(child.id)")
                                     }
                                 }
-                                .padding(.leading, 18)
                             }
                             .modifier(PinnedRowFrameReporter(sessionId: session.id) { frame in
                                 pinnedRowFrameBox.frames[session.id] = frame
@@ -1087,15 +1085,14 @@ public struct SessionListView: View {
             )
             .equatable()
             .environment(\.shListTextScale, store.listTextSize.scale)
-            .padding(.leading, 10)
-            .padding(.trailing, 8)
+            .padding(.horizontal, 8)
             .padding(.vertical, 7)
             .contentShape(RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous))
             .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous))
         }
         .buttonStyle(SHRowTapButtonStyle(isSelected: isSelected))
         .accessibilityIdentifier("row.child.\(child.id)")
-        .listRowInsets(EdgeInsets(top: 1, leading: 26, bottom: isLastChild ? 6 : 1, trailing: 12))
+        .listRowInsets(EdgeInsets(top: 1, leading: 12, bottom: isLastChild ? 6 : 1, trailing: 12))
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
         .contextMenu {
@@ -2247,7 +2244,6 @@ struct ChildSessionListRow: View, Equatable {
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
-                .padding(.leading, 16 * scale)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
