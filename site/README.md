@@ -18,9 +18,9 @@ node build.mjs   # fills in the shared header, footer and App Store badge, write
 
 ## App Store link
 
-`APP_STORE_URL` at the top of `build.mjs` is empty while the app is in review, so
-the badge reads "Coming soon to the App Store" and links nowhere. When the app is
-live, set it to `https://apps.apple.com/app/id6839728222` and run `./deploy.sh`.
+`APP_STORE_URL` at the top of `build.mjs` points at the App Store listing
+(`https://apps.apple.com/app/id6839728222`); the build fills it into the badge on
+every page. Left empty, the badge reads "Coming soon to the App Store".
 
 ## Hosting
 

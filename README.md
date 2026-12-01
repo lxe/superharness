@@ -1,7 +1,8 @@
 <div align="center">
   <img src="./resources/icon.png" alt="Superharness" width="104" height="104" />
   <h1>Superharness</h1>
-  <p><strong>The unified multiplexer for all your coding harnesses and ADEs.</strong></p>
+  <p><strong>All your coding agents in one superapp.</strong></p>
+  <p><a href="https://superharness.tech">superharness.tech</a></p>
 </div>
 
 <p align="center">
@@ -9,9 +10,9 @@
 </p>
 
 > [!WARNING]
-> **Alpha software for personal use.** Superharness is an active personal project built for my own Linux + macOS + iOS multi-agent workflow. Expect breaking changes, rough edges, and no stability guarantees.
+> **Alpha software.** Expect rough edges and breaking changes.
 
-## iPhoneApp
+## iPhone and iPad app
 
 <p align="center">
   <img src="./docs/screenshots/ios-sessions-demo.png" alt="Superharness iOS Session List (Demo Mode)" width="34%" />
@@ -19,36 +20,46 @@
   <img src="./docs/screenshots/ios-chat-demo.png" alt="Superharness iOS Chat Transcript (Demo Mode)" width="34%" />
 </p>
 
-## Supported Harnesses
+<p align="center"><a href="https://apps.apple.com/app/id6839728222">Download on the App Store</a></p>
 
-Superharness is **non-destructive** — each harness keeps its own transcripts, auth, and sandboxes while Superharness unifies them under one interface.
+## Supported harnesses
 
-- **OpenAI Codex** — Desktop, app-server daemon, and CLI
-- **Claude** — Desktop, Claude Code CLI, `tmux` sessions, and remote SSH hosts
-- **Google Antigravity** — Desktop, CLI, and remote SSH hosts
-- **Meta Muse** — Local Muse sessions and usage quotas
-- **Pi** — Local `pi-coding-agent` sessions
+Superharness takes over the sessions you already have. Each harness keeps its own transcripts, sign-in and sandboxes; Superharness reads them, and sends your messages through the harness's own app, server or CLI.
+
+| Harness | What Superharness sees and drives |
+|---|---|
+| **OpenAI Codex** | Desktop app, CLI and app-server threads, plus Codex threads on your other machines |
+| **Claude** | Claude Desktop, Claude Code in `tmux` or headless, and Claude sessions on remote SSH hosts |
+| **Google Antigravity** | Desktop app and `agy` CLI, locally and on remote SSH hosts |
+| **Meta Muse** | Terminal and headless Muse sessions, with usage quotas |
+| **Pi** | `pi-coding-agent` sessions |
+| **OpenCode** | Sessions on OpenCode's background server |
+| **Grok Build** | xAI's `grok` CLI sessions |
 
 ## Features
 
-- **Unified transcripts**: Thinking traces, shell commands, coalesced file-change lists, tool calls, interactive questions, and attachments render in one consistent obsidian UI.
-- **2-up Split View & live `tmux` mirror**: Monitor two sessions side by side or flip any `tmux`-backed Claude thread into a live terminal view.
-- **Master Orchestrator**: A built-in orchestrator thread that can inspect active sessions, dispatch prompts across harnesses, and organize your workspace.
-- **Message queueing**: Queue follow-up prompts while any harness is working, with edit, reorder, and send-now controls.
-- **One-line summaries & session telemetry**: Automatic one-line thread summaries on mobile rows and desktop hover, plus per-thread context usage, tokens, and estimated cost.
-- **Live quota gauges**: Radial quota rings across every enabled harness with working activity shimmer, spend history, and pace indicators.
-- **Shared organization**: Drag to reorder harnesses, drag any chat to pin it, group by harness, project, or folder, and keep pin order synced between Desktop and iOS.
-- **Voice dictation**: Built-in speech-to-text dictation right in the composer on both Desktop and iOS, with a live audio meter, configurable hotkey, a zero-Python built-in local Whisper server powered by [`whisperd`](https://github.com/lxe/whisperd) (auto-detected CUDA, Vulkan, Metal, or CPU with direct model downloads — ~50–80 ms end-to-end on RTX 5090, [benchmarks](https://github.com/lxe/whisperd#benchmarks)), and optional external OpenAI-compatible servers.
-- **Feature-rich native iOS companion**: Mirrors everything your desktop sees in real time — live transcripts, diffs, tool calls, quota gauges, folders, and synced pin order — complete with APNs push notifications when agents finish or need input, file & photo uploads, voice dictation, QR / LAN / Tailscale pairing, Liquid Glass UI, and offline Demo Mode.
-- **Remote SSH mirroring**: Mirror Claude and Antigravity sessions running on another machine directly into your sidebar and phone.
+- **Unified transcripts**: thinking, shell commands, file changes, tool calls, questions and attachments render the same way for every harness.
+- **Split view and live `tmux`**: two chats side by side, and any `tmux`-backed Claude chat as a live terminal.
+- **Master Orchestrator**: a built-in chat that can read your sessions, send prompts to any harness and organize the workspace.
+- **Fork a chat** with the harness's own fork (Codex, Claude, Muse, Pi, OpenCode, Grok) from the right-click or long-press menu. The fork opens right away and marks where it split off; forks made in the harness itself show up the same way.
+- **Message queueing**: queue follow-ups while an agent works; edit, reorder or send them now.
+- **What the agent is doing**: the working row names the current step ("Editing App.tsx", "Running npm test"), and a chat whose turn ended but still runs a background task shows a clock.
+- **Summaries and telemetry**: one-line summaries per thread (optionally under each desktop row), how long ago each thread changed, context use, tokens and estimated cost.
+- **Quota gauges**: usage rings for every harness, with spend history and pace.
+- **Shared organization**: pins, folders, harness sections and order, synced between desktop and phone. Move a chat to another folder or to one of its harness's own sections.
+- **Voice dictation** on desktop and iOS, with push to talk (Caps Lock by default). It runs locally through [`whisperd`](https://github.com/lxe/whisperd), a Whisper server built for Superharness (CUDA, Vulkan, Metal or CPU; about 50–80 ms end to end on an RTX 5090, [benchmarks](https://github.com/lxe/whisperd#benchmarks)), or through any OpenAI-compatible server.
+- **Notifications**: desktop notifications while the window is in the background, and phone pushes when an agent finishes or needs input. Phone pushes can wait while you're at the computer.
+- **iPhone and iPad app**: a full client, not a viewer. Live transcripts, replies, new chats, forks, attachments, dictation (including CarPlay), quota gauges, several paired computers, and a demo mode that works offline. Pair by QR code, nearby list or address; the built-in Tailcat tunnel reaches your computer from anywhere without a VPN account.
+- **Remote machines**: Claude and Antigravity sessions on SSH hosts, and Codex threads on your other computers, appear in the sidebar and on the phone.
+- **Command line and MCP**: the `superharness` command lists, reads, sends to and starts chats from any terminal; the bundled MCP server gives any harness the same control.
 
-## Getting Started
+## Getting started
 
-### Desktop App
+### Desktop app
 
-Download a prebuilt installer for **Linux** (`.AppImage`, `.deb`), **macOS** (Apple Silicon & Intel `.dmg`/`.zip`), or **Windows** (`.exe`) from [GitHub Releases](https://github.com/lxe/superharness/releases) (or Actions artifacts).
+Download an installer for **macOS** (Apple silicon and Intel, signed and notarized), **Linux** (`.AppImage`, `.deb`) or **Windows** (`.exe`) from [GitHub Releases](https://github.com/lxe/superharness/releases/latest).
 
-Or run from source (requires Node.js 20+ and at least one supported harness installed locally):
+Or run from source with Node.js 22 and at least one supported harness installed:
 
 ```bash
 git clone https://github.com/lxe/superharness.git
@@ -57,13 +68,26 @@ npm install
 npm start
 ```
 
-### iOS Companion
+`npm run typecheck` and `npm test` are what CI runs on every push and pull request.
 
-1. Open `ios/SuperHarness.xcodeproj` in Xcode (iOS 18+ / Xcode 26 for Liquid Glass).
-2. Select your Apple Developer signing team and run on Simulator or device.
-3. Pair with your desktop via **Settings → Mobile Access** (QR code or LAN/Tailscale), or try the app offline under **Settings → Developer → Demo Mode**.
+### iPhone and iPad
 
-For module boundaries, protocols, and developer scripts, see [ARCHITECTURE.md](./ARCHITECTURE.md).
+Install [Superharness from the App Store](https://apps.apple.com/app/id6839728222), then in the desktop app open **Settings → Mobile** and scan the pairing code. To build it yourself, open `ios/SuperHarness.xcodeproj` (generated from `ios/project.yml` by XcodeGen) in Xcode 26, pick your signing team and run. **Settings → General → Demo Mode** shows the app with sample data and no computer.
+
+### Command line
+
+From a source checkout, `npm run build:main && npm link` puts `superharness` on your PATH. With the desktop app running:
+
+```bash
+superharness sessions [query]           # list chats across every harness
+superharness read <sessionId>           # print a chat's recent messages
+superharness send <sessionId> "message" # reply (reads stdin when no message)
+superharness start claude-tmux "prompt" --cwd ~/project
+```
+
+The app writes its local API address and token to `~/.config/super-harness/control.json` (readable only by you) while it runs.
+
+For how it fits together, see [ARCHITECTURE.md](./ARCHITECTURE.md); for the iOS app, [ios/IOS_ARCHITECTURE.md](./ios/IOS_ARCHITECTURE.md).
 
 ## License
 

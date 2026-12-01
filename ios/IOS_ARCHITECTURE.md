@@ -1,79 +1,35 @@
-# Superharness — Native iOS App Architecture (`ios/`)
+# Superharness — iOS App Architecture (`ios/`)
 
-## 1. Repository & Branch Isolation Rules
-- **Branch**: `feat/ios-app` (branched from `origin/main`).
-- **Strict boundary**: All iOS work MUST live strictly inside `ios/`. Do **not** modify `src/`, `tests/`, `package.json`, or root config files on this branch — the Linux desktop Superharness MVP session actively pushes rapid commits to `main`. Keeping all iOS files inside `ios/` guarantees zero merge conflicts and clean `rsync` / `git rebase origin/main` updates.
-- **Reference files** (read-only on MacBook, kept fresh via `rsync` from Linux):
-  - `ARCHITECTURE.md`
-  - `src/shared/types.ts` (canonical data schema)
-  - `src/renderer/ui/tokens.css` (canonical obsidian palette & typography tokens)
-  - `src/main/services/controlServer.ts` (HTTP + SSE API)
-  - `src/renderer/components/` (feature parity reference — adapt UX natively for iOS rather than cloning desktop chrome!)
+The iPhone and iPad app (`com.lxe.superharness`, iOS 18+) is a native SwiftUI client for the desktop app. It is a full client, not a viewer: it reads and replies to chats, starts and forks them, organizes them, dictates, and shows usage, for one or more paired computers. It is on the [App Store](https://apps.apple.com/app/id6839728222).
 
-## 2. Product Philosophy (Native iOS, Same Baseline Feature Set)
-Superharness on iOS is a **true native SwiftUI mobile companion** (iPhone-first, iPad `NavigationSplitView` aware) — **not** a shrunk desktop sidebar:
-- **Calm Obsidian Visual Language**: Uses exact tokens from `src/renderer/ui/tokens.css`:
-  - Surfaces: code `#101114`, rail `#111215`, canvas `#16171b`, subtle `#181a1f`, popover `#1a1c22`, raised `#1f2128`, bubble `#23252c`
-  - Ink: primary `#f1f3f7`, secondary `#c8ccd6`, muted `#8b909e`, faint `#5f6472`
-  - Harness Brand Accents: Antigravity `#60a5fa`, Codex `#10a37f`, Claude `#d97757`, Master `#818cf8`
-  - Semantic: success `#34d399`, warning `#fbbf24`, danger `#fb7185`
-- **Native iOS Ergonomics**:
-  - Bottom-reachable composer & primary actions, thumb-friendly swipe actions (Pin / Pin-to-Top / Archive / Hide), pull-to-refresh, native `.searchable`, native sheets (`.presentationDetents`), haptic feedback, `PhotosPicker` for image attachments, and `Charts` for 7-day usage spend.
-  - Dual **Live Host Mode** (connects over Tailscale/LAN to Linux Superharness `ControlServer` HTTP + SSE with Keychain-stored Bearer token) and **Demo Mode** (rich realistic offline fixtures for Master, Antigravity, Codex, and Claude so every view & interaction works immediately in Simulator and previews).
+The desktop app stays the source of truth. The phone never talks to a harness directly; everything goes through the desktop's phone API, described in [MOBILE_API_CONTRACT.md](./MOBILE_API_CONTRACT.md). Shared data types mirror `src/shared/types.ts` in `Models/UnifiedModels.swift`; decoding is lenient, so a newer desktop's extra fields never break an older app.
 
-## 3. Baseline Feature Parity Checklist
-1. **Unified Session Inbox (`SessionListView`)**:
-   - Master Orchestrator row pinned at top
-   - Globally pinned chats (`pinnedToTop`) above harness sections
-   - Horizontal harness switcher pills (`All`, `Antigravity`, `Codex`, `Claude`) with live primary quota progress bar + quick `+` new-chat button per harness
-   - Live working spinners, unread/active badges, search/filter, grouping selector (`Native`, `Harness`, `Project`, `Folders`, `Recent`), swipe actions (Pin, Archive, Hide)
-2. **Coalesced Transcript & Live Activity (`SessionDetailView` + `CoalescedBlockViews`)**:
-   - Canonical `UnifiedMessage[]` and every `UnifiedBlock` variant: `text` (Markdown + copyable code blocks), `image` (thumbnails + full-screen zoomable lightbox), `thinking` (collapsible disclosure), `command` (terminal card with cwd, exit code badge, duration, expandable output), `file_change` (colorized unified diff viewer), `tool_call` (MCP/function card), `web_search`, interactive `question` (tappable option chips that send answer), and `notice`.
-   - Collapsed trace group for consecutive tool/thinking/command steps.
-   - Sticky **Live Activity Bar** (`focus`, checklist `steps`, `runningTasks` pills) and **Queued Messages Tray**.
-3. **Smart Mobile Composer (`ComposerView`)**:
-   - Multi-line auto-expanding text field + `PhotosPicker` image attachment strip.
-   - **Stop (`■`) replaces Send (`↑`)** in the same circular slot while `isWorking || isStreaming`; if user starts typing a follow-up while working, smoothly switches to **Queue (`↑`)**, then returns to **Stop** once submitted.
-4. **New Session Sheet (`NewSessionSheet`)**:
-   - Harness selector (`antigravity`, `codex`, `claude-cli`, `claude-tmux`), Project/CWD picker, Model picker, **Thinking / Reasoning Effort** selector (mirroring desktop commit `67aead5`), optional remote-control / tmux name.
-5. **Hero-Limit Usage Quota Sheet (`UsageSheetView`)**:
-   - Follows desktop redesign (`2961d79`): hierarchy before decoration — most-constrained limit promoted to bold `28pt` hero headline, `+X% today · on pace for Y%`, vertical **pace tick** on progress bar, exact reset time, progressive disclosure for secondary windows, and boxless 7-day spend trend (`Swift Charts`).
-6. **Host Connection & Harness Controls (`HostConnectionSheet`)**:
-   - Configure host URL (Tailscale e.g. `http://100.64.0.10:47890` or LAN `http://192.168.1.10:47890`), Bearer token (Keychain), connection health test, Demo Mode toggle, detected harnesses list with `start_remote` / `stop_remote` actions.
+## Connecting to a computer
 
-## 4. Xcode Project Structure (`ios/`)
-Generated reproducibly via `xcodegen generate` from `ios/project.yml`:
-```text
-ios/
-  IOS_ARCHITECTURE.md
-  MOBILE_API_CONTRACT.md
-  project.yml
-  scripts/
-    sync-from-linux.sh
-  SuperHarness/
-    App/SuperHarnessApp.swift
-    Theme/DesignTokens.swift
-    Models/UnifiedModels.swift
-    Networking/
-      SuperHarnessClient.swift
-      SSEClient.swift
-      KeychainStore.swift
-      MockSuperHarnessClient.swift
-    State/AppStore.swift
-    Views/
-      RootView.swift
-      SessionListView.swift
-      SessionDetailView.swift
-      ComposerView.swift
-      LiveStepsBarView.swift
-      QueuedMessagesTrayView.swift
-      Blocks/CoalescedBlockViews.swift
-      Draft/NewSessionSheet.swift
-      Usage/UsageSheetView.swift
-      Settings/HostConnectionSheet.swift
-    Resources/Assets.xcassets/
-  SuperHarnessTests/
-    UnifiedModelsTests.swift
-    SSEParserTests.swift
-    AppStoreTests.swift
-```
+- **Pairing** (`Views/Pairing/PairingView.swift`, `Networking/PairingClient.swift`): scan the QR code from desktop **Settings → Mobile**, pick a computer from the nearby list (Bonjour, `Networking/DesktopBrowser.swift`), or type an address, then enter the 6-digit code the desktop shows. Pairing returns a per-phone token, kept in the Keychain (`Networking/KeychainStore.swift`).
+- **Several computers** (`Models/PairedMachine.swift`): each paired computer is remembered with its token and addresses; the list switches between them.
+- **Transport**: Tailscale when the phone is on the same tailnet, else the Tailcat tunnel (the default), else the local network. Tailcat runs through `Networking/TailcatTunnel.swift` on top of `Packages/TailcatKit`, a Swift wrapper around the `CTailcat.xcframework` built by `scripts/build-tailcat-xcframework.sh`, and reaches the computer over Tailscale's relays without a Tailscale account.
+- **Live updates** (`Networking/SSEClient.swift`): one server-sent event stream with sequence IDs and replay; a gap triggers a full resync from `/api/bootstrap`. A dropped stream or an undecodable response is logged (and sent to the desktop's log through `/api/client-log`) but doesn't mark the computer offline.
+- **Push** (`Networking/PushManager.swift`): the app registers its APNs token with the desktop, which notifies it through the push relay when an agent finishes or needs input.
+
+## App structure
+
+| Area | Files | What it does |
+|---|---|---|
+| State | `State/AppStore.swift` | One observable store: sessions, transcripts, usage, settings, connection state; every action the views call |
+| Networking | `Networking/SuperHarnessClient.swift`, `MockSuperHarnessClient.swift` | HTTP client for the phone API; the mock backs Demo Mode and UI tests |
+| Chat list | `Views/SessionListView.swift` | Harness bar (a centered pill, wrapping into rows past five harnesses), sections, pins, folders, search, swipe and long-press menus (pin, move to folder or section, fork, archive), working shimmer and background-task clock |
+| Chat | `Views/SessionDetailView.swift`, `Blocks/CoalescedBlockViews.swift`, `LiveStepsBarView.swift`, `QueuedMessagesTrayView.swift` | Transcript blocks (text, images, thinking, commands, diffs, tool calls, questions, notices), live activity, queued messages, fork marker |
+| Composer | `Views/ComposerView.swift`, `Networking/DictationController.swift` | Text, photo and file attachments, dictation (also in CarPlay), send, queue and stop in one button |
+| New chat | `Views/Draft/NewSessionSheet.swift`, `DraftChatView.swift` | Harness, folder, model and effort pickers |
+| Usage | `Views/Usage/UsageSheetView.swift` | Quota gauges, pace and 7-day spend |
+| Settings | `Views/Settings/HostConnectionSheet.swift` | Connections, Harnesses, Appearance, General (notifications, Demo Mode, developer) |
+| Design | `Theme/DesignTokens.swift`, `DesignSystem/` | Colors and type from the desktop's `src/renderer/ui/tokens.css`, shared primitives, Markdown renderer |
+
+## Building and testing
+
+`project.yml` generates `SuperHarness.xcodeproj` with XcodeGen. Bump the version in `MARKETING_VERSION` there and in the generated project.
+
+- `SuperHarnessTests/`: models, SSE parsing, pairing, Tailcat transport, Markdown, store logic.
+- `SuperHarnessUITests/`: screenshot tests for the website and menus (Demo Mode), plus `LiveE2ETests` against a running desktop.
+- `scripts/publish-ota.sh`: ad-hoc build published for over-the-air install; `scripts/install-device.sh`: build and run on a connected iPhone; `scripts/sync-from-linux.sh`: copy the desktop sources to a Mac checkout without touching `ios/`.

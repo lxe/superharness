@@ -1,15 +1,15 @@
-# Superharness — Mobile HTTP & SSE API Contract (Sync Protocol v1)
+# Superharness — Mobile HTTP & SSE API Contract (Sync Protocol v2)
 
-This contract aligns the native iOS companion (`ios/`) with `src/main/services/controlServer.ts` on the Linux desktop host (`MOBILE_PROTOCOL_VERSION = 1`).
+The iOS app (`ios/`) talks to the desktop app's `src/main/services/controlServer.ts` (`MOBILE_PROTOCOL_VERSION = 2`) over the local network or the Tailcat tunnel.
 
-All requests send `Authorization: Bearer <token>` and `Accept: application/json` (except SSE `text/event-stream` and `/api/media` binary streams).
+Every request except pairing sends `Authorization: Bearer <token>` (the per-phone token issued at pairing) and `Accept: application/json` (except SSE `text/event-stream` and `/api/media` binary streams).
 
-## 1. Sync Protocol v1 Endpoints (Live on Desktop & iOS)
+## 1. Endpoints
 
 | Method & Path | Purpose | Request / Response |
 |---|---|---|
-| `GET /api/health` | Fast health & protocol probe | `{ ok, protocolVersion: 1, seq, uptimeMs }` |
-| `GET /api/bootstrap` | Cold-start & resync snapshot | `{ protocolVersion: 1, seq, harnesses, sessions, state, usage?, catalog? }` |
+| `GET /api/health` | Fast health & protocol probe | `{ ok, protocolVersion: 2, seq, uptimeMs }` |
+| `GET /api/bootstrap` | Cold-start & resync snapshot | `{ protocolVersion: 2, seq, harnesses, sessions, state, usage?, catalog? }` |
 | `GET /api/events?clientId=<id>` | Real-time SSE stream | Accepts `Last-Event-ID: <seq>` (or `?lastEventId=`) for replay from server 200-event ring buffer; emits `id: <seq>` on every frame, `: ping` keepalives every 25s, and cleans up `mobile:<clientId>` watch binding on disconnect |
 | `POST /api/watch` | Bind active phone thread to desktop `inotify` watcher (~65ms) | Body `{ clientId, sessionId: string \| null, limit?: 80 }` -> `{ ok, paneId, sessionId }` |
 | `GET /api/media?path=<encoded>` | Authenticated local screenshot/video streaming | Streams `.png/.jpg/.webp/.gif/.svg/.mp4/.m4v/.webm/.mov` with `Content-Type` and `Cache-Control: private, max-age=300` |
@@ -21,12 +21,25 @@ All requests send `Authorization: Bearer <token>` and `Accept: application/json`
 | `POST /api/send` | Send or queue message | Body `{ sessionId, message, attachments? }` -> `SendMessageResult` |
 | `POST /api/abort` | Abort active run | Body `{ sessionId }` -> `{ ok: boolean }` |
 | `POST /api/start` | Start new session | Body `StartSessionRequest` -> `{ ok, sessionId?, error? }` |
-| `POST /api/organize` | Pin, pin top, folder, reorder folders, rename, tag, hide | Body `{ actions: OrganizeAction[] }` -> `{ ok, folders }` |
+| `POST /api/organize` | Pin, pin top, folder, move to section, reorder, rename, tag, hide | Body `{ actions: OrganizeAction[] }` -> `{ ok, folders }` |
 | `POST /api/archive` | Archive session | Body `{ sessionId, killTmux? }` -> `{ ok, method?, error? }` |
 | `POST /api/settings` | Patch settings | Body `Partial<SuperHarnessSettings>` |
 | `POST /api/control-harness` | Start/stop remote control | Body `{ harness, action }` |
 | `POST /api/attachments` | Upload base64 image attachment | Body `{ dataUrl, filename? }` -> `ImageAttachment` |
 | `GET /api/files/preview?path=&startLine=&endLine=` | Preview workspace file | `FilePreviewData` |
+| `GET /api/pair/info`, `POST /api/pair` | Pairing (no token; phone listener only) | Pairing code in, per-phone token out |
+| `POST /api/unpair` | Phone unpairs itself | Same as Revoke on the desktop |
+| `POST /api/fork` | Fork a chat with its harness's own fork | Body `{ sessionId }` -> `ForkSessionResult` |
+| `POST /api/session-config` | Change a chat's model, effort or permission mode | Body `{ sessionId, model?, reasoningEffort?, permissionMode? }` |
+| `POST /api/sessions/read` | Mark a chat read or unread | Body `{ sessionId, unread }` |
+| `GET /api/folders` | List folders | `{ folders }` |
+| `GET /api/summaries`, `POST /api/summaries/refresh` | One-line thread summaries | Body `{ sessionIds?, force? }` |
+| `GET /api/harnesses/updates` | Installed vs latest harness versions | Per-harness update status |
+| `POST /api/dictate`, `GET /api/dictate/status` | Transcribe phone audio on the computer | Audio in, text out |
+| `POST /api/push/register`, `POST /api/push/test` | Register the phone for push; send a test push | Device token via the push relay |
+| `GET/POST /api/orchestrator/memory` | Master Orchestrator memory | Read or replace |
+| `POST /api/client-log` | Phone connection diagnostics, one line per state change | Written to the desktop's `restart.log` |
+| `POST /api/restart` | Restart the desktop app | |
 
 ## 2. SSE Events & Replay Semantics (`GET /api/events`)
 
@@ -36,7 +49,7 @@ All requests send `Authorization: Bearer <token>` and `Accept: application/json`
   - If `lastSeq + 1 < oldestBufferedSeq` (buffer gap), the server emits `event: resync_required` with `{ reason: "buffer_gap", lastSeq, currentSeq }`.
   - On `resync_required` or when iOS returns to foreground (`scenePhase == .active`), `AppStore.resync()` refreshes `/api/bootstrap`, reloads the active transcript, and re-registers `POST /api/watch`.
 - **Event types**:
-  - `connected`: `{ ok: true, protocolVersion: 1, seq }`
+  - `connected`: `{ ok: true, protocolVersion: 2, seq }`
   - `resync_required`: `{ reason, lastSeq, currentSeq }`
   - `stream`: `StreamEvent`
   - `transcript`: `SessionTranscriptResult`
@@ -44,8 +57,9 @@ All requests send `Authorization: Bearer <token>` and `Accept: application/json`
   - `usage`: `UsageSnapshot`
   - `state`: `SuperHarnessState`
 
-## 3. Graceful Degradation
-The iOS client remains backward-compatible with older hosts that do not yet expose Sync Protocol v1 endpoints:
+## 3. Older desktops
+The iOS app still works with desktops that predate these endpoints:
 - `GET /api/health` 404 falls back to `GET /api/harnesses`
 - `GET /api/bootstrap` 404 falls back to `GET /api/harnesses` + `GET /api/sessions`
-- `POST /api/watch`, `GET /api/usage`, `GET /api/catalog`, `POST /api/abort`, `POST /api/archive`, and `POST /api/attachments` degrade cleanly on 404.
+- Features new desktops announce per session are hidden when the field is missing (for example, Fork shows only when a session has `canFork: true`).
+- A response the app can't decode is logged and skipped; it never marks the computer offline.

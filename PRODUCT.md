@@ -10,11 +10,11 @@ The marketing site (`site/`) is web. The product itself is an Electron desktop a
 
 ## Users
 
-Developers who run several AI coding agents ("harnesses") at once (Codex, Claude Code, Antigravity, Muse, Pi), often across more than one machine, and who want to keep steering that work from one place, including from their phone when away from the desk. The first user is the author (lxe), who uses it daily across Linux, macOS and iOS.
+Developers who run several AI coding agents ("harnesses") at once (Codex, Claude Code, Antigravity, Muse, Pi, OpenCode, Grok Build), often across more than one machine, and who want to keep steering that work from one place, including from their phone when away from the desk. The first user is the author (lxe), who uses it daily across Linux, macOS and iOS.
 
 ## Product Purpose
 
-Superharness is one workspace for every coding agent you already run. It reads each harness's existing sessions and lets you read, reply to, steer and start them from the desktop app or the iOS app, with push notifications when an agent finishes or needs input. Success: a developer stops switching between five agent apps and can keep work moving from anywhere.
+Superharness is one workspace for every coding agent you already run. It reads each harness's existing sessions and lets you read, reply to, steer and start them from the desktop app or the iOS app, with push notifications when an agent finishes or needs input. Success: a developer stops switching between agent apps and can keep work moving from anywhere.
 
 ## Positioning
 
@@ -29,8 +29,8 @@ It takes over the sessions you already have. Superharness does not start its own
 
 ## Capabilities and Constraints
 
-- Supported harnesses: OpenAI Codex, Claude (Desktop, Claude Code, tmux, remote SSH), Google Antigravity, Meta Muse, Pi. Grok and OpenCode are pending (not yet supported; show as coming soon).
-- Features: unified transcripts, split view, live tmux view, Master Orchestrator, message queueing, quota gauges, one-line summaries, shared pin/folder organization synced to iOS, remote SSH mirroring, push notifications, attachments (photos, videos, files), demo mode, iPad layout.
+- Supported harnesses: OpenAI Codex (including Codex threads on other machines), Claude (Desktop, Claude Code, tmux, remote SSH), Google Antigravity, Meta Muse, Pi, OpenCode, Grok Build.
+- Features: unified transcripts, split view, live tmux view, Master Orchestrator, native fork for six harnesses, message queueing, quota gauges, one-line summaries, shared pin/folder/section organization synced to iOS, remote machines (SSH hosts and Codex remote machines), desktop and phone notifications, push-to-talk dictation, `superharness` command line and MCP server, attachments (photos, videos, files), demo mode, iPad layout, several paired computers per phone.
 - iOS app is live on the App Store: https://apps.apple.com/app/id6839728222 (released 2026-11-29).
 - Desktop downloads: GitHub releases at https://github.com/lxe/superharness/releases/latest. Open source, MIT.
 - Alpha software: expect rough edges and breaking changes.

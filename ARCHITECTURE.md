@@ -2,28 +2,32 @@
 
 ## 1. Core Principles
 
-Running multiple local AI coding harnesses simultaneously — **OpenAI Codex** (Desktop app + `app-server` daemon + CLI), **Claude** (Desktop + Code CLI + `tmux --remote-control`), **Google Antigravity** (Desktop + CLI), and **Meta Muse** (terminal TUI + headless `muse exec`) — creates fragmented windows, inconsistent tool/diff rendering, and no shared orchestration plane.
+People run several coding agents ("harnesses") at once: **OpenAI Codex**, **Claude**, **Google Antigravity**, **Meta Muse**, **Pi**, **OpenCode** and **Grok Build**. Each has its own window, transcript format and way of being driven, and nothing ties them together.
 
-**Superharness** solves this as a **non-destructive multiplexing chrome + control plane**:
-- Native harnesses remain the source of truth for their own transcripts, auth, sandboxes, and daemons.
-- Every harness integration lives behind a single cohesive **`HarnessDriver`** interface (`src/main/adapters/types.ts`) — keeping all harness-specific paths, SQLite schemas, JSONL formats, FS watch targets, and dispatch protocols cleanly encapsulated without unnecessary layers of abstraction.
-- All transcripts normalize into one **`UnifiedMessage[]` / `UnifiedBlock[]`** model and render through a shared obsidian design system (`src/renderer/ui/`).
+Superharness is a **non-destructive workspace and control plane** over them:
+- Each harness stays the source of truth for its own transcripts, sign-in, sandboxes and daemons. Superharness reads their storage and sends messages through each harness's own server, protocol or CLI.
+- Every integration sits behind one **`HarnessDriver`** interface (`src/main/adapters/types.ts`), which keeps harness-specific paths, SQLite schemas, JSONL formats, watch targets and dispatch protocols in one file per harness.
+- All transcripts normalize into one **`UnifiedMessage[]` / `UnifiedBlock[]`** model and render through one design system (`src/renderer/ui/`), on desktop and on iOS.
 
 ---
 
-## 2. Cohesive `HarnessDriver` Abstraction
+## 2. Harness drivers
 
-All four built-in drivers are registered once in `src/main/adapters/index.ts`:
+All seven drivers are registered in `src/main/adapters/index.ts`:
 
-| Capability | OpenAI Codex (`codexAdapter.ts`) | Claude (`claudeAdapter.ts`) | Google Antigravity (`antigravityAdapter.ts`) | Meta Muse (`museAdapter.ts`) |
-|---|---|---|---|---|
-| **Discovery** | `~/.codex/state_5.sqlite` + `.codex-global-state.json` + `ps` | `~/.claude/sessions/*.json` + `~/.config/Claude/claude-code-sessions/*` + `~/.claude/projects/*/*.jsonl` | `conversation_summaries.db` + `~/.gemini/antigravity{,-cli}/brain/*` | `~/.local/share/muse/session-index.db` (`sessions` table, epoch-µs timestamps) + `muse sessions --json` live registry; date-shard FS walk fallback |
-| **Transcripts** | Native app-server `thread/items/list` + `thread/queue/list` on the shared daemon (SQLite `thread_history_1` + rollout JSONL only as offline cold fallback) | Progressive UTF-8 tail-read JSONL with pre-`JSON.parse` telemetry filtering + `queue-operation` + `tmux capture-pane` | Progressive UTF-8 tail-read `transcript.jsonl` (`USER_INPUT`, `PLANNER_RESPONSE`, `GENERIC`, `ask_question`) | MSP `session/read` host-folded `Item[]` (inline/snapshot history) via `MuseMspClient`; progressive UTF-8 tail-read event-log `session.jsonl` only as fallback when no MSP host answers |
-| **Live Watch** | `state_5.sqlite`, `thread_history_1.sqlite(-wal)`, `queue_1.sqlite(-wal)`, today's rollout dir | `~/.claude/sessions/*.json`, project `.jsonl` dirs | `~/.gemini/antigravity{,-cli}/brain` & active `transcript.jsonl` | `session-index.db` in the Muse data dir, today's `sessions/YYYY/MM/DD` shard, active `session.jsonl` |
-| **Dispatch** | Native app-server `turn/start`/`turn/steer`/`turn/interrupt` + `thread/queue/add` on the managed daemon via `CodexAppServerClient` (daemon auto-started; no exec/queue-CLI fallback) | Desktop's own stream-json host protocol (persistent `--input-format stream-json` pool: `initialize`/`interrupt`/`set_model` control requests, `can_use_tool` answers, partial `stream_event` deltas) for owned/idle sessions; live tmux TUIs via hardened tmux typing (paste-buffer + transcript ack — no metadata-free native wire exists) | Native hub language-server Connect+JSON (`SendUserCascadeMessage`/`StartCascade` on the Desktop hub LS from `daemon/hub_*.json`) via `AntigravityLsClient`; `agy acp` only as the labelled separate-engine/CLI cold-resume fallback when no hub is live | Native MSP `turn/start` on the holding host: pooled `muse serve` (Super-Harness-hosted/resumed sessions) or `muse attach --stdio` (attachable hosts) via `MuseMspClient`; terminal-held sessions (`attachable:false`) dispatch by typing into their tmux pane when one is hosting the terminal (paste-buffer + transcript ack), else refuse honestly — no peer/exec fallback |
-| **Archive** | `codex archive <id>` | Claude Desktop `isArchived: true` or `tmux kill-session` | Superharness local archive | Superharness local archive (no native archive command) |
+| Harness | Discovery | Transcripts | Sending and steering | Fork | Archive |
+|---|---|---|---|---|---|
+| **Codex** (`codexAdapter.ts`) | `~/.codex/state_5.sqlite` + global state + `ps`; other machines via `services/remoteCodex.ts` | App-server `thread/items/list` + `thread/queue/list` (SQLite/rollout JSONL as offline fallback) | App-server `turn/start` / `turn/steer` / `turn/interrupt` / `thread/queue/add` via `CodexAppServerClient` | `thread/fork` | `codex` app-server archive |
+| **Claude** (`claudeAdapter.ts`) | `~/.claude/sessions/*.json` (busy/idle), Claude Desktop sessions, `~/.claude/projects/*/*.jsonl`; SSH hosts via `remoteClaude.ts` | Progressive tail-read JSONL, `queue-operation` records, `tmux capture-pane`; background tasks counted from the JSONL | Stream-json host pool (`claudeStreamClient.ts`) for headless sessions; tmux typing with transcript ack for live TUIs | `claude --resume --fork-session` | Claude Desktop `isArchived` or `tmux kill-session` |
+| **Antigravity** (`antigravityAdapter.ts`) | `conversation_summaries.db` + `~/.gemini/antigravity{,-cli}/brain/*`; SSH hosts via `remoteAntigravity.ts` | Tail-read `transcript.jsonl` | Desktop hub language server (`AntigravityLsClient`); `agy acp` as cold fallback | none (no native fork) | Superharness local archive |
+| **Muse** (`museAdapter.ts`) | `session-index.db` + `muse sessions --json` | MSP `session/read` via `MuseMspClient`; `session.jsonl` fallback | MSP `turn/start` on pooled `muse serve` or `muse attach --stdio`; tmux typing for terminal-held sessions | MSP `session/fork` | Superharness local archive |
+| **Pi** (`piAdapter.ts`) | `~/.pi/agent/sessions` (or `PI_CODING_AGENT_SESSION_DIR`) | Session JSONL | `pi --mode rpc` worker pool (`piRpcClient.ts`): `prompt`, steer, `follow_up`, `abort` | `pi --mode rpc --fork` | Superharness local archive |
+| **OpenCode** (`opencodeAdapter.ts`) | `opencode.db` in OpenCode's data dir | Server `/api/session/:id/message` (paged) | OpenCode background server (`opencode service`) v2 HTTP API + `/api/event` SSE (`opencodeClient.ts`) | `POST /api/session/:id/fork` | OpenCode `archived` flag |
+| **Grok Build** (`grokAdapter.ts`) | `~/.grok/sessions/<cwd>/<id>/` + `active_sessions.json` | Tail-read `updates.jsonl` | One `grok agent stdio` ACP host (`grokAcpClient.ts`): `session/prompt`, `_x.ai/interject` to steer, `session/cancel` | `x.ai/session/fork` | Superharness local archive |
 
-Because every driver implements `HarnessDriver`, the three main-process coordinators remain completely harness-agnostic:
+`src/shared/forking.ts` decides which sessions can fork (the desktop menu and the phone's `canFork` both use it). A fork opens immediately and shows a "Forked from" marker after the last message it shares with its source; forks made inside a harness are detected from its own metadata and shown the same way.
+
+Because every driver implements `HarnessDriver`, the main-process coordinators stay harness-agnostic:
 - **`HarnessRegistry`** (`src/main/adapters/registry.ts`): Parallel discovery, metadata override decoration, and fingerprint-keyed `TranscriptCache`.
 - **`LiveSyncService`** (`src/main/services/liveSync.ts`): Inotify directory/file watching driven purely by each driver's `getGlobalWatchDirs()` and `getSessionWatchFiles()`.
 - **`HarnessDispatcher`** (`src/main/services/dispatcher.ts`): Generic child-process streaming, abort/shutdown lifecycle, and native-or-local archive orchestration.
@@ -46,10 +50,14 @@ Switching between conversations — including 500 MB+ Claude JSONL files and mul
 
 ---
 
-## 4. Master Orchestrator & Control Plane
+## 4. Control plane, phone and remote machines
 
-- **Loopback Control HTTP Server** (`src/main/services/controlServer.ts`): Binds exclusively to `127.0.0.1:<ephemeral-port>` with a per-launch random Bearer token and SSE event stream.
-- **Bundled MCP Server** (`src/mcp/server.ts`): Exposes `sh_list_harnesses`, `sh_list_sessions`, `sh_read_session`, `sh_send_message`, `sh_start_session`, `sh_control_harness`, `sh_organize`, and `sh_update_settings` to whichever harness backs the Master Orchestrator.
+- **Control server** (`src/main/services/controlServer.ts`): a loopback HTTP API on `127.0.0.1:<port>` with a per-launch Bearer token and an SSE event stream. With phone access on, the same server also listens for paired phones (`mobileAccess.ts`, `pairing.ts`); the phone API is described in [ios/MOBILE_API_CONTRACT.md](./ios/MOBILE_API_CONTRACT.md).
+- **Reaching the phone**: Bonjour advertises the computer on the local network (`bonjourAdvertiser.ts`), and the Tailcat tunnel (`tailcatService.ts`, on by default) forwards the phone API over Tailscale's WireGuard and DERP relays without a Tailscale account, at a stable `tc…` address. Push notifications go through a small Cloudflare Worker relay to APNs ([push-relay/](./push-relay/README.md)); `desktopPresence.ts` holds phone pushes while someone is using the computer, and desktop notifications show while the window is in the background.
+- **Remote machines**: Claude and Antigravity sessions on hosts in `~/.config/super-harness/remote-hosts.json` are mirrored over SSH; a host that stops answering is marked offline with backoff (`remoteHostHealth.ts`). Codex threads on other machines are found through Codex's own remote-control machine list and reached by forwarding that machine's Codex app-server socket over SSH (`remoteCodex.ts`).
+- **MCP server** (`src/mcp/server.ts`): gives the Master Orchestrator, or any harness, `sh_list_harnesses`, `sh_list_folders`, `sh_list_sessions`, `sh_read_session`, `sh_send_message`, `sh_start_session`, `sh_update_session`, `sh_organize`, `sh_update_settings`, `sh_control_harness`, `sh_read_memory`, `sh_write_memory`, `sh_refresh_summaries` and `sh_restart_app`.
+- **Command line** (`src/mcp/cli.ts`): `superharness sessions | read | send | start | api`. The running app writes its address and token to `~/.config/super-harness/control.json` (mode 0600); the CLI and a standalone MCP server read it when `SUPER_HARNESS_URL` / `SUPER_HARNESS_TOKEN` aren't set.
+- **Dictation**: local Whisper through whisperd (`localDictation.ts`) or an OpenAI-compatible server (`dictation.ts`); push to talk reads the key from `/dev/input` on Linux when allowed (`pushToTalkMonitor.ts`), else from the window. The phone can dictate through the computer (`POST /api/dictate`).
 
 ---
 
@@ -61,3 +69,4 @@ Switching between conversations — including 500 MB+ Claude JSONL files and mul
   - `SessionPane` + `SessionHeader` + `LiveStepsBar` + `QueuedMessagesTray` + `SessionComposer`
   - `CoalescedBlockView` (`UserMessageView`, `AssistantMessageView`, `CollapsedTraceGroup`)
   - `DraftSessionPane`, `SettingsModal`, `HarnessUsageHoverCard`, `FilePreviewDrawer`, `HarnessLogo`
+  - `WorkingOrb` (the working row's current step), `DictationButton` + `ShortcutRecorder` (dictation and push to talk), `MobileSettingsPane` (pairing, Tailcat), `BrandGlyph` (one-color harness and Superharness logos)
