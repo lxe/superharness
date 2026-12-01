@@ -24,14 +24,23 @@ targets:
     platform: iOS
     sources:
       - path: SuperHarness
+      - path: Shared/LiveActivity
     dependencies:
       - package: TailcatKit
+      - target: SuperHarnessWidgets
+        embed: true
     info:
       path: SuperHarness/Info.plist
       properties:
         CFBundleDisplayName: Superharness
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        CFBundleURLTypes:
+          - CFBundleURLName: com.lxe.superharness
+            CFBundleURLSchemes:
+              - superharness
+        NSSupportsLiveActivities: true
+        NSSupportsLiveActivitiesFrequentUpdates: true
         UIUserInterfaceStyle: Dark
         UILaunchScreen:
           UIColorName: LaunchBackground
@@ -67,6 +76,24 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         SWIFT_STRICT_CONCURRENCY: complete
+
+  SuperHarnessWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: SuperHarnessWidgets
+        excludes:
+          - Info.plist
+      - path: Shared/LiveActivity
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.lxe.superharness.widgets
+        INFOPLIST_FILE: SuperHarnessWidgets/Info.plist
+        DEVELOPMENT_TEAM: 9592R2Q8PP
+        CODE_SIGN_STYLE: Automatic
+        SWIFT_STRICT_CONCURRENCY: complete
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"
 
   SuperHarnessTests:
     type: bundle.unit-test
@@ -104,6 +131,7 @@ schemes:
     build:
       targets:
         SuperHarness: all
+        SuperHarnessWidgets: all
         SuperHarnessTests: [test]
         SuperHarnessUITests: [test]
     test:

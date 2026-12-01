@@ -14,6 +14,7 @@
 		0B7A6AF0201AEE77D7651B11 /* PairingClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = E660C8A1CCFE544CBA9C128B /* PairingClient.swift */; };
 		154216268A94F2F14EC538F1 /* HostConnectionSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC81BA786656690D2B549EC6 /* HostConnectionSheet.swift */; };
 		1E8348B1A76FAFC550208AF9 /* PushManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9382D72BC4B46BF9F35F9BD5 /* PushManager.swift */; };
+		1F011B753C87115DE93248B6 /* LiveActivityManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C2E97F53D89A303D8FF2B20 /* LiveActivityManager.swift */; };
 		25AA9E2CF53754DDA716F21D /* SessionListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0C637DAA2B58ABF523C36545 /* SessionListView.swift */; };
 		27C20CB57619C8F74E87E04E /* MockSuperHarnessClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4954684A4345EB1DABF8FE2F /* MockSuperHarnessClient.swift */; };
 		2BBB383816B03E7A2CCEAEFB /* PerfLogger.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2D219A7D39171E0D3C3E69E /* PerfLogger.swift */; };
@@ -24,11 +25,16 @@
 		3BC8DEBECAACCE35901CB4F4 /* SessionDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C86DC35E20AE64E921325ED /* SessionDetailView.swift */; };
 		41D1886C5F09E1168F6EF55A /* TailcatKit in Frameworks */ = {isa = PBXBuildFile; productRef = 27031B7DCCCED85E623316B9 /* TailcatKit */; };
 		434D2CB5130DDAF2F4D52250 /* SiteScreenshotTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D2AA863736E846F362ED91 /* SiteScreenshotTests.swift */; };
+		477586E5A9C6372F23BED143 /* ForkMenuShots.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC13D3DD76D1200A047CE19A /* ForkMenuShots.swift */; };
+		53D3765BEBD10AADDC763323 /* SettingsShots.swift in Sources */ = {isa = PBXBuildFile; fileRef = A56D2AA640F0442C88BE021C /* SettingsShots.swift */; };
 		589B5CBA382148223528629F /* MarkdownRendererTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F2FD73070D3FD8CCBF7ADC3 /* MarkdownRendererTests.swift */; };
+		58DA92CC3EAB3D6188A68482 /* LiveActivityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D90E962AD85B5B7DF666CD95 /* LiveActivityTests.swift */; };
 		641F180A4937B2B8F8D6A4B9 /* HarnessUpdateRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97B83B932E07A08BFBF624EC /* HarnessUpdateRow.swift */; };
 		6DB4EC6056EC873D7153805C /* ComposerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 28A6445834AB007663A5F452 /* ComposerView.swift */; };
 		731B0B67DDDDF97186403635 /* AppStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 82B60F55D8D64CF5E989B757 /* AppStoreTests.swift */; };
 		8279818A71534B9EF4C250E6 /* QueuedMessagesTrayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0E8B696CC1E4841C38F0508 /* QueuedMessagesTrayView.swift */; };
+		8AEE682717DEB5B2524AD5A1 /* SuperHarnessActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E14F1CDD1E0D3542D3E5371 /* SuperHarnessActivityAttributes.swift */; };
+		8DE371D8D3ADA2F1C2032757 /* SuperHarnessWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = C25C1FAE4FA5DD9E06535457 /* SuperHarnessWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		8F2E9299D35D09FE61E44EDF /* SHPrimitives.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04415CCE24B3C30A70773AC9 /* SHPrimitives.swift */; };
 		9245ACE801E49716AD3E292D /* SuperHarnessApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A32645AA11D7250935B9C28 /* SuperHarnessApp.swift */; };
 		96B9C33989460BE1D4DFAB01 /* PairingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0FA9A134E448ABB74F5E662 /* PairingTests.swift */; };
@@ -39,20 +45,31 @@
 		ACA3E568707B33B147D52947 /* DictationController.swift in Sources */ = {isa = PBXBuildFile; fileRef = BEB22201F11A8A2983A53F4F /* DictationController.swift */; };
 		ADD714F564383E54EF5B8B81 /* LiveE2ETests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1095336CFF8AE462BB2B21A /* LiveE2ETests.swift */; };
 		B36699D785D2AFBB19569AB8 /* TailcatTransportTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F42838CFEAC9CD89F37D29D4 /* TailcatTransportTests.swift */; };
+		B5CC7823ACC6157E2256C975 /* SuperHarnessWidgetsBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0F7FAFD4F4BDFA6FB34FDC9 /* SuperHarnessWidgetsBundle.swift */; };
 		BF59EED4F0E8348DB67D3361 /* SuperHarnessMark.swift in Sources */ = {isa = PBXBuildFile; fileRef = 21967B86378726819726498F /* SuperHarnessMark.swift */; };
 		C14594C3E11AF45391F16AFD /* PairingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 446F83211E74E0622B22A911 /* PairingView.swift */; };
 		C303B32C1FC3946E71CA10C0 /* SSEParserTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D0A6E42E4F447EA38EFC0CF /* SSEParserTests.swift */; };
 		C95A2EB7C312F305BED1B4E7 /* SuperHarnessClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F708471A80436ECDA9FC8BC /* SuperHarnessClient.swift */; };
 		CB6F8D052928AE728A3861A3 /* KeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 891E7CB23D3E07D3693841D2 /* KeychainStore.swift */; };
+		D396D8B8583C1052F12DD891 /* SuperHarnessLiveActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 73FDF655FB2D83D34F12C181 /* SuperHarnessLiveActivity.swift */; };
+		D932B72875BF5BCFB38D88EC /* DockShots.swift in Sources */ = {isa = PBXBuildFile; fileRef = 03B766A6A492E6F26F8F4F00 /* DockShots.swift */; };
 		DE0390E7AEB3F44FF52BFD43 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 58C63CCB0909F06319048D7F /* RootView.swift */; };
 		E0E09072FB1628ED9898A09F /* PairedMachine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 557B926685F4D2006C9F6A4E /* PairedMachine.swift */; };
 		E5E7026E561804C756830876 /* NewSessionSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C3BE61300B275C4E032407E /* NewSessionSheet.swift */; };
+		E70A955B9694277120192CED /* SuperHarnessActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E14F1CDD1E0D3542D3E5371 /* SuperHarnessActivityAttributes.swift */; };
 		EC013561C51D65DB717F976C /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = E6426621CF77E0D00CE20ED2 /* Assets.xcassets */; };
 		F60D34DD9293CF92FB3CC345 /* DraftChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EDDA3BBC15E9D4BDB8FA97EB /* DraftChatView.swift */; };
 		FFA3C1A59FA46115754C1074 /* SSEClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5DE6A3D1DC0475E5ED214AE8 /* SSEClient.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
+		875492BE403FB7E708CE407F /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = B99AC43C4936B7ADDEA35B8D /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 70403FF02AEC0B98C3A2DDE4;
+			remoteInfo = SuperHarnessWidgets;
+		};
 		E8A45886A7A6A10611A7BC9F /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = B99AC43C4936B7ADDEA35B8D /* Project object */;
@@ -69,8 +86,23 @@
 		};
 /* End PBXContainerItemProxy section */
 
+/* Begin PBXCopyFilesBuildPhase section */
+		EF9A0F57558CF598ACF1E147 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				8DE371D8D3ADA2F1C2032757 /* SuperHarnessWidgets.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
 /* Begin PBXFileReference section */
 		030F691EA46A8A00C461D4FD /* DesktopBrowser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopBrowser.swift; sourceTree = "<group>"; };
+		03B766A6A492E6F26F8F4F00 /* DockShots.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DockShots.swift; sourceTree = "<group>"; };
 		04415CCE24B3C30A70773AC9 /* SHPrimitives.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SHPrimitives.swift; sourceTree = "<group>"; };
 		0C637DAA2B58ABF523C36545 /* SessionListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionListView.swift; sourceTree = "<group>"; };
 		17B805E904814D52DC35BD7C /* LiveStepsBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveStepsBarView.swift; sourceTree = "<group>"; };
@@ -92,27 +124,35 @@
 		5F708471A80436ECDA9FC8BC /* SuperHarnessClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SuperHarnessClient.swift; sourceTree = "<group>"; };
 		60F332D157183F79810C781C /* SuperHarnessUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = SuperHarnessUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		6F2FD73070D3FD8CCBF7ADC3 /* MarkdownRendererTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownRendererTests.swift; sourceTree = "<group>"; };
+		73FDF655FB2D83D34F12C181 /* SuperHarnessLiveActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SuperHarnessLiveActivity.swift; sourceTree = "<group>"; };
 		76FC82ADDCBADAFE8A4E8FF7 /* SuperHarness.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = SuperHarness.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		7E14F1CDD1E0D3542D3E5371 /* SuperHarnessActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SuperHarnessActivityAttributes.swift; sourceTree = "<group>"; };
 		82B60F55D8D64CF5E989B757 /* AppStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppStoreTests.swift; sourceTree = "<group>"; };
 		82BC4E00E96DE4B2A7EA4643 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		891E7CB23D3E07D3693841D2 /* KeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeychainStore.swift; sourceTree = "<group>"; };
+		8C2E97F53D89A303D8FF2B20 /* LiveActivityManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveActivityManager.swift; sourceTree = "<group>"; };
 		9382D72BC4B46BF9F35F9BD5 /* PushManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushManager.swift; sourceTree = "<group>"; };
 		97B83B932E07A08BFBF624EC /* HarnessUpdateRow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HarnessUpdateRow.swift; sourceTree = "<group>"; };
 		A0E8B696CC1E4841C38F0508 /* QueuedMessagesTrayView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QueuedMessagesTrayView.swift; sourceTree = "<group>"; };
 		A1095336CFF8AE462BB2B21A /* LiveE2ETests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveE2ETests.swift; sourceTree = "<group>"; };
 		A3DE0C6E1D01399F9CA20900 /* CoalescedBlockViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoalescedBlockViews.swift; sourceTree = "<group>"; };
+		A56D2AA640F0442C88BE021C /* SettingsShots.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsShots.swift; sourceTree = "<group>"; };
 		AEC979A2F98EABAB2973B321 /* MarkdownRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownRenderer.swift; sourceTree = "<group>"; };
 		B2CF83C5F080B19E9BD84B9F /* UsageSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UsageSheetView.swift; sourceTree = "<group>"; };
 		BEB22201F11A8A2983A53F4F /* DictationController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DictationController.swift; sourceTree = "<group>"; };
+		C25C1FAE4FA5DD9E06535457 /* SuperHarnessWidgets.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = SuperHarnessWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		C9E60C2542DCB9551CCD7C45 /* TailcatTunnel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TailcatTunnel.swift; sourceTree = "<group>"; };
 		D0FA9A134E448ABB74F5E662 /* PairingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingTests.swift; sourceTree = "<group>"; };
+		D90E962AD85B5B7DF666CD95 /* LiveActivityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveActivityTests.swift; sourceTree = "<group>"; };
 		DA90424201ECEA79B20ABCB0 /* SkeletonViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SkeletonViews.swift; sourceTree = "<group>"; };
 		E6426621CF77E0D00CE20ED2 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		E660C8A1CCFE544CBA9C128B /* PairingClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingClient.swift; sourceTree = "<group>"; };
 		E8D2AA863736E846F362ED91 /* SiteScreenshotTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SiteScreenshotTests.swift; sourceTree = "<group>"; };
 		E96979DF16520EDF4CA5B1E3 /* DesignTokens.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesignTokens.swift; sourceTree = "<group>"; };
+		EC13D3DD76D1200A047CE19A /* ForkMenuShots.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ForkMenuShots.swift; sourceTree = "<group>"; };
 		EC81BA786656690D2B549EC6 /* HostConnectionSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostConnectionSheet.swift; sourceTree = "<group>"; };
 		EDDA3BBC15E9D4BDB8FA97EB /* DraftChatView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DraftChatView.swift; sourceTree = "<group>"; };
+		F0F7FAFD4F4BDFA6FB34FDC9 /* SuperHarnessWidgetsBundle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SuperHarnessWidgetsBundle.swift; sourceTree = "<group>"; };
 		F2D219A7D39171E0D3C3E69E /* PerfLogger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerfLogger.swift; sourceTree = "<group>"; };
 		F42838CFEAC9CD89F37D29D4 /* TailcatTransportTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TailcatTransportTests.swift; sourceTree = "<group>"; };
 		F9878A30B6C69BE537E80FCA /* UnifiedModelsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UnifiedModelsTests.swift; sourceTree = "<group>"; };
@@ -135,7 +175,10 @@
 		0802FF5403F314A05275D6AC /* SuperHarnessUITests */ = {
 			isa = PBXGroup;
 			children = (
+				03B766A6A492E6F26F8F4F00 /* DockShots.swift */,
+				EC13D3DD76D1200A047CE19A /* ForkMenuShots.swift */,
 				A1095336CFF8AE462BB2B21A /* LiveE2ETests.swift */,
+				A56D2AA640F0442C88BE021C /* SettingsShots.swift */,
 				E8D2AA863736E846F362ED91 /* SiteScreenshotTests.swift */,
 			);
 			path = SuperHarnessUITests;
@@ -164,6 +207,7 @@
 				76FC82ADDCBADAFE8A4E8FF7 /* SuperHarness.app */,
 				FDA4F120699CEE741D48D4A1 /* SuperHarnessTests.xctest */,
 				60F332D157183F79810C781C /* SuperHarnessUITests.xctest */,
+				C25C1FAE4FA5DD9E06535457 /* SuperHarnessWidgets.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -177,6 +221,14 @@
 				21967B86378726819726498F /* SuperHarnessMark.swift */,
 			);
 			path = DesignSystem;
+			sourceTree = "<group>";
+		};
+		2198E063CADE39D7AC98760F /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				B963A1E28FE7A34BB6EAAE5C /* LiveActivity */,
+			);
+			path = Shared;
 			sourceTree = "<group>";
 		};
 		37DED27EB19E614DE6CCF741 /* SuperHarness */ = {
@@ -213,6 +265,15 @@
 			path = Models;
 			sourceTree = "<group>";
 		};
+		6894EA969A69BE30F774B36B /* SuperHarnessWidgets */ = {
+			isa = PBXGroup;
+			children = (
+				73FDF655FB2D83D34F12C181 /* SuperHarnessLiveActivity.swift */,
+				F0F7FAFD4F4BDFA6FB34FDC9 /* SuperHarnessWidgetsBundle.swift */,
+			);
+			path = SuperHarnessWidgets;
+			sourceTree = "<group>";
+		};
 		79DD0B3B4A80E8DC941539D7 /* App */ = {
 			isa = PBXGroup;
 			children = (
@@ -242,6 +303,7 @@
 			isa = PBXGroup;
 			children = (
 				82B60F55D8D64CF5E989B757 /* AppStoreTests.swift */,
+				D90E962AD85B5B7DF666CD95 /* LiveActivityTests.swift */,
 				6F2FD73070D3FD8CCBF7ADC3 /* MarkdownRendererTests.swift */,
 				D0FA9A134E448ABB74F5E662 /* PairingTests.swift */,
 				1D0A6E42E4F447EA38EFC0CF /* SSEParserTests.swift */,
@@ -265,6 +327,7 @@
 				030F691EA46A8A00C461D4FD /* DesktopBrowser.swift */,
 				BEB22201F11A8A2983A53F4F /* DictationController.swift */,
 				891E7CB23D3E07D3693841D2 /* KeychainStore.swift */,
+				8C2E97F53D89A303D8FF2B20 /* LiveActivityManager.swift */,
 				4954684A4345EB1DABF8FE2F /* MockSuperHarnessClient.swift */,
 				E660C8A1CCFE544CBA9C128B /* PairingClient.swift */,
 				9382D72BC4B46BF9F35F9BD5 /* PushManager.swift */,
@@ -273,6 +336,14 @@
 				C9E60C2542DCB9551CCD7C45 /* TailcatTunnel.swift */,
 			);
 			path = Networking;
+			sourceTree = "<group>";
+		};
+		B963A1E28FE7A34BB6EAAE5C /* LiveActivity */ = {
+			isa = PBXGroup;
+			children = (
+				7E14F1CDD1E0D3542D3E5371 /* SuperHarnessActivityAttributes.swift */,
+			);
+			path = LiveActivity;
 			sourceTree = "<group>";
 		};
 		DBDB001AD9605E58FD014436 /* Pairing */ = {
@@ -287,9 +358,11 @@
 			isa = PBXGroup;
 			children = (
 				F29821603E78DC118E575D69 /* Packages */,
+				2198E063CADE39D7AC98760F /* Shared */,
 				37DED27EB19E614DE6CCF741 /* SuperHarness */,
 				9C98BF8EA0FA08FBA9ED516A /* SuperHarnessTests */,
 				0802FF5403F314A05275D6AC /* SuperHarnessUITests */,
+				6894EA969A69BE30F774B36B /* SuperHarnessWidgets */,
 				0F937894BC1172D45D0DF23A /* Products */,
 			);
 			sourceTree = "<group>";
@@ -333,6 +406,23 @@
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
+		70403FF02AEC0B98C3A2DDE4 /* SuperHarnessWidgets */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A7FDEE24469593C7D53B9E0F /* Build configuration list for PBXNativeTarget "SuperHarnessWidgets" */;
+			buildPhases = (
+				2029BD03A680E09ADE367B62 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = SuperHarnessWidgets;
+			packageProductDependencies = (
+			);
+			productName = SuperHarnessWidgets;
+			productReference = C25C1FAE4FA5DD9E06535457 /* SuperHarnessWidgets.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 		80BEBE5155F1FD3F2AB6A7D0 /* SuperHarnessTests */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 9179C79C7382DA1B4DCD0EA3 /* Build configuration list for PBXNativeTarget "SuperHarnessTests" */;
@@ -358,10 +448,12 @@
 				DA81D0E5FF177BEC98B6C85B /* Sources */,
 				EE077444D69BA1E0A3B87489 /* Resources */,
 				7AC93A10C60A57520CA11ED9 /* Frameworks */,
+				EF9A0F57558CF598ACF1E147 /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				88C64EF3D61BC677E4BAF6EC /* PBXTargetDependency */,
 			);
 			name = SuperHarness;
 			packageProductDependencies = (
@@ -398,6 +490,10 @@
 				BuildIndependentTargetsInParallel = YES;
 				LastUpgradeCheck = 1600;
 				TargetAttributes = {
+					70403FF02AEC0B98C3A2DDE4 = {
+						DevelopmentTeam = 9592R2Q8PP;
+						ProvisioningStyle = Automatic;
+					};
 					80BEBE5155F1FD3F2AB6A7D0 = {
 						DevelopmentTeam = 9592R2Q8PP;
 						ProvisioningStyle = Automatic;
@@ -431,6 +527,7 @@
 			projectRoot = "";
 			targets = (
 				947A77AC38693C00A46515F6 /* SuperHarness */,
+				70403FF02AEC0B98C3A2DDE4 /* SuperHarnessWidgets */,
 				80BEBE5155F1FD3F2AB6A7D0 /* SuperHarnessTests */,
 				AF18B84FF53392317A7ACDA7 /* SuperHarnessUITests */,
 			);
@@ -449,11 +546,22 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
+		2029BD03A680E09ADE367B62 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				E70A955B9694277120192CED /* SuperHarnessActivityAttributes.swift in Sources */,
+				D396D8B8583C1052F12DD891 /* SuperHarnessLiveActivity.swift in Sources */,
+				B5CC7823ACC6157E2256C975 /* SuperHarnessWidgetsBundle.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		21904218D3F3110F08AEABB0 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
 				731B0B67DDDDF97186403635 /* AppStoreTests.swift in Sources */,
+				58DA92CC3EAB3D6188A68482 /* LiveActivityTests.swift in Sources */,
 				589B5CBA382148223528629F /* MarkdownRendererTests.swift in Sources */,
 				96B9C33989460BE1D4DFAB01 /* PairingTests.swift in Sources */,
 				C303B32C1FC3946E71CA10C0 /* SSEParserTests.swift in Sources */,
@@ -466,7 +574,10 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				D932B72875BF5BCFB38D88EC /* DockShots.swift in Sources */,
+				477586E5A9C6372F23BED143 /* ForkMenuShots.swift in Sources */,
 				ADD714F564383E54EF5B8B81 /* LiveE2ETests.swift in Sources */,
+				53D3765BEBD10AADDC763323 /* SettingsShots.swift in Sources */,
 				434D2CB5130DDAF2F4D52250 /* SiteScreenshotTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -486,6 +597,7 @@
 				641F180A4937B2B8F8D6A4B9 /* HarnessUpdateRow.swift in Sources */,
 				154216268A94F2F14EC538F1 /* HostConnectionSheet.swift in Sources */,
 				CB6F8D052928AE728A3861A3 /* KeychainStore.swift in Sources */,
+				1F011B753C87115DE93248B6 /* LiveActivityManager.swift in Sources */,
 				973FC65A7B4087A199B7920E /* LiveStepsBarView.swift in Sources */,
 				086CA60C4C732151EFB56B8A /* MarkdownRenderer.swift in Sources */,
 				27C20CB57619C8F74E87E04E /* MockSuperHarnessClient.swift in Sources */,
@@ -502,6 +614,7 @@
 				3BC8DEBECAACCE35901CB4F4 /* SessionDetailView.swift in Sources */,
 				25AA9E2CF53754DDA716F21D /* SessionListView.swift in Sources */,
 				07D70BA4BDFB4EF136549043 /* SkeletonViews.swift in Sources */,
+				8AEE682717DEB5B2524AD5A1 /* SuperHarnessActivityAttributes.swift in Sources */,
 				9245ACE801E49716AD3E292D /* SuperHarnessApp.swift in Sources */,
 				C95A2EB7C312F305BED1B4E7 /* SuperHarnessClient.swift in Sources */,
 				BF59EED4F0E8348DB67D3361 /* SuperHarnessMark.swift in Sources */,
@@ -518,6 +631,11 @@
 			isa = PBXTargetDependency;
 			target = 947A77AC38693C00A46515F6 /* SuperHarness */;
 			targetProxy = E8A45886A7A6A10611A7BC9F /* PBXContainerItemProxy */;
+		};
+		88C64EF3D61BC677E4BAF6EC /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 70403FF02AEC0B98C3A2DDE4 /* SuperHarnessWidgets */;
+			targetProxy = 875492BE403FB7E708CE407F /* PBXContainerItemProxy */;
 		};
 		D17298179B60240D2772FADC /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
@@ -584,6 +702,21 @@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.lxe.superharness;
 				SDKROOT = iphoneos;
+				SWIFT_STRICT_CONCURRENCY = complete;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		616EADFA0907EED6329D17B9 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 9592R2Q8PP;
+				INFOPLIST_FILE = SuperHarnessWidgets/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = com.lxe.superharness.widgets;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
 				SWIFT_STRICT_CONCURRENCY = complete;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -774,6 +907,21 @@
 			};
 			name = Release;
 		};
+		BD3CEAC3C2C2BC3CB84387E0 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 9592R2Q8PP;
+				INFOPLIST_FILE = SuperHarnessWidgets/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = com.lxe.superharness.widgets;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SWIFT_STRICT_CONCURRENCY = complete;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -809,6 +957,15 @@
 			buildConfigurations = (
 				97E4C421EB6E01755DEFCD9A /* Debug */,
 				A5C55901A3B26A104DD96F7D /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		A7FDEE24469593C7D53B9E0F /* Build configuration list for PBXNativeTarget "SuperHarnessWidgets" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				BD3CEAC3C2C2BC3CB84387E0 /* Debug */,
+				616EADFA0907EED6329D17B9 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

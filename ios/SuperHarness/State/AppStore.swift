@@ -167,6 +167,7 @@ public final class AppStore {
         static let didLaunch = "sh.didLaunch"
         static let pushEnabled = "sh.pushEnabled"
         static let appIconBadgeEnabled = "sh.appIconBadgeEnabled"
+        static let liveActivitiesEnabled = "sh.liveActivitiesEnabled"
         static let allowExtremeReasoning = "sh.allowExtremeReasoning"
         static let chatTextSize = "sh.chatTextSize"
         static let listTextSize = "sh.listTextSize"
@@ -320,6 +321,9 @@ public final class AppStore {
     public var isCheckingDictation: Bool = false
     public var pushNotificationsEnabled: Bool = true
     public var appIconBadgeEnabled: Bool = false
+    /// Shows a consolidated Live Activity on Lock Screen & Dynamic Island while agents are
+    /// working or waiting for input. Enabled by default.
+    public var liveActivitiesEnabled: Bool = true
     /// Order of the harness gauges, the harness sections in the All view and the usage pills.
     /// Kept on the phone and shared through the host's `settings.harnessOrder`.
     public private(set) var harnessOrder: [HarnessGroup] = HarnessGroup.allCases
@@ -356,13 +360,18 @@ public final class AppStore {
     // MARK: - Domain State
     public var harnesses: [HarnessDetection] = []
     public var sessions: [UnifiedSession] = [] {
-        didSet { syncAppIconBadge() }
+        didSet {
+            syncAppIconBadge()
+            syncLiveActivity()
+        }
     }
     public var folders: [SessionFolder] = []
     public var usage: UsageSnapshot?
     public var catalog: HarnessCatalog?
     public var settings: SuperHarnessSettings = SuperHarnessSettings()
-    public var hostWorkingSessionIds: Set<String> = []
+    public var hostWorkingSessionIds: Set<String> = [] {
+        didSet { syncLiveActivity() }
+    }
 
     // MARK: - Navigation & Filtering
     public var selectedSessionId: String?
@@ -378,12 +387,16 @@ public final class AppStore {
     public var showHidden: Bool = false
 
     // MARK: - Transcript & Composer State
-    public var transcriptsBySessionId: [String: SessionTranscriptResult] = [:]
+    public var transcriptsBySessionId: [String: SessionTranscriptResult] = [:] {
+        didSet { syncLiveActivity() }
+    }
     public var transcriptLimitsBySessionId: [String: Int] = [:]
     public var loadingTranscriptSessionIds: Set<String> = []
     @ObservationIgnored
     private var inFlightTranscriptTasks: [String: (limit: Int, task: Task<Void, Never>)] = [:]
-    public var streamingMessagesBySessionId: [String: UnifiedMessage] = [:]
+    public var streamingMessagesBySessionId: [String: UnifiedMessage] = [:] {
+        didSet { syncLiveActivity() }
+    }
     private var streamBaselineBySessionId: [String: StreamTurnBaseline] = [:]
     private var streamingBlocksBySessionId: [String: [UnifiedBlock]] = [:]
     private var streamingTextBySessionId: [String: String] = [:]
@@ -394,7 +407,9 @@ public final class AppStore {
     /// Kept separate from `pendingOutgoingBySessionId` so they render in `QueuedMessagesTrayView`
     /// rather than prematurely appearing as sent user chat bubbles.
     public var optimisticQueuedBySessionId: [String: [QueuedMessageItem]] = [:]
-    public var sendingSessionIds: Set<String> = []
+    public var sendingSessionIds: Set<String> = [] {
+        didSet { syncLiveActivity() }
+    }
     /// Unsent composer text per session id, plus `newThreadDraftKey` for the New Chat page.
     /// Kept until the message is sent or the user deletes it; saved to disk when persistence is enabled.
     public var draftInputs: [String: String] = [:] {
@@ -606,6 +621,9 @@ public final class AppStore {
             self.pushNotificationsEnabled = defaults.bool(forKey: StorageKey.pushEnabled)
         }
         self.appIconBadgeEnabled = defaults.bool(forKey: StorageKey.appIconBadgeEnabled)
+        if defaults.object(forKey: StorageKey.liveActivitiesEnabled) != nil {
+            self.liveActivitiesEnabled = defaults.bool(forKey: StorageKey.liveActivitiesEnabled)
+        }
         self.allowExtremeReasoning = defaults.bool(forKey: StorageKey.allowExtremeReasoning)
         if let raw = defaults.string(forKey: StorageKey.chatTextSize), let size = ChatTextSize(rawValue: raw) {
             self.chatTextSize = size
@@ -3742,6 +3760,43 @@ public final class AppStore {
         PushNotificationCoordinator.shared.setAppIconBadge(effectiveAppIconBadgeCount)
     }
 
+    public var allWorkingSessionIds: Set<String> {
+        var ids = hostWorkingSessionIds
+        ids.formUnion(streamingMessagesBySessionId.keys)
+        ids.formUnion(sendingSessionIds)
+        for (sid, transcript) in transcriptsBySessionId where transcript.liveActivity?.isWorking == true {
+            ids.insert(sid)
+        }
+        for session in sessions where !session.id.hasPrefix("master:") && session.status == .running {
+            ids.insert(session.id)
+        }
+        return ids
+    }
+
+    public func syncLiveActivity(isForeground: Bool = true) {
+        LiveActivityManager.shared.syncFromStore(isForeground: isForeground)
+    }
+
+    public func handleAppBecameActiveForLiveActivity() {
+        LiveActivityManager.shared.dismissCompletedActivitiesOnAppOpen()
+        LiveActivityManager.shared.syncFromStore(isForeground: true)
+    }
+
+    public func setLiveActivitiesEnabled(_ enabled: Bool) {
+        liveActivitiesEnabled = enabled
+        defaults.set(enabled, forKey: StorageKey.liveActivitiesEnabled)
+        if enabled {
+            LiveActivityManager.shared.syncTokensToRelayIfNeeded()
+            syncLiveActivity(isForeground: true)
+        } else {
+            LiveActivityManager.shared.endAllImmediately(clearRelayTokens: true)
+        }
+        Task {
+            await PushNotificationCoordinator.shared.syncLiveActivitiesPreferenceOnHost()
+            PushNotificationCoordinator.shared.syncCurrentTokenIfAvailable()
+        }
+    }
+
     public func setAppIconBadgeEnabled(_ enabled: Bool) {
         appIconBadgeEnabled = enabled
         defaults.set(enabled, forKey: StorageKey.appIconBadgeEnabled)
@@ -3769,13 +3824,15 @@ public final class AppStore {
         rid: String,
         relayUrl: String,
         enabled: Bool,
-        badgeEnabled: Bool? = nil
+        badgeEnabled: Bool? = nil,
+        liveActivitiesEnabled: Bool? = nil
     ) async {
         _ = await client.registerPushDevice(
             rid: rid,
             relayUrl: relayUrl,
             enabled: enabled,
-            badgeEnabled: badgeEnabled ?? appIconBadgeEnabled
+            badgeEnabled: badgeEnabled ?? appIconBadgeEnabled,
+            liveActivitiesEnabled: liveActivitiesEnabled ?? self.liveActivitiesEnabled
         )
     }
 

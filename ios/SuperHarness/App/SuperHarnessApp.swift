@@ -20,21 +20,40 @@ struct SuperHarnessApp: App {
                 .tint(SHColor.accentPrimary)
                 .task {
                     PushNotificationCoordinator.shared.configure(store: store)
+                    LiveActivityManager.shared.configure(store: store)
                     await store.bootstrap()
                     store.syncAppIconBadge()
+                    store.handleAppBecameActiveForLiveActivity()
+                    LiveActivityManager.shared.syncTokensToRelayIfNeeded()
                     await requestPushIfPaired()
                 }
                 // Notifications come from the paired desktop, so the permission prompt waits
                 // until there is one: not on the pairing screen, and not in the demo.
                 .onChange(of: store.canReceivePushes) { _, _ in
+                    LiveActivityManager.shared.syncTokensToRelayIfNeeded()
                     Task { await requestPushIfPaired() }
+                }
+                .onChange(of: store.activeMachineId) { _, _ in
+                    LiveActivityManager.shared.syncTokensToRelayIfNeeded()
                 }
                 .onChange(of: scenePhase) { _, newPhase in
                     if newPhase == .active || newPhase == .background {
                         store.syncAppIconBadge()
                     }
+                    if newPhase == .active {
+                        store.handleAppBecameActiveForLiveActivity()
+                    }
                     if newPhase == .background {
                         PushNotificationCoordinator.shared.scheduleBackgroundRefresh()
+                    }
+                }
+                .onOpenURL { url in
+                    guard let target = SuperHarnessDeepLink.parse(url) else { return }
+                    switch target {
+                    case .session(let sessionId):
+                        store.openSessionFromNotification(sessionId)
+                    case .sessions:
+                        store.clearDetailRoute()
                     }
                 }
         }

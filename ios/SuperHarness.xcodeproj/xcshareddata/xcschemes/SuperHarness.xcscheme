@@ -50,6 +50,20 @@
                ReferencedContainer = "container:SuperHarness.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
+         <BuildActionEntry
+            buildForTesting = "YES"
+            buildForRunning = "YES"
+            buildForProfiling = "YES"
+            buildForArchiving = "YES"
+            buildForAnalyzing = "YES">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "70403FF02AEC0B98C3A2DDE4"
+               BuildableName = "SuperHarnessWidgets.appex"
+               BlueprintName = "SuperHarnessWidgets"
+               ReferencedContainer = "container:SuperHarness.xcodeproj">
+            </BuildableReference>
+         </BuildActionEntry>
       </BuildActionEntries>
    </BuildAction>
    <TestAction

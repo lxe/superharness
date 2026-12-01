@@ -42,6 +42,7 @@ delete process.env.TMUX;
 delete process.env.TMUX_PANE;
 import { HarnessDispatcher } from './services/dispatcher';
 import { LiveSyncService } from './services/liveSync';
+import { LiveActivitySyncService } from './services/liveActivitySync';
 import { MasterEngine } from './services/masterEngine';
 import { PushNotifier, type PushSendPayload } from './services/pushNotifier';
 import { removeControlEndpoint, writeControlEndpoint } from '../mcp/controlEndpoint';
@@ -469,6 +470,11 @@ const pairingService = new PairingService(store, {
     pushNotifier.removePairedDevice(deviceId);
   },
 });
+
+const liveActivitySync = new LiveActivitySyncService({
+  getMachineName: () => pairingService.hostName || defaultHostName,
+  send: (payload) => pushNotifier.syncLiveActivity(payload),
+});
 const workingTracker = new WorkingCompletionTracker();
 const sessionNotifiedInputIds = new Set<string>();
 const lastNotifiedCompletionBySession = new Map<string, { messageId?: string; body: string }>();
@@ -605,12 +611,15 @@ function broadcastActivityIfChanged(): void {
   if (key === lastBroadcastWorkingKey) return;
   lastBroadcastWorkingKey = key;
   controlServerRef?.broadcastEvent('activity', { workingSessionIds });
+  liveActivitySync.reconcile(registry.getCached().sessions, workingSessionIds);
 }
 
 const emitStream = (ev: StreamEvent) => {
   if (ev.kind === 'start' || ev.kind === 'delta' || ev.kind === 'block') {
     activeStreamingSessionIds.add(ev.sessionId);
-    workingTracker.markWorking(ev.sessionId, Date.now());
+    const now = Date.now();
+    workingTracker.markWorking(ev.sessionId, now);
+    liveActivitySync.noteSessionWorking(ev.sessionId, now);
   } else if (ev.kind === 'done' || ev.kind === 'error') {
     activeStreamingSessionIds.delete(ev.sessionId);
   }
@@ -736,6 +745,7 @@ async function refreshAndBroadcast() {
         broadcastToRenderer('sh:sessions-updated', decorated);
       }
       lastBroadcastWorkingKey = activeWorkingSessionIds.join(',');
+      liveActivitySync.reconcile(sessions, activeWorkingSessionIds, now);
       return decorated;
     })
     .finally(() => {
@@ -786,6 +796,7 @@ const markSessionDispatched = (sessionId: string) => {
     liveWorkingSessionIds.add(sessionId);
     liveWorkingAddedAt.set(sessionId, now);
     workingTracker.markWorking(sessionId, now);
+    liveActivitySync.noteSessionWorking(sessionId, now);
     sessionNotifiedInputIds.delete(sessionId);
     broadcastActivityIfChanged();
   }
@@ -915,11 +926,13 @@ const liveSync = new LiveSyncService(
     if (typeof transcript.liveActivity?.isWorking === 'boolean') {
       const wasWorking = liveWorkingSessionIds.has(transcript.sessionId);
       const now = Date.now();
+      liveActivitySync.noteSessionFocus(transcript.sessionId, transcript.liveActivity.focus);
       if (transcript.liveActivity.isWorking) {
         liveWorkingSessionIds.add(transcript.sessionId);
         if (!wasWorking) liveWorkingAddedAt.set(transcript.sessionId, now);
         if (!workingTracker.has(transcript.sessionId)) {
           workingTracker.markWorking(transcript.sessionId, now);
+          liveActivitySync.noteSessionWorking(transcript.sessionId, now);
           sessionNotifiedInputIds.delete(transcript.sessionId);
         }
       } else {
@@ -935,23 +948,30 @@ const liveSync = new LiveSyncService(
     const hasOpenQuestion = Boolean(
       lastMsgForPush?.blocks.some((b) => b.type === 'question' && !b.answered)
     );
-    if (hasOpenQuestion && !sessionNotifiedInputIds.has(transcript.sessionId)) {
-      sessionNotifiedInputIds.add(transcript.sessionId);
-      const sess = registry.getSession(transcript.sessionId);
+    if (hasOpenQuestion) {
       const qBlock = lastMsgForPush?.blocks.find((b) => b.type === 'question' && !b.answered);
       const qText =
         qBlock && qBlock.type === 'question' && qBlock.questions?.[0]?.question
           ? qBlock.questions[0].question.slice(0, 160)
           : 'Waiting for your response';
-      showDesktopNotification({ title: `${sess?.title || 'Agent'} needs input`, body: qText, sessionId: transcript.sessionId });
-      void pushNotifier.notify({
-        kind: 'input_needed',
-        sessionId: transcript.sessionId,
-        harness: sess?.harness,
-        title: `${sess?.title || 'Agent'} needs input`,
-        body: qText,
-        badge: getUnreadBadgeCount(transcript.sessionId),
-      });
+      liveActivitySync.noteOpenQuestion(transcript.sessionId, qText);
+      liveActivitySync.reconcile(registry.getCached().sessions, getActiveWorkingSessionIds());
+      if (!sessionNotifiedInputIds.has(transcript.sessionId)) {
+        sessionNotifiedInputIds.add(transcript.sessionId);
+        const sess = registry.getSession(transcript.sessionId);
+        showDesktopNotification({ title: `${sess?.title || 'Agent'} needs input`, body: qText, sessionId: transcript.sessionId });
+        void pushNotifier.notify({
+          kind: 'input_needed',
+          sessionId: transcript.sessionId,
+          harness: sess?.harness,
+          title: `${sess?.title || 'Agent'} needs input`,
+          body: qText,
+          badge: getUnreadBadgeCount(transcript.sessionId),
+        });
+      }
+    } else {
+      liveActivitySync.clearOpenQuestion(transcript.sessionId);
+      liveActivitySync.reconcile(registry.getCached().sessions, getActiveWorkingSessionIds());
     }
     broadcastToRenderer('sh:transcript-updated', transcript);
     const lastMsg = transcript.messages[transcript.messages.length - 1];
@@ -1681,6 +1701,7 @@ app.whenReady().then(async () => {
 });
 
 app.on('before-quit', () => {
+  liveActivitySync.dispose();
   pushToTalkMonitor.dispose();
   tailcatService.stop();
   void localDictation.stop();

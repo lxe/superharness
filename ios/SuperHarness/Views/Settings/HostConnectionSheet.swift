@@ -476,6 +476,25 @@ public struct HostConnectionSheet: View {
 
             divider
 
+            Toggle(isOn: Binding(
+                get: { store.liveActivitiesEnabled },
+                set: { store.setLiveActivitiesEnabled($0) }
+            )) {
+                iconLabel(
+                    icon: "platter.filled.top.iphone",
+                    title: "Live Activities",
+                    detail: liveActivitiesDetail,
+                    detailColor: (store.liveActivitiesEnabled && !LiveActivityManager.shared.areSystemActivitiesEnabled)
+                        ? SHColor.statusWarning
+                        : SHColor.inkMuted
+                )
+            }
+            .tint(SHColor.toggleOn)
+            .modifier(RowPadding())
+            .accessibilityIdentifier("settings.liveActivities")
+
+            divider
+
             Button {
                 Task {
                     isSendingTestPush = true
@@ -559,6 +578,14 @@ public struct HostConnectionSheet: View {
         @ViewBuilder trailing: @escaping () -> Trailing
     ) -> some View {
         SHCardRow(icon: icon, title: title, detail: detail, tint: tint, detailColor: detailColor, trailing: trailing)
+    }
+
+    private var liveActivitiesDetail: String {
+        guard store.liveActivitiesEnabled else { return "Off" }
+        if !LiveActivityManager.shared.areSystemActivitiesEnabled {
+            return "Disabled in iOS Settings"
+        }
+        return "Shows working agents & questions on Lock Screen"
     }
 
     private func runConnectionTest() async {

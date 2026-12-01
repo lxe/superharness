@@ -9,6 +9,9 @@ const HOSTS = {
 };
 const CLOCK_SKEW = 90; // seconds
 const KEEP_TTL = 45 * 86400; // 45 days
+const LA_UPDATE_MAX_AGE_MS = 12 * 3600 * 1000; // Apple caps Live Activities at 8-12h
+const LA_START_COOLDOWN_MS = 25_000; // Prevent duplicate push-to-start while phone wakes to upload update token
+const LA_ATTRIBUTES_TYPE = "SuperHarnessActivityAttributes";
 
 const json = (body, status = 200) =>
   new Response(JSON.stringify(body), {
@@ -165,16 +168,93 @@ function buildApnsPayload(body) {
   };
 }
 
+const TOKEN_RE = /^[0-9a-f]{32,512}$/;
+
+export function buildLiveActivityPayloads(body, nowSec = Math.floor(Date.now() / 1000)) {
+  const contentState = body && typeof body.contentState === "object" && body.contentState !== null ? body.contentState : {};
+  const staleDate =
+    typeof body?.staleDate === "number" && Number.isFinite(body.staleDate)
+      ? Math.floor(body.staleDate)
+      : nowSec + 900;
+  const dismissalDate =
+    typeof body?.dismissalDate === "number" && Number.isFinite(body.dismissalDate)
+      ? Math.floor(body.dismissalDate)
+      : nowSec + 20;
+  const machineName = String(body?.machineName || "Superharness").slice(0, 80);
+  const alertTitle = String(body?.alert?.title || "Superharness").slice(0, 120);
+  const alertBody = String(body?.alert?.body || "Agent activity in progress").slice(0, 240);
+
+  return {
+    start: {
+      aps: {
+        timestamp: nowSec,
+        event: "start",
+        "attributes-type": LA_ATTRIBUTES_TYPE,
+        attributes: { machineName },
+        "content-state": contentState,
+        "stale-date": staleDate,
+        alert: { title: alertTitle, body: alertBody },
+      },
+    },
+    update: {
+      aps: {
+        timestamp: nowSec,
+        event: "update",
+        "content-state": contentState,
+        "stale-date": staleDate,
+      },
+    },
+    end: {
+      aps: {
+        timestamp: nowSec,
+        event: "end",
+        "content-state": contentState,
+        "dismissal-date": dismissalDate,
+      },
+    },
+  };
+}
+
+function pruneMapByUpdatedAt(map, maxCount, maxAgeMs = 0, nowMs = Date.now()) {
+  const entries = Object.entries(map || {}).filter(([, meta]) => {
+    if (!meta || typeof meta !== "object") return false;
+    if (maxAgeMs > 0 && typeof meta.updatedAt === "number" && nowMs - meta.updatedAt > maxAgeMs) {
+      return false;
+    }
+    return true;
+  });
+  entries.sort((a, z) => (z[1].updatedAt || 0) - (a[1].updatedAt || 0));
+  return Object.fromEntries(entries.slice(0, maxCount));
+}
+
+async function sendWithEnvFallback(env, primaryEnv, token, payload, topic, pushType, priority, collapseId) {
+  let activeEnv = primaryEnv === "sandbox" ? "sandbox" : "production";
+  let [status, reason] = await apnsSend(env, activeEnv, token, payload, topic, pushType, priority, collapseId);
+  let flipped = false;
+  if (status === 400 && reason === "BadDeviceToken") {
+    const otherEnv = activeEnv === "sandbox" ? "production" : "sandbox";
+    const [s2, r2] = await apnsSend(env, otherEnv, token, payload, topic, pushType, priority, collapseId);
+    status = s2;
+    reason = r2;
+    if (status === 200) {
+      activeEnv = otherEnv;
+      flipped = true;
+    }
+  }
+  const dead = status === 410 || (status === 400 && reason === "BadDeviceToken");
+  return { status, reason, activeEnv, flipped, dead };
+}
+
 export default {
   async fetch(req, env) {
     if (env.PAUSED) return fail(503, "relay paused");
     const url = new URL(req.url);
     if (req.method === "GET" && url.pathname === "/health") {
-      return json({ ok: true, bundleId: env.BUNDLE_ID });
+      return json({ ok: true, bundleId: env.BUNDLE_ID, liveActivities: true });
     }
 
     const body = new Uint8Array(await req.arrayBuffer());
-    if (body.byteLength > 8192) return fail(413, "body too large");
+    if (body.byteLength > 16384) return fail(413, "body too large");
 
     const devMatch = url.pathname.match(/^\/v1\/devices\/([0-9a-f]{32})$/);
     if (devMatch && req.method === "PUT") {
@@ -193,21 +273,78 @@ export default {
         if (keyBytes.length !== 32 || hex(await sha256(keyBytes)).slice(0, 32) !== rid) {
           return fail(400, "key mismatch");
         }
-        rec = { key: b.key, tokens: {} };
+        rec = { key: b.key, tokens: {}, laStartTokens: {}, laUpdateTokens: {} };
       } else {
         keyBytes = unb64url(rec.key);
       }
       if (!(await verify(req, url, body, keyBytes))) return fail(401, "bad signature");
-      const token = typeof b.device === "string" ? b.device.trim().toLowerCase() : "";
-      if (!/^[0-9a-f]{32,256}$/.test(token)) return fail(400, "invalid device token");
+
       const apnsEnv = b.env === "sandbox" ? "sandbox" : "production";
-      rec.tokens = rec.tokens || {};
-      rec.tokens[token] = { env: apnsEnv, updatedAt: Date.now() };
-      // Keep at most 4 devices per pairing rid
-      const entries = Object.entries(rec.tokens).sort((a, z) => z[1].updatedAt - a[1].updatedAt).slice(0, 4);
-      rec.tokens = Object.fromEntries(entries);
+      const nowMs = Date.now();
+      let updatedAny = false;
+
+      if (typeof b.device === "string" && b.device.trim().length > 0) {
+        const token = b.device.trim().toLowerCase();
+        if (!TOKEN_RE.test(token)) return fail(400, "invalid device token");
+        rec.tokens = rec.tokens || {};
+        rec.tokens[token] = { env: apnsEnv, updatedAt: nowMs };
+        rec.tokens = pruneMapByUpdatedAt(rec.tokens, 4, 0, nowMs);
+        updatedAny = true;
+      }
+
+      if (b.laClearAll === true) {
+        rec.laStartTokens = {};
+        rec.laUpdateTokens = {};
+        rec.lastLaStartAt = 0;
+        updatedAny = true;
+      }
+
+      if ("laStartToken" in b) {
+        if (b.laStartToken === null || b.laStartToken === "") {
+          rec.laStartTokens = {};
+          updatedAny = true;
+        } else if (typeof b.laStartToken === "string") {
+          const st = b.laStartToken.trim().toLowerCase();
+          if (!TOKEN_RE.test(st)) return fail(400, "invalid live activity start token");
+          rec.laStartTokens = rec.laStartTokens || {};
+          rec.laStartTokens[st] = { env: apnsEnv, updatedAt: nowMs };
+          rec.laStartTokens = pruneMapByUpdatedAt(rec.laStartTokens, 4, 0, nowMs);
+          updatedAny = true;
+        }
+      }
+
+      if (typeof b.laClearActivityId === "string" && b.laClearActivityId.trim().length > 0) {
+        const actId = b.laClearActivityId.trim().slice(0, 128);
+        if (rec.laUpdateTokens && actId in rec.laUpdateTokens) {
+          delete rec.laUpdateTokens[actId];
+        }
+        updatedAny = true;
+      }
+
+      if (typeof b.laUpdateToken === "string" && b.laUpdateToken.trim().length > 0) {
+        const ut = b.laUpdateToken.trim().toLowerCase();
+        if (!TOKEN_RE.test(ut)) return fail(400, "invalid live activity update token");
+        const actId =
+          typeof b.laActivityId === "string" && b.laActivityId.trim().length > 0
+            ? b.laActivityId.trim().slice(0, 128)
+            : "active";
+        rec.laUpdateTokens = pruneMapByUpdatedAt(rec.laUpdateTokens || {}, 4, LA_UPDATE_MAX_AGE_MS, nowMs);
+        rec.laUpdateTokens[actId] = { token: ut, env: apnsEnv, updatedAt: nowMs };
+        rec.laUpdateTokens = pruneMapByUpdatedAt(rec.laUpdateTokens, 4, LA_UPDATE_MAX_AGE_MS, nowMs);
+        rec.lastLaStartAt = 0;
+        updatedAny = true;
+      }
+
+      if (!updatedAny) return fail(400, "invalid device token");
+
       await env.DEVICES.put(`d:${rid}`, JSON.stringify(rec), { expirationTtl: KEEP_TTL });
-      return json({ ok: true, rid, count: entries.length });
+      return json({
+        ok: true,
+        rid,
+        count: Object.keys(rec.tokens || {}).length,
+        laStartCount: Object.keys(rec.laStartTokens || {}).length,
+        laUpdateCount: Object.keys(rec.laUpdateTokens || {}).length,
+      });
     }
 
     const pushMatch = url.pathname.match(/^\/v1\/push\/([0-9a-f]{32})$/);
@@ -232,29 +369,204 @@ export default {
       let lastStatus = 200;
       let lastReason = "";
       for (const [tok, meta] of tokenEntries) {
-        const primaryEnv = meta.env === "sandbox" ? "sandbox" : "production";
-        let [status, reason] = await apnsSend(env, primaryEnv, tok, payload, env.BUNDLE_ID, pushType, priority, collapseId);
-        if (status === 400 && reason === "BadDeviceToken") {
-          const otherEnv = primaryEnv === "sandbox" ? "production" : "sandbox";
-          const [s2, r2] = await apnsSend(env, otherEnv, tok, payload, env.BUNDLE_ID, pushType, priority, collapseId);
-          status = s2;
-          reason = r2;
-          if (status === 200) {
-            rec.tokens[tok] = { env: otherEnv, updatedAt: Date.now() };
-            changed = true;
-          }
+        const res = await sendWithEnvFallback(
+          env,
+          meta.env,
+          tok,
+          payload,
+          env.BUNDLE_ID,
+          pushType,
+          priority,
+          collapseId
+        );
+        if (res.flipped) {
+          rec.tokens[tok] = { env: res.activeEnv, updatedAt: Date.now() };
+          changed = true;
         }
-        if (status === 410 || (status === 400 && reason === "BadDeviceToken")) {
+        if (res.dead) {
           delete rec.tokens[tok];
           changed = true;
         }
-        lastStatus = status;
-        lastReason = reason;
+        lastStatus = res.status;
+        lastReason = res.reason;
       }
       if (changed) {
         await env.DEVICES.put(`d:${rid}`, JSON.stringify(rec), { expirationTtl: KEEP_TTL });
       }
       return json({ ok: lastStatus === 200, status: lastStatus, reason: lastReason }, lastStatus === 200 ? 200 : 502);
+    }
+
+    const laMatch = url.pathname.match(/^\/v1\/live-activity\/([0-9a-f]{32})$/);
+    if (laMatch && req.method === "POST") {
+      const rid = laMatch[1];
+      const rec = await env.DEVICES.get(`d:${rid}`, "json");
+      if (!rec) return fail(404, "unknown device");
+      if (!(await verify(req, url, body, unb64url(rec.key)))) return fail(401, "bad signature");
+      let b;
+      try {
+        b = JSON.parse(new TextDecoder().decode(body));
+      } catch {
+        return fail(400, "bad JSON");
+      }
+      if (!b || typeof b.contentState !== "object" || b.contentState === null) {
+        return fail(400, "missing contentState");
+      }
+
+      const nowMs = Date.now();
+      const nowSec = Math.floor(nowMs / 1000);
+      const topic = `${env.BUNDLE_ID}.push-type.liveactivity`;
+      const event = b.event === "end" ? "end" : "sync";
+      const allowStart = b.allowStart === true;
+      const payloads = buildLiveActivityPayloads(b, nowSec);
+
+      const prevUpdateCount = Object.keys(rec.laUpdateTokens || {}).length;
+      rec.laUpdateTokens = pruneMapByUpdatedAt(rec.laUpdateTokens || {}, 4, LA_UPDATE_MAX_AGE_MS, nowMs);
+      let changed = Object.keys(rec.laUpdateTokens).length !== prevUpdateCount;
+
+      if (event === "end") {
+        const entries = Object.entries(rec.laUpdateTokens);
+        if (entries.length === 0) {
+          if (rec.lastLaStartAt) {
+            rec.lastLaStartAt = 0;
+            changed = true;
+          }
+          if (changed) {
+            await env.DEVICES.put(`d:${rid}`, JSON.stringify(rec), { expirationTtl: KEEP_TTL });
+          }
+          return json({ ok: true, action: "noop", sent: 0, status: 200 });
+        }
+        let sent = 0;
+        let lastStatus = 200;
+        let lastReason = "";
+        for (const [, meta] of entries) {
+          if (!meta || typeof meta.token !== "string") continue;
+          const res = await sendWithEnvFallback(
+            env,
+            meta.env,
+            meta.token,
+            payloads.end,
+            topic,
+            "liveactivity",
+            10,
+            ""
+          );
+          if (res.status === 200) sent += 1;
+          lastStatus = res.status;
+          lastReason = res.reason;
+        }
+        rec.laUpdateTokens = {};
+        rec.lastLaStartAt = 0;
+        await env.DEVICES.put(`d:${rid}`, JSON.stringify(rec), { expirationTtl: KEEP_TTL });
+        return json({ ok: sent > 0, action: "end", sent, status: lastStatus, reason: lastReason }, sent > 0 ? 200 : 502);
+      }
+
+      // event === "sync": update any active Live Activity first.
+      const updateEntries = Object.entries(rec.laUpdateTokens);
+      if (updateEntries.length > 0) {
+        let updated = 0;
+        let lastStatus = 200;
+        let lastReason = "";
+        for (const [actId, meta] of updateEntries) {
+          if (!meta || typeof meta.token !== "string") {
+            delete rec.laUpdateTokens[actId];
+            changed = true;
+            continue;
+          }
+          const res = await sendWithEnvFallback(
+            env,
+            meta.env,
+            meta.token,
+            payloads.update,
+            topic,
+            "liveactivity",
+            10,
+            ""
+          );
+          if (res.flipped) {
+            rec.laUpdateTokens[actId] = { token: meta.token, env: res.activeEnv, updatedAt: nowMs };
+            changed = true;
+          }
+          if (res.dead) {
+            delete rec.laUpdateTokens[actId];
+            changed = true;
+          } else if (res.status === 200) {
+            updated += 1;
+          }
+          lastStatus = res.status;
+          lastReason = res.reason;
+        }
+        if (updated > 0) {
+          if (changed) {
+            await env.DEVICES.put(`d:${rid}`, JSON.stringify(rec), { expirationTtl: KEEP_TTL });
+          }
+          return json({ ok: true, action: "update", sent: updated, status: 200 });
+        }
+        // All existing update tokens failed/expired; fall through to push-to-start if allowed.
+        if (!allowStart) {
+          if (changed) {
+            await env.DEVICES.put(`d:${rid}`, JSON.stringify(rec), { expirationTtl: KEEP_TTL });
+          }
+          return json({ ok: false, action: "update", sent: 0, status: lastStatus, reason: lastReason }, 502);
+        }
+      }
+
+      if (!allowStart) {
+        if (changed) {
+          await env.DEVICES.put(`d:${rid}`, JSON.stringify(rec), { expirationTtl: KEEP_TTL });
+        }
+        return json({ ok: true, action: "skipped_start", sent: 0, status: 200 });
+      }
+
+      if (rec.lastLaStartAt && nowMs - rec.lastLaStartAt < LA_START_COOLDOWN_MS) {
+        if (changed) {
+          await env.DEVICES.put(`d:${rid}`, JSON.stringify(rec), { expirationTtl: KEEP_TTL });
+        }
+        return json({ ok: true, action: "start_pending", sent: 0, status: 202 });
+      }
+
+      const startEntries = Object.entries(rec.laStartTokens || {});
+      if (startEntries.length === 0) {
+        if (changed) {
+          await env.DEVICES.put(`d:${rid}`, JSON.stringify(rec), { expirationTtl: KEEP_TTL });
+        }
+        return fail(410, "NoLiveActivityToken");
+      }
+
+      let started = 0;
+      let lastStatus = 200;
+      let lastReason = "";
+      for (const [tok, meta] of startEntries) {
+        const res = await sendWithEnvFallback(
+          env,
+          meta.env,
+          tok,
+          payloads.start,
+          topic,
+          "liveactivity",
+          10,
+          ""
+        );
+        if (res.flipped) {
+          rec.laStartTokens[tok] = { env: res.activeEnv, updatedAt: nowMs };
+          changed = true;
+        }
+        if (res.dead) {
+          delete rec.laStartTokens[tok];
+          changed = true;
+        } else if (res.status === 200) {
+          started += 1;
+        }
+        lastStatus = res.status;
+        lastReason = res.reason;
+      }
+      if (started > 0) {
+        rec.lastLaStartAt = nowMs;
+        changed = true;
+      }
+      if (changed) {
+        await env.DEVICES.put(`d:${rid}`, JSON.stringify(rec), { expirationTtl: KEEP_TTL });
+      }
+      return json({ ok: started > 0, action: "start", sent: started, status: lastStatus, reason: lastReason }, started > 0 ? 200 : 502);
     }
 
     return fail(404, "not found");

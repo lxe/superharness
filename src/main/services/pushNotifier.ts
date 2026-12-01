@@ -9,6 +9,8 @@ export interface RegisteredPushDevice {
   enabled: boolean;
   /** Whether the phone opted into showing an app-icon unread count badge via APNs. */
   badgeEnabled?: boolean;
+  /** Whether the phone opted into iOS Live Activities (default true when omitted). */
+  liveActivitiesEnabled?: boolean;
   updatedAt: number;
   /**
    * Relay signing key (hex) derived from the token the phone registered with. Paired phones
@@ -18,6 +20,36 @@ export interface RegisteredPushDevice {
   keyHex?: string;
   /** The paired device this registration belongs to (dropped when that device is revoked). */
   pairedDeviceId?: string;
+}
+
+export type LiveActivityPhase = 'working' | 'attention' | 'done';
+
+export interface LiveActivityItem {
+  id: string;
+  title: string;
+  harness: string;
+  needsAttention: boolean;
+  detail: string;
+  startedAtEpoch: number;
+}
+
+export interface LiveActivityContentState {
+  phase: LiveActivityPhase;
+  workingCount: number;
+  attentionCount: number;
+  startedAtEpoch: number;
+  items: LiveActivityItem[];
+  deepLinkSessionId?: string | null;
+  completedCount: number;
+}
+
+export interface LiveActivityPushPayload {
+  event: 'sync' | 'end';
+  machineName: string;
+  contentState: LiveActivityContentState;
+  dismissalDate?: number;
+  staleDate?: number;
+  alert?: { title: string; body: string };
 }
 
 export type PushNotificationKind = 'task_completed' | 'input_needed' | 'background_sync' | 'test';
@@ -97,6 +129,9 @@ export class PushNotifier {
               relayUrl: (d.relayUrl || DEFAULT_RELAY_URL).replace(/\/+$/, ''),
               enabled: d.enabled !== false,
               ...(typeof d.badgeEnabled === 'boolean' ? { badgeEnabled: d.badgeEnabled } : {}),
+              ...(typeof d.liveActivitiesEnabled === 'boolean'
+                ? { liveActivitiesEnabled: d.liveActivitiesEnabled }
+                : {}),
               updatedAt: typeof d.updatedAt === 'number' ? d.updatedAt : Date.now(),
               ...(typeof d.keyHex === 'string' && /^[0-9a-f]{64}$/.test(d.keyHex) ? { keyHex: d.keyHex } : {}),
               ...(typeof d.pairedDeviceId === 'string' ? { pairedDeviceId: d.pairedDeviceId } : {}),
@@ -142,6 +177,7 @@ export class PushNotifier {
     relayUrl?: string;
     enabled?: boolean;
     badgeEnabled?: boolean;
+    liveActivitiesEnabled?: boolean;
     authToken?: string;
     pairedDeviceId?: string;
   }): RegisteredPushDevice | null {
@@ -154,11 +190,18 @@ export class PushNotifier {
     const prevSame = this.devices.get(rid);
     const resolvedBadgeEnabled =
       typeof opts.badgeEnabled === 'boolean' ? opts.badgeEnabled : prevSame?.badgeEnabled;
+    const resolvedLiveActivitiesEnabled =
+      typeof opts.liveActivitiesEnabled === 'boolean'
+        ? opts.liveActivitiesEnabled
+        : prevSame?.liveActivitiesEnabled;
     const record: RegisteredPushDevice = {
       rid,
       relayUrl,
       enabled: opts.enabled !== false,
       ...(typeof resolvedBadgeEnabled === 'boolean' ? { badgeEnabled: resolvedBadgeEnabled } : {}),
+      ...(typeof resolvedLiveActivitiesEnabled === 'boolean'
+        ? { liveActivitiesEnabled: resolvedLiveActivitiesEnabled }
+        : {}),
       updatedAt: Date.now(),
       ...(authToken !== legacy ? { keyHex: derived.key.toString('hex') } : {}),
       ...(opts.pairedDeviceId ? { pairedDeviceId: opts.pairedDeviceId } : {}),
@@ -278,5 +321,77 @@ export class PushNotifier {
     }
 
     return { sent, results };
+  }
+
+  /**
+   * Sends an ActivityKit Live Activity sync/end update through the Cloudflare Push Relay.
+   * Respects "Quiet phone while I'm here" (`holdCheck`) by disabling push-to-start while
+   * the user is active at this desktop, while still allowing updates/ends for already-running
+   * Live Activities so they never go stale.
+   */
+  async syncLiveActivity(
+    payload: LiveActivityPushPayload
+  ): Promise<{ sent: number; heldStart?: boolean; results: Array<{ rid: string; status: number; action?: string; reason?: string }> }> {
+    const token = this.getMobileToken().trim();
+    if (this.devices.size === 0) {
+      return { sent: 0, results: [] };
+    }
+    const isHolding = Boolean(this.holdCheck?.());
+    const allowStart = payload.event === 'sync' && !isHolding;
+    const legacyKey = token ? deriveRelayCredentials(token).key : null;
+    const wirePayload = {
+      ...payload,
+      allowStart,
+    };
+    const bodyBuf = Buffer.from(JSON.stringify(wirePayload), 'utf8');
+    const results: Array<{ rid: string; status: number; action?: string; reason?: string }> = [];
+    let sent = 0;
+
+    for (const dev of this.devices.values()) {
+      if (dev.liveActivitiesEnabled === false) continue;
+      const key = dev.keyHex ? Buffer.from(dev.keyHex, 'hex') : legacyKey;
+      if (!key) continue;
+      const urlPath = `/v1/live-activity/${encodeURIComponent(dev.rid)}`;
+      const headers = {
+        'content-type': 'application/json',
+        ...signRelayRequest(key, 'POST', urlPath, bodyBuf),
+      };
+      try {
+        const ac = new AbortController();
+        const timer = setTimeout(() => ac.abort(), 8000);
+        const res = await fetch(`${dev.relayUrl}${urlPath}`, {
+          method: 'POST',
+          headers,
+          body: bodyBuf,
+          signal: ac.signal,
+        });
+        clearTimeout(timer);
+        const data = (await res.json().catch(() => ({}))) as {
+          status?: number;
+          action?: string;
+          sent?: number;
+          reason?: string;
+          error?: string;
+        };
+        const status = typeof data.status === 'number' ? data.status : res.status;
+        if (res.ok && typeof data.sent === 'number' && data.sent > 0) {
+          sent += 1;
+        }
+        results.push({
+          rid: dev.rid.slice(0, 8),
+          status,
+          action: data.action,
+          reason: data.reason || data.error,
+        });
+      } catch (err) {
+        results.push({
+          rid: dev.rid.slice(0, 8),
+          status: 0,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    return { sent, ...(isHolding ? { heldStart: true } : {}), results };
   }
 }

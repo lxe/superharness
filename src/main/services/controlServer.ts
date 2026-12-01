@@ -131,6 +131,7 @@ export interface ControlServerHooks {
     relayUrl?: string;
     enabled?: boolean;
     badgeEnabled?: boolean;
+    liveActivitiesEnabled?: boolean;
     /** The Bearer token the phone authenticated with; the push relay key is derived from it. */
     authToken?: string;
     /** Set when that token belongs to a paired device, so revoking it drops the push key. */
@@ -1278,6 +1279,8 @@ export class ControlServer {
             relayUrl: typeof body.relayUrl === 'string' ? body.relayUrl : undefined,
             enabled: typeof body.enabled === 'boolean' ? body.enabled : true,
             badgeEnabled: typeof body.badgeEnabled === 'boolean' ? body.badgeEnabled : undefined,
+            liveActivitiesEnabled:
+              typeof body.liveActivitiesEnabled === 'boolean' ? body.liveActivitiesEnabled : undefined,
             authToken: bearer,
             pairedDeviceId: authResult.kind === 'device' ? authResult.deviceId : undefined,
           });

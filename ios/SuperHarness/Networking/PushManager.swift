@@ -212,7 +212,124 @@ public final class PushNotificationCoordinator: NSObject {
             rid: rid,
             relayUrl: relayBase,
             enabled: store.pushNotificationsEnabled,
-            badgeEnabled: store.appIconBadgeEnabled
+            badgeEnabled: store.appIconBadgeEnabled,
+            liveActivitiesEnabled: store.liveActivitiesEnabled
+        )
+    }
+
+    /// Resolves the active machine's bearer token and relay URL even during a headless background
+    /// launch (e.g. an APNs push-to-start Live Activity wakeup before the SwiftUI scene attaches).
+    private func resolveActiveRelayAuth() -> (token: String, relayBase: String)? {
+        if let store {
+            let token = store.bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !token.isEmpty, store.connectionMode == .live else { return nil }
+            let rawRelay = store.pushRelayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let relayBase = rawRelay.isEmpty
+                ? Self.defaultRelayURL
+                : rawRelay.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            return (token, relayBase)
+        }
+        let defaults = UserDefaults.standard
+        if defaults.string(forKey: "sh.connectionMode") == "demo" { return nil }
+        let keychain = KeychainStore()
+        var token = ""
+        let machines = PairedMachines.decode(defaults.data(forKey: "sh.machines"))
+        let activeId = defaults.string(forKey: "sh.activeMachineId") ?? ""
+        if let active = machines.first(where: { $0.id == activeId }) ?? machines.first,
+           let machineToken = keychain.loadToken(for: active.tokenAccount)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !machineToken.isEmpty {
+            token = machineToken
+        } else if let legacy = keychain.loadToken(for: "desktop-control-server")?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !legacy.isEmpty {
+            token = legacy
+        }
+        guard !token.isEmpty else { return nil }
+        let savedRelay = (defaults.string(forKey: "sh.pushRelayURL") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let relayBase = (savedRelay.isEmpty || savedRelay == "https://super-harness-push.lxe.workers.dev")
+            ? Self.defaultRelayURL
+            : savedRelay.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return (token, relayBase)
+    }
+
+    /// Uploads or clears ActivityKit push-to-start / per-activity update tokens on the
+    /// Cloudflare Push Relay using the exact same HMAC credentials as APNs alerts.
+    public func uploadLiveActivityTokens(
+        laStartToken: String? = nil,
+        laUpdateToken: String? = nil,
+        laActivityId: String? = nil,
+        laClearActivityId: String? = nil,
+        laClearAll: Bool = false
+    ) async {
+        guard let auth = resolveActiveRelayAuth() else { return }
+        let (rid, keyData) = Self.deriveRelayCredentials(mobileToken: auth.token)
+        let relayBase = auth.relayBase
+
+        #if DEBUG
+        let apnsEnv = "sandbox"
+        #else
+        let apnsEnv = "production"
+        #endif
+
+        var payload: [String: Any] = [
+            "key": Self.base64URL(keyData),
+            "env": apnsEnv,
+        ]
+        if let laStartToken, !laStartToken.isEmpty {
+            payload["laStartToken"] = laStartToken
+        }
+        if let laUpdateToken, !laUpdateToken.isEmpty {
+            payload["laUpdateToken"] = laUpdateToken
+            if let laActivityId, !laActivityId.isEmpty {
+                payload["laActivityId"] = laActivityId
+            }
+        }
+        if let laClearActivityId, !laClearActivityId.isEmpty {
+            payload["laClearActivityId"] = laClearActivityId
+        }
+        if laClearAll {
+            payload["laClearAll"] = true
+        }
+        guard payload.count > 2 else { return }
+
+        let path = "/v1/devices/\(rid)"
+        guard let url = URL(string: "\(relayBase)\(path)"),
+              let body = try? JSONSerialization.data(withJSONObject: payload) else { return }
+
+        let ts = Int(Date().timeIntervalSince1970)
+        let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let bodyHash = SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()
+        let signMsg = "PUT\n\(path)\n\(ts)\n\(nonce)\n\(bodyHash)"
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(signMsg.utf8), using: SymmetricKey(data: keyData))
+        let sigHex = mac.map { String(format: "%02x", $0) }.joined()
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "PUT"
+        req.httpBody = body
+        req.timeoutInterval = 12
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(String(ts), forHTTPHeaderField: "x-sh-time")
+        req.setValue(nonce, forHTTPHeaderField: "x-sh-nonce")
+        req.setValue(sigHex, forHTTPHeaderField: "x-sh-sig")
+
+        _ = try? await URLSession.shared.data(for: req)
+    }
+
+    /// Ensures the paired desktop host has our `rid` + `liveActivitiesEnabled` flag even if
+    /// standard APNs Push Alerts are turned off or haven't emitted a device token yet.
+    public func syncLiveActivitiesPreferenceOnHost() async {
+        guard let store else { return }
+        let token = store.bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty, store.connectionMode == .live else { return }
+        let (rid, _) = Self.deriveRelayCredentials(mobileToken: token)
+        let relayBase = store.pushRelayURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? Self.defaultRelayURL
+            : store.pushRelayURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        await store.registerPushDeviceOnHost(
+            rid: rid,
+            relayUrl: relayBase,
+            enabled: store.pushNotificationsEnabled,
+            badgeEnabled: store.appIconBadgeEnabled,
+            liveActivitiesEnabled: store.liveActivitiesEnabled
         )
     }
 }
@@ -278,6 +395,9 @@ public final class SuperHarnessAppDelegate: NSObject, UIApplicationDelegate {
         // Assign the notification center delegate before launch completes so iOS delivers
         // cold-launch notification taps to `userNotificationCenter(_:didReceive:withCompletionHandler:)`.
         UNUserNotificationCenter.current().delegate = PushNotificationCoordinator.notificationDelegate
+        // Begin observing ActivityKit push-to-start and per-activity update tokens immediately,
+        // even on silent background launches triggered by an APNs Live Activity push-to-start.
+        LiveActivityManager.shared.startEarlyObserversIfNeeded()
         return true
     }
     public func application(
