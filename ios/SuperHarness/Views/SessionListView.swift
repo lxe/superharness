@@ -391,8 +391,16 @@ public struct SessionListView: View {
                 Button {
                     store.openDraftChat(for: store.selectedHarnessFilter)
                 } label: {
-                    Image(systemName: "square.and.pencil")
-                        .foregroundStyle(SHColor.inkPrimary)
+                    // Wrap in a fixed container so UIBarButtonItem bridging doesn't strip `.offset(y:)`;
+                    // `square.and.pencil` sits ~2pt low optically because of its upper-right pencil tip.
+                    ZStack {
+                        Image(systemName: "square.and.pencil")
+                            .font(.system(size: 17, weight: .medium))
+                            .foregroundStyle(SHColor.inkPrimary)
+                            .offset(y: -2)
+                    }
+                    .frame(width: 28, height: 28)
+                    .contentShape(Circle())
                 }
                 .accessibilityLabel("New Chat")
             }

@@ -6,14 +6,119 @@ private struct UncheckedRecorderBox: @unchecked Sendable {
     let recorder: AVAudioRecorder
 }
 
+/// Pure audio-session routing policy for voice dictation, testable independently of hardware.
+public struct DictationAudioSessionPlan: Equatable, @unchecked Sendable {
+    public let isCarPlay: Bool
+    public let category: AVAudioSession.Category
+    public let mode: AVAudioSession.Mode
+    public let options: AVAudioSession.CategoryOptions
+
+    public static func resolve(
+        outputPorts: [AVAudioSession.Port],
+        inputPorts: [AVAudioSession.Port],
+        availableInputPorts: [AVAudioSession.Port]
+    ) -> DictationAudioSessionPlan {
+        let isCarPlay = outputPorts.contains(.carAudio)
+            || inputPorts.contains(.carAudio)
+            || availableInputPorts.contains(.carAudio)
+        if isCarPlay {
+            // CarPlay manages audio over a bidirectional `.carAudio` accessory route. Using
+            // `.record` with empty options leaves the car mic inactive (capturing digital silence).
+            // `.playAndRecord` with HFP + A2DP options negotiates CarPlay's hands-free mic channel
+            // cleanly, pausing music during capture and resuming it on deactivation.
+            return DictationAudioSessionPlan(
+                isCarPlay: true,
+                category: .playAndRecord,
+                mode: .default,
+                options: [.allowBluetoothHFP, .allowBluetoothA2DP, .defaultToSpeaker]
+            )
+        }
+        // Outside CarPlay (including AirPods over A2DP), `.record` with empty options records
+        // from the phone's built-in mic without flipping AirPods into low-fidelity HFP call mode.
+        return DictationAudioSessionPlan(
+            isCarPlay: false,
+            category: .record,
+            mode: .default,
+            options: []
+        )
+    }
+
+    /// Chooses an explicit fallback input when CarPlay is active but iOS didn't bind an input port.
+    public static func preferredInputPortType(
+        isCarPlay: Bool,
+        currentInputPorts: [AVAudioSession.Port],
+        availableInputPorts: [AVAudioSession.Port]
+    ) -> AVAudioSession.Port? {
+        guard isCarPlay, currentInputPorts.isEmpty else { return nil }
+        for candidate: AVAudioSession.Port in [.carAudio, .bluetoothHFP, .builtInMic] {
+            if availableInputPorts.contains(candidate) {
+                return candidate
+            }
+        }
+        return availableInputPorts.first
+    }
+}
+
 /// Serializes AVAudioSession and AVAudioRecorder hardware setup off the main thread
-/// so UI state updates remain instantaneous and Bluetooth AirPods never flip into HFP call mode.
+/// so UI state updates remain instantaneous, Bluetooth AirPods never flip into HFP call mode,
+/// and CarPlay routes negotiate the hands-free microphone cleanly.
 private final class DictationAudioCoordinator: @unchecked Sendable {
     static let shared = DictationAudioCoordinator()
 
     private let queue = DispatchQueue(label: "com.lxe.superharness.dictation-audio", qos: .userInitiated)
-    private var isSessionConfigured = false
     private var activeGeneration: UInt64 = 0
+
+    private func configureAndActivate(_ session: AVAudioSession) throws -> DictationAudioSessionPlan {
+        let plan = DictationAudioSessionPlan.resolve(
+            outputPorts: session.currentRoute.outputs.map(\.portType),
+            inputPorts: session.currentRoute.inputs.map(\.portType),
+            availableInputPorts: (session.availableInputs ?? []).map(\.portType)
+        )
+
+        let needsCategoryUpdate = plan.isCarPlay
+            || session.category != plan.category
+            || session.mode != plan.mode
+            || session.categoryOptions != plan.options
+
+        if !plan.isCarPlay, session.preferredInput != nil {
+            try? session.setPreferredInput(nil)
+        }
+        if needsCategoryUpdate {
+            try session.setCategory(plan.category, mode: plan.mode, options: plan.options)
+        }
+
+        do {
+            try session.setActive(true)
+        } catch {
+            guard plan.isCarPlay else { throw error }
+            // CarPlay head units can briefly reject activation while pausing media or exiting Siri.
+            // Retry once after a short settle delay, then fall back to `.record` if still blocked.
+            Thread.sleep(forTimeInterval: 0.15)
+            do {
+                try session.setActive(true)
+            } catch {
+                try? session.setPreferredInput(nil)
+                try session.setCategory(.record, mode: .default, options: [])
+                try session.setActive(true)
+                return DictationAudioSessionPlan(
+                    isCarPlay: false,
+                    category: .record,
+                    mode: .default,
+                    options: []
+                )
+            }
+        }
+
+        if let targetPort = DictationAudioSessionPlan.preferredInputPortType(
+            isCarPlay: plan.isCarPlay,
+            currentInputPorts: session.currentRoute.inputs.map(\.portType),
+            availableInputPorts: (session.availableInputs ?? []).map(\.portType)
+        ), let match = session.availableInputs?.first(where: { $0.portType == targetPort }) {
+            try? session.setPreferredInput(match)
+        }
+
+        return plan
+    }
 
     func startRecorder(fileURL: URL) async throws -> (UncheckedRecorderBox, UInt64) {
         try await withCheckedThrowingContinuation { continuation in
@@ -22,11 +127,7 @@ private final class DictationAudioCoordinator: @unchecked Sendable {
                 let generation = self.activeGeneration
                 do {
                     let session = AVAudioSession.sharedInstance()
-                    if !self.isSessionConfigured {
-                        try session.setCategory(.record, mode: .default, options: [])
-                        self.isSessionConfigured = true
-                    }
-                    try session.setActive(true)
+                    _ = try self.configureAndActivate(session)
 
                     let aacSettings: [String: Any] = [
                         AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
@@ -54,18 +155,36 @@ private final class DictationAudioCoordinator: @unchecked Sendable {
                     if startedRecorder == nil {
                         // Fallback to 16 kHz mono WAV if AAC encoder is unavailable (e.g. simulator audio device)
                         let fallbackURL = fileURL.deletingPathExtension().appendingPathExtension("wav")
-                        let wavRecorder = try AVAudioRecorder(url: fallbackURL, settings: wavSettings)
-                        wavRecorder.isMeteringEnabled = true
-                        wavRecorder.prepareToRecord()
-                        guard wavRecorder.record() else {
-                            try? session.setActive(false, options: .notifyOthersOnDeactivation)
-                            throw NSError(
-                                domain: "DictationController",
-                                code: -1,
-                                userInfo: [NSLocalizedDescriptionKey: "Unable to start audio recording."]
-                            )
+                        if let wavRecorder = try? AVAudioRecorder(url: fallbackURL, settings: wavSettings) {
+                            wavRecorder.isMeteringEnabled = true
+                            if wavRecorder.prepareToRecord(), wavRecorder.record() {
+                                startedRecorder = wavRecorder
+                            }
                         }
-                        startedRecorder = wavRecorder
+                        if startedRecorder == nil {
+                            // Final fallback: match active hardware sample rate (e.g. 24 kHz / 48 kHz CarPlay bus)
+                            let hwRate = session.sampleRate >= 8_000 ? session.sampleRate : 44_100.0
+                            let hwWavSettings: [String: Any] = [
+                                AVFormatIDKey: Int(kAudioFormatLinearPCM),
+                                AVSampleRateKey: hwRate,
+                                AVNumberOfChannelsKey: 1,
+                                AVLinearPCMBitDepthKey: 16,
+                                AVLinearPCMIsBigEndianKey: false,
+                                AVLinearPCMIsFloatKey: false,
+                            ]
+                            let hwRecorder = try AVAudioRecorder(url: fallbackURL, settings: hwWavSettings)
+                            hwRecorder.isMeteringEnabled = true
+                            hwRecorder.prepareToRecord()
+                            guard hwRecorder.record() else {
+                                try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                                throw NSError(
+                                    domain: "DictationController",
+                                    code: -1,
+                                    userInfo: [NSLocalizedDescriptionKey: "Unable to start audio recording."]
+                                )
+                            }
+                            startedRecorder = hwRecorder
+                        }
                     }
 
                     continuation.resume(returning: (UncheckedRecorderBox(recorder: startedRecorder!), generation))

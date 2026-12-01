@@ -421,26 +421,51 @@ public struct ComposerView: View {
                 }
 
                 if let err = dictation.errorMessage {
-                    HStack(spacing: 6) {
-                        Image(systemName: "mic.slash.fill")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(SHColor.statusDanger)
-                        Text(err)
-                            .font(SHTypography.micro)
-                            .foregroundStyle(SHColor.statusDanger)
-                            .lineLimit(1)
-                        Spacer()
-                        Button {
-                            dictation.errorMessage = nil
-                        } label: {
+                    Button {
+                        dictation.errorMessage = nil
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "mic.slash.fill")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(SHColor.statusDanger)
+                            Text(err)
+                                .font(SHTypography.caption.weight(.medium))
+                                .foregroundStyle(SHColor.statusDanger)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            Spacer(minLength: 8)
                             Image(systemName: "xmark")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundStyle(SHColor.inkFaint)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(SHColor.inkSecondary)
+                                .frame(width: 28, height: 28)
+                                .background(SHColor.surfaceRaised.opacity(0.75), in: Circle())
                         }
-                        .buttonStyle(.plain)
+                        .padding(.leading, 12)
+                        .padding(.trailing, 6)
+                        .padding(.vertical, 6)
+                        .frame(minHeight: 40)
+                        .background(
+                            RoundedRectangle(
+                                cornerRadius: SHRadius.concentric(SHRadius.panel, inset: 10),
+                                style: .continuous
+                            )
+                            .fill(SHColor.statusDanger.opacity(0.11))
+                        )
+                        .overlay(
+                            RoundedRectangle(
+                                cornerRadius: SHRadius.concentric(SHRadius.panel, inset: 10),
+                                style: .continuous
+                            )
+                            .strokeBorder(SHColor.statusDanger.opacity(0.24), lineWidth: 1)
+                        )
+                        .contentShape(Rectangle())
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.top, 8)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss dictation error: \(err)")
+                    .accessibilityIdentifier("composer.dictationError")
+                    .padding(.horizontal, 10)
+                    .padding(.top, 10)
+                    .padding(.bottom, 4)
                 }
 
                 SHPasteableTextInput(
@@ -452,7 +477,7 @@ public struct ComposerView: View {
                     onPasteMedia: { handleClipboardPaste() }
                 )
                 .padding(.horizontal, 16)
-                .padding(.top, 19)
+                .padding(.top, dictation.errorMessage == nil ? 19 : 12)
                 .padding(.bottom, 17)
                 .contentShape(Rectangle())
                 .onTapGesture {
@@ -508,6 +533,11 @@ public struct ComposerView: View {
             allowsMultipleSelection: true
         ) { result in
             handleImportedFiles(result)
+        }
+        .onChange(of: text) { oldValue, newValue in
+            if newValue != oldValue, !newValue.isEmpty, dictation.errorMessage != nil {
+                dictation.errorMessage = nil
+            }
         }
         .onDisappear {
             pendingSendMode = nil

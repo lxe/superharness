@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import XCTest
 #if canImport(UserNotifications)
@@ -2102,5 +2103,73 @@ final class AppStoreTests: XCTestCase {
         XCTAssertNotNil(pendingIdle)
         XCTAssertTrue(store.queuedMessages(for: idleSid).isEmpty)
         XCTAssertEqual(store.messages(for: idleSid).count, 1)
+    }
+
+    func testDictationAudioSessionPlanHandlesCarPlayAndPreservesAirPodsA2DP() {
+        // 1. Standalone iPhone: uses .record with empty options.
+        let phonePlan = DictationAudioSessionPlan.resolve(
+            outputPorts: [.builtInSpeaker],
+            inputPorts: [.builtInMic],
+            availableInputPorts: [.builtInMic]
+        )
+        XCTAssertFalse(phonePlan.isCarPlay)
+        XCTAssertEqual(phonePlan.category, .record)
+        XCTAssertEqual(phonePlan.options, [])
+
+        // 2. AirPods over A2DP: MUST stay on .record with empty options so AirPods never drop into HFP call mode.
+        let airPodsPlan = DictationAudioSessionPlan.resolve(
+            outputPorts: [.bluetoothA2DP],
+            inputPorts: [],
+            availableInputPorts: [.builtInMic]
+        )
+        XCTAssertFalse(airPodsPlan.isCarPlay)
+        XCTAssertEqual(airPodsPlan.category, .record)
+        XCTAssertEqual(airPodsPlan.options, [])
+
+        // 3. CarPlay active (detected from outputs even before .playAndRecord exposes .carAudio in availableInputs).
+        let carPlayPlan = DictationAudioSessionPlan.resolve(
+            outputPorts: [.carAudio],
+            inputPorts: [],
+            availableInputPorts: [.builtInMic]
+        )
+        XCTAssertTrue(carPlayPlan.isCarPlay)
+        XCTAssertEqual(carPlayPlan.category, .playAndRecord)
+        XCTAssertTrue(carPlayPlan.options.contains(.allowBluetoothHFP))
+        XCTAssertTrue(carPlayPlan.options.contains(.allowBluetoothA2DP))
+        XCTAssertTrue(carPlayPlan.options.contains(.defaultToSpeaker))
+
+        // 4. Preferred input fallback when CarPlay is connected but currentRoute.inputs is empty.
+        XCTAssertEqual(
+            DictationAudioSessionPlan.preferredInputPortType(
+                isCarPlay: true,
+                currentInputPorts: [],
+                availableInputPorts: [.builtInMic, .carAudio]
+            ),
+            .carAudio
+        )
+        XCTAssertEqual(
+            DictationAudioSessionPlan.preferredInputPortType(
+                isCarPlay: true,
+                currentInputPorts: [],
+                availableInputPorts: [.builtInMic]
+            ),
+            .builtInMic
+        )
+        // If CarPlay already bound an active input, don't fight the head unit's route.
+        XCTAssertNil(
+            DictationAudioSessionPlan.preferredInputPortType(
+                isCarPlay: true,
+                currentInputPorts: [.carAudio],
+                availableInputPorts: [.builtInMic, .carAudio]
+            )
+        )
+        // Never force a preferred input outside CarPlay.
+        XCTAssertNil(
+            DictationAudioSessionPlan.preferredInputPortType(
+                isCarPlay: false,
+                currentInputPorts: [],
+                availableInputPorts: [.builtInMic]
+            )
+        )
     }
 }

@@ -44,7 +44,7 @@ export const LiveStepsBar: React.FC<LiveStepsBarProps> = React.memo(({ steps }) 
         ) : (
           <ChevronRight className="w-3.5 h-3.5 shrink-0" />
         )}
-        <ListChecks className="w-3.5 h-3.5 shrink-0 text-ink-faint" />
+        <ListChecks className="w-3.5 h-3.5 shrink-0 text-ink-faint -translate-y-[1px]" />
         <span className="tabular-nums font-medium text-caption leading-none text-ink-faint shrink-0">
           {completedCount}/{steps.length}
         </span>
