@@ -67,6 +67,7 @@ import { ensureRichPath, whichBinary } from './utils/system';
 import { claudeTmuxRecords } from './adapters/claudeTmuxRevival';
 import { ACP_AGENTS_PATH, loadAcpAgents, resolveAcpCommand, saveAcpAgents, testAcpAgent } from './adapters/acpAdapter';
 import { ensureLoginAutostart } from './services/loginAutostart';
+import { WebServer, type WebHandler } from './services/webServer';
 import { staleWorkingIds, WorkingCompletionTracker } from './utils/workingSet';
 
 // Ensure macOS/Linux GUI-launched packaged builds inherit Homebrew & user CLI bins
@@ -272,7 +273,83 @@ const registry = new HarnessRegistry(store);
 const usageService = new UsageService();
 const catalogService = new HarnessCatalogService();
 
+/** `SUPER_HARNESS_HEADLESS=1` runs without a window (pair it with `SUPER_HARNESS_WEB_PORT`). */
+const HEADLESS = process.env.SUPER_HARNESS_HEADLESS === '1';
+let webServer: WebServer | null = null;
+const WEB_FILE = path.join(os.homedir(), '.config', 'super-harness', 'web.json');
+
+function writeWebFile(host: string, port: number, token: string): string {
+  const url = `http://${host}:${port}/?token=${token}`;
+  fs.mkdirSync(path.dirname(WEB_FILE), { recursive: true });
+  fs.writeFileSync(WEB_FILE, `${JSON.stringify({ url, token }, null, 2)}\n`, { mode: 0o600 });
+  fs.chmodSync(WEB_FILE, 0o600);
+  return url;
+}
+
+/**
+ * Web mode, on when `SUPER_HARNESS_WEB_PORT` is set: the full UI in a browser. Binds
+ * `SUPER_HARNESS_WEB_HOST` (default 127.0.0.1; put HTTPS in front for remote use). The token
+ * comes from `SUPER_HARNESS_WEB_TOKEN` or is kept in ~/.config/super-harness/web.json, and
+ * `superharness web-token --rotate` replaces it.
+ */
+async function startWebServer(): Promise<void> {
+  const port = Number(process.env.SUPER_HARNESS_WEB_PORT || '');
+  if (!Number.isInteger(port) || port <= 0) return;
+  const host = process.env.SUPER_HARNESS_WEB_HOST || '127.0.0.1';
+  let token = process.env.SUPER_HARNESS_WEB_TOKEN || '';
+  if (!token) {
+    try {
+      token = String((JSON.parse(fs.readFileSync(WEB_FILE, 'utf8')) as { token?: unknown }).token ?? '');
+    } catch {
+      // first run
+    }
+  }
+  if (!token) token = crypto.randomBytes(24).toString('hex');
+  writeWebFile(host, port, token);
+  const server = new WebServer({
+    host,
+    port,
+    token,
+    rendererDir: path.resolve(__dirname, '../../../dist/renderer'),
+    handlers: webHandlers,
+    media: serveLocalMedia,
+  });
+  try {
+    await server.start();
+    webServer = server;
+    console.log(`[web] UI at http://${host}:${port}/ (sign-in link in ${WEB_FILE})`);
+  } catch (err) {
+    console.error('[web] could not start', err);
+  }
+}
+
+/** Replaces the web token: signed-in browsers are signed out and need the new link. */
+function rotateWebToken(): { ok: boolean; url?: string; error?: string } {
+  if (!webServer) return { ok: false, error: 'Web mode is off (set SUPER_HARNESS_WEB_PORT).' };
+  const token = crypto.randomBytes(24).toString('hex');
+  webServer.setToken(token);
+  const url = writeWebFile(webServer.host, webServer.port, token);
+  console.log('[web] token rotated');
+  return { ok: true, url };
+}
+
+/** IPC handlers by channel, so web mode can call the same code (see WEB_CHANNELS). */
+const webHandlers = new Map<string, WebHandler>();
+
+function handle(channel: string, fn: (event: Electron.IpcMainInvokeEvent, ...args: any[]) => unknown): void {
+  ipcMain.handle(channel, fn);
+  webHandlers.set(channel, (...args) => fn({} as Electron.IpcMainInvokeEvent, ...args));
+}
+
+function listen(channel: string, fn: (event: Electron.IpcMainEvent, ...args: any[]) => void): void {
+  ipcMain.on(channel, fn);
+  webHandlers.set(channel, (...args) => {
+    fn({} as Electron.IpcMainEvent, ...args);
+  });
+}
+
 function broadcastToRenderer(channel: string, payload: unknown): void {
+  webServer?.broadcast(channel, payload);
   if (!mainWindow || mainWindow.isDestroyed()) return;
   const wc = mainWindow.webContents;
   if (!wc || wc.isDestroyed() || wc.isCrashed()) return;
@@ -375,11 +452,11 @@ const publishPhoneAlertsStatus = (): void => {
   broadcastToRenderer('sh:phone-alerts', { holding });
 };
 setInterval(publishPhoneAlertsStatus, 10_000).unref();
-ipcMain.on('sh:user-activity', () => {
+listen('sh:user-activity', () => {
   desktopPresence.noteActivity();
   publishPhoneAlertsStatus();
 });
-ipcMain.handle('sh:phone-alerts-status', () => ({ holding: phoneAlertsHolding() }));
+handle('sh:phone-alerts-status', () => ({ holding: phoneAlertsHolding() }));
 store.subscribe(() => publishPhoneAlertsStatus());
 
 /**
@@ -389,7 +466,7 @@ store.subscribe(() => publishPhoneAlertsStatus());
 const openNotifications = new Set<Notification>();
 
 function showDesktopNotification(payload: Pick<PushSendPayload, 'title' | 'body' | 'sessionId'>): void {
-  if (store.getState().settings.desktopNotifications === false) return;
+  if (HEADLESS || store.getState().settings.desktopNotifications === false) return;
   const focused = Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused());
   if (focused || !Notification.isSupported()) return;
   const n = new Notification({ title: payload.title, body: payload.body });
@@ -992,6 +1069,7 @@ const controlServer = new ControlServer(
       tailcatAddress: tailcatService.getAddress(),
     }),
     restartApp: async (opts) => scheduleDetachedRestart(opts),
+    rotateWebToken: () => rotateWebToken(),
     refreshSummaries: async (opts) => sessionSummarizer.refresh(opts),
     getSummaries: () => sessionSummarizer.getAll(),
   }
@@ -1242,12 +1320,12 @@ function createWindow(): void {
 }
 
 function registerIpcHandlers(): void {
-  ipcMain.on('sh:set-shortcut-recording', (_ev, active: boolean) => {
+  listen('sh:set-shortcut-recording', (_ev, active: boolean) => {
     shortcutRecordingActive = Boolean(active);
     if (shortcutRecordingActive) releaseBeforeInputPttIfHeld();
   });
 
-  ipcMain.handle('sh:bootstrap', async () => {
+  handle('sh:bootstrap', async () => {
     rendererNeedsFullSessionsBroadcast = false;
     const { harnesses, sessions } = await registry.discoverOrJoin();
     // Warm model/project catalog in the background so New Conversation opens instantaneously
@@ -1260,7 +1338,7 @@ function registerIpcHandlers(): void {
     };
   });
 
-  ipcMain.handle('sh:catalog', async (_ev, force?: boolean) => {
+  handle('sh:catalog', async (_ev, force?: boolean) => {
     let { sessions } = registry.getCached();
     if (sessions.length === 0) {
       sessions = (await registry.discover()).sessions;
@@ -1268,7 +1346,7 @@ function registerIpcHandlers(): void {
     return catalogService.getCatalog(sessions, Boolean(force));
   });
 
-  ipcMain.handle('sh:acp-agents', async () => {
+  handle('sh:acp-agents', async () => {
     const { sessions } = await registry.discover();
     const acp = sessions.filter((sess) => sess.harness === 'acp');
     return {
@@ -1285,7 +1363,7 @@ function registerIpcHandlers(): void {
     };
   });
 
-  ipcMain.handle('sh:acp-agents-save', async (_ev, agents: AcpAgentDefinition[]) => {
+  handle('sh:acp-agents-save', async (_ev, agents: AcpAgentDefinition[]) => {
     const res = saveAcpAgents(agents);
     if (res.ok) {
       // The new-session picker reads the agent list from the catalog.
@@ -1295,38 +1373,38 @@ function registerIpcHandlers(): void {
     return res;
   });
 
-  ipcMain.handle('sh:acp-agent-test', async (_ev, agent: AcpAgentDefinition) => testAcpAgent(agent));
+  handle('sh:acp-agent-test', async (_ev, agent: AcpAgentDefinition) => testAcpAgent(agent));
 
-  ipcMain.handle('sh:create-project', async (_ev, parentDir: string, name: string) => {
+  handle('sh:create-project', async (_ev, parentDir: string, name: string) => {
     const res = createProjectDirectory(parentDir, name);
     if (res.ok) catalogService.invalidate();
     return res;
   });
 
-  ipcMain.handle('sh:refresh', async () => {
+  handle('sh:refresh', async () => {
     return refreshAndBroadcast();
   });
 
-  ipcMain.handle('sh:harness-updates-check', async () => {
+  handle('sh:harness-updates-check', async () => {
     await harnessUpdates.checkAll(true);
     return (await refreshAndBroadcast()).harnesses;
   });
 
-  ipcMain.handle('sh:harness-update-start', async (_ev, harness: HarnessGroup) =>
+  handle('sh:harness-update-start', async (_ev, harness: HarnessGroup) =>
     harnessUpdates.startUpdate(harness)
   );
 
-  ipcMain.handle('sh:harness-update-cancel', async (_ev, harness: HarnessGroup) =>
+  handle('sh:harness-update-cancel', async (_ev, harness: HarnessGroup) =>
     harnessUpdates.cancel(harness)
   );
 
-  ipcMain.handle('sh:harness-update-jobs', async () => harnessUpdates.jobs());
+  handle('sh:harness-update-jobs', async () => harnessUpdates.jobs());
 
-  ipcMain.handle('sh:transcript', async (_ev, sessionId: string, limit?: number) => {
+  handle('sh:transcript', async (_ev, sessionId: string, limit?: number) => {
     return registry.getTranscript(sessionId, limit ?? 120);
   });
 
-  ipcMain.handle(
+  handle(
     'sh:watch-session',
     async (_ev, paneId: string, sessionId: string | null, limit?: number) => {
       await liveSync.watchPane(paneId, sessionId, limit ?? 60);
@@ -1334,18 +1412,18 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('sh:capture-tmux', async (_ev, target: string) => {
+  handle('sh:capture-tmux', async (_ev, target: string) => {
     return registry.captureTmux(target);
   });
 
-  ipcMain.handle(
+  handle(
     'sh:save-attachment',
     async (_ev, dataUrl: string, filename?: string): Promise<ImageAttachment> => {
       return saveDataUrlAttachment(dataUrl, filename);
     }
   );
 
-  ipcMain.handle('sh:read-clipboard-image', async (): Promise<ImageAttachment | null> => {
+  handle('sh:read-clipboard-image', async (): Promise<ImageAttachment | null> => {
     try {
       const img = clipboard.readImage();
       if (!img.isEmpty()) {
@@ -1363,7 +1441,7 @@ function registerIpcHandlers(): void {
 
   // Attach any file. Images get an inline preview; other files are referenced by their path
   // (never copied or read here), and the dispatcher hands agents the path.
-  ipcMain.handle('sh:pick-attachment-files', async (): Promise<ImageAttachment[]> => {
+  handle('sh:pick-attachment-files', async (): Promise<ImageAttachment[]> => {
     if (!mainWindow) return [];
     const res = await dialog.showOpenDialog(mainWindow, {
       properties: ['openFile', 'multiSelections'],
@@ -1390,7 +1468,7 @@ function registerIpcHandlers(): void {
     return out;
   });
 
-  ipcMain.handle(
+  handle(
     'sh:send',
     async (
       _ev,
@@ -1410,14 +1488,14 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handle(
     'sh:queue-message',
     async (_ev, sessionId: string, prompt: string, attachments?: ImageAttachment[]) => {
       return dispatcher.queueToSession(sessionId, prompt, attachments);
     }
   );
 
-  ipcMain.handle('sh:abort', async (_ev, sessionId: string) => {
+  handle('sh:abort', async (_ev, sessionId: string) => {
     console.log(`[abort] session=${sessionId} from=desktop-window`);
     if (sessionId === 'master:root') {
       return { ok: masterEngine.abort() };
@@ -1425,7 +1503,7 @@ function registerIpcHandlers(): void {
     return dispatcher.abort(sessionId);
   });
 
-  ipcMain.handle('sh:start-session', async (_ev, req: StartSessionRequest) => {
+  handle('sh:start-session', async (_ev, req: StartSessionRequest) => {
     const res = await dispatcher.startNewSession(req);
     if (res.ok) {
       await refreshAndBroadcast();
@@ -1433,7 +1511,7 @@ function registerIpcHandlers(): void {
     return res;
   });
 
-  ipcMain.handle(
+  handle(
     'sh:control-harness',
     async (
       _ev,
@@ -1446,7 +1524,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('sh:organize', async (_ev, actions: OrganizeAction[]) => {
+  handle('sh:organize', async (_ev, actions: OrganizeAction[]) => {
     const next = store.applyOrganize(actions);
     liveModelApplier.note(actions);
     // Propagate native section moves upstream to drivers that support it (e.g. Codex app-server)
@@ -1465,7 +1543,7 @@ function registerIpcHandlers(): void {
     return next;
   });
 
-  ipcMain.handle(
+  handle(
     'sh:archive-session',
     async (_ev, sessionId: string, opts?: { killTmux?: boolean }) => {
       const res = await dispatcher.archiveSession(sessionId, opts);
@@ -1474,13 +1552,13 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('sh:fork-session', async (_ev, sessionId: string) => {
+  handle('sh:fork-session', async (_ev, sessionId: string) => {
     const res = await dispatcher.forkSession(sessionId);
     void refreshAndBroadcast();
     return res;
   });
 
-    ipcMain.handle('sh:promote-tmux', async (_ev, sessionId: string) => {
+    handle('sh:promote-tmux', async (_ev, sessionId: string) => {
     const res = await dispatcher.promoteToTmux(sessionId);
     if (res.ok) {
       setTimeout(() => void refreshAndBroadcast(), 1500);
@@ -1488,7 +1566,7 @@ function registerIpcHandlers(): void {
     return res;
   });
 
-  ipcMain.handle('sh:update-settings', async (_ev, patch: Partial<SuperHarnessSettings>) => {
+  handle('sh:update-settings', async (_ev, patch: Partial<SuperHarnessSettings>) => {
     let next = store.updateSettings(patch);
     if (patch.enabledHarnesses) {
       const { harnesses } = registry.getCached();
@@ -1510,11 +1588,11 @@ function registerIpcHandlers(): void {
     return next;
   });
 
-  ipcMain.handle('sh:refresh-summaries', async () => sessionSummarizer.refresh({ force: true }));
-  ipcMain.handle('sh:get-summary-stats', async () => sessionSummarizer.getUsageStats());
-  ipcMain.handle('sh:reset-summary-stats', async () => sessionSummarizer.resetUsageStats());
+  handle('sh:refresh-summaries', async () => sessionSummarizer.refresh({ force: true }));
+  handle('sh:get-summary-stats', async () => sessionSummarizer.getUsageStats());
+  handle('sh:reset-summary-stats', async () => sessionSummarizer.resetUsageStats());
 
-  ipcMain.handle('sh:dictation-status', async (_ev, draft?: DictationSettings) => {
+  handle('sh:dictation-status', async (_ev, draft?: DictationSettings) => {
     const raw = draft ?? store.getState().settings.dictation;
     return checkDictationServer(
       localDictation.resolveEffectiveSettings(raw),
@@ -1523,7 +1601,7 @@ function registerIpcHandlers(): void {
     );
   });
 
-  ipcMain.handle(
+  handle(
     'sh:dictate',
     async (_ev, audio: Uint8Array, mimeType: string): Promise<DictationResult> => {
       try {
@@ -1540,45 +1618,45 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('sh:local-dictation-state', async (_ev, refreshHardware?: boolean) =>
+  handle('sh:local-dictation-state', async (_ev, refreshHardware?: boolean) =>
     localDictation.getState(Boolean(refreshHardware))
   );
-  ipcMain.handle('sh:local-dictation-download', async (_ev, modelId: string) =>
+  handle('sh:local-dictation-download', async (_ev, modelId: string) =>
     localDictation.downloadModel(modelId)
   );
-  ipcMain.handle('sh:local-dictation-cancel-download', async () =>
+  handle('sh:local-dictation-cancel-download', async () =>
     localDictation.cancelDownload()
   );
-  ipcMain.handle('sh:local-dictation-delete-model', async (_ev, modelId: string) =>
+  handle('sh:local-dictation-delete-model', async (_ev, modelId: string) =>
     localDictation.deleteModel(modelId)
   );
-  ipcMain.handle('sh:local-dictation-start', async (_ev, opts?: Partial<import('../shared/types').LocalDictationSettings>) => {
+  handle('sh:local-dictation-start', async (_ev, opts?: Partial<import('../shared/types').LocalDictationSettings>) => {
     const saved = store.getState().settings.dictation?.local;
     return localDictation.start({ ...saved, ...opts });
   });
-  ipcMain.handle('sh:local-dictation-stop', async () => localDictation.stop());
+  handle('sh:local-dictation-stop', async () => localDictation.stop());
 
-  ipcMain.handle('sh:local-helper-state', async () => localHelper.getState());
-  ipcMain.handle('sh:local-helper-download', async (_ev, modelId?: string) =>
+  handle('sh:local-helper-state', async () => localHelper.getState());
+  handle('sh:local-helper-download', async (_ev, modelId?: string) =>
     localHelper.downloadModel(modelId)
   );
-  ipcMain.handle('sh:local-helper-cancel-download', async () =>
+  handle('sh:local-helper-cancel-download', async () =>
     localHelper.cancelDownload()
   );
-  ipcMain.handle('sh:local-helper-delete-model', async (_ev, modelId?: string) =>
+  handle('sh:local-helper-delete-model', async (_ev, modelId?: string) =>
     localHelper.deleteModel(modelId)
   );
-  ipcMain.handle(
+  handle(
     'sh:local-helper-start',
     async (_ev, opts?: Partial<import('../shared/types').LocalHelperSettings>) => {
       const saved = store.getState().settings.localHelper;
       return localHelper.start({ ...saved, ...opts });
     }
   );
-  ipcMain.handle('sh:local-helper-stop', async () => localHelper.stop());
+  handle('sh:local-helper-stop', async () => localHelper.stop());
 
   // Pairing codes go to the renderer only (shown in Settings → Mobile); never logged.
-  ipcMain.handle('sh:mobile-info', async (): Promise<MobileAccessInfo> => ({
+  handle('sh:mobile-info', async (): Promise<MobileAccessInfo> => ({
     hostId: pairingService.hostId(),
     hostName: pairingService.hostName,
     defaultHostName,
@@ -1587,17 +1665,17 @@ function registerIpcHandlers(): void {
     bonjour: bonjourAdvertiser.active,
     tailcat: tailcatService.getStatus(),
   }));
-  ipcMain.handle('sh:pairing-open', async (): Promise<PairingSession | { error: string }> =>
+  handle('sh:pairing-open', async (): Promise<PairingSession | { error: string }> =>
     openPairingSession({ includeQr: true })
   );
-  ipcMain.handle('sh:pairing-close', async () => pairingService.close('cancelled'));
-  ipcMain.handle('sh:revoke-device', async (_ev, deviceId: string) => pairingService.revoke(deviceId));
+  handle('sh:pairing-close', async () => pairingService.close('cancelled'));
+  handle('sh:revoke-device', async (_ev, deviceId: string) => pairingService.revoke(deviceId));
 
-  ipcMain.handle('sh:clear-master', async () => {
+  handle('sh:clear-master', async () => {
     return store.clearMasterMessages();
   });
 
-  ipcMain.handle('sh:pick-directory', async () => {
+  handle('sh:pick-directory', async () => {
     if (!mainWindow) return null;
     const res = await dialog.showOpenDialog(mainWindow, {
       properties: ['openDirectory'],
@@ -1605,18 +1683,18 @@ function registerIpcHandlers(): void {
     return res.canceled ? null : res.filePaths[0] ?? null;
   });
 
-  ipcMain.handle('sh:system-apps', async () => {
+  handle('sh:system-apps', async () => {
     return detectSystemApps();
   });
 
-  ipcMain.handle(
+  handle(
     'sh:read-file-preview',
     async (_ev, filePath: string, startLine?: number, endLine?: number) => {
       return readFilePreview(filePath, startLine, endLine);
     }
   );
 
-  ipcMain.handle(
+  handle(
     'sh:open-path',
     async (
       _ev,
@@ -1628,7 +1706,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('sh:open-external', async (_ev, url: string) => {
+  handle('sh:open-external', async (_ev, url: string) => {
     if (url.startsWith('http://') || url.startsWith('https://')) {
       await shell.openExternal(url);
       return { ok: true };
@@ -1636,19 +1714,19 @@ function registerIpcHandlers(): void {
     return { ok: false };
   });
 
-  ipcMain.handle('sh:open-in-harness', async (_ev, sessionId: string) => {
+  handle('sh:open-in-harness', async (_ev, sessionId: string) => {
     const session = registry.getCached().sessions.find((s) => s.id === sessionId);
     if (!session) return { ok: false, error: 'Session not found' };
     return openSessionInHarness(session, store.getState().settings.apps);
   });
 
-  ipcMain.handle('sh:get-usage', async (_ev, force?: boolean) => {
+  handle('sh:get-usage', async (_ev, force?: boolean) => {
     const snap = await usageService.getUsage(Boolean(force));
     broadcastToRenderer('sh:usage-updated', snap);
     return snap;
   });
 
-  ipcMain.handle('sh:restart-app', async (_ev, opts?: { build?: boolean }) => {
+  handle('sh:restart-app', async (_ev, opts?: { build?: boolean }) => {
     return scheduleDetachedRestart(opts);
   });
 }
@@ -1690,7 +1768,7 @@ if (!gotSingleInstanceLock) {
     if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.focus();
-    } else {
+    } else if (!HEADLESS) {
       createWindow();
     }
   });
@@ -1710,77 +1788,80 @@ function resolveLocalMediaPath(rawPath: string): string | null {
   return null;
 }
 
-app.whenReady().then(async () => {
-  if (!gotSingleInstanceLock) return;
-  protocol.handle('sh-media', (request) => {
-    try {
-      const u = new URL(request.url);
-      const rawPath = decodeURIComponent(u.searchParams.get('path') || '');
-      const filePath = resolveLocalMediaPath(rawPath);
-      if (!filePath) {
-        return new Response('Not found', { status: 404 });
-      }
-      const ext = path.extname(filePath).toLowerCase();
-      if (u.searchParams.get('embed') === '1' && (ext === '.html' || ext === '.htm')) {
-        const rawHtml = fs.readFileSync(filePath, 'utf8');
-        const token = u.searchParams.get('token') || '';
-        const html = injectEmbedPreviewRuntime(rawHtml, token);
-        return new Response(html, {
-          status: 200,
-          headers: {
-            'Content-Type': 'text/html; charset=utf-8',
-            'Cache-Control': 'no-store',
-          },
-        });
-      }
-      const videoMime: Record<string, string> = {
-        '.mp4': 'video/mp4',
-        '.m4v': 'video/mp4',
-        '.webm': 'video/webm',
-        '.mov': 'video/quicktime',
-        '.mkv': 'video/x-matroska',
-        '.avi': 'video/x-msvideo',
-      };
-      const contentType = videoMime[ext];
-      if (contentType) {
-        const stat = fs.statSync(filePath);
-        const fileSize = stat.size;
-        const rangeHeader = request.headers.get('range');
-        if (rangeHeader) {
-          const match = rangeHeader.match(/bytes=(\d*)-(\d*)/);
-          if (match) {
-            const start = match[1] ? Number(match[1]) : 0;
-            const end = match[2] ? Math.min(Number(match[2]), fileSize - 1) : fileSize - 1;
-            if (start < fileSize && start <= end) {
-              const chunkSize = end - start + 1;
-              const stream = fs.createReadStream(filePath, { start, end });
-              return new Response(Readable.toWeb(stream) as never, {
-                status: 206,
-                headers: {
-                  'Content-Type': contentType,
-                  'Content-Length': String(chunkSize),
-                  'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-                  'Accept-Ranges': 'bytes',
-                },
-              });
-            }
+/** Serves `sh-media://local?path=…` (and `media?path=…` in web mode). */
+function serveLocalMedia(request: Request): Response | Promise<Response> {
+  try {
+    const u = new URL(request.url);
+    const rawPath = decodeURIComponent(u.searchParams.get('path') || '');
+    const filePath = resolveLocalMediaPath(rawPath);
+    if (!filePath) {
+      return new Response('Not found', { status: 404 });
+    }
+    const ext = path.extname(filePath).toLowerCase();
+    if (u.searchParams.get('embed') === '1' && (ext === '.html' || ext === '.htm')) {
+      const rawHtml = fs.readFileSync(filePath, 'utf8');
+      const token = u.searchParams.get('token') || '';
+      const html = injectEmbedPreviewRuntime(rawHtml, token);
+      return new Response(html, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
+    const videoMime: Record<string, string> = {
+      '.mp4': 'video/mp4',
+      '.m4v': 'video/mp4',
+      '.webm': 'video/webm',
+      '.mov': 'video/quicktime',
+      '.mkv': 'video/x-matroska',
+      '.avi': 'video/x-msvideo',
+    };
+    const contentType = videoMime[ext];
+    if (contentType) {
+      const stat = fs.statSync(filePath);
+      const fileSize = stat.size;
+      const rangeHeader = request.headers.get('range');
+      if (rangeHeader) {
+        const match = rangeHeader.match(/bytes=(\d*)-(\d*)/);
+        if (match) {
+          const start = match[1] ? Number(match[1]) : 0;
+          const end = match[2] ? Math.min(Number(match[2]), fileSize - 1) : fileSize - 1;
+          if (start < fileSize && start <= end) {
+            const chunkSize = end - start + 1;
+            const stream = fs.createReadStream(filePath, { start, end });
+            return new Response(Readable.toWeb(stream) as never, {
+              status: 206,
+              headers: {
+                'Content-Type': contentType,
+                'Content-Length': String(chunkSize),
+                'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+                'Accept-Ranges': 'bytes',
+              },
+            });
           }
         }
-        const stream = fs.createReadStream(filePath);
-        return new Response(Readable.toWeb(stream) as never, {
-          status: 200,
-          headers: {
-            'Content-Type': contentType,
-            'Content-Length': String(fileSize),
-            'Accept-Ranges': 'bytes',
-          },
-        });
       }
-      return net.fetch(pathToFileURL(filePath).toString());
-    } catch {
-      return new Response('Bad request', { status: 400 });
+      const stream = fs.createReadStream(filePath);
+      return new Response(Readable.toWeb(stream) as never, {
+        status: 200,
+        headers: {
+          'Content-Type': contentType,
+          'Content-Length': String(fileSize),
+          'Accept-Ranges': 'bytes',
+        },
+      });
     }
-  });
+    return net.fetch(pathToFileURL(filePath).toString());
+  } catch {
+    return new Response('Bad request', { status: 400 });
+  }
+}
+
+app.whenReady().then(async () => {
+  if (!gotSingleInstanceLock) return;
+  protocol.handle('sh-media', serveLocalMedia);
 
   await controlServer.start();
   try {
@@ -1796,7 +1877,8 @@ app.whenReady().then(async () => {
   // Kick off initial session discovery in parallel with BrowserWindow startup so
   // `sh:bootstrap` resolves immediately instead of waiting for React mount first.
   void registry.discover().catch((err) => console.error('[Registry] startup discover failed:', err));
-  createWindow();
+  if (!HEADLESS) createWindow();
+  await startWebServer();
   liveSync.start();
   harnessUpdates.start();
   void localDictation
@@ -1830,7 +1912,7 @@ app.whenReady().then(async () => {
   }, 60_000);
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    if (!HEADLESS && BrowserWindow.getAllWindows().length === 0) createWindow();
   });
 });
 
@@ -1857,6 +1939,7 @@ app.on('window-all-closed', () => {
   dispatcher.shutdown();
   bonjourAdvertiser.stop();
   controlServer.close();
+  webServer?.close();
   removeControlEndpoint(controlServer.token);
   closeSqlitePool();
   if (process.platform !== 'darwin') {
