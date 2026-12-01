@@ -60,6 +60,6 @@ describe('a steer never stops a running turn', () => {
     // and may only call `cancelInvocation` when genuinely blocked inside `awaitingQuestion`.
     const agySrc = src('adapters/antigravityAdapter.ts');
     expect(agySrc).not.toMatch(/lsClient\.sendUserMessage\([\s\S]{0,220}kind:\s*'done'/);
-    expect(agySrc).toMatch(/if \(isWaitingQuestion\) \{\s*await lsClient\.cancelInvocation/);
+    expect(agySrc).toMatch(/if \(isWaitingQuestion\) \{[\s\S]{0,450}await lsClient\.cancelInvocation[\s\S]{0,160}waitForCascadeIdle/);
   });
 });

@@ -473,13 +473,17 @@ final class LiveE2ETests: XCTestCase {
         }
         saveShot("02-question-card-bottom.png")
 
-        // 4. Selecting the first choice persists with selected state (green checkmark) and does NOT auto-submit.
+        // 4. Selecting the first choice persists with selected state (green checkmark), does NOT
+        // shift/reflow the button frame, and does NOT auto-submit.
         let opt0 = app.buttons["question.option.0.0"].firstMatch
         XCTAssertTrue(opt0.waitForExistence(timeout: 4.0))
+        let opt0FrameBefore = opt0.frame
         opt0.tap()
         let opt0Selected = NSPredicate(format: "value == %@", "selected")
         expectation(for: opt0Selected, evaluatedWith: opt0)
         waitForExpectations(timeout: 3.0)
+        XCTAssertEqual(opt0.frame.height, opt0FrameBefore.height, accuracy: 0.5, "Selecting a choice must never reflow/resize option text")
+        XCTAssertEqual(opt0.frame.minY, opt0FrameBefore.minY, accuracy: 0.5, "Selecting a choice must never shift option layout")
         XCTAssertTrue(card.exists, "Selecting a single choice must keep the question card open until Submit")
         let submitBtn = app.buttons["question.submit"].firstMatch
         XCTAssertTrue(submitBtn.exists, "Submit button must be visible")

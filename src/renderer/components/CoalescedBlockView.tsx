@@ -432,19 +432,21 @@ export const InteractiveQuestionCard: React.FC<{
                         data-question-option={`${qi}-${oi}`}
                         aria-pressed={isPicked}
                         onClick={() => toggleOption(qi, opt, q.multiSelect)}
-                        className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-lg border text-left text-caption transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-default ${
+                        className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-lg border text-left text-caption font-medium transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-default ${
                           isPicked
-                            ? 'border-emerald-400/55 bg-emerald-500/15 text-ink-primary font-medium'
+                            ? 'border-emerald-400/55 bg-emerald-500/15 text-ink-primary'
                             : 'border-line-hairline bg-surface-raised/65 hover:bg-surface-hover text-ink-secondary'
                         }`}
                       >
-                        {isPicked ? (
-                          <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
-                        ) : q.multiSelect ? (
-                          <Square className="w-[18px] h-[18px] text-ink-faint shrink-0" />
-                        ) : (
-                          <Circle className="w-[18px] h-[18px] text-ink-faint shrink-0" />
-                        )}
+                        <span className="w-5 h-5 inline-flex items-center justify-center shrink-0">
+                          {isPicked ? (
+                            <CheckCircle2 className="w-5 h-5 text-emerald-400" />
+                          ) : q.multiSelect ? (
+                            <Square className="w-[18px] h-[18px] text-ink-faint" />
+                          ) : (
+                            <Circle className="w-[18px] h-[18px] text-ink-faint" />
+                          )}
+                        </span>
                         <span className="min-w-0 flex-1 leading-snug">{opt}</span>
                       </button>
                     );

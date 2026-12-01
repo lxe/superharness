@@ -21,7 +21,10 @@ import type {
   UnifiedSession,
 } from '../../shared/types';
 import { AgentTurnActiveError, AgyAcpPool } from '../services/agyAcpClient';
-import { AntigravityLsClient } from '../services/antigravityLsClient';
+import {
+  AntigravityLsClient,
+  isAntigravityExecutorBusyError,
+} from '../services/antigravityLsClient';
 import { RemoteAntigravityMirror } from './remoteAntigravity';
 import { querySqliteReadOnly } from '../utils/sqlite';
 import { readProgressiveJsonlTail } from '../utils/tailReader';
@@ -1893,7 +1896,14 @@ export function createAntigravityDriver(): HarnessDriver {
             trPath && inspectAntigravityTail(trPath, Date.now()).awaitingQuestion
           );
           if (isWaitingQuestion) {
-            await lsClient.cancelInvocation(session.nativeId).catch(() => {});
+            // Only cancel when the live cascade is still blocked on the question step;
+            // wait for the executor to transition to IDLE before sending the answer so
+            // `SendUserCascadeMessage` never races the async cancellation.
+            const liveStatus = await lsClient.getCascadeStatus(session.nativeId).catch(() => null);
+            if (liveStatus !== 'CASCADE_RUN_STATUS_IDLE') {
+              await lsClient.cancelInvocation(session.nativeId).catch(() => {});
+              await lsClient.waitForCascadeIdle(session.nativeId, 4_000).catch(() => false);
+            }
           }
           // Do NOT emit synthetic stream start/done around SendUserCascadeMessage: the RPC
           // returns as soon as the steer/message is accepted into the cascade, NOT when the
@@ -1913,7 +1923,11 @@ export function createAntigravityDriver(): HarnessDriver {
             dispatchedVia: 'Antigravity Desktop (hub LS SendUserCascadeMessage)',
           };
         } catch (err) {
-          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+          const message = err instanceof Error ? err.message : String(err);
+          if (isAntigravityExecutorBusyError(err)) {
+            return { ok: false, holdUntilIdle: true, error: message };
+          }
+          return { ok: false, error: message };
         }
       }
 

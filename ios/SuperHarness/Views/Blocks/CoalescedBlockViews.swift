@@ -1945,7 +1945,7 @@ struct QuestionBlockView: View {
                                         .foregroundStyle(isChosen ? SHColor.statusSuccess : SHColor.inkMuted.opacity(0.65))
                                         .frame(width: 22, height: 22)
                                     Text(option)
-                                        .font(SHTypography.caption.weight(isChosen ? .semibold : .medium))
+                                        .font(SHTypography.caption.weight(.medium))
                                         .foregroundStyle(isChosen ? SHColor.inkPrimary : SHColor.inkSecondary)
                                         .multilineTextAlignment(.leading)
                                     Spacer(minLength: 4)

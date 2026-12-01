@@ -351,6 +351,32 @@ export class AntigravityLsError extends Error {
   }
 }
 
+export function isAntigravityExecutorBusyError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /executor has not processed the previous input yet/i.test(msg);
+}
+
+const DEFAULT_EXECUTOR_BUSY_RETRY_DELAYS_MS = [200, 400, 600, 900, 1200];
+
+export async function retryOnAntigravityExecutorBusy<T>(
+  fn: () => Promise<T>,
+  delaysMs: readonly number[] = DEFAULT_EXECUTOR_BUSY_RETRY_DELAYS_MS,
+  sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms))
+): Promise<T> {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (!isAntigravityExecutorBusyError(err) || attempt >= delaysMs.length) {
+        throw err;
+      }
+      await sleep(delaysMs[attempt]);
+      attempt += 1;
+    }
+  }
+}
+
 interface LsSubscription {
   cascadeId: string;
   close: () => void;
@@ -498,15 +524,44 @@ export class AntigravityLsClient {
     modelSlug?: string;
   }): Promise<void> {
     const planModel = await this.resolvePlanModel(opts.modelSlug, opts.cascadeId);
-    await this.callUnary(
-      'SendUserCascadeMessage',
-      buildSendUserCascadeMessageRequest({ ...opts, planModel }),
-      30_000
+    const body = buildSendUserCascadeMessageRequest({ ...opts, planModel });
+    await retryOnAntigravityExecutorBusy(() =>
+      this.callUnary('SendUserCascadeMessage', body, 30_000)
     );
   }
 
   async cancelInvocation(cascadeId: string): Promise<void> {
     await this.callUnary('CancelCascadeInvocation', { cascadeId }, 10_000);
+  }
+
+  async getCascadeStatus(cascadeId: string): Promise<string | null> {
+    const res = await this.callUnary('GetCascadeTrajectory', { cascadeId }, 10_000);
+    return typeof res.status === 'string' ? res.status : null;
+  }
+
+  /**
+   * Polls `GetCascadeTrajectory` until the cascade transitions to `CASCADE_RUN_STATUS_IDLE`.
+   * Needed right after `CancelCascadeInvocation` (e.g. unblocking a waiting `ask_question` step)
+   * because cancellation completes asynchronously on the LS executor (~50-300ms).
+   */
+  async waitForCascadeIdle(
+    cascadeId: string,
+    timeoutMs = 4_000,
+    pollMs = 150
+  ): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try {
+        const status = await this.getCascadeStatus(cascadeId);
+        if (status === 'CASCADE_RUN_STATUS_IDLE') return true;
+      } catch {
+        // retry until deadline
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await new Promise((r) => setTimeout(r, Math.min(pollMs, remaining)));
+    }
+    return false;
   }
 
   /** Last cascade status observed on its agent-state stream (no RPC cost). */

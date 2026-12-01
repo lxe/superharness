@@ -10,8 +10,10 @@ import {
   extractAgentStateSignalsFromBuffer,
   encodeConnectEnvelope,
   extractAgentStateSignals,
+  isAntigravityExecutorBusyError,
   parseAntigravityHubFile,
   pickPlanModelEnum,
+  retryOnAntigravityExecutorBusy,
 } from '../src/main/services/antigravityLsClient';
 
 describe('parseAntigravityHubFile', () => {
@@ -153,5 +155,47 @@ describe('pickPlanModelEnum (GetAvailableModels slug -> enum)', () => {
     // Omitted slug prefers native Gemini over third-party models
     expect(pickPlanModelEnum(models, undefined)).toBe('MODEL_PLACEHOLDER_M900');
     expect(pickPlanModelEnum({}, 'x')).toBeNull();
+  });
+});
+
+describe('retryOnAntigravityExecutorBusy', () => {
+  it('retries transient "executor has not processed the previous input yet" errors and resolves once ready', async () => {
+    const busyErr = new Error(
+      'Antigravity LS SendUserCascadeMessage failed: executor has not processed the previous input yet (error ID: abc)'
+    );
+    expect(isAntigravityExecutorBusyError(busyErr)).toBe(true);
+    expect(isAntigravityExecutorBusyError(new Error('network timeout'))).toBe(false);
+
+    let attempts = 0;
+    const sleeps: number[] = [];
+    const result = await retryOnAntigravityExecutorBusy(
+      async () => {
+        attempts += 1;
+        if (attempts < 3) throw busyErr;
+        return 'ok';
+      },
+      [10, 20, 30],
+      async (ms) => {
+        sleeps.push(ms);
+      }
+    );
+    expect(result).toBe('ok');
+    expect(attempts).toBe(3);
+    expect(sleeps).toEqual([10, 20]);
+  });
+
+  it('does not retry unrelated errors', async () => {
+    let attempts = 0;
+    await expect(
+      retryOnAntigravityExecutorBusy(
+        async () => {
+          attempts += 1;
+          throw new Error('permission denied');
+        },
+        [10, 20],
+        async () => {}
+      )
+    ).rejects.toThrow('permission denied');
+    expect(attempts).toBe(1);
   });
 });
