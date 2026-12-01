@@ -2,7 +2,9 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 're
 import {
   Archive,
   Columns2,
+  CornerDownRight,
   FolderPlus,
+  GitBranch,
   HelpCircle,
   Clock3,
   Laptop,
@@ -47,6 +49,7 @@ function formatLastSeen(ts: number): string {
 }
 import {
   applyManualGroupOrder,
+  buildChildSessionsMap,
   canDropSessionIntoSection,
   filterSidebarSessions,
   flattenVisibleSessions,
@@ -54,6 +57,7 @@ import {
   getGlobalPinnedSessions,
   groupSessionsForSidebar,
   isSingleHarnessFilter,
+  shouldExpandChildThreads,
   SIDEBAR_SORT_OPTIONS,
   sortSidebarGroups,
   moveHarness,
@@ -203,12 +207,17 @@ interface SessionRowApi {
   click: (s: UnifiedSession, e: React.MouseEvent) => void;
   hoverStart: (s: UnifiedSession) => void;
   hoverEnd: () => void;
+  toggleChildren: (parentId: string, currentlyExpanded: boolean) => void;
 }
 
 interface SessionRowProps {
   session: UnifiedSession;
   showLogo: boolean;
   showPin: boolean;
+  isChild?: boolean;
+  childCount?: number;
+  childrenExpanded?: boolean;
+  hasRunningChild?: boolean;
   isPrimary: boolean;
   isSplit: boolean;
   isMultiSelected: boolean;
@@ -239,6 +248,10 @@ const SessionRow = React.memo(function SessionRow({
   session: s,
   showLogo,
   showPin,
+  isChild = false,
+  childCount = 0,
+  childrenExpanded = false,
+  hasRunningChild = false,
   isPrimary,
   isSplit,
   isMultiSelected,
@@ -247,8 +260,10 @@ const SessionRow = React.memo(function SessionRow({
   apiRef,
   showSummary = false,
 }: SessionRowProps) {
-  const showInlinePin = showPin && showLogo;
-  const leadingIcon = showLogo ? (
+  const showInlinePin = !isChild && showPin && showLogo;
+  const leadingIcon = isChild ? (
+    <CornerDownRight className="w-3 h-3 text-ink-faint shrink-0" />
+  ) : showLogo ? (
     <HarnessLogo harness={s.harness} size={15} />
   ) : showPin ? (
     <HarnessPinIcon className="w-3 h-3 text-ink-muted" />
@@ -258,6 +273,38 @@ const SessionRow = React.memo(function SessionRow({
       <HarnessPinIcon className="w-3 h-3" />
     </span>
   ) : undefined;
+  const childToggleBadge =
+    !isChild && childCount > 0 ? (
+      <button
+        type="button"
+        aria-label={
+          childrenExpanded
+            ? `Collapse ${childCount} child thread${childCount === 1 ? '' : 's'}`
+            : `Expand ${childCount} child thread${childCount === 1 ? '' : 's'}`
+        }
+        aria-expanded={childrenExpanded}
+        title={
+          childrenExpanded
+            ? `Hide ${childCount} child thread${childCount === 1 ? '' : 's'}`
+            : `Show ${childCount} child thread${childCount === 1 ? '' : 's'}`
+        }
+        onClick={(e) => {
+          e.stopPropagation();
+          apiRef.current.toggleChildren(s.id, childrenExpanded);
+        }}
+        onPointerDown={(e) => e.stopPropagation()}
+        className={`inline-flex items-center gap-0.5 px-1.5 h-[18px] rounded-md text-[11px] leading-none font-medium tabular-nums transition-colors cursor-pointer focus:outline-none focus-visible:shadow-none ${
+          childrenExpanded
+            ? 'bg-white/[0.07] text-ink-secondary hover:bg-white/[0.12] hover:text-ink-primary'
+            : 'bg-white/[0.05] text-ink-muted hover:bg-white/[0.11] hover:text-ink-primary'
+        }`}
+      >
+        <GitBranch className="w-2.5 h-2.5 shrink-0" />
+        <span className={!childrenExpanded && hasRunningChild ? 'sh-nav-title-shimmer' : undefined}>
+          {childCount}
+        </span>
+      </button>
+    ) : undefined;
   const isWorking = s.status === 'running';
   // The turn ended but a background command or agent still runs: a clock, not the shimmer.
   const backgroundOnly = !isWorking && (s.backgroundTasks ?? 0) > 0;
@@ -266,7 +313,9 @@ const SessionRow = React.memo(function SessionRow({
   return (
     <NavRow
       data-session-id={s.id}
+      data-child-session={isChild ? 'true' : undefined}
       aria-current={isPrimary ? 'page' : undefined}
+      compact={isChild}
       icon={leadingIcon}
       unread={Boolean(s.unread)}
       title={s.title}
@@ -278,6 +327,7 @@ const SessionRow = React.memo(function SessionRow({
             : s.title
       }
       titleBadge={titleBadge}
+      trailingBadge={childToggleBadge}
       active={isPrimary}
       secondaryActive={isSplit}
       selected={isMultiSelected}
@@ -515,6 +565,7 @@ export const Sidebar: React.FC<Props> = React.memo(({
     return {};
   });
   const [creatingFolder, setCreatingFolder] = useState(false);
+  const [childExpandedOverrides, setChildExpandedOverrides] = useState<Record<string, boolean>>({});
 
   // Persist sidebar collapse state and active harness tab across restarts
   useEffect(() => {
@@ -828,9 +879,13 @@ export const Sidebar: React.FC<Props> = React.memo(({
     return map;
   }, [sessions]);
 
-  // Exclude nested subagents from the main sidebar
+  // Exclude nested subagents from top-level sidebar rows, and map them beneath their parent thread
   const workerSessions = useMemo(
     () => sessions.filter((s) => s.harness !== 'master' && !s.isSubagent),
+    [sessions]
+  );
+  const childrenByParentId = useMemo(
+    () => buildChildSessionsMap(sessions),
     [sessions]
   );
 
@@ -925,13 +980,16 @@ export const Sidebar: React.FC<Props> = React.memo(({
   }, [allGlobalPinned]);
 
   const globalPinnedSessions = useMemo(
-    () => (query.trim() ? filterSidebarSessions(allGlobalPinned, 'all', query) : allGlobalPinned),
-    [allGlobalPinned, query]
+    () =>
+      query.trim()
+        ? filterSidebarSessions(allGlobalPinned, 'all', query, childrenByParentId)
+        : allGlobalPinned,
+    [allGlobalPinned, query, childrenByParentId]
   );
 
   const filtered = useMemo(
-    () => filterSidebarSessions(stabilizedWorkerSessions, filter, query),
-    [stabilizedWorkerSessions, filter, query]
+    () => filterSidebarSessions(stabilizedWorkerSessions, filter, query, childrenByParentId),
+    [stabilizedWorkerSessions, filter, query, childrenByParentId]
   );
 
   const sectionOrderContextKey = `${groupBy}|${filter}`;
@@ -1454,10 +1512,31 @@ export const Sidebar: React.FC<Props> = React.memo(({
   }, []);
 
   // Flat list of currently visible session IDs in exact rendered top-to-bottom order (for Shift+Click range select)
-  const visibleOrderedSessions = useMemo(
-    () => flattenVisibleSessions(topGroups, collapsed, globalPinnedSessions),
-    [topGroups, collapsed, globalPinnedSessions]
-  );
+  const visibleOrderedSessions = useMemo(() => {
+    const parents = flattenVisibleSessions(topGroups, collapsed, globalPinnedSessions);
+    const out: UnifiedSession[] = [];
+    for (const p of parents) {
+      out.push(p);
+      const kids = childrenByParentId.get(p.id);
+      if (
+        kids &&
+        kids.length > 0 &&
+        shouldExpandChildThreads(p.id, kids, childExpandedOverrides, activeSessionId, splitSessionId, query)
+      ) {
+        out.push(...kids);
+      }
+    }
+    return out;
+  }, [
+    topGroups,
+    collapsed,
+    globalPinnedSessions,
+    childrenByParentId,
+    childExpandedOverrides,
+    activeSessionId,
+    splitSessionId,
+    query,
+  ]);
 
   // On initial startup restore, ensure the preserved active chat is visible (not hidden by a mismatched
   // harness filter or collapsed section) and scrolled cleanly into view in the sidebar.
@@ -1467,7 +1546,9 @@ export const Sidebar: React.FC<Props> = React.memo(({
       if (sessions.length > 0) didRevealInitialRef.current = true;
       return;
     }
-    const target = workerSessions.find((s) => s.id === activeSessionId);
+    const activeRaw = sessions.find((s) => s.id === activeSessionId);
+    const targetId = activeRaw?.isSubagent && activeRaw.parentSessionId ? activeRaw.parentSessionId : activeSessionId;
+    const target = workerSessions.find((s) => s.id === targetId);
     if (!target) return;
 
     const inGlobalPins = globalPinnedSessions.some((s) => s.id === target.id);
@@ -1624,7 +1705,7 @@ export const Sidebar: React.FC<Props> = React.memo(({
       });
     },
     pointerDown: (s, e) => {
-      if (e.button !== 0 || s.harnessGroup === 'master' || s.pinnedToTop) return;
+      if (e.button !== 0 || s.harnessGroup === 'master' || s.pinnedToTop || s.isSubagent) return;
       if ((e.target as HTMLElement | null)?.closest('button, input, textarea')) return;
       const draggedSessions =
         selectedIds.size > 1 && selectedIds.has(s.id)
@@ -1645,6 +1726,15 @@ export const Sidebar: React.FC<Props> = React.memo(({
       if (s.id !== activeSessionId) scheduleHoverPrefetch(s.id);
     },
     hoverEnd: cancelHoverPrefetch,
+    toggleChildren: (parentId, currentlyExpanded) => {
+      setChildExpandedOverrides((prev) => ({ ...prev, [parentId]: !currentlyExpanded }));
+    },
+  };
+
+  const isSessionOrChildWorking = (s: UnifiedSession): boolean => {
+    if (s.status === 'running') return true;
+    const kids = childrenByParentId.get(s.id);
+    return Boolean(kids && kids.some((c) => c.status === 'running'));
   };
 
   const renderSessionRow = (
@@ -1655,6 +1745,16 @@ export const Sidebar: React.FC<Props> = React.memo(({
     const isPrimary = activeSessionId === s.id;
     const isSplit = splitSessionId === s.id;
     const isMultiSelected = selectedIds.has(s.id);
+    const children = childrenByParentId.get(s.id) ?? [];
+    const hasRunningChild = children.some((c) => c.status === 'running');
+    const childrenExpanded = shouldExpandChildThreads(
+      s.id,
+      children,
+      childExpandedOverrides,
+      activeSessionId,
+      splitSessionId,
+      query
+    );
 
     if (renamingId === s.id) {
       return (
@@ -1674,12 +1774,15 @@ export const Sidebar: React.FC<Props> = React.memo(({
       );
     }
 
-    return (
+    const parentRow = (
       <SessionRow
         key={s.id}
         session={s}
         showLogo={showLogo}
         showPin={showPin}
+        childCount={children.length}
+        childrenExpanded={childrenExpanded}
+        hasRunningChild={hasRunningChild}
         isPrimary={isPrimary}
         isSplit={isSplit}
         isMultiSelected={isMultiSelected}
@@ -1689,6 +1792,54 @@ export const Sidebar: React.FC<Props> = React.memo(({
         showSummary={showListSummaries}
         minuteTick={minuteTick}
       />
+    );
+
+    if (children.length === 0 || !childrenExpanded) {
+      return parentRow;
+    }
+
+    return (
+      <div key={s.id} className="space-y-0.5">
+        {parentRow}
+        <div
+          data-child-threads-for={s.id}
+          className="ml-[17px] pl-2 pb-0.5 border-l border-white/[0.09] space-y-0.5"
+        >
+          {children.map((child) =>
+            renamingId === child.id ? (
+              <div key={child.id} className="px-2 py-1">
+                <Input
+                  autoFocus
+                  inputSize="sm"
+                  value={renameDraft}
+                  onChange={(e) => setRenameDraft(e.target.value)}
+                  onBlur={() => commitRename(child.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') commitRename(child.id);
+                    if (e.key === 'Escape') setRenamingId(null);
+                  }}
+                />
+              </div>
+            ) : (
+              <SessionRow
+                key={child.id}
+                session={child}
+                showLogo={false}
+                showPin={false}
+                isChild
+                isPrimary={activeSessionId === child.id}
+                isSplit={splitSessionId === child.id}
+                isMultiSelected={selectedIds.has(child.id)}
+                isBeingDragged={Boolean(activeDrag?.sessions.some((d) => d.id === child.id))}
+                workingTone={resolveHarnessOrbTone(child.harnessGroup, usage)}
+                apiRef={rowApiRef}
+                showSummary={showListSummaries}
+                minuteTick={minuteTick}
+              />
+            )
+          )}
+        </div>
+      </div>
     );
   };
 
@@ -2103,10 +2254,10 @@ export const Sidebar: React.FC<Props> = React.memo(({
               const isFilteredHarnessGroup = isSingleHarnessFilter(filter) && Boolean(grp.harnessLogo);
               const isTopClosed = isFilteredHarnessGroup ? false : Boolean(collapsed[grp.id]);
               const groupHasWorking =
-                (grp.pinnedItems ?? []).some((i) => i.status === 'running') ||
+                (grp.pinnedItems ?? []).some(isSessionOrChildWorking) ||
                 (grp.sections
-                  ? grp.sections.some((sec) => sec.items.some((i) => i.status === 'running'))
-                  : (grp.items ?? []).some((i) => i.status === 'running')) ||
+                  ? grp.sections.some((sec) => sec.items.some(isSessionOrChildWorking))
+                  : (grp.items ?? []).some(isSessionOrChildWorking)) ||
                 (grp.harnessLogo ? workingByHarness[grp.harnessLogo] : false);
 
               const isHarnessDivider = Boolean(grp.harnessLogo);
@@ -2215,7 +2366,7 @@ export const Sidebar: React.FC<Props> = React.memo(({
                       {grp.sections ? (
                         grp.sections.map((sec) => {
                           const isSecClosed = Boolean(collapsed[sec.id]);
-                          const secHasWorking = sec.items.some((i) => i.status === 'running');
+                          const secHasWorking = sec.items.some(isSessionOrChildWorking);
                           const isSecUngrouped = sec.label === 'Ungrouped';
                           const isSecDragOver = Boolean(
                             activeDrag?.overValid && activeDrag.overTargetId === sec.id

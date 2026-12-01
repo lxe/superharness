@@ -255,14 +255,60 @@ export function applyManualGroupOrder(
   return [...headless, ...ordered];
 }
 
+export function buildChildSessionsMap(
+  sessions: UnifiedSession[]
+): Map<string, UnifiedSession[]> {
+  const map = new Map<string, UnifiedSession[]>();
+  for (const s of sessions) {
+    if (!s.isSubagent || !s.parentSessionId || s.hidden || s.status === 'archived') continue;
+    const list = map.get(s.parentSessionId);
+    if (list) list.push(s);
+    else map.set(s.parentSessionId, [s]);
+  }
+  for (const list of map.values()) {
+    list.sort((a, b) => {
+      const aRun = a.status === 'running' ? 1 : 0;
+      const bRun = b.status === 'running' ? 1 : 0;
+      if (aRun !== bRun) return bRun - aRun;
+      return b.updatedAt - a.updatedAt;
+    });
+  }
+  return map;
+}
+
+export function shouldExpandChildThreads(
+  parentId: string,
+  children: UnifiedSession[],
+  overrides: Record<string, boolean>,
+  activeSessionId: string | null,
+  splitSessionId?: string | null,
+  query?: string
+): boolean {
+  if (children.length === 0) return false;
+  if (query && query.trim()) return true;
+  if (activeSessionId && children.some((c) => c.id === activeSessionId)) return true;
+  if (splitSessionId && children.some((c) => c.id === splitSessionId)) return true;
+  if (parentId in overrides) return Boolean(overrides[parentId]);
+  if (children.some((c) => c.status === 'running' || Boolean(c.unread))) return true;
+  return children.length <= 3;
+}
+
+function sessionMatchesSearchQuery(s: UnifiedSession, q: string): boolean {
+  const hay =
+    `${s.title} ${s.preview || ''} ${s.summary || ''} ${s.projectName} ${s.nativeSection || ''} ${s.cwd} ${s.harness} ${s.tmuxSessionName || ''}`.toLowerCase();
+  return hay.includes(q);
+}
+
 export function filterSidebarSessions(
   workerSessions: UnifiedSession[],
   filter: SidebarFilterTab,
-  query: string
+  query: string,
+  childrenByParentId?: Map<string, UnifiedSession[]>
 ): UnifiedSession[] {
   const q = query.trim().toLowerCase();
   return workerSessions.filter((s) => {
-    if (filter === 'live' && !s.isLive) return false;
+    const children = childrenByParentId?.get(s.id) ?? [];
+    if (filter === 'live' && !s.isLive && !children.some((c) => c.isLive || c.status === 'running')) return false;
     if (filter === 'codex' && s.harness !== 'codex') return false;
     if (filter === 'claude' && s.harnessGroup !== 'claude') return false;
     if (filter === 'tmux' && s.harness !== 'claude-tmux') return false;
@@ -272,9 +318,9 @@ export function filterSidebarSessions(
     if (filter === 'opencode' && s.harnessGroup !== 'opencode') return false;
     if (filter === 'grok' && s.harnessGroup !== 'grok') return false;
     if (q) {
-      const hay =
-        `${s.title} ${s.projectName} ${s.nativeSection || ''} ${s.cwd} ${s.harness} ${s.tmuxSessionName || ''}`.toLowerCase();
-      if (!hay.includes(q)) return false;
+      if (!sessionMatchesSearchQuery(s, q) && !children.some((c) => sessionMatchesSearchQuery(c, q))) {
+        return false;
+      }
     }
     return true;
   });

@@ -1941,16 +1941,55 @@ public final class AppStore {
         return sessions.first(where: { $0.id == sid })
     }
 
+    /// Visible child subagent threads grouped by `parentSessionId`, busy first then most recent.
+    public var childSessionsByParentId: [String: [UnifiedSession]] {
+        var map: [String: [UnifiedSession]] = [:]
+        for s in sessions {
+            guard !s.isMaster, s.isSubagent, let parentId = s.parentSessionId, !parentId.isEmpty else {
+                continue
+            }
+            if !showHidden && s.hidden { continue }
+            if !showArchived && s.status == .archived { continue }
+            map[parentId, default: []].append(s)
+        }
+        for key in map.keys {
+            map[key]?.sort { a, b in
+                let aBusy = isSessionBusy(a.id)
+                let bBusy = isSessionBusy(b.id)
+                if aBusy != bBusy { return aBusy }
+                return a.updatedAt > b.updatedAt
+            }
+        }
+        return map
+    }
+
+    public func childSessions(for parentId: String) -> [UnifiedSession] {
+        childSessionsByParentId[parentId] ?? []
+    }
+
+    public func parentSession(for session: UnifiedSession) -> UnifiedSession? {
+        guard let parentId = session.parentSessionId, !parentId.isEmpty else { return nil }
+        return sessions.first(where: { $0.id == parentId })
+    }
+
     public var filteredNonMasterSessions: [UnifiedSession] {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let childrenMap = q.isEmpty ? [:] : childSessionsByParentId
         return sessions.filter { s in
             if s.isMaster { return false }
+            if s.isSubagent { return false }
             if !showHidden && s.hidden { return false }
             if !showArchived && s.status == .archived { return false }
             if let filter = selectedHarnessFilter, s.harness.harnessGroup != filter {
                 return false
             }
-            if !q.isEmpty, !SessionRowFormatting.matches(s, query: q) { return false }
+            if !q.isEmpty {
+                let selfMatches = SessionRowFormatting.matches(s, query: q)
+                let childMatches = (childrenMap[s.id] ?? []).contains {
+                    SessionRowFormatting.matches($0, query: q)
+                }
+                if !selfMatches && !childMatches { return false }
+            }
             return true
         }
     }
@@ -2307,7 +2346,7 @@ public final class AppStore {
     }
 
     public func activeCount(for group: HarnessGroup) -> Int {
-        sessions.filter { !$0.isMaster && !$0.hidden && $0.status != .archived && $0.harness.harnessGroup == group }.count
+        sessions.filter { !$0.isMaster && !$0.isSubagent && !$0.hidden && $0.status != .archived && $0.harness.harnessGroup == group }.count
     }
 
     public func isAnyWorking(for group: HarnessGroup) -> Bool {
@@ -2315,7 +2354,10 @@ public final class AppStore {
     }
 
     public func isAnyWorking(in section: SessionListSection) -> Bool {
-        section.sessions.contains { isSessionBusy($0.id) }
+        let childrenMap = childSessionsByParentId
+        return section.sessions.contains { parent in
+            isSessionBusy(parent.id) || (childrenMap[parent.id] ?? []).contains { isSessionBusy($0.id) }
+        }
     }
 
     // MARK: - Transcript, Media & Messaging

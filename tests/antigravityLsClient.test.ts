@@ -138,13 +138,20 @@ describe('pickPlanModelEnum (GetAvailableModels slug -> enum)', () => {
     response: {
       models: {
         'gemini-4-hydrogen-low': { model: 'MODEL_PLACEHOLDER_M527', recommended: true },
+        'gemini-4-neon-high': { model: 'MODEL_PLACEHOLDER_M900', recommended: true },
         'claude-opus-5-5-high': { model: 'MODEL_PLACEHOLDER_M402', recommended: true },
       },
     },
   };
-  it('maps slug exactly with deterministic recommended fallback', () => {
+  it('honors explicit model slugs strictly without silently switching model families', () => {
     expect(pickPlanModelEnum(models, 'claude-opus-5-5-high')).toBe('MODEL_PLACEHOLDER_M402');
-    expect(pickPlanModelEnum(models, undefined)).toBe('MODEL_PLACEHOLDER_M402');
+    expect(pickPlanModelEnum(models, 'gemini-4-neon-high')).toBe('MODEL_PLACEHOLDER_M900');
+    // Bare family stem matches its own family's default effort variant
+    expect(pickPlanModelEnum(models, 'gemini-4-neon')).toBe('MODEL_PLACEHOLDER_M900');
+    // Unknown explicit slug MUST return null rather than silently running Claude
+    expect(pickPlanModelEnum(models, 'nonexistent-model')).toBeNull();
+    // Omitted slug prefers native Gemini over third-party models
+    expect(pickPlanModelEnum(models, undefined)).toBe('MODEL_PLACEHOLDER_M900');
     expect(pickPlanModelEnum({}, 'x')).toBeNull();
   });
 });

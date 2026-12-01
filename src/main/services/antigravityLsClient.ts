@@ -281,17 +281,56 @@ export function buildSendUserCascadeMessageRequest(opts: {
 
 /**
  * Maps an `agy models` slug to the LS `planModel` enum using the hub's own
- * `GetAvailableModels` response. Falls back to the first recommended model.
+ * `GetAvailableModels` response.
+ *
+ * When `slug` is explicitly provided, only matches that exact slug (or an effort
+ * variant of the exact same model stem, e.g. `gemini-4-neon` -> `gemini-4-neon-high`)
+ * and NEVER silently falls back to a different model family.
+ *
+ * When `slug` is omitted, selects a deterministic default recommended model
+ * (preferring native Gemini models over third-party models).
  */
 export function pickPlanModelEnum(availableModelsResponse: unknown, slug?: string): string | null {
   const models = (
     availableModelsResponse as { response?: { models?: Record<string, Record<string, unknown>> } }
   )?.response?.models;
   if (!models || typeof models !== 'object') return null;
-  if (slug && typeof models[slug]?.model === 'string') return models[slug].model as string;
+
+  const trimmed = slug?.trim();
+  if (trimmed) {
+    if (typeof models[trimmed]?.model === 'string') return models[trimmed].model as string;
+    const lower = trimmed.toLowerCase();
+    for (const [k, v] of Object.entries(models)) {
+      if (k.toLowerCase() === lower && typeof v?.model === 'string') {
+        return v.model as string;
+      }
+    }
+    // Allow bare family stem (e.g. `gemini-4-neon`) to match an effort variant of that exact family.
+    for (const suffix of ['-high', '-medium', '-low', '-xhigh']) {
+      const candidate = `${lower}${suffix}`;
+      for (const [k, v] of Object.entries(models)) {
+        if (k.toLowerCase() === candidate && typeof v?.model === 'string') {
+          return v.model as string;
+        }
+      }
+    }
+    return null;
+  }
+
   const recommended = Object.keys(models)
     .filter((s) => models[s]?.recommended === true && typeof models[s]?.model === 'string')
-    .sort();
+    .sort((a, b) => {
+      const rank = (s: string) => {
+        if (s === 'gemini-4-neon-high') return 0;
+        if (s.startsWith('gemini-4-neon')) return 1;
+        if (s.startsWith('gemini-')) return 2;
+        return 3;
+      };
+      const ra = rank(a);
+      const rb = rank(b);
+      if (ra !== rb) return ra - rb;
+      return a.localeCompare(b);
+    });
   return recommended.length > 0 ? (models[recommended[0]].model as string) : null;
 }
 
@@ -405,15 +444,25 @@ export class AntigravityLsClient {
     return response;
   }
 
-  /** Slug -> planModel enum, with the cascade's own last model as fallback. */
+  /**
+   * Resolves the exact `planModel` enum to send on `SendUserCascadeMessage`.
+   * - If `slug` is explicitly specified, it MUST resolve to that exact model (never silently switching models).
+   * - If `slug` is omitted on an existing `cascadeId`, preserves the cascade's own last model first,
+   *   falling back to the default recommended Gemini model only when the cascade has no prior model.
+   */
   async resolvePlanModel(slug?: string, cascadeId?: string): Promise<string | null> {
-    try {
+    const trimmedSlug = slug?.trim();
+    if (trimmedSlug) {
       const models = await this.getAvailableModels();
-      const picked = pickPlanModelEnum(models, slug);
-      if (picked) return picked;
-    } catch {
-      // fall through to trajectory reuse
+      const picked = pickPlanModelEnum(models, trimmedSlug);
+      if (!picked) {
+        throw new AntigravityLsError(
+          `Model "${trimmedSlug}" is not available on this Antigravity host. Pick another model before sending.`
+        );
+      }
+      return picked;
     }
+
     if (cascadeId) {
       try {
         const traj = await this.callUnary('GetCascadeTrajectory', { cascadeId });
@@ -426,10 +475,16 @@ export class AntigravityLsClient {
           if (typeof chatModel?.model === 'string' && chatModel.model) return chatModel.model;
         }
       } catch {
-        // unresolved
+        // fall through to default recommended model
       }
     }
-    return null;
+
+    try {
+      const models = await this.getAvailableModels();
+      return pickPlanModelEnum(models, undefined);
+    } catch {
+      return null;
+    }
   }
 
   async sendUserMessage(opts: {

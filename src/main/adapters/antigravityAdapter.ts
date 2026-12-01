@@ -52,31 +52,43 @@ const AGY_CLI_DIR = path.join(os.homedir(), '.gemini', 'antigravity-cli');
 let cachedAgyVersion: string | null | undefined;
 let cachedRemoteStatus: { checkedAt: number; running: boolean } | null = null;
 const REMOTE_STATUS_TTL_MS = 30_000;
+interface TranscriptHeaderInfo {
+  title?: string;
+  preview?: string;
+  isSubagent: boolean;
+  parentConversationId?: string;
+}
+
 const headerInfoCache = new Map<
   string,
-  { mtimeMs: number; info: { title?: string; preview?: string; isSubagent: boolean } }
+  { mtimeMs: number; info: TranscriptHeaderInfo }
 >();
-const terminalTailCache = new Map<string, { mtimeMs: number; isTerminal: boolean }>();
+const terminalTailCache = new Map<
+  string,
+  { mtimeMs: number; isTerminal: boolean; lastStepActive: boolean; lastModel?: string }
+>();
 
-/**
- * Returns true when the last recorded step in an Antigravity `transcript.jsonl` is a
- * completed text-only `PLANNER_RESPONSE` (no pending tool calls) and the file has been
- * quiet for >4s. Guards against Antigravity Desktop's `conversation_summaries.db` and
- * hub LS occasionally staying stuck at `CASCADE_RUN_STATUS_RUNNING` (`not_fully_idle=1`)
- * long after a turn has finished.
- */
-export function isAntigravityTranscriptTerminal(
+function inspectAntigravityTail(
   trPath: string | undefined,
   mtimeMs: number,
   nowMs: number = Date.now()
-): boolean {
-  if (!trPath || nowMs - mtimeMs <= 4_000) return false;
+): { isTerminal: boolean; hasActiveTail: boolean; lastModel?: string } {
+  if (!trPath) return { isTerminal: false, hasActiveTail: false };
+  const ageMs = nowMs - mtimeMs;
   const cached = terminalTailCache.get(trPath);
-  if (cached && cached.mtimeMs === mtimeMs) return cached.isTerminal;
+  if (cached && cached.mtimeMs === mtimeMs) {
+    return {
+      isTerminal: ageMs > 4_000 && cached.isTerminal,
+      hasActiveTail: ageMs < 35_000 && cached.lastStepActive,
+      lastModel: cached.lastModel,
+    };
+  }
   let isTerminal = false;
+  let lastStepActive = false;
+  let lastModel: string | undefined;
   try {
     const st = fs.statSync(trPath);
-    const readBytes = Math.min(st.size, 32_768);
+    const readBytes = Math.min(st.size, 65_536);
     if (readBytes > 0) {
       const fd = fs.openSync(trPath, 'r');
       let tail = '';
@@ -126,6 +138,9 @@ export function isAntigravityTranscriptTerminal(
               activeTailTasks.delete(m[1]);
             }
           } else if (stepType === 'PLANNER_RESPONSE') {
+            if (typeof obj.model === 'string' && obj.model.trim()) {
+              lastModel = obj.model.trim();
+            }
             const toolCalls = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
             pendingBgIsDaemon.length = 0;
             for (const tc of toolCalls) {
@@ -141,6 +156,7 @@ export function isAntigravityTranscriptTerminal(
               }
             }
             lastParsedIsTerminal = status === 'DONE' && toolCalls.length === 0;
+            lastStepActive = status === 'RUNNING' || toolCalls.length > 0;
             foundLastStep = true;
             continue;
           } else if (stepType === 'GENERIC' && typeof obj.content === 'string') {
@@ -159,6 +175,11 @@ export function isAntigravityTranscriptTerminal(
           }
 
           lastParsedIsTerminal = false;
+          lastStepActive =
+            status === 'RUNNING' ||
+            stepType === 'GENERIC' ||
+            stepType === 'SYSTEM_MESSAGE' ||
+            stepType === 'USER_INPUT';
           foundLastStep = true;
         } catch {
           continue;
@@ -191,15 +212,35 @@ export function isAntigravityTranscriptTerminal(
         isTerminal = !hasActiveNonDaemonTask;
         if (hasActiveNonDaemonTask) {
           // Do not cache `false` indefinitely — re-check log freshness on subsequent polls
-          return false;
+          return { isTerminal: false, hasActiveTail: true, lastModel };
         }
       }
     }
   } catch {
     isTerminal = false;
+    lastStepActive = false;
   }
-  terminalTailCache.set(trPath, { mtimeMs, isTerminal });
-  return isTerminal;
+  terminalTailCache.set(trPath, { mtimeMs, isTerminal, lastStepActive, lastModel });
+  return {
+    isTerminal: ageMs > 4_000 && isTerminal,
+    hasActiveTail: ageMs < 35_000 && lastStepActive,
+    lastModel,
+  };
+}
+
+/**
+ * Returns true when the last recorded step in an Antigravity `transcript.jsonl` is a
+ * completed text-only `PLANNER_RESPONSE` (no pending tool calls) and the file has been
+ * quiet for >4s. Guards against Antigravity Desktop's `conversation_summaries.db` and
+ * hub LS occasionally staying stuck at `CASCADE_RUN_STATUS_RUNNING` (`not_fully_idle=1`)
+ * long after a turn has finished.
+ */
+export function isAntigravityTranscriptTerminal(
+  trPath: string | undefined,
+  mtimeMs: number,
+  nowMs: number = Date.now()
+): boolean {
+  return inspectAntigravityTail(trPath, mtimeMs, nowMs).isTerminal;
 }
 
 export function invalidateAgyRemoteStatusCache(): void {
@@ -213,10 +254,255 @@ interface AgySummaryRow {
   last_modified_time: string | null;
   workspace_uris: string | null;
   status: string | null;
+  agent_name?: string | null;
   parent_conversation_id: string | null;
   nesting_depth: number | null;
   killed: number | null;
   app_data_dir: string | null;
+  raw_summary_hex?: string | null;
+}
+
+export interface AgyRawSummaryMeta {
+  role?: string;
+  agentType?: string;
+  parentConversationId?: string;
+}
+
+function readPbVarint(buf: Buffer, offset: number): [number, number] | null {
+  let val = 0;
+  let shift = 0;
+  let i = offset;
+  while (i < buf.length && shift <= 56) {
+    const b = buf[i++];
+    val += (b & 0x7f) * 2 ** shift;
+    if ((b & 0x80) === 0) return [val, i];
+    shift += 7;
+  }
+  return null;
+}
+
+function readPbLengthFields(buf: Buffer): Array<{ field: number; bytes: Buffer }> {
+  const out: Array<{ field: number; bytes: Buffer }> = [];
+  let i = 0;
+  while (i < buf.length) {
+    const tagRes = readPbVarint(buf, i);
+    if (!tagRes) break;
+    const [tag, next] = tagRes;
+    i = next;
+    const field = Math.floor(tag / 8);
+    const wireType = tag & 7;
+    if (wireType === 0) {
+      const v = readPbVarint(buf, i);
+      if (!v) break;
+      i = v[1];
+    } else if (wireType === 1) {
+      i += 8;
+    } else if (wireType === 2) {
+      const lenRes = readPbVarint(buf, i);
+      if (!lenRes) break;
+      const [len, start] = lenRes;
+      if (start + len > buf.length) break;
+      out.push({ field, bytes: buf.subarray(start, start + len) });
+      i = start + len;
+    } else if (wireType === 5) {
+      i += 4;
+    } else {
+      break;
+    }
+  }
+  return out;
+}
+
+/**
+ * Extracts subagent metadata (role label, agent type, parent conversation UUID)
+ * from Antigravity's `conversation_summaries.raw_summary` protobuf blob.
+ */
+export function extractAntigravityRawSummaryMeta(rawSummaryHex?: string | null): AgyRawSummaryMeta {
+  if (!rawSummaryHex || rawSummaryHex.length < 4 || rawSummaryHex.length % 2 !== 0) return {};
+  try {
+    const buf = Buffer.from(rawSummaryHex, 'hex');
+    const meta: AgyRawSummaryMeta = {};
+    for (const top of readPbLengthFields(buf)) {
+      if (top.field !== 17) continue;
+      for (const f17 of readPbLengthFields(top.bytes)) {
+        if (f17.field === 5 && !meta.parentConversationId) {
+          const pid = f17.bytes.toString('utf8').trim();
+          if (/^[0-9a-f-]{32,36}$/i.test(pid)) meta.parentConversationId = pid;
+        } else if (f17.field === 8) {
+          for (const f8 of readPbLengthFields(f17.bytes)) {
+            if (f8.field === 1 && !meta.agentType) {
+              const t = f8.bytes.toString('utf8').trim();
+              if (t) meta.agentType = t;
+            } else if (f8.field === 2 && !meta.role) {
+              const r = f8.bytes.toString('utf8').trim();
+              if (r) meta.role = r;
+            }
+          }
+        }
+      }
+    }
+    return meta;
+  } catch {
+    return {};
+  }
+}
+
+function formatSubagentTypeFallback(agentType?: string | null): string | undefined {
+  const raw = (agentType || '').trim().toLowerCase();
+  if (!raw) return undefined;
+  if (raw === 'self') return 'Subagent';
+  if (raw === 'browser') return 'Browser Subagent';
+  if (raw === 'research') return 'Research Subagent';
+  if (raw === 'image-generator') return 'Image Generator';
+  return raw
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map((part) => part[0].toUpperCase() + part.slice(1))
+    .join(' ');
+}
+
+export interface AntigravityErrorStepInfo {
+  message: string;
+  timestampMs?: number;
+}
+
+/**
+ * Decodes an Antigravity `steps` table `step_type = 17` (`ERROR_MESSAGE`) protobuf payload.
+ * Field `24 -> 3 -> 1` carries the clean user-facing error message (e.g. quota exhausted),
+ * with `24 -> 3 -> 2` as fallback, and `5 -> 1 -> 1` carries the Unix timestamp in seconds.
+ */
+export function extractAntigravityErrorStep(payloadHex?: string | null): AntigravityErrorStepInfo | null {
+  if (!payloadHex || payloadHex.length < 4 || payloadHex.length % 2 !== 0) return null;
+  try {
+    const buf = Buffer.from(payloadHex, 'hex');
+    let userMsg = '';
+    let fallbackMsg = '';
+    let timestampMs: number | undefined;
+
+    for (const top of readPbLengthFields(buf)) {
+      if (top.field === 5 && timestampMs === undefined) {
+        for (const f5 of readPbLengthFields(top.bytes)) {
+          if (f5.field === 1) {
+            // Timestamp proto: field 1 = seconds (varint)
+            let i = 0;
+            while (i < f5.bytes.length) {
+              const tagRes = readPbVarint(f5.bytes, i);
+              if (!tagRes) break;
+              const [tag, next] = tagRes;
+              i = next;
+              const field = Math.floor(tag / 8);
+              const wt = tag & 7;
+              if (wt === 0) {
+                const v = readPbVarint(f5.bytes, i);
+                if (!v) break;
+                i = v[1];
+                if (field === 1 && v[0] > 1_000_000_000) {
+                  timestampMs = v[0] * 1000;
+                }
+              } else if (wt === 2) {
+                const l = readPbVarint(f5.bytes, i);
+                if (!l) break;
+                i = l[1] + l[0];
+              } else if (wt === 1) {
+                i += 8;
+              } else if (wt === 5) {
+                i += 4;
+              } else {
+                break;
+              }
+            }
+          }
+        }
+      } else if (top.field === 24) {
+        for (const f24 of readPbLengthFields(top.bytes)) {
+          if (f24.field !== 3) continue;
+          for (const f3 of readPbLengthFields(f24.bytes)) {
+            if (f3.field === 1 && !userMsg) {
+              userMsg = f3.bytes.toString('utf8').trim();
+            } else if (f3.field === 2 && !fallbackMsg) {
+              fallbackMsg = f3.bytes.toString('utf8').trim();
+            }
+          }
+        }
+      }
+    }
+
+    const message = userMsg || fallbackMsg;
+    if (!message) return null;
+    return { message, timestampMs };
+  } catch {
+    return null;
+  }
+}
+
+function resolveAntigravityConversationDbPath(
+  nativeId: string,
+  transcriptPath?: string
+): string | undefined {
+  const candidates: string[] = [];
+  if (transcriptPath && transcriptPath.includes(AGY_CLI_DIR)) {
+    candidates.push(path.join(AGY_CLI_DIR, 'conversations', `${nativeId}.db`));
+    candidates.push(path.join(AGY_APP_DIR, 'conversations', `${nativeId}.db`));
+  } else {
+    candidates.push(path.join(AGY_APP_DIR, 'conversations', `${nativeId}.db`));
+    candidates.push(path.join(AGY_CLI_DIR, 'conversations', `${nativeId}.db`));
+  }
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return undefined;
+}
+
+async function readTrailingAntigravityErrorMessage(
+  nativeId: string,
+  transcriptPath?: string
+): Promise<UnifiedMessage | null> {
+  const dbPath = resolveAntigravityConversationDbPath(nativeId, transcriptPath);
+  if (!dbPath) return null;
+  const rows = await querySqliteReadOnly<{
+    idx: number;
+    step_type: number;
+    payload_hex: string | null;
+  }>(
+    dbPath,
+    `SELECT idx, step_type, CASE WHEN step_type = 17 THEN hex(step_payload) ELSE NULL END AS payload_hex
+     FROM steps
+     ORDER BY idx DESC
+     LIMIT 1`
+  );
+  const last = rows[0];
+  if (!last || Number(last.step_type) !== 17 || !last.payload_hex) return null;
+  const decoded = extractAntigravityErrorStep(last.payload_hex);
+  if (!decoded) return null;
+  return {
+    id: `agy-error-${last.idx}`,
+    role: 'system',
+    timestamp: decoded.timestampMs || Date.now(),
+    blocks: [
+      {
+        type: 'notice',
+        title: 'Antigravity error',
+        detail: decoded.message,
+      },
+    ],
+  };
+}
+
+export function extractSubagentMessageHeader(content: string): {
+  parentConversationId?: string;
+  preview?: string;
+} {
+  const senderMatch = content.match(
+    /\bsender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i
+  );
+  const contentMatch = content.match(
+    /\bcontent=([\s\S]+?)(?:\n<\/SYSTEM_MESSAGE>|<\/SYSTEM_MESSAGE>|$)/
+  );
+  const rawPreview = contentMatch?.[1]?.trim();
+  return {
+    parentConversationId: senderMatch?.[1],
+    preview: rawPreview ? cleanTextPreview(rawPreview, 140) : undefined,
+  };
 }
 
 function stripUserRequestTags(raw: string): string {
@@ -244,11 +530,7 @@ function extractCwdFromWorkspaceUris(raw: string | null): string {
 function readTranscriptHeaderInfo(
   trPath: string,
   mtimeMs?: number
-): {
-  title?: string;
-  preview?: string;
-  isSubagent: boolean;
-} {
+): TranscriptHeaderInfo {
   if (mtimeMs !== undefined) {
     const cached = headerInfoCache.get(trPath);
     if (cached && cached.mtimeMs === mtimeMs) return cached.info;
@@ -261,7 +543,9 @@ function readTranscriptHeaderInfo(
     const chunk = buf.subarray(0, bytesRead).toString('utf8');
     let isSubagent = false;
     let firstChecked = false;
-    let result: { title?: string; preview?: string; isSubagent: boolean } = { isSubagent: false };
+    let parentConversationId: string | undefined;
+    let systemPreview: string | undefined;
+    let result: TranscriptHeaderInfo = { isSubagent: false };
     for (const line of chunk.split('\n')) {
       if (!line.trim()) continue;
       try {
@@ -271,6 +555,16 @@ function readTranscriptHeaderInfo(
           if (obj.source && obj.source !== 'USER_EXPLICIT') {
             isSubagent = true;
           }
+          if (obj.type === 'SYSTEM_MESSAGE' && typeof obj.content === 'string') {
+            const subHdr = extractSubagentMessageHeader(obj.content);
+            if (subHdr.parentConversationId) {
+              parentConversationId = subHdr.parentConversationId;
+              isSubagent = true;
+            }
+            if (subHdr.preview) {
+              systemPreview = subHdr.preview;
+            }
+          }
         }
         if (obj.type === 'USER_INPUT' && typeof obj.content === 'string') {
           const cleaned = stripUserRequestTags(obj.content);
@@ -279,6 +573,7 @@ function readTranscriptHeaderInfo(
               title: cleanTextPreview(cleaned, 90),
               preview: cleanTextPreview(cleaned, 140),
               isSubagent,
+              parentConversationId,
             };
             break;
           }
@@ -287,7 +582,13 @@ function readTranscriptHeaderInfo(
         // ignore
       }
     }
-    if (!result.title) result = { isSubagent };
+    if (!result.title) {
+      result = {
+        isSubagent,
+        parentConversationId,
+        preview: systemPreview,
+      };
+    }
     if (mtimeMs !== undefined) {
       headerInfoCache.set(trPath, { mtimeMs, info: result });
     }
@@ -334,18 +635,27 @@ export async function detectAntigravity(
     }
   }
 
-  // Load summary metadata (real titles, workspaces, status, parent_conversation_id) from both App & CLI DBs
+  // Load summary metadata (real titles, workspaces, status, agent_name, parent_conversation_id, raw_summary) from both App & CLI DBs
   const summaryMap = new Map<string, AgySummaryRow>();
+  const parentTableMap = new Map<string, string>();
   for (const baseDir of [AGY_APP_DIR, AGY_CLI_DIR]) {
     const dbPath = path.join(baseDir, 'conversation_summaries.db');
     const rows = await querySqliteReadOnly<AgySummaryRow>(
       dbPath,
       `SELECT conversation_id, title, preview, last_modified_time, workspace_uris,
-              status, parent_conversation_id, nesting_depth, killed, app_data_dir
+              status, agent_name, parent_conversation_id, nesting_depth, killed, app_data_dir,
+              CASE WHEN parent_conversation_id != '' OR nesting_depth > 0 OR agent_name != '' THEN hex(raw_summary) ELSE NULL END AS raw_summary_hex
        FROM conversation_summaries`
     );
     for (const r of rows) {
       if (r.conversation_id) summaryMap.set(r.conversation_id, r);
+    }
+    const parentRows = await querySqliteReadOnly<{ conversation_id: string; parent_id: string }>(
+      dbPath,
+      `SELECT conversation_id, parent_id FROM conversation_parents`
+    );
+    for (const p of parentRows) {
+      if (p.conversation_id && p.parent_id) parentTableMap.set(p.conversation_id, p.parent_id);
     }
   }
 
@@ -401,24 +711,40 @@ export async function detectAntigravity(
   for (const d of discovered.slice(0, maxSessions)) {
     const summary = summaryMap.get(d.id);
     const header = readTranscriptHeaderInfo(d.transcriptPath, d.mtime);
+    const rawMeta = extractAntigravityRawSummaryMeta(summary?.raw_summary_hex);
+    const rawParentId =
+      summary?.parent_conversation_id ||
+      rawMeta.parentConversationId ||
+      parentTableMap.get(d.id) ||
+      header.parentConversationId;
     const isSubagent =
       header.isSubagent ||
-      Boolean(summary?.parent_conversation_id) ||
+      Boolean(rawParentId) ||
       Number(summary?.nesting_depth ?? 0) > 0;
-    const parentSessionId = summary?.parent_conversation_id
-      ? `antigravity:${summary.parent_conversation_id}`
+    const parentSessionId = rawParentId
+      ? `antigravity:${rawParentId}`
       : undefined;
 
     const cwd = extractCwdFromWorkspaceUris(summary?.workspace_uris ?? null);
+    const subagentFallbackTitle = isSubagent
+      ? formatSubagentTypeFallback(summary?.agent_name || rawMeta.agentType)
+      : undefined;
     const title =
-      cleanTextPreview(summary?.title || header.title || summary?.preview, 90) ||
-      `Antigravity ${d.id.slice(0, 8)}`;
+      cleanTextPreview(
+        summary?.title ||
+          rawMeta.role ||
+          header.title ||
+          subagentFallbackTitle ||
+          summary?.preview,
+        90
+      ) || `Antigravity ${d.id.slice(0, 8)}`;
     const preview =
       cleanTextPreview(summary?.preview || header.preview, 140) || 'Antigravity conversation';
-    const terminalReply = isAntigravityTranscriptTerminal(d.transcriptPath, d.mtime);
+    const tailState = inspectAntigravityTail(d.transcriptPath, d.mtime);
     const isRunning =
-      !terminalReply &&
+      !tailState.isTerminal &&
       (summary?.status === 'CASCADE_RUN_STATUS_RUNNING' ||
+        tailState.hasActiveTail ||
         (summary?.status !== 'CASCADE_RUN_STATUS_IDLE' && Date.now() - d.mtime < 20_000));
     const isLive = Boolean(isRunning) || Date.now() - d.mtime < 10 * 60 * 1000;
 
@@ -443,6 +769,7 @@ export async function detectAntigravity(
       projectName: projName,
       nativeSection,
       nativeSectionOrder,
+      model: tailState.lastModel,
       status: summary?.killed ? 'archived' : isRunning ? 'running' : 'idle',
       isLive,
       isRemote: daemonRunning,
@@ -931,8 +1258,9 @@ export function parseAntigravityJsonlLines(
   const liveActivity: LiveActivityState = {
     isWorking,
     focus: isWorking ? latestFocus : undefined,
-    // Suppress stale in-progress steps once a conversation has been idle for >2 minutes
-    steps: isWorking || nowMs - sourceMtimeMs < 120_000 ? latestSteps : undefined,
+    // Only surface active step checklists while the turn is actually working so
+    // an aborted/errored turn never leaves a stale in-progress spinner behind.
+    steps: isWorking ? latestSteps : undefined,
     runningTasks: runningTasksList.length > 0 ? runningTasksList : undefined,
     lastEventAt,
   };
@@ -1276,6 +1604,22 @@ export async function loadAntigravityTranscript(
   }
 
   const res = outcome.parsed;
+  const trailingError = await readTrailingAntigravityErrorMessage(nativeId, resolved);
+  if (trailingError) {
+    res.messages = [...res.messages, trailingError];
+    res.totalCount += 1;
+    if (trailingError.timestamp && trailingError.timestamp > res.sourceMtimeMs) {
+      res.sourceMtimeMs = trailingError.timestamp;
+    }
+    if (res.liveActivity) {
+      res.liveActivity = {
+        ...res.liveActivity,
+        isWorking: false,
+        focus: undefined,
+        steps: undefined,
+      };
+    }
+  }
   if (nativeQueue.latestMtimeMs > res.sourceMtimeMs) {
     res.sourceMtimeMs = nativeQueue.latestMtimeMs;
   }
@@ -1333,6 +1677,21 @@ export function createAntigravityDriver(): HarnessDriver {
         detectAntigravity(processes, maxSessions),
         remote.sessions().catch(() => [] as UnifiedSession[]),
       ]);
+      // Promote any local session whose live hub LS stream reports RUNNING so
+      // both parent and subagent rows shimmer immediately before SQLite catches up.
+      if (lsClient.isHubAvailable()) {
+        for (const s of local.sessions) {
+          if (s.originApp === 'antigravity-cli' || s.status === 'archived') continue;
+          const observed = lsClient.getObservedStatus(s.nativeId);
+          if (observed && observed !== 'CASCADE_RUN_STATUS_IDLE') {
+            const trPath = resolveAntigravityTranscriptPath(s.nativeId, s.transcriptPath);
+            if (!isAntigravityTranscriptTerminal(trPath, s.updatedAt)) {
+              s.status = 'running';
+              s.isLive = true;
+            }
+          }
+        }
+      }
       const localIds = new Set(local.sessions.map((s) => s.id));
       const extra = remoteSessions.filter((s) => !localIds.has(s.id));
       if (extra.length === 0) return local;
@@ -1354,7 +1713,9 @@ export function createAntigravityDriver(): HarnessDriver {
       const resolved = resolveAntigravityTranscriptPath(session.nativeId, session.transcriptPath);
       const readable = resolveFullAntigravityTranscriptPath(resolved) ?? resolved;
       const messagesDir = resolveAntigravityMessagesDir(session.nativeId, resolved);
-      return `${computeFileFingerprint(readable)}|${computeAntigravityMessagesFingerprint(messagesDir)}`;
+      const convDb = resolveAntigravityConversationDbPath(session.nativeId, resolved);
+      const convFp = convDb ? computeFileFingerprint(convDb) : '0';
+      return `${computeFileFingerprint(readable)}|${computeAntigravityMessagesFingerprint(messagesDir)}|${convFp}`;
     },
 
     async loadTranscript(session, limit) {
@@ -1387,6 +1748,7 @@ export function createAntigravityDriver(): HarnessDriver {
             ...(res.liveActivity ?? { isWorking }),
             isWorking,
             focus: isWorking ? res.liveActivity?.focus : undefined,
+            steps: isWorking ? res.liveActivity?.steps : undefined,
             lastEventAt: Date.now(),
           };
         }
@@ -1420,9 +1782,11 @@ export function createAntigravityDriver(): HarnessDriver {
           ? path.join(path.dirname(tr), 'transcript_full.jsonl')
           : undefined;
       const messagesDir = resolveAntigravityMessagesDir(session.nativeId, tr);
+      const convDb = resolveAntigravityConversationDbPath(session.nativeId, tr);
       return [
         tr,
         ...(fullTr ? [fullTr] : []),
+        ...(convDb ? [convDb, `${convDb}-wal`] : []),
         messagesDir,
         path.join(messagesDir, 'read.json'),
       ];

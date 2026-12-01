@@ -662,6 +662,35 @@ public struct SessionDetailView: View {
     @ViewBuilder
     private func sessionActionMenuItems(for currentSession: UnifiedSession) -> some View {
         if !currentSession.isMaster {
+            if let parent = store.parentSession(for: currentSession) {
+                Button {
+                    store.selectSession(parent.id)
+                } label: {
+                    Label("Parent: \(parent.displayTitle)", systemImage: "arrow.uturn.left")
+                }
+                Divider()
+            }
+            let childThreads = store.childSessions(for: currentSession.id)
+            if !childThreads.isEmpty {
+                Menu {
+                    ForEach(childThreads) { child in
+                        Button {
+                            store.selectSession(child.id)
+                        } label: {
+                            Label(
+                                child.displayTitle,
+                                systemImage: store.isSessionBusy(child.id) ? "sparkles" : "arrow.turn.down.right"
+                            )
+                        }
+                    }
+                } label: {
+                    Label(
+                        childThreads.count == 1 ? "1 Child Thread" : "\(childThreads.count) Child Threads",
+                        systemImage: "arrow.triangle.branch"
+                    )
+                }
+                Divider()
+            }
             Button {
                 renameDraft = currentSession.displayTitle
                 isRenameAlertPresented = true

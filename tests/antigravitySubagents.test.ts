@@ -1,0 +1,154 @@
+import { describe, expect, it } from 'vitest';
+import {
+  extractAntigravityErrorStep,
+  extractAntigravityRawSummaryMeta,
+  extractSubagentMessageHeader,
+} from '../src/main/adapters/antigravityAdapter';
+import {
+  buildChildSessionsMap,
+  filterSidebarSessions,
+  shouldExpandChildThreads,
+} from '../src/renderer/utils/sidebarGrouping';
+import type { UnifiedSession } from '../src/shared/types';
+
+function encodeVarint(n: number): number[] {
+  const bytes: number[] = [];
+  let v = n;
+  while (v >= 0x80) {
+    bytes.push((v & 0x7f) | 0x80);
+    v = Math.floor(v / 128);
+  }
+  bytes.push(v);
+  return bytes;
+}
+
+function encodeLenField(fieldNumber: number, payload: Buffer): Buffer {
+  const tag = Buffer.from(encodeVarint((fieldNumber << 3) | 2));
+  const len = Buffer.from(encodeVarint(payload.length));
+  return Buffer.concat([tag, len, payload]);
+}
+
+function makeSession(overrides: Partial<UnifiedSession> & { id: string }): UnifiedSession {
+  return {
+    nativeId: overrides.id.split(':').slice(1).join(':') || overrides.id,
+    harness: 'antigravity',
+    harnessGroup: 'antigravity',
+    title: 'Thread',
+    preview: '',
+    cwd: '/home/lxe/project',
+    projectName: 'project',
+    status: 'idle',
+    isLive: false,
+    isRemote: false,
+    createdAt: 1000,
+    updatedAt: 2000,
+    pinned: false,
+    folderId: null,
+    tags: [],
+    hidden: false,
+    dispatchMode: 'agy-resume',
+    ...overrides,
+  };
+}
+
+describe('Antigravity subagent metadata extraction', () => {
+  it('decodes role, agent type, and parent conversation UUID from raw_summary protobuf hex', () => {
+    const f8 = Buffer.concat([
+      encodeLenField(1, Buffer.from('self', 'utf8')),
+      encodeLenField(2, Buffer.from('Handoff Relay Engineer', 'utf8')),
+    ]);
+    const f17 = Buffer.concat([
+      encodeLenField(5, Buffer.from('2df0c7ec-91f4-46b6-8fac-bf40e3251cc1', 'utf8')),
+      encodeLenField(8, f8),
+    ]);
+    const top = encodeLenField(17, f17);
+
+    const meta = extractAntigravityRawSummaryMeta(top.toString('hex'));
+    expect(meta).toEqual({
+      role: 'Handoff Relay Engineer',
+      agentType: 'self',
+      parentConversationId: '2df0c7ec-91f4-46b6-8fac-bf40e3251cc1',
+    });
+  });
+
+  it('extracts parent UUID and task preview from step-0 SYSTEM_MESSAGE', () => {
+    const content =
+      'The following is a <SYSTEM_MESSAGE>\n\n<SYSTEM_MESSAGE>\n' +
+      '[Message] timestamp=2026-12-01T17:37:44Z sender=2df0c7ec-91f4-46b6-8fac-bf40e3251cc1 priority=MESSAGE_PRIORITY_HIGH content=Build a human handoff relay for agent-browser.\n</SYSTEM_MESSAGE>';
+    expect(extractSubagentMessageHeader(content)).toEqual({
+      parentConversationId: '2df0c7ec-91f4-46b6-8fac-bf40e3251cc1',
+      preview: 'Build a human handoff relay for agent-browser.',
+    });
+  });
+
+  it('decodes Antigravity step_type=17 error step protobuf payloads', () => {
+    const errText = 'Third-party quota reached. Please switch to Gemini models.';
+    const f3 = encodeLenField(1, Buffer.from(errText, 'utf8'));
+    const f24 = encodeLenField(24, encodeLenField(3, f3));
+    const tsSec = Buffer.concat([Buffer.from([0x08]), Buffer.from(encodeVarint(1796148463))]);
+    const f5 = encodeLenField(5, encodeLenField(1, tsSec));
+    const payload = Buffer.concat([f5, f24]);
+    expect(extractAntigravityErrorStep(payload.toString('hex'))).toEqual({
+      message: errText,
+      timestampMs: 1796148463 * 1000,
+    });
+  });
+});
+
+describe('Sidebar child thread grouping and expansion', () => {
+  const parent = makeSession({
+    id: 'antigravity:parent-1',
+    title: 'Agent Browser Setup and Metadata',
+    updatedAt: 5000,
+  });
+  const childRunning = makeSession({
+    id: 'antigravity:child-1',
+    title: 'Handoff Relay Engineer',
+    isSubagent: true,
+    parentSessionId: parent.id,
+    status: 'running',
+    isLive: true,
+    updatedAt: 4000,
+  });
+  const childIdle = makeSession({
+    id: 'antigravity:child-2',
+    title: 'Storybook UI Verifier',
+    isSubagent: true,
+    parentSessionId: parent.id,
+    status: 'idle',
+    updatedAt: 6000,
+  });
+
+  it('groups child threads under their parent with running children sorted first', () => {
+    const map = buildChildSessionsMap([parent, childIdle, childRunning]);
+    expect(map.get(parent.id)?.map((s) => s.id)).toEqual([childRunning.id, childIdle.id]);
+  });
+
+  it('auto-expands parents with <=3 children, running/unread/active children, and respects manual collapse', () => {
+    const kids = [childRunning, childIdle];
+    expect(shouldExpandChildThreads(parent.id, kids, {}, null)).toBe(true);
+    expect(shouldExpandChildThreads(parent.id, kids, { [parent.id]: false }, null)).toBe(false);
+    // Selecting a child forces expansion even when manually collapsed
+    expect(shouldExpandChildThreads(parent.id, kids, { [parent.id]: false }, childIdle.id)).toBe(true);
+
+    const manyIdle = Array.from({ length: 4 }, (_, i) =>
+      makeSession({
+        id: `antigravity:c-${i}`,
+        isSubagent: true,
+        parentSessionId: parent.id,
+        status: 'idle',
+        updatedAt: 1000 + i,
+      })
+    );
+    expect(shouldExpandChildThreads(parent.id, manyIdle, {}, null)).toBe(false);
+    expect(shouldExpandChildThreads(parent.id, manyIdle, { [parent.id]: true }, null)).toBe(true);
+  });
+
+  it('keeps parent visible when search query or live filter matches a child thread', () => {
+    const map = buildChildSessionsMap([parent, childRunning, childIdle]);
+    expect(filterSidebarSessions([parent], 'all', 'handoff relay', map).map((s) => s.id)).toEqual([
+      parent.id,
+    ]);
+    expect(filterSidebarSessions([parent], 'live', '', map).map((s) => s.id)).toEqual([parent.id]);
+  });
+});

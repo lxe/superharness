@@ -12,6 +12,7 @@ import type {
 } from '../../shared/types';
 import { cleanUserPreview } from '../utils/lastUserText';
 import { cleanTextPreview, normalizeTimestamp, projectNameFromCwd } from '../utils/system';
+import { extractAntigravityRawSummaryMeta } from './antigravityAdapter';
 import { loadRemoteHosts, shQuote, type RemoteHostConfig } from './remoteClaude';
 import { formatPromptWithImagePaths, isImageAttachment, type DispatchContext } from './types';
 import { parseAntigravityJsonlLines } from './antigravityAdapter';
@@ -43,6 +44,8 @@ export interface RemoteAntigravityEntry {
   status?: string;
   lastModifiedTime?: string;
   parentConversationId?: string;
+  agentName?: string;
+  rawSummaryHex?: string;
   nestingDepth?: number;
   killed?: boolean;
   isSubagent?: boolean;
@@ -107,7 +110,8 @@ def load_summaries(base_dir):
         cur = conn.cursor()
         cur.execute(
             'SELECT conversation_id, title, preview, last_modified_time, workspace_uris, '
-            'status, parent_conversation_id, nesting_depth, killed '
+            'status, agent_name, parent_conversation_id, nesting_depth, killed, '
+            'CASE WHEN parent_conversation_id != "" OR nesting_depth > 0 OR agent_name != "" THEN hex(raw_summary) ELSE NULL END '
             'FROM conversation_summaries'
         )
         for row in cur.fetchall():
@@ -119,10 +123,19 @@ def load_summaries(base_dir):
                     'lastModifiedTime': row[3] or '',
                     'workspaceUris': row[4] or '',
                     'status': row[5] or '',
-                    'parentConversationId': row[6] or '',
-                    'nestingDepth': int(row[7] or 0),
-                    'killed': bool(row[8]),
+                    'agentName': row[6] or '',
+                    'parentConversationId': row[7] or '',
+                    'nestingDepth': int(row[8] or 0),
+                    'killed': bool(row[9]),
+                    'rawSummaryHex': row[10] or '',
                 }
+        try:
+            cur.execute('SELECT conversation_id, parent_id FROM conversation_parents')
+            for cid, pid in cur.fetchall():
+                if cid and pid and cid in res and not res[cid].get('parentConversationId'):
+                    res[cid]['parentConversationId'] = pid
+        except Exception:
+            pass
         conn.close()
     except Exception:
         pass
@@ -147,6 +160,15 @@ def inspect_transcript(tr_path, size, mtime_ms):
                     src = o.get('source')
                     if src and src != 'USER_EXPLICIT':
                         info['isSubagent'] = True
+                    if o.get('type') == 'SYSTEM_MESSAGE' and isinstance(o.get('content'), str):
+                        sm_txt = o['content']
+                        m_sender = re.search(r'\bsender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b', sm_txt, re.I)
+                        if m_sender:
+                            info['parentConversationId'] = m_sender.group(1)
+                            info['isSubagent'] = True
+                        m_content = re.search(r'\bcontent=([\s\S]+?)(?:\n</SYSTEM_MESSAGE>|</SYSTEM_MESSAGE>|$)', sm_txt)
+                        if m_content:
+                            info['firstUserPreview'] = re.sub(r'\s+', ' ', m_content.group(1)).strip()[:200]
                 if o.get('type') == 'USER_INPUT' and isinstance(o.get('content'), str):
                     cleaned = strip_tags(o['content'])
                     if cleaned:
@@ -237,12 +259,14 @@ for mtime_ms, ctime_ms, size, cid, origin, tr in found[:40]:
         'tailWorking': bool(insp.get('tailWorking')),
         'hubAvailable': hub_alive,
     }
-    for k in ('title', 'preview', 'lastModifiedTime', 'workspaceUris', 'status', 'parentConversationId', 'nestingDepth', 'killed'):
+    for k in ('title', 'preview', 'lastModifiedTime', 'workspaceUris', 'status', 'agentName', 'parentConversationId', 'nestingDepth', 'killed', 'rawSummaryHex'):
         if sm.get(k):
             entry[k] = sm[k]
     for k in ('firstUserTitle', 'firstUserPreview', 'lastUserText', 'model'):
         if insp.get(k):
             entry[k] = insp[k]
+    if not entry.get('parentConversationId') and insp.get('parentConversationId'):
+        entry['parentConversationId'] = insp['parentConversationId']
     out.append(entry)
 
 print(json.dumps(out))
@@ -404,8 +428,22 @@ export function toUnifiedRemoteAntigravitySession(
   host: { offline: boolean; lastSeenAt?: number } = { offline: false }
 ): UnifiedSession {
   const cwd = extractRemoteCwd(e.workspaceUris);
+  const rawMeta = extractAntigravityRawSummaryMeta(e.rawSummaryHex);
+  const resolvedParentId = e.parentConversationId || rawMeta.parentConversationId;
+  const isSubagent = Boolean(e.isSubagent || resolvedParentId || (e.nestingDepth ?? 0) > 0);
+  const fallbackAgentLabel = isSubagent
+    ? (() => {
+        const raw = (e.agentName || rawMeta.agentType || '').trim().toLowerCase();
+        if (!raw) return undefined;
+        if (raw === 'self') return 'Subagent';
+        if (raw === 'browser') return 'Browser Subagent';
+        if (raw === 'research') return 'Research Subagent';
+        if (raw === 'image-generator') return 'Image Generator';
+        return raw;
+      })()
+    : undefined;
   const title =
-    cleanTextPreview(e.title || e.firstUserTitle || e.preview, 90) ||
+    cleanTextPreview(e.title || rawMeta.role || e.firstUserTitle || fallbackAgentLabel || e.preview, 90) ||
     `Antigravity ${e.sessionId.slice(0, 8)}`;
   const preview =
     cleanTextPreview(e.preview || e.firstUserPreview, 140) || `Antigravity on ${e.label}`;
@@ -442,16 +480,16 @@ export function toUnifiedRemoteAntigravitySession(
     updatedAt,
     pinned: false,
     folderId: null,
-    tags: e.isSubagent
+    tags: isSubagent
       ? ['remote-host', e.label, 'subagent']
       : ['remote-host', e.label, e.originApp === 'antigravity-cli' ? 'cli' : 'desktop'],
     hidden: false,
     dispatchMode: 'agy-resume',
     liveOwner:
       isRunning && e.originApp === 'antigravity-app' && e.hubAvailable ? 'desktop' : undefined,
-    isSubagent: Boolean(e.isSubagent),
-    parentSessionId: e.parentConversationId
-      ? `antigravity:${e.parentConversationId}`
+    isSubagent,
+    parentSessionId: resolvedParentId
+      ? `antigravity:${resolvedParentId}`
       : undefined,
     originApp: e.originApp,
   };

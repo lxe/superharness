@@ -182,6 +182,7 @@ public struct SessionListView: View {
     @State private var isManageFoldersPresented: Bool = false
     @State private var isSearchActive: Bool = false
     @State private var isErrorDetailExpanded: Bool = false
+    @State private var childExpandedOverrides: [String: Bool] = [:]
     @FocusState private var isSearchFieldFocused: Bool
 
     private var collapsedSectionIds: Set<String> {
@@ -580,7 +581,53 @@ public struct SessionListView: View {
             if !topPinned.isEmpty {
                 Section {
                     ForEach(topPinned) { session in
-                        sessionRowButton(session, isPinned: true)
+                        let children = store.childSessions(for: session.id)
+                        let expanded = shouldExpandChildren(for: session.id, children: children)
+                        if expanded && !children.isEmpty {
+                            VStack(alignment: .leading, spacing: 2) {
+                                pinnedParentRowContent(session)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    ForEach(children) { child in
+                                        let childSelected = keepsSelectionHighlight && store.selectedSessionId == child.id
+                                        let childBusy = store.isSessionBusy(child.id)
+                                        Button {
+                                            onSelectSession(child.id)
+                                        } label: {
+                                            ChildSessionListRow(
+                                                session: child,
+                                                isBusy: childBusy,
+                                                showSummaryPreviews: store.showSummaryPreviews
+                                            )
+                                            .equatable()
+                                            .environment(\.shListTextScale, store.listTextSize.scale)
+                                            .padding(.leading, 10)
+                                            .padding(.trailing, 8)
+                                            .padding(.vertical, 7)
+                                            .contentShape(RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous))
+                                        }
+                                        .buttonStyle(SHRowTapButtonStyle(isSelected: childSelected))
+                                        .accessibilityIdentifier("row.child.\(child.id)")
+                                    }
+                                }
+                                .padding(.leading, 10)
+                                .overlay(alignment: .leading) {
+                                    Rectangle()
+                                        .fill(SHColor.lineSubtle)
+                                        .frame(width: 1.5)
+                                        .padding(.vertical, 4)
+                                }
+                                .padding(.leading, 14)
+                            }
+                            .modifier(PinnedRowFrameReporter(sessionId: session.id) { frame in
+                                pinnedRowFrameBox.frames[session.id] = frame
+                            })
+                            .opacity(pinDrag?.sessionId == session.id ? 0.35 : 1)
+                            .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 6, trailing: 12))
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                        } else {
+                            sessionRowButton(session, isPinned: true)
+                        }
                     }
                     // Hold a pinned chat and drag it to reorder the pins.
                     .onMove { offsets, destination in
@@ -614,7 +661,7 @@ public struct SessionListView: View {
                     if section.isHeadless {
                         Section {
                             ForEach(section.sessions) { session in
-                                sessionRowButton(session)
+                                sessionRowTree(session)
                             }
                         }
                     } else {
@@ -712,7 +759,7 @@ public struct SessionListView: View {
                                         .listRowSeparator(.hidden)
                                 } else {
                                     ForEach(section.sessions) { session in
-                                        sessionRowButton(session)
+                                        sessionRowTree(session)
                                     }
                                 }
                             }
@@ -775,12 +822,32 @@ public struct SessionListView: View {
         }
     }
 
+    private func shouldExpandChildren(for parentId: String, children: [UnifiedSession]) -> Bool {
+        guard !children.isEmpty else { return false }
+        if !store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        if let selected = store.selectedSessionId, children.contains(where: { $0.id == selected }) {
+            return true
+        }
+        if let override = childExpandedOverrides[parentId] {
+            return override
+        }
+        if children.contains(where: { store.isSessionBusy($0.id) || $0.isUnread }) {
+            return true
+        }
+        return children.count <= 3
+    }
+
     @ViewBuilder
     private func sessionRowButton(_ session: UnifiedSession, isPinned: Bool = false) -> some View {
         // Persistent selection highlight only belongs in iPad split view; on iPhone's
         // NavigationStack the list is full-screen, so rows only highlight while pressed.
         let isSelected = keepsSelectionHighlight && store.selectedSessionId == session.id
         let isBusy = store.isSessionBusy(session.id)
+        let children = store.childSessions(for: session.id)
+        let childrenExpanded = shouldExpandChildren(for: session.id, children: children)
+        let hasBusyChild = children.contains(where: { store.isSessionBusy($0.id) })
 
         Button {
             onSelectSession(session.id)
@@ -791,7 +858,15 @@ public struct SessionListView: View {
                 isPinned: isPinned || session.pinned || session.pinnedToTop,
                 // With one harness selected every row is that harness, so the logo adds nothing.
                 showsHarnessLogo: store.selectedHarnessFilter == nil,
-                showSummaryPreviews: store.showSummaryPreviews
+                showSummaryPreviews: store.showSummaryPreviews,
+                childCount: children.count,
+                childrenExpanded: childrenExpanded,
+                hasBusyChild: hasBusyChild,
+                onToggleChildren: children.isEmpty ? nil : {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        childExpandedOverrides[session.id] = !childrenExpanded
+                    }
+                }
             )
             .equatable()
             .environment(\.shListTextScale, store.listTextSize.scale)
@@ -818,7 +893,7 @@ public struct SessionListView: View {
             pinnedRowFrameBox.frames[session.id] = frame
         })
         .opacity(pinDrag?.sessionId == session.id ? 0.35 : 1)
-        .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
+        .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: childrenExpanded ? 2 : 4, trailing: 12))
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
@@ -950,6 +1025,119 @@ public struct SessionListView: View {
             }
             Button(role: .destructive) {
                 Task { await store.archiveSession(session) }
+            } label: {
+                Label("Archive Session", systemImage: "archivebox")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func pinnedParentRowContent(_ session: UnifiedSession) -> some View {
+        let isSelected = keepsSelectionHighlight && store.selectedSessionId == session.id
+        let isBusy = store.isSessionBusy(session.id)
+        let children = store.childSessions(for: session.id)
+        let childrenExpanded = shouldExpandChildren(for: session.id, children: children)
+        let hasBusyChild = children.contains(where: { store.isSessionBusy($0.id) })
+
+        Button {
+            onSelectSession(session.id)
+        } label: {
+            SessionListRow(
+                session: session,
+                isBusy: isBusy,
+                isPinned: true,
+                showsHarnessLogo: store.selectedHarnessFilter == nil,
+                showSummaryPreviews: store.showSummaryPreviews,
+                childCount: children.count,
+                childrenExpanded: childrenExpanded,
+                hasBusyChild: hasBusyChild,
+                onToggleChildren: children.isEmpty ? nil : {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        childExpandedOverrides[session.id] = !childrenExpanded
+                    }
+                }
+            )
+            .equatable()
+            .environment(\.shListTextScale, store.listTextSize.scale)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 9)
+            .contentShape(RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous))
+        }
+        .buttonStyle(SHRowTapButtonStyle(isSelected: isSelected))
+    }
+
+    /// Renders a parent thread row followed immediately by its expanded child subagent threads.
+    @ViewBuilder
+    private func sessionRowTree(_ session: UnifiedSession, isPinned: Bool = false) -> some View {
+        let children = store.childSessions(for: session.id)
+        let expanded = shouldExpandChildren(for: session.id, children: children)
+        sessionRowButton(session, isPinned: isPinned)
+        if expanded && !children.isEmpty {
+            ForEach(children) { child in
+                childSessionRowButton(child, isLastChild: child.id == children.last?.id)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func childSessionRowButton(_ child: UnifiedSession, isLastChild: Bool) -> some View {
+        let isSelected = keepsSelectionHighlight && store.selectedSessionId == child.id
+        let isBusy = store.isSessionBusy(child.id)
+
+        Button {
+            onSelectSession(child.id)
+        } label: {
+            ChildSessionListRow(
+                session: child,
+                isBusy: isBusy,
+                showSummaryPreviews: store.showSummaryPreviews
+            )
+            .equatable()
+            .environment(\.shListTextScale, store.listTextSize.scale)
+            .padding(.leading, 10)
+            .padding(.trailing, 8)
+            .padding(.vertical, 7)
+            .contentShape(RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous))
+            .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous))
+        }
+        .buttonStyle(SHRowTapButtonStyle(isSelected: isSelected))
+        .overlay(alignment: .leading) {
+            Rectangle()
+                .fill(SHColor.lineSubtle)
+                .frame(width: 1.5)
+                .padding(.vertical, 2)
+                .offset(x: -10)
+        }
+        .accessibilityIdentifier("row.child.\(child.id)")
+        .listRowInsets(EdgeInsets(top: 1, leading: 30, bottom: isLastChild ? 6 : 1, trailing: 12))
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+        .contextMenu {
+            if let parentId = child.parentSessionId {
+                Button {
+                    onSelectSession(parentId)
+                } label: {
+                    Label("Open Parent Thread", systemImage: "arrow.uturn.left")
+                }
+            }
+            Button {
+                Task { await store.setUnread(sessionId: child.id, unread: !child.isUnread) }
+            } label: {
+                if child.isUnread {
+                    Label("Mark as Read", systemImage: "envelope.open")
+                } else {
+                    Label("Mark as Unread", systemImage: "envelope.badge")
+                }
+            }
+            Button {
+                renameDraft = child.displayTitle
+                renamingSession = child
+            } label: {
+                Label("Rename", systemImage: "pencil")
+            }
+            Divider()
+            Button(role: .destructive) {
+                Task { await store.archiveSession(child) }
             } label: {
                 Label("Archive Session", systemImage: "archivebox")
             }
@@ -1852,6 +2040,10 @@ struct SessionListRow: View, Equatable {
     var isPinned: Bool = false
     var showsHarnessLogo: Bool = true
     var showSummaryPreviews: Bool = true
+    var childCount: Int = 0
+    var childrenExpanded: Bool = false
+    var hasBusyChild: Bool = false
+    var onToggleChildren: (() -> Void)? = nil
     @Environment(\.shListTextScale) private var scale
 
     nonisolated static func == (lhs: SessionListRow, rhs: SessionListRow) -> Bool {
@@ -1860,6 +2052,9 @@ struct SessionListRow: View, Equatable {
             && lhs.isPinned == rhs.isPinned
             && lhs.showsHarnessLogo == rhs.showsHarnessLogo
             && lhs.showSummaryPreviews == rhs.showSummaryPreviews
+            && lhs.childCount == rhs.childCount
+            && lhs.childrenExpanded == rhs.childrenExpanded
+            && lhs.hasBusyChild == rhs.hasBusyChild
     }
     /// Height of the right slot in every state (time, question mark).
     private var trailingSlotHeight: CGFloat { 18 * scale }
@@ -1886,6 +2081,38 @@ struct SessionListRow: View, Equatable {
                     font: .system(size: 14.5 * scale, weight: .medium),
                     isActive: isBusy
                 )
+
+                if childCount > 0 {
+                    Button {
+                        onToggleChildren?()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "arrow.triangle.branch")
+                                .font(.system(size: 9.5 * scale, weight: .semibold))
+                            SHShimmerText(
+                                text: "\(childCount)",
+                                font: .system(size: 11 * scale, weight: .semibold).monospacedDigit(),
+                                isActive: !childrenExpanded && hasBusyChild,
+                                idleColor: childrenExpanded ? SHColor.inkSecondary : SHColor.inkMuted
+                            )
+                        }
+                        .foregroundStyle(childrenExpanded ? SHColor.inkSecondary : SHColor.inkMuted)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2.5)
+                        .background(
+                            Capsule()
+                                .fill(Color.white.opacity(childrenExpanded ? 0.08 : 0.05))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .accessibilityLabel(
+                        childrenExpanded
+                            ? "Hide \(childCount) child thread\(childCount == 1 ? "" : "s")"
+                            : "Show \(childCount) child thread\(childCount == 1 ? "" : "s")"
+                    )
+                    .accessibilityIdentifier("row.children.toggle.\(session.id)")
+                }
 
                 Spacer(minLength: 8)
 
@@ -1958,6 +2185,83 @@ struct SessionListRow: View, Equatable {
                         }
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .contentShape(Rectangle())
+    }
+}
+
+struct ChildSessionListRow: View, Equatable {
+    let session: UnifiedSession
+    let isBusy: Bool
+    var showSummaryPreviews: Bool = true
+    @Environment(\.shListTextScale) private var scale
+
+    nonisolated static func == (lhs: ChildSessionListRow, rhs: ChildSessionListRow) -> Bool {
+        lhs.session == rhs.session
+            && lhs.isBusy == rhs.isBusy
+            && lhs.showSummaryPreviews == rhs.showSummaryPreviews
+    }
+
+    private var trailingSlotHeight: CGFloat { 16 * scale }
+
+    var body: some View {
+        let subtitle = SessionRowFormatting.formattedSubtitle(for: session, showSummary: showSummaryPreviews)
+
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .center, spacing: 6) {
+                Image(systemName: "arrow.turn.down.right")
+                    .font(.system(size: 10.5 * scale, weight: .semibold))
+                    .foregroundStyle(SHColor.inkFaint)
+
+                SHShimmerText(
+                    text: session.displayTitle,
+                    font: .system(size: 13.5 * scale, weight: .medium),
+                    isActive: isBusy,
+                    idleColor: SHColor.inkSecondary
+                )
+
+                Spacer(minLength: 8)
+
+                if session.status == .waitingInput && !isBusy {
+                    Image(systemName: "questionmark.circle.fill")
+                        .font(.system(size: 14.5 * scale, weight: .semibold))
+                        .foregroundStyle(SHColor.statusWarning)
+                        .frame(height: trailingSlotHeight)
+                        .accessibilityLabel("Question pending")
+                } else {
+                    HStack(spacing: 5) {
+                        Text(UsageMetrics.formatUpdatedAgo(session.updatedAt))
+                            .font(.system(size: 11.5 * scale).monospacedDigit())
+                            .foregroundStyle(session.isUnread ? SHColor.inkSecondary : SHColor.inkFaint)
+                            .fixedSize()
+                        if session.isUnread {
+                            Circle()
+                                .fill(SHColor.inkPrimary)
+                                .frame(width: 6, height: 6)
+                                .accessibilityLabel("Unread")
+                                .accessibilityIdentifier("row.child.unread")
+                        }
+                    }
+                    .frame(height: trailingSlotHeight)
+                }
+            }
+
+            if let subtitle {
+                HStack(alignment: .center, spacing: 4) {
+                    if subtitle.isDone {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 9 * scale, weight: .semibold))
+                            .foregroundStyle(SHColor.inkFaint)
+                    }
+                    Text(subtitle.text)
+                        .font(.system(size: 12 * scale))
+                        .foregroundStyle(SHColor.inkFaint)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .padding(.leading, 16 * scale)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }

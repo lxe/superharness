@@ -2276,4 +2276,68 @@ final class AppStoreTests: XCTestCase {
         XCTAssertNil(codexReq.remoteControl)
         XCTAssertEqual(codexReq.cwd, "/tmp/default")
     }
+
+    func testAntigravitySubagentsNestAsChildThreads() {
+        let store = AppStore(client: MockSuperHarnessClient())
+        let parent = UnifiedSession(
+            id: "antigravity:parent-1",
+            nativeId: "parent-1",
+            harness: .antigravity,
+            title: "Agent Browser Setup and Metadata",
+            preview: "Fixing Helium attach fallback",
+            cwd: "/home/lxe/agent-browser",
+            projectName: "agent-browser",
+            status: .idle,
+            isLive: true,
+            updatedAt: 5000
+        )
+        let runningChild = UnifiedSession(
+            id: "antigravity:child-1",
+            nativeId: "child-1",
+            harness: .antigravity,
+            title: "Handoff Relay Engineer",
+            preview: "Build a human handoff relay",
+            cwd: "/home/lxe/agent-browser",
+            projectName: "agent-browser",
+            status: .running,
+            isLive: true,
+            updatedAt: 4000,
+            isSubagent: true,
+            parentSessionId: parent.id
+        )
+        let idleChild = UnifiedSession(
+            id: "antigravity:child-2",
+            nativeId: "child-2",
+            harness: .antigravity,
+            title: "Storybook UI Verifier",
+            preview: "Check dark obsidian surfaces",
+            cwd: "/home/lxe/agent-browser",
+            projectName: "agent-browser",
+            status: .idle,
+            isLive: false,
+            updatedAt: 6000,
+            isSubagent: true,
+            parentSessionId: parent.id
+        )
+
+        store.sessions = [parent, idleChild, runningChild]
+
+        // Subagents must not appear as top-level rows or inflate top-level counts.
+        XCTAssertEqual(store.filteredNonMasterSessions.map(\.id), [parent.id])
+        XCTAssertEqual(store.activeCount(for: .antigravity), 1)
+
+        // Child threads nest under their parent with busy children ordered first.
+        let children = store.childSessions(for: parent.id)
+        XCTAssertEqual(children.map(\.id), [runningChild.id, idleChild.id])
+        XCTAssertEqual(store.parentSession(for: runningChild)?.id, parent.id)
+
+        // Section working shimmer propagates when a nested child thread is busy.
+        let sections = store.groupedSections
+        XCTAssertEqual(sections.count, 1)
+        XCTAssertTrue(store.isAnyWorking(in: sections[0]))
+
+        // Searching for a child title keeps its parent visible so the child stays reachable.
+        store.searchQuery = "Handoff Relay"
+        XCTAssertEqual(store.filteredNonMasterSessions.map(\.id), [parent.id])
+    }
 }
