@@ -681,6 +681,8 @@ export interface SuperHarnessSettings {
   pollIntervalMs: number;
   maxSessionsPerHarness: number;
   sidebarGroupBy: SidebarGroupBy;
+  /** OS notifications when a task finishes or needs input while the window isn't focused (default on). */
+  desktopNotifications?: boolean;
   /** Desktop thread list: show each thread's summary (or latest message) under its title, as on iPhone. */
   showListSummaries?: boolean;
   showArchived: boolean;

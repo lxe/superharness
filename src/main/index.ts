@@ -381,6 +381,7 @@ store.subscribe(() => publishPhoneAlertsStatus());
 const openNotifications = new Set<Notification>();
 
 function showDesktopNotification(payload: Pick<PushSendPayload, 'title' | 'body' | 'sessionId'>): void {
+  if (store.getState().settings.desktopNotifications === false) return;
   const focused = Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused());
   if (focused || !Notification.isSupported()) return;
   const n = new Notification({ title: payload.title, body: payload.body });

@@ -528,6 +528,18 @@ export const SettingsModal: React.FC<Props> = ({
                   />
 
                   <SettingsRow
+                    label="Desktop notifications"
+                    description="When a task finishes or needs your input while this window isn't in front"
+                    control={
+                      <Switch
+                        checked={settings.desktopNotifications !== false}
+                        label="Desktop notifications"
+                        onChange={(v) => onUpdateSettings({ desktopNotifications: v })}
+                      />
+                    }
+                  />
+
+                  <SettingsRow
                     label="Show summaries in the list"
                     description="A second line under each thread: its summary, or your latest message"
                     control={
