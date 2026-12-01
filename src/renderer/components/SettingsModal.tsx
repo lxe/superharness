@@ -61,6 +61,7 @@ import {
   resolveEffectivePushToTalkKey,
 } from '../utils/shortcut';
 import { HarnessLogo } from './HarnessLogo';
+import { AcpAgentsEditor } from './AcpAgentsEditor';
 import { SuperHarnessMark } from './SuperHarnessMark';
 import { HarnessUpdateAction, HarnessUpdateDetails, HarnessUpdateStatus } from './HarnessUpdateControls';
 import { useHarnessUpdateJobs } from '../utils/harnessUpdates';
@@ -153,6 +154,7 @@ function formatScannedAgo(ts: number): string {
 }
 
 const HARNESS_DISPLAY_NAMES: Record<HarnessGroup, string> = {
+  acp: 'ACP agents (Gemini CLI, …)',
   codex: 'OpenAI Codex',
   claude: 'Claude',
   antigravity: 'Google Antigravity',
@@ -901,7 +903,8 @@ export const SettingsModal: React.FC<Props> = ({
                   const isExpanded = Boolean(expandedHarness[h.id]);
                   const shortVer = formatHarnessVersion(h.version);
                   const displayName = HARNESS_DISPLAY_NAMES[h.id] || h.name;
-                  const runtimeBits = [
+                  // ACP is a group of agents, not one binary, so it has no version or runtime to show.
+                  const runtimeBits = h.id === 'acp' ? '' : [
                     shortVer,
                     h.desktopAppRunning
                       ? h.id === 'claude'
@@ -915,15 +918,21 @@ export const SettingsModal: React.FC<Props> = ({
                     .join(' · ');
 
                   // A switched-off harness is not scanned, so it reads as not installed; say Off
-                  // instead and keep its switch usable so it can be turned back on.
+                  // instead and keep its switch usable so it can be turned back on. ACP agents are
+                  // configured here, so their row opens even with none set up yet.
+                  const expandable = h.installed || h.id === 'acp';
                   const needsLogin = enabled && h.installed && h.auth?.loggedIn === false;
                   const summaryLine = !enabled
                     ? 'Off'
-                    : !h.installed
-                      ? 'Not found on PATH'
-                      : needsLogin
-                        ? `Not signed in · run \`${h.auth?.loginCommand || h.id}\` in terminal`
-                        : `${h.activeSessionCount} active · ${h.totalSessionCount} threads`;
+                    : h.id === 'acp'
+                      ? h.installed
+                        ? `${h.notes} · ${h.activeSessionCount} active · ${h.totalSessionCount} threads`
+                        : 'None configured · click to add'
+                      : !h.installed
+                        ? 'Not found on PATH'
+                        : needsLogin
+                          ? `Not signed in · run \`${h.auth?.loginCommand || h.id}\` in terminal`
+                          : `${h.activeSessionCount} active · ${h.totalSessionCount} threads`;
 
                   return (
                     <div
@@ -942,18 +951,18 @@ export const SettingsModal: React.FC<Props> = ({
                             <button
                               type="button"
                               onClick={() =>
-                                h.installed &&
+                                expandable &&
                                 setExpandedHarness((prev) => ({ ...prev, [h.id]: !prev[h.id] }))
                               }
                               className={`min-w-0 flex-1 text-left focus:outline-none focus-visible:shadow-none ${
-                                h.installed ? 'cursor-pointer group' : 'cursor-default'
+                                expandable ? 'cursor-pointer group' : 'cursor-default'
                               }`}
                             >
                               <div className="flex items-center gap-1.5 min-w-0">
                                 <span className="text-body font-semibold text-ink-primary group-hover:text-white transition-colors truncate">
                                   {displayName}
                                 </span>
-                                {h.installed &&
+                                {expandable &&
                                   (isExpanded ? (
                                     <ChevronDown className="w-3.5 h-3.5 text-ink-faint shrink-0" />
                                   ) : (
@@ -1057,7 +1066,8 @@ export const SettingsModal: React.FC<Props> = ({
                       )}
 
                       {/* Progressive disclosure: clean key-value details aligned under title */}
-                      {h.installed && isExpanded && (
+                      {h.id === 'acp' && isExpanded && <AcpAgentsEditor onChanged={onRefresh} />}
+                      {h.installed && h.id !== 'acp' && isExpanded && (
                         <div className="pl-[52px] pb-4 pt-0.5 space-y-2 text-caption">
                           {h.notes && (
                             <div className="grid grid-cols-[96px_1fr] gap-3 items-baseline">

@@ -44,6 +44,8 @@ import { getComposerDraft, setComposerDraft, useComposerDraft } from '../utils/c
 export interface DraftConversation {
   id: string;
   harness: StartSessionRequest['harness'] | null;
+  /** For `acp`: the configured agent ID. */
+  agent?: string;
   cwd: string;
   model: string;
   reasoningEffort?: string;
@@ -103,6 +105,7 @@ function groupForDraftHarness(h: StartSessionRequest['harness'] | null): Harness
   if (h === 'pi') return 'pi';
   if (h === 'opencode') return 'opencode';
   if (h === 'grok') return 'grok';
+  if (h === 'acp') return 'acp';
   return 'claude';
 }
 
@@ -181,14 +184,37 @@ export const DraftSessionPane: React.FC<Props> = ({
   }, [draft.id]);
 
   const selectedGroup = groupForDraftHarness(draft.harness);
+  const acpAgents = catalog?.acpAgents ?? [];
+  const selectedAcpAgent = draft.harness === 'acp' ? acpAgents.find((a) => a.id === draft.agent) : undefined;
+
+  // ACP agents each report their own models, so the picker shows the chosen agent's list.
+  const modelCatalog = useMemo(
+    () =>
+      catalog && selectedGroup === 'acp'
+        ? { ...catalog, models: { ...catalog.models, acp: selectedAcpAgent?.models ?? [] } }
+        : catalog,
+    [catalog, selectedGroup, selectedAcpAgent]
+  );
 
   // Only show harnesses that are installed, enabled, can start new threads, and signed in.
   // When `harnesses` is omitted (e.g. Storybook), preserve all options.
+  const startableHarnessSet = useMemo(
+    () => (harnesses === undefined ? null : new Set(getStartableHarnessGroups(harnesses, enabledHarnesses))),
+    [harnesses, enabledHarnesses]
+  );
+
   const visibleHarnessOptions = useMemo(() => {
-    if (harnesses === undefined) return DRAFT_HARNESS_OPTIONS;
-    const startable = new Set(getStartableHarnessGroups(harnesses, enabledHarnesses));
-    return DRAFT_HARNESS_OPTIONS.filter((opt) => startable.has(opt.group));
-  }, [harnesses, enabledHarnesses]);
+    if (!startableHarnessSet) return DRAFT_HARNESS_OPTIONS;
+    return DRAFT_HARNESS_OPTIONS.filter((opt) => startableHarnessSet.has(opt.group));
+  }, [startableHarnessSet]);
+
+  const visibleAcpAgents = useMemo(() => {
+    if (acpAgents.length === 0) return [];
+    if (!startableHarnessSet) return acpAgents;
+    return startableHarnessSet.has('acp') ? acpAgents : [];
+  }, [acpAgents, startableHarnessSet]);
+
+  const hasAnyStartableOption = visibleHarnessOptions.length > 0 || visibleAcpAgents.length > 0;
 
   const needsLoginHarnesses = useMemo(
     () => (harnesses ? getNeedsLoginHarnesses(harnesses, enabledHarnesses) : []),
@@ -199,11 +225,25 @@ export const DraftSessionPane: React.FC<Props> = ({
   useEffect(() => {
     if (harnesses === undefined || harnesses.length === 0) return;
     if (!selectedGroup) return;
-    if (!visibleHarnessOptions.some((opt) => opt.group === selectedGroup)) {
-      const fallback = visibleHarnessOptions[0]?.startHarness ?? null;
-      onUpdateDraft({ harness: fallback, model: '', reasoningEffort: '' });
+    if (selectedGroup === 'acp') {
+      if (visibleAcpAgents.length === 0) {
+        const fallback = visibleHarnessOptions[0]?.startHarness ?? null;
+        onUpdateDraft({ harness: fallback, agent: undefined, model: '', reasoningEffort: '' });
+      } else if (!draft.agent || !visibleAcpAgents.some((a) => a.id === draft.agent)) {
+        onUpdateDraft({ agent: visibleAcpAgents[0].id, model: '', reasoningEffort: '' });
+      }
+      return;
     }
-  }, [harnesses, selectedGroup, visibleHarnessOptions, onUpdateDraft]);
+    if (!visibleHarnessOptions.some((opt) => opt.group === selectedGroup)) {
+      if (visibleHarnessOptions[0]) {
+        onUpdateDraft({ harness: visibleHarnessOptions[0].startHarness, agent: undefined, model: '', reasoningEffort: '' });
+      } else if (visibleAcpAgents[0]) {
+        onUpdateDraft({ harness: 'acp', agent: visibleAcpAgents[0].id, model: '', reasoningEffort: '' });
+      } else {
+        onUpdateDraft({ harness: null, agent: undefined, model: '', reasoningEffort: '' });
+      }
+    }
+  }, [harnesses, selectedGroup, draft.agent, visibleHarnessOptions, visibleAcpAgents, onUpdateDraft]);
 
   const handleOpenLogin = async (group: HarnessGroup) => {
     setOpeningLoginFor(group);
@@ -232,10 +272,10 @@ export const DraftSessionPane: React.FC<Props> = ({
       selectedGroup,
       draft.model || undefined,
       draft.reasoningEffort,
-      catalog,
+      modelCatalog,
       selectedGroup
     );
-  }, [selectedGroup, draft.model, draft.reasoningEffort, catalog]);
+  }, [selectedGroup, draft.model, draft.reasoningEffort, modelCatalog]);
 
   const availableModels = useMemo<HarnessModelOption[]>(
     () => draftModelControls?.models ?? [],
@@ -318,11 +358,13 @@ export const DraftSessionPane: React.FC<Props> = ({
     return parts[parts.length - 1] || draft.cwd || '~';
   }, [catalog?.projects, draft.cwd]);
 
-  const handleSelectHarness = (nextHarness: StartSessionRequest['harness']) => {
+  const handleSelectHarness = (nextHarness: StartSessionRequest['harness'], agent?: string) => {
     const nextGroup = groupForDraftHarness(nextHarness);
-    const switchingGroup = nextGroup !== selectedGroup;
+    // Different ACP agents have different models, so switching agent resets the model too.
+    const switchingGroup = nextGroup !== selectedGroup || agent !== draft.agent;
     onUpdateDraft({
       harness: nextHarness,
+      agent,
       // Reset model & thinking selection when switching between different harnesses
       ...(switchingGroup ? { model: '', reasoningEffort: '' } : {}),
     });
@@ -420,6 +462,10 @@ export const DraftSessionPane: React.FC<Props> = ({
       setTimeout(() => setHighlightPicker(false), 1200);
       return;
     }
+    if (draft.harness === 'acp' && !acpAgents.some((a) => a.id === draft.agent)) {
+      setError('Pick one of your ACP agents above.');
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -431,6 +477,7 @@ export const DraftSessionPane: React.FC<Props> = ({
         prompt: getComposerDraft(draft.id).text.trim() || undefined,
         attachments: attachments.length > 0 ? attachments : undefined,
         remoteControl: draft.remoteControl,
+        agent: draft.harness === 'acp' ? draft.agent : undefined,
       });
       if (!res.ok) {
         setError(res.error || 'Failed to launch conversation');
@@ -455,6 +502,8 @@ export const DraftSessionPane: React.FC<Props> = ({
             ? 'OpenCode'
             : selectedGroup === 'grok'
               ? 'Grok'
+            : selectedGroup === 'acp'
+            ? (selectedAcpAgent?.name ?? 'ACP agent')
             : selectedGroup === 'claude'
             ? 'Claude'
             : null;
@@ -497,7 +546,7 @@ export const DraftSessionPane: React.FC<Props> = ({
             <p className="text-body text-ink-muted">
               {headerTitle
                 ? 'Choose a project & model below, then send your first message.'
-                : visibleHarnessOptions.length > 0
+                : hasAnyStartableOption
                   ? 'Pick an available harness below. You can switch anytime before sending.'
                   : needsLoginHarnesses.length > 0
                     ? 'Sign in to an installed harness in your terminal to start a new thread.'
@@ -506,7 +555,7 @@ export const DraftSessionPane: React.FC<Props> = ({
           </div>
 
           {/* Harness selector cards (available, enabled & signed-in harnesses only) */}
-          {visibleHarnessOptions.length > 0 && (
+          {hasAnyStartableOption && (
             <div
               className={`grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2.5 p-1 rounded-2xl transition-all ${
                 highlightPicker ? 'ring-2 ring-amber-400/60 bg-amber-400/[0.04]' : ''
@@ -532,6 +581,29 @@ export const DraftSessionPane: React.FC<Props> = ({
                   </div>
                 </button>
               ))}
+
+              {/* One card per configured ACP agent from acp-agents.json */}
+              {visibleAcpAgents.map((agent) => {
+                const selected = draft.harness === 'acp' && draft.agent === agent.id;
+                return (
+                  <button
+                    key={`acp:${agent.id}`}
+                    type="button"
+                    onClick={() => handleSelectHarness('acp', agent.id)}
+                    className={`text-left p-3.5 rounded-2xl transition-all cursor-pointer ${
+                      selected
+                        ? 'bg-surface-raised text-ink-primary shadow-[0_6px_18px_-6px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.09)]'
+                        : 'bg-surface-subtle text-ink-muted hover:text-ink-primary hover:bg-surface-popover shadow-[0_2px_10px_-4px_rgba(0,0,0,0.32),inset_0_1px_0_rgba(255,255,255,0.04)]'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 text-label font-semibold">
+                      <HarnessLogo harness="acp" size={16} />
+                      <span className="truncate">{agent.name}</span>
+                    </div>
+                    <div className="text-caption text-ink-faint mt-1 leading-snug">ACP agent</div>
+                  </button>
+                );
+              })}
             </div>
           )}
 

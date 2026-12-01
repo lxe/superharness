@@ -45,6 +45,7 @@ const GAUGE_COLORS: Record<ProgressTone, { stroke: string }> = {
   pi: { stroke: '#22d3ee' },
   opencode: { stroke: '#a3e635' },
   grok: { stroke: '#e879f9' },
+  acp: { stroke: '#fbbf24' },
   muse: { stroke: '#a855f7' },
   warning: { stroke: '#fbbf24' },
   danger: { stroke: '#fb7185' },

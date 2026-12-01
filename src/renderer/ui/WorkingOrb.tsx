@@ -62,6 +62,12 @@ const ORB_PALETTES: Record<WorkingOrbTone, OrbPalette> = {
     mid: '#e879f9',
     deep: '#8e3c99',
   },
+  acp: {
+    glint: '#fef3c7',
+    highlight: '#fcd34d',
+    mid: '#fbbf24',
+    deep: '#92400e',
+  },
   master: {
     glint: '#afb7ff',
     highlight: '#8e99ff',

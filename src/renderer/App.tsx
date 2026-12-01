@@ -409,7 +409,9 @@ export const App: React.FC = () => {
                     ? 'opencode'
                     : f === 'grok'
                       ? 'grok'
-                      : null;
+                      : f === 'acp'
+                        ? 'acp'
+                        : null;
 
       let preselectedHarness: StartSessionRequest['harness'] | null = null;
       if (requestedGroup && (harnesses.length === 0 || startableSet.has(requestedGroup))) {
@@ -422,6 +424,7 @@ export const App: React.FC = () => {
       const newDraft: DraftConversation = {
         id: `draft:${Date.now()}`,
         harness: preselectedHarness,
+        agent: preselectedHarness === 'acp' ? catalog?.acpAgents?.[0]?.id : undefined,
         cwd: defaultCwd,
         model: '',
         reasoningEffort: '',
@@ -432,7 +435,7 @@ export const App: React.FC = () => {
       setDraftConversations((prev) => [newDraft, ...prev]);
       setActiveSessionId(newDraft.id);
     },
-    [harnesses, state?.settings.defaultNewSessionCwd, state?.settings.enabledHarnesses]
+    [catalog?.acpAgents, harnesses, state?.settings.defaultNewSessionCwd, state?.settings.enabledHarnesses]
   );
 
   const handleUpdateDraftConversation = useCallback(
@@ -1142,7 +1145,9 @@ export const App: React.FC = () => {
                             ? 'opencode'
                             : launchedDraft.harness === 'grok'
                               ? 'grok'
-                              : 'claude';
+                              : launchedDraft.harness === 'acp'
+                                ? 'acp'
+                                : 'claude';
                 const cwdParts = launchedDraft.cwd.split('/').filter(Boolean);
                 const projectName = cwdParts[cwdParts.length - 1] || launchedDraft.cwd || 'Project';
                 const titleText =
@@ -1180,6 +1185,8 @@ export const App: React.FC = () => {
                             ? 'opencode-api'
                             : launchedDraft.harness === 'grok'
                             ? 'grok-acp'
+                            : launchedDraft.harness === 'acp'
+                            ? 'acp-rpc'
                             : launchedDraft.harness === 'claude-tmux'
                             ? 'tmux-send'
                             : 'claude-resume',

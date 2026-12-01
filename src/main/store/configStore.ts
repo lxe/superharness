@@ -33,6 +33,7 @@ export function createDefaultState(): SuperHarnessState {
         pi: true,
         opencode: true,
         grok: true,
+        acp: true,
       },
       master: {
         harness: 'claude',
@@ -204,7 +205,7 @@ export class ConfigStore {
 
   updateSettings(patch: Partial<SuperHarnessSettings>): SuperHarnessState {
     if (patch.harnessOrder !== undefined) {
-      const known = new Set(['antigravity', 'codex', 'claude', 'muse', 'pi', 'opencode', 'grok']);
+      const known = new Set(['antigravity', 'codex', 'claude', 'muse', 'pi', 'opencode', 'grok', 'acp']);
       const order = Array.isArray(patch.harnessOrder)
         ? patch.harnessOrder.filter((h, i, a) => known.has(h) && a.indexOf(h) === i)
         : [];
