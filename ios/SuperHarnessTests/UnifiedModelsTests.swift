@@ -1251,4 +1251,31 @@ final class UnifiedModelsTests: XCTestCase {
         XCTAssertNil(SHErrorPresentation.hostMessage(in: "<html><body>502</body></html>"))
         XCTAssertNil(SHErrorPresentation.hostMessage(in: "EPIPE"))
     }
+
+    func testQuickLookFileWriterDetectsImageFormatsWritesAndCleansUp() throws {
+        let pngBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00])
+        let jpgBytes = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10])
+        let webpBytes = Data([0x52, 0x49, 0x46, 0x46, 0x00, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50])
+        let heicBytes = Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63])
+
+        XCTAssertEqual(SHQuickLookFileWriter.fileExtension(for: pngBytes, fallbackName: "Attached Image", fallbackPath: nil), "png")
+        XCTAssertEqual(SHQuickLookFileWriter.fileExtension(for: jpgBytes, fallbackName: "photo", fallbackPath: "/tmp/a.png"), "jpg")
+        XCTAssertEqual(SHQuickLookFileWriter.fileExtension(for: webpBytes, fallbackName: nil, fallbackPath: nil), "webp")
+        XCTAssertEqual(SHQuickLookFileWriter.fileExtension(for: heicBytes, fallbackName: nil, fallbackPath: nil), "heic")
+
+        let url = try XCTUnwrap(SHQuickLookFileWriter.writeTemporaryPreview(
+            data: jpgBytes,
+            title: "Attached Image",
+            path: "/tmp/folder/my:screenshot.png"
+        ))
+        XCTAssertEqual(url.lastPathComponent, "my-screenshot.jpg")
+        XCTAssertEqual(try Data(contentsOf: url), jpgBytes)
+
+        let parentDir = url.deletingLastPathComponent()
+        SHQuickLookFileWriter.cleanup(url)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: parentDir.path))
+
+        let dataUrl = "data:image/png;base64," + pngBytes.base64EncodedString()
+        XCTAssertEqual(DataURLImageDecoder.decodeData(dataUrl), pngBytes)
+    }
 }

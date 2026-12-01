@@ -2,6 +2,9 @@ import SwiftUI
 #if canImport(UIKit)
 import UIKit
 #endif
+#if canImport(QuickLook)
+import QuickLook
+#endif
 
 // MARK: - Block Coalescing
 
@@ -651,14 +654,93 @@ private struct MarkdownTextBlockView: View, Equatable {
 // MARK: - 2. Image Block + Zoomable Lightbox
 
 public enum DataURLImageDecoder {
-    #if canImport(UIKit)
-    public static func decode(_ dataUrl: String?) -> UIImage? {
+    public static func decodeData(_ dataUrl: String?) -> Data? {
         guard let dataUrl, let commaIndex = dataUrl.firstIndex(of: ",") else { return nil }
         let base64 = String(dataUrl[dataUrl.index(after: commaIndex)...])
-        guard let data = Data(base64Encoded: base64, options: .ignoreUnknownCharacters) else { return nil }
+        return Data(base64Encoded: base64, options: .ignoreUnknownCharacters)
+    }
+
+    #if canImport(UIKit)
+    public static func decode(_ dataUrl: String?) -> UIImage? {
+        guard let data = decodeData(dataUrl) else { return nil }
         return UIImage(data: data)
     }
     #endif
+}
+
+/// Writes raw image bytes into a scoped temporary directory with an accurate file extension
+/// so iOS `QLPreviewController` opens the native QuickLook viewer (pinch zoom in/out, smooth
+/// panning, Live Text, Share, Markup) without lossy re-encoding.
+public enum SHQuickLookFileWriter {
+    private static let supportedExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "tif", "tiff"
+    ]
+
+    public static func fileExtension(for data: Data, fallbackName: String?, fallbackPath: String?) -> String {
+        let bytes = [UInt8](data.prefix(12))
+        if bytes.count >= 4, bytes[0] == 0x89, bytes[1] == 0x50, bytes[2] == 0x4E, bytes[3] == 0x47 {
+            return "png"
+        }
+        if bytes.count >= 3, bytes[0] == 0xFF, bytes[1] == 0xD8, bytes[2] == 0xFF {
+            return "jpg"
+        }
+        if bytes.count >= 4, bytes[0] == 0x47, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x38 {
+            return "gif"
+        }
+        if bytes.count >= 12,
+           bytes[0] == 0x52, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x46,
+           bytes[8] == 0x57, bytes[9] == 0x45, bytes[10] == 0x42, bytes[11] == 0x50 {
+            return "webp"
+        }
+        if bytes.count >= 12,
+           bytes[4] == 0x66, bytes[5] == 0x74, bytes[6] == 0x79, bytes[7] == 0x70 {
+            let brand = String(bytes: bytes[8..<12], encoding: .ascii)?.lowercased() ?? ""
+            if brand.hasPrefix("hei") || brand.hasPrefix("mif") || brand.hasPrefix("msf") || brand == "avif" {
+                return brand == "avif" ? "avif" : "heic"
+            }
+        }
+        for candidate in [fallbackPath, fallbackName].compactMap({ $0 }) {
+            let ext = (candidate as NSString).pathExtension.lowercased()
+            if supportedExtensions.contains(ext) {
+                return ext
+            }
+        }
+        return "png"
+    }
+
+    public static func writeTemporaryPreview(data: Data, title: String, path: String?) -> URL? {
+        guard !data.isEmpty else { return nil }
+        let ext = fileExtension(for: data, fallbackName: title, fallbackPath: path)
+        let rawName = (path.flatMap { ($0 as NSString).lastPathComponent }.flatMap { $0.isEmpty ? nil : $0 }) ?? title
+        let rawStem = (rawName as NSString).deletingPathExtension
+        let cleaned = rawStem
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let stem = cleaned.isEmpty ? "Image" : String(cleaned.prefix(80))
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sh-quicklook", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let fileURL = dir.appendingPathComponent("\(stem).\(ext)")
+            try data.write(to: fileURL, options: .atomic)
+            return fileURL
+        } catch {
+            return nil
+        }
+    }
+
+    public static func cleanup(_ fileURL: URL?) {
+        guard let fileURL else { return }
+        let dir = fileURL.deletingLastPathComponent()
+        if dir.deletingLastPathComponent().lastPathComponent == "sh-quicklook" {
+            try? FileManager.default.removeItem(at: dir)
+        } else {
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+    }
 }
 
 private struct ImageBlockView: View {
@@ -693,97 +775,184 @@ public struct ImageLightboxView: View {
     public let payload: LightboxPayload
     public let onLoadMedia: ((String) async -> Data?)?
     @Environment(\.dismiss) private var dismiss
-    #if canImport(UIKit)
-    @State private var remoteImage: UIImage?
-    #endif
+    @State private var previewURL: URL?
+    @State private var tempURLsToCleanup: [URL] = []
     @State private var isLoadingRemote = false
-    @State private var showChrome = true
-    @State private var dismissDragProgress: CGFloat = 0
+    @State private var loadFailed = false
 
     public init(payload: LightboxPayload, onLoadMedia: ((String) async -> Data?)? = nil) {
         self.payload = payload
         self.onLoadMedia = onLoadMedia
+        if let inlineData = DataURLImageDecoder.decodeData(payload.dataUrl),
+           let url = SHQuickLookFileWriter.writeTemporaryPreview(
+               data: inlineData,
+               title: payload.title,
+               path: payload.path
+           ) {
+            _previewURL = State(initialValue: url)
+            _tempURLsToCleanup = State(initialValue: [url])
+        }
     }
 
     public var body: some View {
-        NavigationStack {
-            ZStack {
-                Color.black
-                    .opacity(Double(max(0.15, 1.0 - dismissDragProgress * 0.85)))
-                    .ignoresSafeArea()
-                #if canImport(UIKit)
-                // Always prefer the full-resolution remote image once loaded; show any inline
-                // preview thumbnail only as an instant placeholder while full-res fetches.
-                if let uiImage = remoteImage ?? DataURLImageDecoder.decode(payload.dataUrl) {
-                    SHZoomableImageView(
-                        image: uiImage,
-                        onSingleTap: {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                showChrome.toggle()
+        ZStack {
+            Color.black.ignoresSafeArea()
+            #if canImport(UIKit) && canImport(QuickLook)
+            if let previewURL {
+                SHQuickLookViewer(
+                    fileURL: previewURL,
+                    title: payload.title,
+                    onDismiss: { dismiss() }
+                )
+                .ignoresSafeArea()
+            } else {
+                NavigationStack {
+                    ZStack {
+                        Color.black.ignoresSafeArea()
+                        if isLoadingRemote || !loadFailed {
+                            SHActivityPulse(tint: SHColor.inkPrimary, size: 22)
+                        } else {
+                            VStack(spacing: 10) {
+                                Image(systemName: "photo")
+                                    .font(.system(size: 36))
+                                    .foregroundStyle(SHColor.inkMuted)
+                                Text(payload.path ?? payload.title)
+                                    .font(SHTypography.monoSmall)
+                                    .foregroundStyle(SHColor.inkMuted)
+                                    .multilineTextAlignment(.center)
+                                    .padding(.horizontal)
                             }
-                        },
-                        onDragProgress: { progress in
-                            dismissDragProgress = progress
-                        },
-                        onDismiss: {
-                            dismiss()
                         }
-                    )
-                    .ignoresSafeArea()
-                } else if isLoadingRemote {
-                    SHActivityPulse(tint: SHColor.inkPrimary, size: 22)
-                } else {
-                    VStack(spacing: 10) {
-                        Image(systemName: "photo")
-                            .font(.system(size: 36))
-                            .foregroundStyle(SHColor.inkMuted)
-                        Text(payload.path ?? payload.title)
-                            .font(SHTypography.monoSmall)
-                            .foregroundStyle(SHColor.inkMuted)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal)
                     }
-                }
-                #endif
-            }
-            .navigationTitle(showChrome ? payload.title : "")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar(showChrome ? .visible : .hidden, for: .navigationBar)
-            .toolbar {
-                #if canImport(UIKit)
-                if let uiImage = remoteImage ?? DataURLImageDecoder.decode(payload.dataUrl) {
-                    ToolbarItem(placement: .topBarLeading) {
-                        let previewImg = Image(uiImage: uiImage)
-                        ShareLink(item: previewImg, preview: SharePreview(payload.title, image: previewImg)) {
-                            Image(systemName: "square.and.arrow.up")
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("Done") { dismiss() }
                                 .foregroundStyle(SHColor.inkPrimary)
                         }
                     }
                 }
-                #endif
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
-                        .foregroundStyle(SHColor.inkPrimary)
-                }
             }
-            .task(id: payload.path) {
-                #if canImport(UIKit)
-                guard remoteImage == nil,
-                      let path = payload.path, !path.isEmpty,
-                      let loader = onLoadMedia else {
-                    return
-                }
-                isLoadingRemote = true
-                defer { isLoadingRemote = false }
-                if let img = await MediaRetryLoader.load(path: path, loader: loader, decode: { UIImage(data: $0) }) {
-                    remoteImage = img
-                }
-                #endif
-            }
+            #endif
         }
-        .presentationBackground(.clear)
+        .task(id: payload.path) {
+            #if canImport(UIKit)
+            guard let path = payload.path, !path.isEmpty,
+                  let loader = onLoadMedia else {
+                if previewURL == nil { loadFailed = true }
+                return
+            }
+            isLoadingRemote = true
+            defer { isLoadingRemote = false }
+            // Fetch raw bytes (validated via UIImage decode) so QuickLook renders full-resolution
+            // original PNG/JPEG/HEIC without re-encoding.
+            let loadedData = await MediaRetryLoader.load(
+                path: path,
+                loader: loader,
+                decode: { data -> Data? in
+                    UIImage(data: data) != nil ? data : nil
+                }
+            )
+            if let loadedData,
+               let nextURL = SHQuickLookFileWriter.writeTemporaryPreview(
+                   data: loadedData,
+                   title: payload.title,
+                   path: path
+               ) {
+                tempURLsToCleanup.append(nextURL)
+                previewURL = nextURL
+            } else if previewURL == nil {
+                loadFailed = true
+            }
+            #endif
+        }
+        .onDisappear {
+            for url in tempURLsToCleanup {
+                SHQuickLookFileWriter.cleanup(url)
+            }
+            tempURLsToCleanup.removeAll()
+        }
     }
 }
+
+#if canImport(UIKit) && canImport(QuickLook)
+/// Hosts Apple's native `QLPreviewController` inside a `UINavigationController` so images get
+/// native iOS pinch-to-zoom in/out, unrestricted panning, auto-hiding chrome, Live Text,
+/// Share, and Markup.
+private struct SHQuickLookViewer: UIViewControllerRepresentable {
+    let fileURL: URL
+    let title: String
+    let onDismiss: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(fileURL: fileURL, title: title, onDismiss: onDismiss)
+    }
+
+    func makeUIViewController(context: Context) -> UINavigationController {
+        let preview = QLPreviewController()
+        preview.dataSource = context.coordinator
+        preview.delegate = context.coordinator
+        preview.navigationItem.leftBarButtonItem = UIBarButtonItem(
+            barButtonSystemItem: .done,
+            target: context.coordinator,
+            action: #selector(Coordinator.handleDone)
+        )
+        let nav = UINavigationController(rootViewController: preview)
+        nav.overrideUserInterfaceStyle = .dark
+        nav.view.backgroundColor = .black
+        context.coordinator.previewController = preview
+        return nav
+    }
+
+    func updateUIViewController(_ uiViewController: UINavigationController, context: Context) {
+        context.coordinator.onDismiss = onDismiss
+        context.coordinator.update(fileURL: fileURL, title: title)
+    }
+
+    final class PreviewItem: NSObject, QLPreviewItem, @unchecked Sendable {
+        let previewItemURL: URL?
+        let previewItemTitle: String?
+
+        init(url: URL, title: String) {
+            self.previewItemURL = url
+            self.previewItemTitle = title
+        }
+    }
+
+    final class Coordinator: NSObject, QLPreviewControllerDataSource, QLPreviewControllerDelegate {
+        private var item: PreviewItem
+        var onDismiss: () -> Void
+        weak var previewController: QLPreviewController?
+
+        init(fileURL: URL, title: String, onDismiss: @escaping () -> Void) {
+            self.item = PreviewItem(url: fileURL, title: title)
+            self.onDismiss = onDismiss
+        }
+
+        func update(fileURL: URL, title: String) {
+            guard item.previewItemURL != fileURL || item.previewItemTitle != title else { return }
+            item = PreviewItem(url: fileURL, title: title)
+            previewController?.reloadData()
+            previewController?.refreshCurrentPreviewItem()
+        }
+
+        @objc func handleDone() {
+            onDismiss()
+        }
+
+        nonisolated func numberOfPreviewItems(in controller: QLPreviewController) -> Int {
+            1
+        }
+
+        nonisolated func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> any QLPreviewItem {
+            MainActor.assumeIsolated { item }
+        }
+
+        nonisolated func previewControllerDidDismiss(_ controller: QLPreviewController) {
+            MainActor.assumeIsolated { onDismiss() }
+        }
+    }
+}
+#endif
 
 #if canImport(UIKit)
 /// Idiomatic iOS `UIScrollView`-backed image viewer matching Apple Photos physics:
@@ -819,6 +988,8 @@ public struct SHZoomableImageView: UIViewRepresentable {
         scrollView.showsVerticalScrollIndicator = false
         scrollView.showsHorizontalScrollIndicator = false
         scrollView.bouncesZoom = true
+        scrollView.alwaysBounceVertical = true
+        scrollView.alwaysBounceHorizontal = true
         scrollView.decelerationRate = .fast
         scrollView.contentInsetAdjustmentBehavior = .never
         scrollView.minimumZoomScale = 1.0
@@ -837,6 +1008,7 @@ public struct SHZoomableImageView: UIViewRepresentable {
 
         if onDismiss != nil {
             let dismissPan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDismissPan(_:)))
+            dismissPan.maximumNumberOfTouches = 1
             dismissPan.delegate = context.coordinator
             scrollView.addGestureRecognizer(dismissPan)
             context.coordinator.dismissPan = dismissPan
@@ -897,7 +1069,9 @@ public struct SHZoomableImageView: UIViewRepresentable {
             guard viewSize.width > 1, viewSize.height > 1, let img = imageView.image,
                   img.size.width > 0, img.size.height > 0 else { return }
 
-            if lastLayoutSize != viewSize {
+            let sizeChanged = abs(lastLayoutSize.width - viewSize.width) > 1
+                || abs(lastLayoutSize.height - viewSize.height) > 1
+            if sizeChanged {
                 lastLayoutSize = viewSize
                 zoomScale = 1.0
                 let scale = min(viewSize.width / img.size.width, viewSize.height / img.size.height)
@@ -907,8 +1081,7 @@ public struct SHZoomableImageView: UIViewRepresentable {
                 contentSize = fitted
                 updateMaxZoomScale(for: img)
                 centerImageView()
-            } else {
-                centerImageView()
+                contentOffset = CGPoint(x: -contentInset.left, y: -contentInset.top)
             }
         }
 
@@ -923,13 +1096,10 @@ public struct SHZoomableImageView: UIViewRepresentable {
 
         func centerImageView() {
             let boundsSize = bounds.size
-            let content = contentSize
-            let offsetX = max((boundsSize.width - content.width) * 0.5, 0)
-            let offsetY = max((boundsSize.height - content.height) * 0.5, 0)
-            imageView.center = CGPoint(
-                x: content.width * 0.5 + offsetX,
-                y: content.height * 0.5 + offsetY
-            )
+            let content = imageView.frame.size
+            let insetX = max((boundsSize.width - content.width) * 0.5, 0)
+            let insetY = max((boundsSize.height - content.height) * 0.5, 0)
+            contentInset = UIEdgeInsets(top: insetY, left: insetX, bottom: insetY, right: insetX)
         }
     }
 
