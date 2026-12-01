@@ -155,8 +155,6 @@ interface Props {
  * message queueing, and image paste/drop while delegating chrome to
  * SessionHeader, LiveStepsBar, QueuedMessagesTray, and SessionComposer.
  */
-const QUEUED_NOTE = 'Queued until current turn finishes';
-
 export const SessionPane: React.FC<Props> = ({
   session,
   initialLoading = false,
@@ -656,14 +654,6 @@ export const SessionPane: React.FC<Props> = ({
     !isMaster &&
     (effectiveStreaming || Boolean(liveActivity?.isWorking) || session?.status === 'running');
 
-  // "Queued until current turn finishes" stops being true when the turn ends: clear it then
-  // (the queued tray keeps showing anything still waiting).
-  useEffect(() => {
-    if (dispatchNote !== QUEUED_NOTE || isAgentBusy) return;
-    const t = setTimeout(() => setDispatchNote((n) => (n === QUEUED_NOTE ? null : n)), 800);
-    return () => clearTimeout(t);
-  }, [dispatchNote, isAgentBusy]);
-
   const dispatchMessageNow = useCallback(
     async (
       prompt: string,
@@ -738,7 +728,6 @@ export const SessionPane: React.FC<Props> = ({
                   msgAttachments.length > 0 ? msgAttachments : undefined
                 );
                 if (qRes.ok) {
-                  setDispatchNote(QUEUED_NOTE);
                   void loadTranscript(true);
                   return;
                 }
@@ -754,7 +743,6 @@ export const SessionPane: React.FC<Props> = ({
               source: 'super-harness',
             };
             onQueueChange(session.id, (prev) => [...prev, queuedItem]);
-            setDispatchNote(QUEUED_NOTE);
             return;
           }
           const attached = markPendingFailed(session.id, errText);
@@ -821,7 +809,6 @@ export const SessionPane: React.FC<Props> = ({
           currentAttachments.length > 0 ? currentAttachments : undefined
         );
         if (qRes.ok) {
-          setDispatchNote(QUEUED_NOTE);
           void loadTranscript(true);
           setTimeout(() => void loadTranscript(true), 600);
           return;
@@ -839,7 +826,6 @@ export const SessionPane: React.FC<Props> = ({
       source: 'super-harness',
     };
     onQueueChange(session.id, (prev) => [...prev, queuedItem]);
-    setDispatchNote(QUEUED_NOTE);
   }, [session, isMaster, input, attachments, onDraftChange, onQueueChange, loadTranscript]);
 
   const handleSend = useCallback(
