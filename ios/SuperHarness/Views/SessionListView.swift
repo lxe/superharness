@@ -613,7 +613,7 @@ public struct SessionListView: View {
                                 pinnedRowFrameBox.frames[session.id] = frame
                             })
                             .opacity(pinDrag?.sessionId == session.id ? 0.35 : 1)
-                            .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 6, trailing: 12))
+                            .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.hidden)
                         } else {
@@ -884,7 +884,9 @@ public struct SessionListView: View {
             pinnedRowFrameBox.frames[session.id] = frame
         })
         .opacity(pinDrag?.sessionId == session.id ? 0.35 : 1)
-        .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: childrenExpanded ? 2 : 4, trailing: 12))
+        // Keep row insets invariant across expand/collapse so List does not re-measure the parent cell
+        // after the child insert/remove animation completes (which causes a post-animation layout snap).
+        .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
@@ -1065,13 +1067,13 @@ public struct SessionListView: View {
         sessionRowButton(session, isPinned: isPinned)
         if expanded && !children.isEmpty {
             ForEach(children) { child in
-                childSessionRowButton(child, isLastChild: child.id == children.last?.id)
+                childSessionRowButton(child)
             }
         }
     }
 
     @ViewBuilder
-    private func childSessionRowButton(_ child: UnifiedSession, isLastChild: Bool) -> some View {
+    private func childSessionRowButton(_ child: UnifiedSession) -> some View {
         let isSelected = keepsSelectionHighlight && store.selectedSessionId == child.id
         let isBusy = store.isSessionBusy(child.id)
 
@@ -1092,7 +1094,7 @@ public struct SessionListView: View {
         }
         .buttonStyle(SHRowTapButtonStyle(isSelected: isSelected))
         .accessibilityIdentifier("row.child.\(child.id)")
-        .listRowInsets(EdgeInsets(top: 1, leading: 12, bottom: isLastChild ? 6 : 1, trailing: 12))
+        .listRowInsets(EdgeInsets(top: 0, leading: 12, bottom: 4, trailing: 12))
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
         .contextMenu {
