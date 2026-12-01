@@ -208,6 +208,24 @@ export function redactStateForClients<T extends { settings?: SuperHarnessSetting
   return { ...state, settings };
 }
 
+/**
+ * Slims the redacted host state for `/api/bootstrap`: phones only consume `settings` and `folders`.
+ * `masterMessages` (often hundreds of KB), `overrides`, and `readMarks` are already merged into
+ * `sessions` or fetched on demand via `/api/transcript`, cutting bootstrap wire size by ~10x on
+ * slow/high-latency networks while keeping full schema compatibility with older iOS builds.
+ */
+export function slimStateForBootstrap<T extends { settings?: SuperHarnessSettings; folders?: unknown[] }>(
+  state: T
+): Record<string, unknown> {
+  const redacted = redactStateForClients(state);
+  return {
+    settings: redacted.settings,
+    folders: Array.isArray(redacted.folders) ? redacted.folders : [],
+    overrides: {},
+    masterMessages: [],
+  };
+}
+
 /** Settings a phone may not change through POST /api/settings. */
 const HOST_ONLY_SETTING_KEYS = ['mobileApi', 'dictation'] as const;
 
@@ -429,9 +447,11 @@ export class ControlServer {
     }
 
     // Cap mobile SSE transcript payloads to the tail 20 messages and compact collapsed command/tool output.
+    // Slim SSE `state` broadcasts so every read-mark/setting change sends ~2 KB instead of ~470 KB
+    // of uncompressed `masterMessages` / `overrides` / `readMarks` down the SSE pipe.
     let payload: unknown = data;
     if (event === 'state' && data && typeof data === 'object') {
-      payload = redactStateForClients(data as { settings?: SuperHarnessSettings });
+      payload = slimStateForBootstrap(data as { settings?: SuperHarnessSettings; folders?: unknown[] });
     }
     if (event === 'transcript' && data && typeof data === 'object') {
       const tr = data as { messages?: unknown[]; hasMore?: boolean };
@@ -467,6 +487,8 @@ export class ControlServer {
 
   private ensureKeepalive(): void {
     if (this.sseKeepaliveTimer) return;
+    // Send 8-byte comment pings every 15s so aggressive plane/hotel Wi-Fi proxies and NATs
+    // never reap idle SSE streams (previously 25s).
     this.sseKeepaliveTimer = setInterval(() => {
       if (this.sseClients.size === 0) return;
       for (const client of this.sseClients) {
@@ -476,7 +498,7 @@ export class ControlServer {
           this.removeSseClient(client);
         }
       }
-    }, 25_000);
+    }, 15_000);
     this.sseKeepaliveTimer.unref?.();
   }
 
@@ -772,6 +794,8 @@ export class ControlServer {
         if (req.method === 'GET' && url.pathname === '/api/bootstrap') {
           // Serve the cached discovery snapshot instantly when available (cold discover() can take
           // ~1s); a background refresh then pushes any changes to the client as sessions_delta.
+          // `?lite=1` omits `catalog` and `usage` for fast resyncs when the phone already holds them.
+          const lite = url.searchParams.get('lite') === '1' || url.searchParams.get('lite') === 'true';
           const cached =
             typeof this.registry.getCached === 'function'
               ? this.registry.getCached()
@@ -792,8 +816,8 @@ export class ControlServer {
             ])
           ).sort();
           const [usage, catalog, mobileEndpoints] = await Promise.all([
-            this.hooks.getUsage ? this.hooks.getUsage(false).catch(() => undefined) : Promise.resolve(undefined),
-            this.hooks.getCatalog ? this.hooks.getCatalog(false).catch(() => undefined) : Promise.resolve(undefined),
+            !lite && this.hooks.getUsage ? this.hooks.getUsage(false).catch(() => undefined) : Promise.resolve(undefined),
+            !lite && this.hooks.getCatalog ? this.hooks.getCatalog(false).catch(() => undefined) : Promise.resolve(undefined),
             opts.mobile && this.hooks.getMobileEndpoints
               ? this.hooks.getMobileEndpoints().catch(() => undefined)
               : Promise.resolve(undefined),
@@ -804,9 +828,9 @@ export class ControlServer {
             harnesses,
             sessions,
             activeWorkingSessionIds,
-            state: redactStateForClients(this.store.getState()),
-            usage,
-            catalog,
+            state: slimStateForBootstrap(this.store.getState()),
+            ...(usage !== undefined ? { usage } : {}),
+            ...(catalog !== undefined ? { catalog } : {}),
             ...(requestTransport ? { transport: requestTransport } : {}),
             ...(mobileEndpoints ? { mobileEndpoints } : {}),
           });
@@ -1213,7 +1237,7 @@ export class ControlServer {
           const state = this.store.applyOrganize(actions);
           this.hooks.onOrganize?.(actions);
           await this.triggerRefresh();
-          sendJson({ ok: true, folders: state.folders, state });
+          sendJson({ ok: true, folders: state.folders, state: slimStateForBootstrap(state) });
           return;
         }
 

@@ -312,10 +312,12 @@ public actor TailcatClient {
 
         // 4. Tailcat Meow handshake over DERP (registers our node key on the server)
         let meowStart = ContinuousClock.now
-        let meowBudget = max(.seconds(3), deadline - ContinuousClock.now)
+        let meowBudget = max(.seconds(5), deadline - ContinuousClock.now)
         try await performMeowHandshake(timeout: meowBudget)
         let meowRTT = ContinuousClock.now - meowStart
         lastMeowRTT = meowRTT
+        let meowSecs = Double(meowRTT.components.seconds) + Double(meowRTT.components.attoseconds) / 1e18
+        fp.lock.withLock { fp.tcpStack }?.notePeerRTT(meowSecs)
 
         // Advertise our local UDP endpoints via Disco CallMeMaybe so direct UDP upgrades asynchronously
         if let cmm = fp.lock.withLock({ fp.directUDP })?.makeCallMeMaybeFrame() {
@@ -324,7 +326,7 @@ public actor TailcatClient {
 
         // 5. WireGuard Noise_IKpsk2 handshake
         if fp.lock.withLock({ fp.wgSession?.isEstablished != true }) {
-            let wgBudget = max(.seconds(3), deadline - ContinuousClock.now)
+            let wgBudget = max(.seconds(6), deadline - ContinuousClock.now)
             try await performWireGuardHandshake(timeout: wgBudget)
         }
 
@@ -403,7 +405,7 @@ public actor TailcatClient {
         let resendTask = Task {
             while !Task.isCancelled {
                 fp.lock.withLock { fp.derpClient }?.sendPacket(to: serverPub, payload: pingPkt)
-                try? await Task.sleep(for: .milliseconds(800))
+                try? await Task.sleep(for: .milliseconds(1500))
             }
         }
         defer { resendTask.cancel() }
@@ -436,10 +438,15 @@ public actor TailcatClient {
     private func performWireGuardHandshake(timeout: Duration) async throws {
         if fastPath.lock.withLock({ fastPath.wgSession?.isEstablished == true }) { return }
 
+        // Scale WireGuard handshake resend interval to measured link RTT (at least 2.5s, up to 5s)
+        // because each initiation replaces the pending ephemeral keypair; resending faster than
+        // 1 RTT on satellite/plane Wi-Fi would overwrite the pending handshake before the reply arrives.
+        let meowSecs = Double(lastMeowRTT.components.seconds) + Double(lastMeowRTT.components.attoseconds) / 1e18
+        let retryMs = Int(max(2500, min(5000, meowSecs * 2500)))
         let resendTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.initiateWireGuardHandshakeOnce()
-                try? await Task.sleep(for: .milliseconds(1500))
+                try? await Task.sleep(for: .milliseconds(retryMs))
             }
         }
         defer { resendTask.cancel() }
@@ -526,7 +533,7 @@ public actor TailcatClient {
 
         let derp = makeDERPClient(nodes: region.nodes)
         do {
-            try await derp.connect(timeout: .seconds(10))
+            try await derp.connect(timeout: .seconds(20))
             if closed { derp.close(); return }
             let old = fastPath.lock.withLock { () -> DERPClient? in
                 let prev = fastPath.derpClient
@@ -567,7 +574,7 @@ public actor TailcatClient {
         if let wg {
             if wg.needsRekey {
                 initiateWireGuardHandshakeOnce()
-            } else if Date().timeIntervalSince(lastOut) >= 25 {
+            } else if Date().timeIntervalSince(lastOut) >= 15 {
                 if let ka = try? wg.encryptTransport(ipPacket: Data()) {
                     fastPath.sendWireGuardPacket(ka)
                 }

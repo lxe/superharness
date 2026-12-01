@@ -142,4 +142,120 @@ final class TailcatTransportTests: XCTestCase {
         XCTAssertNil(store.sessionNotices[sessionId], "Successful bootstrap should clear stale session notice for the open thread")
         XCTAssertNotNil(store.transcriptsBySessionId[sessionId], "Bootstrap should immediately load transcript for the push-opened thread")
     }
+
+    func testRetryableTransportErrorClassification() {
+        XCTAssertTrue(LiveSuperHarnessClient.isRetryableTransportError(URLError(.timedOut)))
+        XCTAssertTrue(LiveSuperHarnessClient.isRetryableTransportError(URLError(.networkConnectionLost)))
+        XCTAssertTrue(LiveSuperHarnessClient.isRetryableTransportError(URLError(.cannotConnectToHost)))
+        XCTAssertTrue(LiveSuperHarnessClient.isRetryableTransportError(URLError(.cannotFindHost)))
+        XCTAssertTrue(LiveSuperHarnessClient.isRetryableTransportError(URLError(.dnsLookupFailed)))
+        XCTAssertFalse(LiveSuperHarnessClient.isRetryableTransportError(URLError(.cancelled)))
+        XCTAssertFalse(LiveSuperHarnessClient.isRetryableTransportError(URLError(.badServerResponse)))
+        XCTAssertFalse(LiveSuperHarnessClient.isRetryableTransportError(SuperHarnessAPIError.unauthorized))
+    }
+
+    @MainActor
+    func testResyncStaysConnectedOnSingleTransientTimeoutWhileSSEIsLive() async {
+        let suiteName = "TailcatTransportTests.slownet.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.set(ConnectionMode.live.rawValue, forKey: "sh.connectionMode")
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let spy = SlowNetSpyClient()
+        let store = AppStore(
+            client: spy,
+            keychain: InMemoryKeychainStore(),
+            defaults: defaults,
+            reconnectIntervalNs: 60_000_000_000
+        )
+        defer { store.stopEventStream() }
+
+        await store.bootstrap()
+        await spy.emit(.connected)
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(store.connectionHealth, .connected)
+        let bootLiteFlags = await spy.recordedLiteFlags
+        XCTAssertEqual(bootLiteFlags, [false])
+
+        // First resync succeeds and uses lite=true because usage & catalog are already loaded.
+        await store.resync()
+        let afterResyncFlags = await spy.recordedLiteFlags
+        XCTAssertEqual(afterResyncFlags, [false, true])
+
+        // A single transient timeout during resync while SSE is connected must not flap Offline.
+        await spy.setFailBootstrapWith(URLError(.timedOut))
+        await store.resync()
+        XCTAssertEqual(store.connectionHealth, .connected, "Single transient resync timeout while SSE is live should not flash Offline")
+
+        // A second consecutive timeout does transition to Offline so auto-reconnect engages.
+        await store.resync()
+        if case .offline = store.connectionHealth {} else {
+            XCTFail("Expected .offline after second consecutive timeout, got \(store.connectionHealth)")
+        }
+    }
+}
+
+private actor SlowNetSpyClient: SuperHarnessClientProtocol {
+    private let base = MockSuperHarnessClient()
+    private(set) var recordedLiteFlags: [Bool] = []
+    private var failError: Error?
+
+    func setFailBootstrapWith(_ error: Error?) {
+        failError = error
+    }
+
+    func emit(_ event: SuperHarnessServerEvent) async {
+        await base.emitServerEventForTesting(event)
+    }
+
+    func fetchBootstrap() async throws -> BootstrapPayload {
+        try await fetchBootstrap(lite: false)
+    }
+
+    func fetchBootstrap(lite: Bool) async throws -> BootstrapPayload {
+        recordedLiteFlags.append(lite)
+        if let failError { throw failError }
+        return try await base.fetchBootstrap()
+    }
+
+    func fetchSessions(query: String?, harness: HarnessGroup?, liveOnly: Bool) async throws -> [UnifiedSession] {
+        try await base.fetchSessions(query: query, harness: harness, liveOnly: liveOnly)
+    }
+    func fetchHarnesses() async throws -> [HarnessDetection] { try await base.fetchHarnesses() }
+    func fetchTranscript(sessionId: String, limit: Int) async throws -> SessionTranscriptResult {
+        try await base.fetchTranscript(sessionId: sessionId, limit: limit)
+    }
+    func fetchUsage(force: Bool) async throws -> UsageSnapshot? { try await base.fetchUsage(force: force) }
+    func fetchCatalog(force: Bool) async throws -> HarnessCatalog? { try await base.fetchCatalog(force: force) }
+    func watchSession(sessionId: String?, limit: Int) async { await base.watchSession(sessionId: sessionId, limit: limit) }
+    func fetchMedia(path: String) async throws -> Data { try await base.fetchMedia(path: path) }
+    func fetchDictationStatus() async -> DictationStatusResponse? { await base.fetchDictationStatus() }
+    func transcribeAudio(wavData: Data) async throws -> String { try await base.transcribeAudio(wavData: wavData) }
+    func sendMessage(sessionId: String, message: String, attachments: [ImageAttachment]) async throws -> SendMessageResult {
+        try await base.sendMessage(sessionId: sessionId, message: message, attachments: attachments)
+    }
+    func abortRun(sessionId: String) async throws -> Bool { try await base.abortRun(sessionId: sessionId) }
+    func startSession(_ request: StartSessionRequest) async throws -> StartSessionResponse {
+        try await base.startSession(request)
+    }
+    func organize(actions: [OrganizeAction]) async throws -> OrganizeResponse {
+        try await base.organize(actions: actions)
+    }
+    func archiveSession(sessionId: String, killTmux: Bool) async throws -> ArchiveResponse {
+        try await base.archiveSession(sessionId: sessionId, killTmux: killTmux)
+    }
+    func forkSession(sessionId: String) async throws -> ForkSessionResult {
+        try await base.forkSession(sessionId: sessionId)
+    }
+    func setSessionUnread(sessionId: String, unread: Bool) async throws {
+        try await base.setSessionUnread(sessionId: sessionId, unread: unread)
+    }
+    func controlHarness(harness: HarnessGroup, action: HarnessControlAction) async throws -> ControlHarnessResponse {
+        try await base.controlHarness(harness: harness, action: action)
+    }
+    func uploadAttachment(dataUrl: String, filename: String?) async throws -> ImageAttachment {
+        try await base.uploadAttachment(dataUrl: dataUrl, filename: filename)
+    }
+    func testConnection() async throws -> ConnectionTestResult { try await base.testConnection() }
+    nonisolated func eventStream() -> AsyncStream<SuperHarnessServerEvent> { base.eventStream() }
 }

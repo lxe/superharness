@@ -118,8 +118,9 @@ public final class SSEClient: Sendable {
             self.session = session
         } else {
             let config = URLSessionConfiguration.default
-            // Desktop sends `: ping` every 25s; 65s promptly detects dead/half-open sockets.
-            config.timeoutIntervalForRequest = 65
+            // Desktop sends `: ping` every 15s; 50s allows two missed pings across a brief plane
+            // Wi-Fi hiccup while still detecting truly dead/half-open sockets promptly.
+            config.timeoutIntervalForRequest = 50
             config.timeoutIntervalForResource = 0
             config.waitsForConnectivity = false
             self.session = URLSession(configuration: config)
@@ -151,7 +152,7 @@ public final class SSEClient: Sendable {
         AsyncStream { continuation in
             let task = Task {
                 var backoffNs: UInt64 = 1_000_000_000
-                let maxBackoffNs: UInt64 = 3_000_000_000
+                let maxBackoffNs: UInt64 = 6_000_000_000
                 var lastEventId: String? = initialLastEventId
 
                 while !Task.isCancelled {
@@ -221,7 +222,9 @@ public final class SSEClient: Sendable {
                     }
 
                     guard !Task.isCancelled else { break }
-                    try? await Task.sleep(nanoseconds: backoffNs)
+                    let jitterFactor = Double.random(in: 0.85...1.20)
+                    let sleepNs = UInt64(Double(backoffNs) * jitterFactor)
+                    try? await Task.sleep(nanoseconds: sleepNs)
                     backoffNs = min(backoffNs * 2, maxBackoffNs)
                 }
 

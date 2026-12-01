@@ -205,6 +205,18 @@ public final class AppStore {
     private var lastHostFetchOkAt: Date?
     /// How recent that fetch must be for an event-stream drop to leave the app connected.
     var hostFetchFreshness: TimeInterval = 10
+    /// Measured duration of the most recent successful host bootstrap/resync request.
+    public private(set) var lastHostRoundTripSeconds: TimeInterval = 0
+    /// Consecutive transient transport failures since the last successful host response.
+    /// Used to avoid flashing Offline or tearing down Tailcat on a single slow packet.
+    private var consecutiveNetworkTimeouts: Int = 0
+    /// True when the most recent failure that moved health to `.offline` was a request timeout
+    /// (as opposed to a dropped connection / unreachable socket).
+    private var lastOfflineErrorWasTimeout: Bool = false
+    /// Last time `refreshHarnessUpdateJobs()` ran, to avoid redundant fetches during flaky SSE reconnects.
+    private var lastHarnessUpdateJobsFetchAt: Date = .distantPast
+    /// True when measured host latency indicates a high-RTT / congested network (e.g. plane Wi-Fi).
+    public var isSlowLink: Bool { lastHostRoundTripSeconds >= 1.2 }
     /// Live-event stream drops in a row that came within a few seconds of connecting.
     private var quickStreamDrops = 0
     private var streamConnectedAt: Date?
@@ -849,7 +861,11 @@ public final class AppStore {
         }
 
         do {
+            let fetchStart = Date()
             let payload = try await client.fetchBootstrap()
+            lastHostRoundTripSeconds = Date().timeIntervalSince(fetchStart)
+            consecutiveNetworkTimeouts = 0
+            lastOfflineErrorWasTimeout = false
             applyBootstrap(payload)
             syncTransportFromBootstrap(payload)
             hasBootstrapped = true
@@ -882,6 +898,14 @@ public final class AppStore {
             }
             reportError(error)
             if connectionMode == .live, !hostAnsweredBadly(error, during: "bootstrap") {
+                let isTimeout = (error as? URLError)?.code == .timedOut
+                if isTimeout {
+                    consecutiveNetworkTimeouts += 1
+                    lastOfflineErrorWasTimeout = true
+                } else {
+                    consecutiveNetworkTimeouts = 0
+                    lastOfflineErrorWasTimeout = false
+                }
                 healthChangeSource = "bootstrap-fail"
                 connectionHealth = .offline(error.localizedDescription)
                 if sseTask == nil {
@@ -898,7 +922,11 @@ public final class AppStore {
         isRefreshing = true
         lastError = nil
         do {
+            let fetchStart = Date()
             let payload = try await client.fetchBootstrap()
+            lastHostRoundTripSeconds = Date().timeIntervalSince(fetchStart)
+            consecutiveNetworkTimeouts = 0
+            lastOfflineErrorWasTimeout = false
             applyBootstrap(payload)
             hasBootstrapped = true
             lastError = nil
@@ -922,6 +950,14 @@ public final class AppStore {
             }
             reportError(error)
             if connectionMode == .live, !hostAnsweredBadly(error, during: "refresh") {
+                let isTimeout = (error as? URLError)?.code == .timedOut
+                if isTimeout {
+                    consecutiveNetworkTimeouts += 1
+                    lastOfflineErrorWasTimeout = true
+                } else {
+                    consecutiveNetworkTimeouts = 0
+                    lastOfflineErrorWasTimeout = false
+                }
                 healthChangeSource = "refresh-fail"
                 connectionHealth = .offline(error.localizedDescription)
                 startAutoReconnectLoop()
@@ -940,7 +976,12 @@ public final class AppStore {
         defer { isResyncing = false }
 
         do {
-            let payload = try await client.fetchBootstrap()
+            let useLite = catalog != nil && usage != nil
+            let fetchStart = Date()
+            let payload = try await client.fetchBootstrap(lite: useLite)
+            lastHostRoundTripSeconds = Date().timeIntervalSince(fetchStart)
+            consecutiveNetworkTimeouts = 0
+            lastOfflineErrorWasTimeout = false
             applyBootstrap(payload, stageWhileFrozen: true)
             hasBootstrapped = true
             lastHostFetchOkAt = Date()
@@ -960,6 +1001,24 @@ public final class AppStore {
             if handleAuthFailure(error) { return }
             if isSceneActive { thawList() }
             if connectionMode == .live, !hostAnsweredBadly(error, during: "resync") {
+                let isRetryable = LiveSuperHarnessClient.isRetryableTransportError(error)
+                let isTimeout = (error as? URLError)?.code == .timedOut
+                if isRetryable {
+                    consecutiveNetworkTimeouts += 1
+                } else {
+                    consecutiveNetworkTimeouts = 0
+                }
+                // If the live SSE stream is currently up and this was a single transient
+                // timeout on a slow link (e.g. plane Wi-Fi), stay connected instead of
+                // flashing Offline and triggering an unnecessary tunnel tear-down.
+                if connectionHealth == .connected,
+                   streamConnectedAt != nil,
+                   isRetryable,
+                   consecutiveNetworkTimeouts < 2 {
+                    clientLog("resync transient failure (\(consecutiveNetworkTimeouts)): \(error.localizedDescription)")
+                    return
+                }
+                lastOfflineErrorWasTimeout = isTimeout
                 healthChangeSource = "resync-fail"
                 connectionHealth = .offline(error.localizedDescription)
                 startAutoReconnectLoop()
@@ -1095,6 +1154,12 @@ public final class AppStore {
     /// second; skipped lines are counted into the next one. Only in live mode.
     func clientLog(_ message: String, force: Bool = false) {
         guard connectionMode == .live, !needsPairing else { return }
+        // On high-RTT links or while offline/reconnecting, avoid spending precious HTTP slots
+        // on non-essential telemetry POSTs unless explicitly forced (e.g. decode failures).
+        if !force, (isSlowLink || connectionHealth != .connected) {
+            clientLogSuppressed += 1
+            return
+        }
         let now = Date()
         guard force || now.timeIntervalSince(lastClientLogAt) >= 1 else {
             clientLogSuppressed += 1
@@ -1171,7 +1236,11 @@ public final class AppStore {
     private func attemptAutoReconnect() async {
         guard connectionMode == .live, isSceneActive, connectionHealth != .connected,
               !needsInitialTransportNegotiation, !isBootstrapping, !isReconnectingTransport else { return }
-        if let proxy = tailcatProxy, case .offline = connectionHealth {
+        // On slow networks (plane Wi-Fi / high-RTT DERP), tearing down and rebuilding the
+        // Tailcat DERP + WireGuard tunnel on the very first timeout wastes several seconds and
+        // disrupts an otherwise valid tunnel. Retry once over the live tunnel before rebuilding it.
+        let shouldRebuildTunnel = !lastOfflineErrorWasTimeout || consecutiveNetworkTimeouts >= 2
+        if let proxy = tailcatProxy, case .offline = connectionHealth, shouldRebuildTunnel {
             isReconnectingTransport = true
             await proxy.reconnect()
             isReconnectingTransport = false
@@ -1199,15 +1268,23 @@ public final class AppStore {
 
     private func startBackgroundPrefetch() {
         prefetchTask?.cancel()
-        let candidates = prefetchCandidateSessionIds(limit: 8)
+        let slowLink = isSlowLink
+        let candidates = prefetchCandidateSessionIds(limit: slowLink ? 3 : 8)
         guard !candidates.isEmpty else { return }
         let activeClient = client
+        let maxConcurrency = slowLink ? 1 : 3
         prefetchTask = Task(priority: .utility) { [weak self] in
-            // Prefetch up to 3 top threads concurrently so cold-host sessions (large Codex/Muse
-            // JSONLs or remote hosts) are already cached before the user taps them.
+            if slowLink {
+                // On high-RTT / congested links, yield the pipe briefly so SSE startup and
+                // immediate user thread taps are not starved by background prefetches.
+                try? await Task.sleep(for: .milliseconds(2500))
+                guard !Task.isCancelled else { return }
+            }
+            // Prefetch top threads (3 concurrently on fast links, 1 on slow links) so threads
+            // are already cached before the user taps them without congesting slow networks.
             await withTaskGroup(of: Void.self) { group in
                 var nextIdx = 0
-                let concurrency = min(3, candidates.count)
+                let concurrency = min(maxConcurrency, candidates.count)
                 for _ in 0..<concurrency {
                     let sid = candidates[nextIdx]
                     nextIdx += 1
@@ -1505,6 +1582,7 @@ public final class AppStore {
                 if connectionHealth == .connected, fetchFresh || quickStreamDrops < 3 {
                     clientLog("sse dropped after \(Int(livedSeconds))s: \(reason ?? "?") (staying connected, drops=\(quickStreamDrops))")
                 } else {
+                    lastOfflineErrorWasTimeout = false
                     healthChangeSource = "sse-disconnected: \(reason ?? "?")"
                     connectionHealth = .offline(reason ?? "Disconnected")
                     startAutoReconnectLoop()
@@ -2385,6 +2463,10 @@ public final class AppStore {
     public func selectSession(_ sessionId: String?) {
         selectedSessionId = sessionId
         if let sessionId {
+            // Stop background prefetching so the user-selected thread gets full bandwidth
+            // and connection pool priority (especially important on plane Wi-Fi / Tailcat).
+            prefetchTask?.cancel()
+            prefetchTask = nil
             // Opening a thread reads it. The host learns this from the watch below; clear the
             // dot here too so it does not linger until the next session update.
             if sessions.first(where: { $0.id == sessionId })?.isUnread == true {
@@ -4498,7 +4580,7 @@ public final class AppStore {
 
         // 1. Check whether we share a Tailscale network with this desktop.
         if !tailscaleCandidates.isEmpty {
-            let fastProbe = HTTPPairingService(infoTimeout: 1.4)
+            let fastProbe = HTTPPairingService(infoTimeout: 2.5)
             if let hit = try? await PairingFlow.firstReachable(
                 tailscaleCandidates,
                 expectedHostId: expectedId,
@@ -4675,7 +4757,12 @@ public final class AppStore {
 
     /// Loads the update runs the host knows about, so one that was already running when the
     /// phone connected shows its progress at once instead of at its next step.
-    public func refreshHarnessUpdateJobs() async {
+    public func refreshHarnessUpdateJobs(force: Bool = false) async {
+        let now = Date()
+        if !force, now.timeIntervalSince(lastHarnessUpdateJobsFetchAt) < 60 {
+            return
+        }
+        lastHarnessUpdateJobsFetchAt = now
         guard let jobs = try? await client.fetchHarnessUpdateJobs() else { return }
         for job in jobs {
             harnessUpdateJobs[job.harness] = job
@@ -4708,6 +4795,10 @@ public final class AppStore {
     /// under the next machine's name while that one loads.
     private func resetHostState() {
         stopEventStream()
+        lastHostRoundTripSeconds = 0
+        consecutiveNetworkTimeouts = 0
+        lastOfflineErrorWasTimeout = false
+        lastHarnessUpdateJobsFetchAt = .distantPast
         sessions = []
         harnesses = []
         usage = nil

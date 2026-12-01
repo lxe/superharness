@@ -49,6 +49,7 @@ public enum SuperHarnessAPIError: LocalizedError, Sendable {
 
 public protocol SuperHarnessClientProtocol: Sendable {
     func fetchBootstrap() async throws -> BootstrapPayload
+    func fetchBootstrap(lite: Bool) async throws -> BootstrapPayload
     func fetchSessions(query: String?, harness: HarnessGroup?, liveOnly: Bool) async throws -> [UnifiedSession]
     func fetchHarnesses() async throws -> [HarnessDetection]
     func fetchTranscript(sessionId: String, limit: Int) async throws -> SessionTranscriptResult
@@ -98,6 +99,9 @@ public protocol SuperHarnessClientProtocol: Sendable {
 }
 
 public extension SuperHarnessClientProtocol {
+    func fetchBootstrap(lite: Bool) async throws -> BootstrapPayload {
+        try await fetchBootstrap()
+    }
     func mediaStreamRequest(path: String) -> (url: URL, headers: [String: String])? { nil }
     func postClientLog(_ line: String) async {}
     func fetchFilePreview(path: String, startLine: Int?, endLine: Int?) async throws -> FilePreviewData {
@@ -169,7 +173,9 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
 
     private static func makeDedicatedSession(transport: MobileTransport) -> URLSession {
         let cfg = URLSessionConfiguration.default
-        cfg.httpMaximumConnectionsPerHost = 8
+        // Over Tailcat, fewer concurrent TCP sockets encourage HTTP/1.1 Keep-Alive reuse
+        // and avoid paying repeated high-RTT SYN handshakes and slow-start penalties on plane Wi-Fi.
+        cfg.httpMaximumConnectionsPerHost = transport == .tailcat ? 3 : 6
         cfg.waitsForConnectivity = false
         cfg.requestCachePolicy = .useProtocolCachePolicy
         cfg.urlCache = URLCache(memoryCapacity: 16 * 1024 * 1024, diskCapacity: 64 * 1024 * 1024)
@@ -220,8 +226,17 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
     }
 
     public func fetchBootstrap() async throws -> BootstrapPayload {
+        try await fetchBootstrap(lite: false)
+    }
+
+    public func fetchBootstrap(lite: Bool) async throws -> BootstrapPayload {
         do {
-            let payload: BootstrapPayload = try await request(path: "/api/bootstrap", method: "GET")
+            let query = lite ? [URLQueryItem(name: "lite", value: "1")] : []
+            let payload: BootstrapPayload = try await request(
+                path: "/api/bootstrap",
+                method: "GET",
+                queryItems: query
+            )
             if let seq = payload.seq, seq > 0 {
                 lastEventIdBox.set(String(seq))
             }
@@ -331,7 +346,14 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
         }
         struct WatchResp: Decodable { let ok: Bool? }
         let body = WatchBody(clientId: clientId, sessionId: sessionId, limit: limit)
-        let _: WatchResp? = try? await request(path: "/api/watch", method: "POST", body: body)
+        let _: WatchResp? = try? await performRequest(
+            path: "/api/watch",
+            method: "POST",
+            queryItems: [],
+            bodyData: try? encoder.encode(body),
+            timeout: 20,
+            retryOnTransientError: true
+        )
     }
 
     public func fetchMedia(path: String) async throws -> Data {
@@ -352,14 +374,14 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
         }
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
-        req.timeoutInterval = 20
+        req.timeoutInterval = 40
         if ignoreLocalCache {
             req.cachePolicy = .reloadIgnoringLocalCacheData
         }
         if !token.isEmpty {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await fetchDataWithTransientRetry(for: req, retryAllowed: true)
         guard let http = response as? HTTPURLResponse else {
             throw SuperHarnessAPIError.httpError(0, "Invalid HTTP response")
         }
@@ -869,18 +891,51 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
         return try await performRequest(path: path, method: method, queryItems: queryItems, bodyData: data)
     }
 
+    /// Returns true for transient transport failures where retrying an idempotent request
+    /// after a brief pause is safe and effective on flaky/high-RTT links (e.g. plane Wi-Fi).
+    public static func isRetryableTransportError(_ error: Error) -> Bool {
+        guard let urlErr = error as? URLError else { return false }
+        switch urlErr.code {
+        case .timedOut, .networkConnectionLost, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func fetchDataWithTransientRetry(
+        for req: URLRequest,
+        retryAllowed: Bool
+    ) async throws -> (Data, URLResponse) {
+        do {
+            return try await session.data(for: req)
+        } catch {
+            guard retryAllowed, !Task.isCancelled, Self.isRetryableTransportError(error) else {
+                throw error
+            }
+            let jitterMs = UInt64.random(in: 650...1050)
+            try await Task.sleep(nanoseconds: jitterMs * 1_000_000)
+            try Task.checkCancellation()
+            return try await session.data(for: req)
+        }
+    }
+
     private func performRequest<Response: Decodable>(
         path: String,
         method: String,
         queryItems: [URLQueryItem],
-        bodyData: Data?
+        bodyData: Data?,
+        timeout: TimeInterval? = nil,
+        retryOnTransientError: Bool? = nil
     ) async throws -> Response {
         guard let url = makeURL(path: path, queryItems: queryItems) else {
             throw SuperHarnessAPIError.invalidURL(path)
         }
         var req = URLRequest(url: url)
         req.httpMethod = method
-        req.timeoutInterval = 15
+        // Generous timeouts for high-RTT / packet-loss networks (plane Wi-Fi, 1-bar cellular,
+        // Tailcat DERP): 35s for GET reads and 40s for mutations instead of the old 15s cap.
+        req.timeoutInterval = timeout ?? (method == "GET" ? 35 : 40)
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         if !token.isEmpty {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -890,7 +945,8 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
 
-        let (data, response) = try await session.data(for: req)
+        let shouldRetry = retryOnTransientError ?? (method == "GET")
+        let (data, response) = try await fetchDataWithTransientRetry(for: req, retryAllowed: shouldRetry)
         guard let http = response as? HTTPURLResponse else {
             throw SuperHarnessAPIError.httpError(0, "Invalid HTTP response")
         }

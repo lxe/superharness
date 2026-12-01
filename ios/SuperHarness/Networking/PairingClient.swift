@@ -264,10 +264,10 @@ public struct HTTPPairingService: PairingServiceProtocol {
     private let session: URLSession
     private let infoTimeout: TimeInterval
 
-    public init(infoTimeout: TimeInterval = 2.5) {
+    public init(infoTimeout: TimeInterval = 5.0) {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.waitsForConnectivity = false
-        configuration.timeoutIntervalForRequest = 12
+        configuration.timeoutIntervalForRequest = 25
         self.session = URLSession(configuration: configuration)
         self.infoTimeout = infoTimeout
     }
@@ -286,7 +286,7 @@ public struct HTTPPairingService: PairingServiceProtocol {
     public func pair(baseURL: URL, code: String, deviceName: String, deviceId: String) async throws -> PairGrant {
         var request = URLRequest(url: baseURL.appendingPathComponent("api/pair"))
         request.httpMethod = "POST"
-        request.timeoutInterval = 12
+        request.timeoutInterval = 25
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.httpBody = try JSONSerialization.data(withJSONObject: [
@@ -371,7 +371,16 @@ public enum PairingFlow {
             }
             var found: [Int: PairInfo] = [:]
             for await (index, info) in group {
-                if let info { found[index] = info }
+                if let info {
+                    found[index] = info
+                    let matchesExpected = expectedHostId.isEmpty
+                        || (info.hostId ?? "").isEmpty
+                        || info.hostId == expectedHostId
+                    if index == 0 && matchesExpected {
+                        group.cancelAll()
+                        break
+                    }
+                }
             }
             return found
         }

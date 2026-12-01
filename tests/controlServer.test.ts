@@ -6,7 +6,7 @@ import type {
   UnifiedSession,
   UsageSnapshot,
 } from '../src/shared/types';
-import { ControlServer } from '../src/main/services/controlServer';
+import { ControlServer, slimStateForBootstrap } from '../src/main/services/controlServer';
 import type { HarnessRegistry } from '../src/main/adapters/registry';
 import type { ConfigStore } from '../src/main/store/configStore';
 import type { HarnessDispatcher } from '../src/main/services/dispatcher';
@@ -394,5 +394,64 @@ describe('ControlServer mobile API gateway', () => {
     expect(watchedFrame).not.toContain('"m-0"');
     expect(unwatchedFrame).toContain('event: activity');
     expect(unwatchedFrame).not.toContain('event: transcript');
+  });
+
+  it('slims state on /api/bootstrap, /api/organize, and SSE state events, and supports /api/bootstrap?lite=1', async () => {
+    const slimmed = slimStateForBootstrap({
+      settings: {
+        pollIntervalMs: 5000,
+        mobileApi: { enabled: true, bindHost: '127.0.0.1', port: 47890, token: 'secret' },
+      } as SuperHarnessState['settings'],
+      folders: [{ id: 'f1', name: 'Work' }],
+      overrides: { 'codex:t1': { pinned: true } },
+      readMarks: { 'codex:t1': 12345 },
+      masterMessages: [{ id: 'm1', role: 'assistant', timestamp: 1, blocks: [{ type: 'text', text: 'huge' }] }],
+    } as unknown as SuperHarnessState);
+    expect(slimmed.folders).toEqual([{ id: 'f1', name: 'Work' }]);
+    expect(slimmed.overrides).toEqual({});
+    expect(slimmed.masterMessages).toEqual([]);
+    expect('readMarks' in slimmed).toBe(false);
+
+    const { server } = makeFixtureServer();
+    activeServer = server;
+    await server.start();
+    const mobilePort = await server.syncMobileListener({
+      enabled: true,
+      bindHost: '127.0.0.1',
+      port: 0,
+      token: 'test-mobile-token',
+    });
+    const base = `http://127.0.0.1:${mobilePort}`;
+    const headers = { Authorization: 'Bearer test-mobile-token' };
+
+    // Lite bootstrap omits catalog & usage while keeping harnesses, sessions, and slim state
+    const liteRes = await fetch(`${base}/api/bootstrap?lite=1`, { headers });
+    expect(liteRes.status).toBe(200);
+    const lite = (await liteRes.json()) as Record<string, unknown>;
+    expect(Array.isArray(lite.sessions)).toBe(true);
+    expect(Array.isArray(lite.harnesses)).toBe(true);
+    expect(lite.usage).toBeUndefined();
+    expect(lite.catalog).toBeUndefined();
+    expect((lite.state as Record<string, unknown>).masterMessages).toEqual([]);
+    expect((lite.state as Record<string, unknown>).overrides).toEqual({});
+
+    // SSE state broadcast also strips bulky masterMessages/overrides/readMarks
+    const ac = new AbortController();
+    const sseRes = await fetch(`${base}/api/events?clientId=slim-test`, { headers, signal: ac.signal });
+    const reader = sseRes.body!.getReader();
+    await reader.read(); // connected
+    server.broadcastEvent('state', {
+      settings: { pollIntervalMs: 5000 },
+      folders: [{ id: 'f2', name: 'Pinned' }],
+      overrides: { 'codex:t1': { title: 'Custom' } },
+      readMarks: { 'codex:t1': 99999 },
+      masterMessages: [{ id: 'big-master-msg', text: 'SHOULD_NOT_BE_SENT' }],
+    });
+    const stateFrame = new TextDecoder().decode((await reader.read()).value);
+    ac.abort();
+    expect(stateFrame).toContain('event: state');
+    expect(stateFrame).toContain('Pinned');
+    expect(stateFrame).not.toContain('SHOULD_NOT_BE_SENT');
+    expect(stateFrame).not.toContain('readMarks');
   });
 });

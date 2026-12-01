@@ -109,7 +109,7 @@ public actor TailcatLoopbackProxy {
         }
         let tcClient = try TailcatClient(address: parsedAddr)
         self.client = tcClient
-        Task { _ = try? await tcClient.ping(timeout: .seconds(10)) }
+        Task { _ = try? await tcClient.ping(timeout: .seconds(15)) }
 
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
@@ -174,7 +174,7 @@ public actor TailcatLoopbackProxy {
               let parsedAddr = TailcatAddress(rawValue: tailcatAddress) else { return }
         if let fresh = try? TailcatClient(address: parsedAddr) {
             self.client = fresh
-            Task { _ = try? await fresh.ping(timeout: .seconds(10)) }
+            Task { _ = try? await fresh.ping(timeout: .seconds(15)) }
         }
         #endif
     }
@@ -217,7 +217,7 @@ public actor TailcatLoopbackProxy {
             do {
                 let tcClient = try await self.currentClient()
                 try await Self.startNWConnection(nwConn, on: q)
-                let tcConn = try await tcClient.connect(port: port, timeout: .seconds(15))
+                let tcConn = try await tcClient.connect(port: port, timeout: .seconds(25))
                 defer {
                     Task { await tcConn.close() }
                 }
@@ -265,7 +265,7 @@ public actor TailcatLoopbackProxy {
                     }
                     if let data = chunk.0, !data.isEmpty {
                         do {
-                            try await remote.send(data, timeout: .seconds(30))
+                            try await remote.send(data, timeout: .seconds(45))
                         } catch {
                             break
                         }

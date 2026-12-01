@@ -194,7 +194,7 @@ final class UserspaceTCPStack: @unchecked Sendable {
     static let maxReceiveBuffer: Int = 512 * 1024
     static let maxSendBuffer: Int = 512 * 1024
     static let maxOOOSegments: Int = 256
-    static let maxRetransmits: Int = 8
+    static let maxRetransmits: Int = 12
     static let tickIntervalMs: Int = 40
     static let delayedAckInterval: TimeInterval = 0.025
     static let timeWaitDuration: TimeInterval = 2.0
@@ -210,6 +210,10 @@ final class UserspaceTCPStack: @unchecked Sendable {
     private var nextEphemeralPort: UInt16
     private var timer: DispatchSourceTimer?
     private var closed = false
+    /// Smoothed peer RTT shared across connections (seeded from DERP meow RTT and updated
+    /// on SYN-ACK / data ACKs) so high-latency links like plane Wi-Fi never suffer spurious
+    /// early SYN/data retransmissions on new connections.
+    private var peerRTTEstimate: TimeInterval?
 
     init(
         localIP: [UInt8],
@@ -222,6 +226,22 @@ final class UserspaceTCPStack: @unchecked Sendable {
         self.remoteIPString = TailcatCrypto.formatIPv6(remoteIP)
         self.sendIPPacket = sendIPPacket
         self.nextEphemeralPort = UInt16(32768 + (CryptoRandom.uint32() % 28000))
+    }
+
+    /// Seeds the stack's peer RTT estimate (e.g. from DERP meow handshake latency) so new TCP
+    /// connections start with an accurate initial RTO instead of retransmitting prematurely on
+    /// high-RTT satellite or airplane Wi-Fi links.
+    func notePeerRTT(_ rtt: TimeInterval) {
+        guard rtt.isFinite, rtt > 0 else { return }
+        let clamped = max(0.01, min(10.0, rtt))
+        queue.async { [weak self] in
+            guard let self else { return }
+            if let prev = self.peerRTTEstimate {
+                self.peerRTTEstimate = 0.75 * prev + 0.25 * clamped
+            } else {
+                self.peerRTTEstimate = clamped
+            }
+        }
     }
 
     /// Initiates a TCP connection to `remotePort` and suspends until the 3-way handshake completes.
@@ -253,12 +273,14 @@ final class UserspaceTCPStack: @unchecked Sendable {
                     }
                     portBox.port = localPort
 
+                    let now = Date()
                     let tcb = TCPControlBlock(
                         localPort: localPort,
                         remotePort: remotePort,
                         iss: CryptoRandom.uint32(),
-                        now: Date(),
-                        connectDeadline: Date().addingTimeInterval(timeoutSecs),
+                        now: now,
+                        connectDeadline: now.addingTimeInterval(timeoutSecs),
+                        initialRTT: self.peerRTTEstimate,
                         onConnect: { result in
                             if dialToken.tryConsume() {
                                 cont.resume(with: result)
@@ -267,7 +289,7 @@ final class UserspaceTCPStack: @unchecked Sendable {
                     )
                     self.connections[localPort] = tcb
                     self.ensureTimerRunningLocked()
-                    self.sendSYNLocked(tcb, now: Date())
+                    self.sendSYNLocked(tcb, now: now)
                 }
             }
         } onCancel: {
@@ -606,6 +628,13 @@ final class UserspaceTCPStack: @unchecked Sendable {
             }
             tcb.sndWnd = UInt32(seg.window) << tcb.peerWindowScale
             tcb.cwnd = min(10 * tcb.peerMSS, Self.maxSendBuffer) // RFC 6928 IW10
+            if tcb.retransmitCount == 0 {
+                let synRTT = now.timeIntervalSince(tcb.synSentAt)
+                tcb.updateRTT(sample: synRTT)
+                if let srtt = tcb.srtt {
+                    self.peerRTTEstimate = srtt
+                }
+            }
             tcb.retransmitDeadline = nil
             tcb.retransmitCount = 0
             tcb.state = .established
@@ -658,6 +687,9 @@ final class UserspaceTCPStack: @unchecked Sendable {
                 // Update RTT estimate (Karn's algorithm: only when not retransmitted)
                 if let sample = tcb.rttSample, seqGE(seg.ack, sample.endSeq) {
                     tcb.updateRTT(sample: now.timeIntervalSince(sample.sentAt))
+                    if let srtt = tcb.srtt {
+                        self.peerRTTEstimate = srtt
+                    }
                     tcb.rttSample = nil
                 } else {
                     // Restore normal RTO after backoff once forward progress resumes
@@ -1004,7 +1036,7 @@ final class UserspaceTCPStack: @unchecked Sendable {
                     abortConnectionLocked(localPort: port, sendRST: true, error: TailcatError.timeout)
                     continue
                 }
-                tcb.rto = min(10.0, tcb.rto * 1.8)
+                tcb.rto = min(12.0, tcb.rto * 1.8)
                 tcb.ssthresh = max(2 * tcb.peerMSS, tcb.cwnd / 2)
                 tcb.cwnd = tcb.peerMSS
                 tcb.fastRecoveryEndSeq = nil
@@ -1120,6 +1152,7 @@ private final class TCPControlBlock {
     let localPort: UInt16
     let remotePort: UInt16
     let iss: UInt32
+    let synSentAt: Date
     let connectDeadline: Date
 
     var state: State = .synSent
@@ -1138,10 +1171,10 @@ private final class TCPControlBlock {
     var dupAckCount: Int = 0
     var fastRecoveryEndSeq: UInt32?
 
-    // Jacobson/Karels RTT estimator
+    // Jacobson/Karels RTT estimator (RFC 6298 initial RTO = 1.0s)
     var srtt: TimeInterval?
     var rttvar: TimeInterval = 0
-    var rto: TimeInterval = 0.4
+    var rto: TimeInterval = 1.0
     var rttSample: (endSeq: UInt32, sentAt: Date)?
 
     var sendBuffer = Data()
@@ -1173,15 +1206,23 @@ private final class TCPControlBlock {
         iss: UInt32,
         now: Date,
         connectDeadline: Date,
+        initialRTT: TimeInterval? = nil,
         onConnect: @escaping (Result<TCPStreamHandle, any Error>) -> Void
     ) {
         self.localPort = localPort
         self.remotePort = remotePort
         self.iss = iss
+        self.synSentAt = now
         self.sndUna = iss
         self.sndNxt = iss
         self.connectDeadline = connectDeadline
         self.onConnect = onConnect
+        if let initialRTT, initialRTT.isFinite, initialRTT > 0 {
+            let clamped = max(0.01, min(10.0, initialRTT))
+            self.srtt = clamped
+            self.rttvar = clamped / 2.0
+            self.rto = max(0.5, min(12.0, clamped + max(0.2, 4.0 * self.rttvar)))
+        }
     }
 
     func updateRTT(sample r: TimeInterval) {
@@ -1193,14 +1234,14 @@ private final class TCPControlBlock {
             srtt = clamped
             rttvar = clamped / 2.0
         }
-        rto = max(0.2, min(10.0, (srtt ?? clamped) + max(0.05, 4.0 * rttvar)))
+        rto = max(0.25, min(12.0, (srtt ?? clamped) + max(0.05, 4.0 * rttvar)))
     }
 
     func resetRTOAfterProgress() {
         if let srtt {
-            rto = max(0.2, min(10.0, srtt + max(0.05, 4.0 * rttvar)))
+            rto = max(0.25, min(12.0, srtt + max(0.05, 4.0 * rttvar)))
         } else {
-            rto = 0.4
+            rto = 1.0
         }
     }
 }

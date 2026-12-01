@@ -111,6 +111,60 @@ final class UserspaceTCPTests: XCTestCase {
             XCTFail("unexpected error \(error)")
         }
     }
+
+    /// Verifies RFC 6298 initial RTO (>= 1.0s) and `notePeerRTT(_:)` prevent spurious SYN
+    /// retransmissions on high-RTT links such as satellite plane Wi-Fi (~650ms RTT).
+    func testHighRTTPeerDoesNotSpuriouslyRetransmitSYN() async throws {
+        let clientIP = TailcatCrypto.tailcatIPv6(forNodePublicKey: Data(repeating: 0x33, count: 32))
+        let serverIP = TailcatCrypto.tailcatIPv6(forNodePublicKey: Data(repeating: 0x44, count: 32))
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            var synCount = 0
+            var stack: UserspaceTCPStack?
+            func recordSYN() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                synCount += 1
+                return synCount
+            }
+        }
+        let counter = Counter()
+        let peerQueue = DispatchQueue(label: "test.highrtt.peer")
+
+        let stack = UserspaceTCPStack(localIP: clientIP, remoteIP: serverIP) { pkt in
+            guard let seg = TCPSegment.decodeIPv6Packet(pkt, expectedSrcIP: clientIP, expectedDstIP: serverIP) else { return }
+            if seg.isSYN && !seg.isACK {
+                let count = counter.recordSYN()
+                if count == 1 {
+                    // Simulate a 650ms RTT link (would have triggered spurious retransmit under old 400ms RTO)
+                    peerQueue.asyncAfter(deadline: .now() + .milliseconds(650)) {
+                        let synAck = TCPSegment(
+                            srcPort: seg.dstPort,
+                            dstPort: seg.srcPort,
+                            seq: 1000,
+                            ack: seg.seq &+ 1,
+                            flags: TCPSegment.flagSYN | TCPSegment.flagACK,
+                            window: 16384,
+                            mssOption: 1220,
+                            windowScaleOption: 4,
+                            payload: Data()
+                        )
+                        counter.stack?.receiveIPPacket(synAck.encodeIPv6Packet(srcIP: serverIP, dstIP: clientIP))
+                    }
+                }
+            }
+        }
+        counter.stack = stack
+        defer { stack.closeAll() }
+
+        // Seed stack with observed meow RTT (~0.7s) as TailcatClient does after handshake
+        stack.notePeerRTT(0.7)
+
+        let handle = try await stack.connect(remotePort: 47890, timeout: .seconds(5))
+        XCTAssertEqual(counter.synCount, 1, "SYN must not spuriously retransmit on a 650ms RTT link")
+        await handle.close()
+    }
 }
 
 /// Minimal in-memory TCP echo server for testing `UserspaceTCPStack` deterministically.
