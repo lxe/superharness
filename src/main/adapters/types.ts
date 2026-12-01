@@ -325,6 +325,113 @@ export function extractAttachedImagesFromText(rawText: string): {
   };
 }
 
+const LOCAL_IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
+const LOCAL_IMAGE_EXT_ANY_RE = /\.(png|jpe?g|webp|gif)\b/i;
+
+function decodeLocalImageTarget(rawTarget: string): string | null {
+  const trimmed = rawTarget.trim().replace(/^<|>$/g, '');
+  if (!trimmed) return null;
+  let filePath = '';
+  if (trimmed.startsWith('file://')) {
+    try {
+      filePath = decodeURIComponent(new URL(trimmed).pathname);
+    } catch {
+      return null;
+    }
+  } else if (trimmed.startsWith('/')) {
+    filePath = trimmed.split(/[?#]/)[0];
+  } else {
+    return null;
+  }
+  if (!filePath || !LOCAL_IMAGE_EXT_RE.test(filePath)) return null;
+  return filePath;
+}
+
+/**
+ * Splits assistant markdown text that references local image files — via either
+ * `![caption](/abs/path.png)` / `![caption](file:///abs/path.png)` or clickable
+ * `[label](file:///abs/path.png)` links — into alternating `text` and `image`
+ * blocks so both Desktop and Mobile render tappable inline previews.
+ * Ignores fenced code blocks and only attaches files that exist on disk.
+ */
+export function extractLocalMarkdownImageBlocks(rawText: string): UnifiedBlock[] {
+  if (!rawText) return [];
+  const trimmed = rawText.trim();
+  if (!trimmed) return [];
+  if (!trimmed.includes('](') || !LOCAL_IMAGE_EXT_ANY_RE.test(trimmed)) {
+    return [{ type: 'text', text: trimmed }];
+  }
+
+  const lines = rawText.split('\n');
+  const blocks: UnifiedBlock[] = [];
+  const seenPaths = new Set<string>();
+  let textBuf: string[] = [];
+  let activeFence: string | null = null;
+  const trailingLinkedImages: Array<Extract<UnifiedBlock, { type: 'image' }>> = [];
+
+  const flushText = () => {
+    const joined = textBuf.join('\n').trim();
+    textBuf = [];
+    if (joined) {
+      blocks.push({ type: 'text', text: joined });
+    }
+  };
+
+  for (const line of lines) {
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1][0];
+      if (!activeFence) activeFence = marker;
+      else if (activeFence === marker) activeFence = null;
+      textBuf.push(line);
+      continue;
+    }
+
+    if (!activeFence) {
+      // Standalone markdown image line: `![alt](/path.png)` or `![alt](file:///path.png)`
+      const standaloneImg = line.match(/^\s*!\[([^\]]*)\]\(([^)\n]+)\)\s*$/);
+      if (standaloneImg) {
+        const imgPath = decodeLocalImageTarget(standaloneImg[2]);
+        if (imgPath && fs.existsSync(imgPath)) {
+          flushText();
+          if (!seenPaths.has(imgPath)) {
+            seenPaths.add(imgPath);
+            blocks.push({
+              type: 'image',
+              path: imgPath,
+              name: standaloneImg[1].trim() || path.basename(imgPath),
+            });
+          }
+          continue;
+        }
+      }
+
+      // Inline `[label](file:///path.png)` or inline `![alt](/path.png)` references:
+      // keep the surrounding prose and collect unique existing images right below.
+      for (const m of line.matchAll(/!?\[([^\]]*)\]\(([^)\n]+)\)/g)) {
+        const imgPath = decodeLocalImageTarget(m[2]);
+        if (imgPath && !seenPaths.has(imgPath) && fs.existsSync(imgPath)) {
+          seenPaths.add(imgPath);
+          trailingLinkedImages.push({
+            type: 'image',
+            path: imgPath,
+            name: m[1].trim() || path.basename(imgPath),
+          });
+        }
+      }
+    }
+
+    textBuf.push(line);
+  }
+
+  flushText();
+  if (trailingLinkedImages.length > 0) {
+    blocks.push(...trailingLinkedImages);
+  }
+
+  return blocks.length > 0 ? blocks : [{ type: 'text', text: trimmed }];
+}
+
 /**
  * Standardized detection stub when a harness is disabled in Settings.
  */

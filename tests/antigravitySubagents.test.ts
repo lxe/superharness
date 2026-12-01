@@ -1,9 +1,13 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   extractAntigravityErrorStep,
   extractAntigravityRawSummaryMeta,
   extractSubagentMessageHeader,
 } from '../src/main/adapters/antigravityAdapter';
+import { extractLocalMarkdownImageBlocks } from '../src/main/adapters/types';
 import {
   buildChildSessionsMap,
   filterSidebarSessions,
@@ -150,5 +154,33 @@ describe('Sidebar child thread grouping and expansion', () => {
       parent.id,
     ]);
     expect(filterSidebarSessions([parent], 'live', '', map).map((s) => s.id)).toEqual([parent.id]);
+  });
+});
+
+describe('extractLocalMarkdownImageBlocks', () => {
+  it('turns standalone local markdown images and file:// image links into native image blocks', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-md-img-'));
+    const desktopPng = path.join(dir, 'desktop.png');
+    const iosPng = path.join(dir, 'ios.png');
+    fs.writeFileSync(desktopPng, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    fs.writeFileSync(iosPng, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+    try {
+      const blocks = extractLocalMarkdownImageBlocks(
+        `Here are both screens:\n![Desktop sidebar](${desktopPng})\nAlso see [iOS Simulator](file://${iosPng}).`
+      );
+      expect(blocks).toEqual([
+        { type: 'text', text: 'Here are both screens:' },
+        { type: 'image', path: desktopPng, name: 'Desktop sidebar' },
+        { type: 'text', text: `Also see [iOS Simulator](file://${iosPng}).` },
+        { type: 'image', path: iosPng, name: 'iOS Simulator' },
+      ]);
+
+      // Fenced code blocks are untouched
+      const fenced = `\`\`\`md\n![Literal](${desktopPng})\n\`\`\``;
+      expect(extractLocalMarkdownImageBlocks(fenced)).toEqual([{ type: 'text', text: fenced }]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

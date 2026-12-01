@@ -38,6 +38,7 @@ import {
   computeFileFingerprint,
   createUniqueIdGenerator,
   extractAttachedImagesFromText,
+  extractLocalMarkdownImageBlocks,
   type DaemonControlAction,
   type DispatchContext,
   type HarnessDriver,
@@ -1207,7 +1208,7 @@ export function parseAntigravityJsonlLines(
       }
 
       if (typeof obj.content === 'string' && obj.content.trim()) {
-        blocks.push({ type: 'text', text: obj.content.trim() });
+        blocks.push(...extractLocalMarkdownImageBlocks(obj.content));
       }
       if (blocks.length > 0) {
         if (!currentAssistant) {
