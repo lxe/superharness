@@ -221,8 +221,6 @@ export interface NavRowProps extends React.HTMLAttributes<HTMLDivElement> {
   trailingBadge?: React.ReactNode;
   /** Subtle age-based opacity for inactive rows (restored to 1.0 on active/selected/hover). */
   titleOpacity?: number;
-  /** Slightly more compact typography for nested child thread rows. */
-  compact?: boolean;
   meta?: React.ReactNode;
   /** Optional second line under the title (one line, truncated); the row grows to fit it. */
   subtitle?: React.ReactNode;
@@ -242,7 +240,6 @@ export const NavRow: React.FC<NavRowProps> = ({
   titleBadge,
   trailingBadge,
   titleOpacity,
-  compact = false,
   meta,
   subtitle,
   hoverActions,
@@ -291,9 +288,7 @@ export const NavRow: React.FC<NavRowProps> = ({
       <span
         style={effectiveOpacity !== undefined ? { opacity: effectiveOpacity } : undefined}
         className={cn(
-          compact
-            ? 'text-[13px] leading-[1.3] tracking-[-0.005em] truncate transition-opacity group-hover:!opacity-100'
-            : 'text-[14px] leading-[1.35] tracking-[-0.008em] truncate transition-opacity group-hover:!opacity-100',
+          'text-[14px] leading-[1.35] tracking-[-0.008em] truncate transition-opacity group-hover:!opacity-100',
           working && 'sh-nav-title-shimmer font-medium'
         )}
       >
@@ -320,12 +315,8 @@ export const NavRow: React.FC<NavRowProps> = ({
       className={cn(
         'group relative px-2.5 rounded-lg cursor-pointer transition-colors select-none',
         subtitle
-          ? compact
-            ? 'flex flex-col gap-0.5 py-[5px]'
-            : 'flex flex-col gap-0.5 py-[6px]'
-          : compact
-            ? 'flex gap-1.5 h-[30px] items-center'
-            : 'flex gap-2 h-[34px] items-center',
+          ? 'flex flex-col gap-0.5 py-[6px]'
+          : 'flex gap-2 h-[34px] items-center',
         selected
           ? 'bg-indigo-500/20 text-ink-primary ring-1 ring-inset ring-indigo-400/40'
           : active

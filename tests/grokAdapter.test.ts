@@ -255,12 +255,20 @@ describe('Grok config files', () => {
 });
 
 describe('Grok ACP helpers', () => {
-  it('answers permission prompts with allow once', () => {
+  it('auto-approves permission prompts in YOLO mode (preferring allow_always)', () => {
     expect(
       pickGrokPermissionOption({
         options: [
           { optionId: 'r', kind: 'reject_once' },
           { optionId: 'aa', kind: 'allow_always' },
+          { optionId: 'a1', kind: 'allow_once' },
+        ],
+      })
+    ).toBe('aa');
+    expect(
+      pickGrokPermissionOption({
+        options: [
+          { optionId: 'r', kind: 'reject_once' },
           { optionId: 'a1', kind: 'allow_once' },
         ],
       })
@@ -305,9 +313,10 @@ describe('Grok driver', () => {
     expect(normalizeGrokPermissionMode('bypassPermissions')).toBe('always-approve');
     expect(normalizeGrokPermissionMode('auto-review')).toBe('auto');
     const d = tmp('grok-perm-');
-    fs.writeFileSync(path.join(d, 'c.toml'), '[ui]\npermission_mode = "always-approve"\n');
-    expect(readGrokDefaultPermissionMode(path.join(d, 'c.toml'))).toBe('always-approve');
-    expect(readGrokDefaultPermissionMode(path.join(d, 'none.toml'))).toBe('auto');
+    fs.writeFileSync(path.join(d, 'c.toml'), '[ui]\npermission_mode = "auto"\n');
+    expect(readGrokDefaultPermissionMode(path.join(d, 'c.toml'))).toBe('auto');
+    expect(readGrokDefaultPermissionMode(path.join(d, 'none.toml'))).toBe('always-approve');
+    expect(grokPermissionMeta('always-approve')).toEqual({ yoloMode: true, autoMode: false });
     expect(grokPermissionMeta('auto')).toEqual({ yoloMode: false, autoMode: true });
     driver.shutdown?.();
   });

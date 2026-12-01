@@ -96,6 +96,18 @@ describe('Antigravity subagent metadata extraction', () => {
       message: errText,
       timestampMs: 1796148463 * 1000,
     });
+
+    const generic = 'Agent execution terminated due to error.';
+    const detail = 'NOT_FOUND (code 404): Requested entity was not found.';
+    const f3Detail = Buffer.concat([
+      encodeLenField(1, Buffer.from(generic, 'utf8')),
+      encodeLenField(2, Buffer.from(`${detail}\nHTTP 404 Not Found`, 'utf8')),
+    ]);
+    const payloadWithDetail = encodeLenField(24, encodeLenField(3, f3Detail));
+    expect(extractAntigravityErrorStep(payloadWithDetail.toString('hex'))).toEqual({
+      message: `${generic}\n${detail}`,
+      timestampMs: undefined,
+    });
   });
 });
 

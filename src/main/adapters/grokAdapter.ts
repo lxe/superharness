@@ -962,15 +962,16 @@ function readTomlValue(file: string, section: string, key: string): string | und
 }
 
 /**
- * The permission mode a Grok TUI would start in: `[ui] permission_mode` (or the legacy
- * `approval_mode` / `yolo = true`), else auto-review, the TUI's default. An agent-protocol
- * session would otherwise start in ask mode, so Superharness passes this explicitly.
+ * The permission mode for a Superharness-managed Grok ACP session: honors explicit
+ * `[ui] permission_mode` (or legacy `approval_mode` / `yolo = true`) in `~/.grok/config.toml`,
+ * otherwise defaults to `'always-approve'` (YOLO mode) so headless turns never stall on
+ * permission prompts or `autoMode` safety-classifier delays.
  */
 export function readGrokDefaultPermissionMode(file = path.join(grokHome(), 'config.toml')): GrokPermissionMode {
   const mode = readTomlValue(file, 'ui', 'permission_mode') ?? readTomlValue(file, 'ui', 'approval_mode');
-  if (mode) return normalizeGrokPermissionMode(mode) ?? 'auto';
+  if (mode) return normalizeGrokPermissionMode(mode) ?? 'always-approve';
   if (readTomlValue(file, 'ui', 'yolo') === 'true') return 'always-approve';
-  return 'auto';
+  return 'always-approve';
 }
 
 /** `[ui] follow_up_behavior` from ~/.grok/config.toml: what Enter does in the TUI while a turn runs. */
@@ -1303,7 +1304,7 @@ export function createGrokDriver(): HarnessDriver {
         ? undefined
         : hostRetry
           ? `Retrying: ${summarizeGrokError({ data: hostRetry.reason })} (attempt ${hostRetry.attempt} of ${hostRetry.maxRetries})`
-          : retry || (turn.awaitingPermission ? 'Waiting for permission in the Grok terminal' : undefined) || host.focus(session.nativeId) || (turn.activeTool ? toolCallFocus(turn.activeTool, {}) : lastFocus);
+          : retry || (!ours && turn.awaitingPermission ? 'Waiting for permission in the Grok terminal' : undefined) || host.focus(session.nativeId) || (turn.activeTool ? toolCallFocus(turn.activeTool, {}) : lastFocus);
       const queued = host.queuedMessages(session.nativeId);
       const liveActivity: LiveActivityState = {
         isWorking,

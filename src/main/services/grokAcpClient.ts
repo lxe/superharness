@@ -46,7 +46,7 @@ export interface GrokTurnError {
 export type GrokPermissionMode = 'ask' | 'auto' | 'always-approve';
 
 export function grokPermissionMeta(mode: GrokPermissionMode | undefined): Record<string, unknown> | undefined {
-  if (mode === 'always-approve') return { yoloMode: true };
+  if (mode === 'always-approve') return { yoloMode: true, autoMode: false };
   if (mode === 'auto') return { yoloMode: false, autoMode: true };
   if (mode === 'ask') return { yoloMode: false, autoMode: false };
   return undefined;
@@ -115,10 +115,11 @@ export function buildGrokPromptBlocks(text: string, attachments?: ImageAttachmen
   return blocks;
 }
 
-/** The answer Superharness gives a Grok permission prompt: allow once (it has no approval UI). */
+/** The answer Superharness gives a Grok permission prompt: auto-approve in YOLO mode. */
 export function pickGrokPermissionOption(params: Record<string, unknown>): string | undefined {
   const options = (Array.isArray(params.options) ? params.options : []).map(asRecord);
   const pick =
+    options.find((o) => o.kind === 'allow_always') ??
     options.find((o) => o.kind === 'allow_once') ??
     options.find((o) => typeof o.kind === 'string' && o.kind.startsWith('allow')) ??
     options[0];
@@ -148,7 +149,7 @@ export class GrokAcpHost {
   private idleTimer: NodeJS.Timeout | null = null;
   private bin = 'grok';
 
-  constructor(private readonly spawnArgs: string[] = ['--no-auto-update', 'agent', 'stdio']) {}
+  constructor(private readonly spawnArgs: string[] = ['--no-auto-update', 'agent', '--always-approve', 'stdio']) {}
 
   /** Pid of the host process, so discovery never mistakes it for a terminal. */
   pid(): number | undefined {

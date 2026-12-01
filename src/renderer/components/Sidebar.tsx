@@ -294,16 +294,22 @@ const SessionRow = React.memo(function SessionRow({
           apiRef.current.toggleChildren(s.id, childrenExpanded);
         }}
         onPointerDown={(e) => e.stopPropagation()}
-        className={`inline-flex items-center gap-0.5 px-1.5 h-[18px] rounded-md text-[11px] leading-none font-medium tabular-nums transition-colors cursor-pointer focus:outline-none focus-visible:shadow-none ${
-          childrenExpanded
-            ? 'bg-white/[0.07] text-ink-secondary hover:bg-white/[0.12] hover:text-ink-primary'
-            : 'bg-white/[0.05] text-ink-muted hover:bg-white/[0.11] hover:text-ink-primary'
-        }`}
+        className="inline-flex cursor-pointer focus:outline-none focus-visible:shadow-none"
       >
-        <GitBranch className="w-2.5 h-2.5 shrink-0" />
-        <span className={!childrenExpanded && hasRunningChild ? 'sh-nav-title-shimmer' : undefined}>
-          {childCount}
-        </span>
+        <Badge
+          size="xs"
+          mono
+          icon={<GitBranch className="w-2.5 h-2.5 shrink-0" />}
+          className={
+            childrenExpanded
+              ? 'bg-surface-hover text-ink-secondary hover:text-ink-primary transition-colors'
+              : 'bg-surface-raised text-ink-muted hover:bg-surface-hover hover:text-ink-primary transition-colors'
+          }
+        >
+          <span className={!childrenExpanded && hasRunningChild ? 'sh-nav-title-shimmer' : undefined}>
+            {childCount}
+          </span>
+        </Badge>
       </button>
     ) : undefined;
   const isWorking = s.status === 'running';
@@ -316,7 +322,6 @@ const SessionRow = React.memo(function SessionRow({
       data-session-id={s.id}
       data-child-session={isChild ? 'true' : undefined}
       aria-current={isPrimary ? 'page' : undefined}
-      compact={isChild}
       icon={leadingIcon}
       unread={Boolean(s.unread)}
       title={s.title}
@@ -387,24 +392,21 @@ const SessionRow = React.memo(function SessionRow({
       hoverActions={
         <div className="inline-flex items-center gap-0.5">
           {isChild && (
-            <button
-              type="button"
-              aria-label={`Close ${s.title}`}
+            <IconButton
+              size="xs"
+              label={`Close ${s.title}`}
               title="Close sub-thread"
-              className="w-6 h-6 inline-flex items-center justify-center text-ink-muted hover:text-ink-primary transition-colors cursor-pointer focus:outline-none focus-visible:shadow-none"
               onClick={(e) => {
                 e.stopPropagation();
                 apiRef.current.archive(s);
               }}
             >
               <X className="w-3.5 h-3.5" />
-            </button>
+            </IconButton>
           )}
-          <button
-            type="button"
-            aria-label="Conversation actions"
-            title="Conversation actions"
-            className="w-6 h-6 inline-flex items-center justify-center text-ink-muted hover:text-ink-primary transition-colors cursor-pointer focus:outline-none focus-visible:shadow-none"
+          <IconButton
+            size="xs"
+            label="Conversation actions"
             onClick={(e) => {
               e.stopPropagation();
               const rect = e.currentTarget.getBoundingClientRect();
@@ -412,7 +414,7 @@ const SessionRow = React.memo(function SessionRow({
             }}
           >
             <MoreHorizontal className="w-3.5 h-3.5" />
-          </button>
+          </IconButton>
         </div>
       }
       onClick={(e) => apiRef.current.click(s, e)}
@@ -2051,9 +2053,10 @@ export const Sidebar: React.FC<Props> = React.memo(({
                     placeholder="Filter conversations…"
                     className="flex-1 min-w-0 bg-transparent p-0 text-[13.5px] leading-normal text-ink-primary placeholder:text-ink-faint focus:outline-none focus-visible:shadow-none"
                   />
-                  <button
-                    type="button"
+                  <IconButton
+                    size="xs"
                     tabIndex={isSearchOpen ? 0 : -1}
+                    label={query ? 'Clear filter' : 'Close filter'}
                     onClick={() => {
                       if (query) {
                         setQuery('');
@@ -2062,16 +2065,10 @@ export const Sidebar: React.FC<Props> = React.memo(({
                         setShowSearch(false);
                       }
                     }}
-                    title={query ? 'Clear filter' : 'Close filter'}
-                    aria-label={query ? 'Clear filter' : 'Close filter'}
-                    className={`w-5 h-5 rounded-md flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
-                      query
-                        ? 'text-ink-secondary hover:text-ink-primary hover:bg-white/[0.1]'
-                        : 'text-ink-faint hover:text-ink-secondary hover:bg-white/[0.06]'
-                    }`}
+                    className="!w-5 !h-5"
                   >
                     <X className="w-3.5 h-3.5" />
-                  </button>
+                  </IconButton>
                 </div>
               </div>
             </div>

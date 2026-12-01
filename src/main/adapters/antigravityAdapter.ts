@@ -428,7 +428,17 @@ export function extractAntigravityErrorStep(payloadHex?: string | null): Antigra
       }
     }
 
-    const message = userMsg || fallbackMsg;
+    const shortFallback = fallbackMsg
+      ? fallbackMsg
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find((l) => l.length > 0 && l !== userMsg)
+          ?.slice(0, 200) || ''
+      : '';
+    const message =
+      userMsg && shortFallback && !userMsg.includes(shortFallback)
+        ? `${userMsg}\n${shortFallback}`
+        : userMsg || shortFallback || fallbackMsg;
     if (!message) return null;
     return { message, timestampMs };
   } catch {

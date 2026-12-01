@@ -264,10 +264,14 @@ export function buildSendUserCascadeMessageRequest(opts: {
     items: opts.text.trim() ? [{ text: opts.text }] : [],
   };
   const media: Array<Record<string, unknown>> = [];
-  for (const att of opts.attachments ?? []) {
+  const seenMediaIds = new Set<string>();
+  for (const [idx, att] of (opts.attachments ?? []).entries()) {
     if (!att.path) continue;
+    const base = path.basename(att.path) || att.name || `attachment-${idx + 1}`;
+    const mediaId = seenMediaIds.has(base) ? `${idx + 1}-${base}` : base;
+    seenMediaIds.add(mediaId);
     media.push({
-      mediaId: att.name || path.basename(att.path),
+      mediaId,
       mimeType: att.mimeType && att.mimeType.startsWith('image/') ? att.mimeType : 'image/png',
       inlineData: fs.readFileSync(att.path).toString('base64'),
     });

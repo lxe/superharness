@@ -845,7 +845,7 @@ public struct SessionListView: View {
             .equatable()
             .environment(\.shListTextScale, store.listTextSize.scale)
             .padding(.horizontal, 8)
-            .padding(.vertical, isChild ? 7 : 9)
+            .padding(.vertical, 9)
             .contentShape(RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous))
             .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous))
             // Hold an unpinned chat briefly, then drag it up into the pinned chats to pin it.
@@ -877,9 +877,9 @@ public struct SessionListView: View {
                 pinnedRowFrameBox.frames[session.id] = frame
             })
             .opacity(pinDrag?.sessionId == session.id ? 0.35 : 1)
-            // Keep row insets invariant across expand/collapse so List does not re-measure the parent cell
-            // after the child insert/remove animation completes (which causes a post-animation layout snap).
-            .listRowInsets(EdgeInsets(top: isChild ? 0 : 4, leading: 12, bottom: 4, trailing: 12))
+            // Keep row insets identical across parent and child rows so List never re-measures on
+            // expand/collapse and iOS renders identical swipe-action buttons on every row.
+            .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
             .swipeActions(edge: .leading, allowsFullSwipe: true) {
@@ -2015,18 +2015,19 @@ struct SessionListRow: View, Equatable {
             && lhs.hasBusyChild == rhs.hasBusyChild
     }
     /// Height of the right slot in every state (time, question mark).
-    private var trailingSlotHeight: CGFloat { (isChild ? 16 : 18) * scale }
+    private var trailingSlotHeight: CGFloat { 18 * scale }
 
     var body: some View {
         let hostBadge = isChild ? nil : SessionRowFormatting.hostBadgeLabel(session.hostAddress)
         let subtitle = SessionRowFormatting.formattedSubtitle(for: session, showSummary: showSummaryPreviews)
 
-        VStack(alignment: .leading, spacing: isChild ? 3 : 5) {
-            HStack(alignment: .center, spacing: isChild ? 6 : 7) {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .center, spacing: 7) {
                 if isChild {
                     Image(systemName: "arrow.turn.down.right")
-                        .font(.system(size: 10.5 * scale, weight: .semibold))
+                        .font(.system(size: 11.5 * scale, weight: .semibold))
                         .foregroundStyle(SHColor.inkFaint)
+                        .frame(width: 16 * scale, height: 16 * scale)
                 } else {
                     if showsHarnessLogo {
                         HarnessLogoView(harness: session.harness, size: 15 * scale)
@@ -2042,7 +2043,7 @@ struct SessionListRow: View, Equatable {
 
                 SHShimmerText(
                     text: session.displayTitle,
-                    font: .system(size: (isChild ? 13.5 : 14.5) * scale, weight: .medium),
+                    font: .system(size: 14.5 * scale, weight: .medium),
                     isActive: isBusy,
                     idleColor: isChild ? SHColor.inkSecondary : SHColor.inkPrimary
                 )
@@ -2066,7 +2067,7 @@ struct SessionListRow: View, Equatable {
                         .padding(.vertical, 2.5)
                         .background(
                             Capsule()
-                                .fill(Color.white.opacity(childrenExpanded ? 0.08 : 0.05))
+                                .fill(childrenExpanded ? SHColor.surfaceHover : SHColor.surfaceRaised)
                         )
                     }
                     .buttonStyle(.plain)
@@ -2085,7 +2086,7 @@ struct SessionListRow: View, Equatable {
                 // the only sign that it is working. The fixed height keeps rows the same height.
                 if session.status == .waitingInput && !isBusy {
                     Image(systemName: "questionmark.circle.fill")
-                        .font(.system(size: (isChild ? 14.5 : 16) * scale, weight: .semibold))
+                        .font(.system(size: 16 * scale, weight: .semibold))
                         .foregroundStyle(SHColor.statusWarning)
                         .frame(height: trailingSlotHeight)
                         .accessibilityLabel("Question pending")
@@ -2098,15 +2099,15 @@ struct SessionListRow: View, Equatable {
                         .frame(height: trailingSlotHeight)
                         .accessibilityLabel(tasks == 1 ? "1 background task running" : "\(tasks) background tasks running")
                 } else {
-                    HStack(spacing: isChild ? 5 : 6) {
+                    HStack(spacing: 6) {
                         Text(UsageMetrics.formatUpdatedAgo(session.updatedAt))
-                            .font(.system(size: (isChild ? 11.5 : 12.5) * scale).monospacedDigit())
+                            .font(.system(size: 12.5 * scale).monospacedDigit())
                             .foregroundStyle(session.isUnread ? SHColor.inkSecondary : SHColor.inkFaint)
                             .fixedSize()
                         if session.isUnread {
                             Circle()
                                 .fill(SHColor.inkPrimary)
-                                .frame(width: isChild ? 6 : 7, height: isChild ? 6 : 7)
+                                .frame(width: 7, height: 7)
                                 .accessibilityLabel("Unread")
                                 .accessibilityIdentifier(isChild ? "row.child.unread" : "row.unread")
                         }
@@ -2138,12 +2139,12 @@ struct SessionListRow: View, Equatable {
                         HStack(alignment: .center, spacing: 4) {
                             if subtitle.isDone {
                                 Image(systemName: "checkmark")
-                                    .font(.system(size: (isChild ? 9 : 9.5) * scale, weight: .semibold))
+                                    .font(.system(size: 9.5 * scale, weight: .semibold))
                                     .foregroundStyle(SHColor.inkFaint)
                                     .accessibilityLabel("Done")
                             }
                             Text(subtitle.text)
-                                .font(.system(size: (isChild ? 12 : 12.5) * scale))
+                                .font(.system(size: 12.5 * scale))
                                 .foregroundStyle(isChild ? SHColor.inkFaint : SHColor.inkMuted)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
