@@ -1,10 +1,82 @@
-import { marked } from 'marked';
+import { Marked, type Tokens } from 'marked';
 import type { HarnessGroup, HarnessKind, UnifiedSession } from '../../shared/types';
 
-marked.setOptions({
+function escapeHtmlAttr(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+const COPY_BTN_ICONS =
+  '<svg class="sh-code-copy-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>' +
+  '<svg class="sh-code-check-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>';
+
+const markdownParser = new Marked({
   breaks: true,
   gfm: true,
+  renderer: {
+    code({ text, lang }: Tokens.Code): string {
+      const rawLang = (lang || '').trim().split(/\s+/)[0] || '';
+      const safeLang = rawLang ? escapeHtmlAttr(rawLang) : '';
+      const safeCode = escapeHtmlAttr(text);
+      const langClass = safeLang ? ` class="language-${safeLang}"` : '';
+      if (safeLang) {
+        return (
+          `<div class="sh-code-block" data-has-lang="true">` +
+          `<div class="sh-code-header">` +
+          `<span class="sh-code-lang">${safeLang}</span>` +
+          `<button type="button" class="sh-code-copy" data-sh-copy-code="true" aria-label="Copy code" title="Copy">${COPY_BTN_ICONS}</button>` +
+          `</div>` +
+          `<pre><code${langClass}>${safeCode}</code></pre>` +
+          `</div>\n`
+        );
+      }
+      return (
+        `<div class="sh-code-block" data-has-lang="false">` +
+        `<button type="button" class="sh-code-copy sh-code-copy-float" data-sh-copy-code="true" aria-label="Copy code" title="Copy">${COPY_BTN_ICONS}</button>` +
+        `<pre><code>${safeCode}</code></pre>` +
+        `</div>\n`
+      );
+    },
+  },
 });
+
+const copyResetTimers = new WeakMap<HTMLElement, number>();
+let markdownCopyInstalled = false;
+
+/**
+ * Installs a single delegated click handler for `.sh-code-copy` buttons rendered inside
+ * markdown blocks across chat transcripts, split panes, and the file preview drawer.
+ */
+export function installMarkdownCodeCopy(): void {
+  if (markdownCopyInstalled || typeof document === 'undefined') return;
+  markdownCopyInstalled = true;
+  document.addEventListener('click', (e: MouseEvent) => {
+    const btn = (e.target as HTMLElement | null)?.closest?.<HTMLButtonElement>('[data-sh-copy-code]');
+    if (!btn) return;
+    const block = btn.closest('.sh-code-block');
+    const codeText = block?.querySelector('pre code')?.textContent ?? '';
+    if (!codeText) return;
+    e.preventDefault();
+    e.stopPropagation();
+    void navigator.clipboard?.writeText(codeText).catch(() => {});
+    btn.dataset.copied = 'true';
+    btn.setAttribute('aria-label', 'Copied');
+    btn.setAttribute('title', 'Copied');
+    const prev = copyResetTimers.get(btn);
+    if (prev !== undefined) window.clearTimeout(prev);
+    const timer = window.setTimeout(() => {
+      delete btn.dataset.copied;
+      btn.setAttribute('aria-label', 'Copy code');
+      btn.setAttribute('title', 'Copy');
+      copyResetTimers.delete(btn);
+    }, 1600);
+    copyResetTimers.set(btn, timer);
+  });
+}
 
 const MARKDOWN_CACHE_MAX = 600;
 const MARKDOWN_CACHE_MAX_INPUT = 120_000;
@@ -31,7 +103,7 @@ export function renderMarkdownHtml(md: string): string {
   }
   try {
     const safe = md.replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '');
-    const html = marked.parse(safe, { async: false }) as string;
+    const html = markdownParser.parse(safe, { async: false }) as string;
     if (cacheable) {
       markdownHtmlCache.set(md, html);
       if (markdownHtmlCache.size > MARKDOWN_CACHE_MAX) {

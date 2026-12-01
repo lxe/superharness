@@ -5,10 +5,12 @@ import { App } from './App';
 import { installWindowVisibilityPause } from './ui/animationVisibility';
 import { installAnimationClock } from './ui/animationClock';
 import { installScopedSelectAll } from './utils/scopedSelectAll';
+import { installMarkdownCodeCopy } from './utils/format';
 import './styles.css';
 
 installWindowVisibilityPause();
 installScopedSelectAll();
+installMarkdownCodeCopy();
 
 interface ErrorBoundaryState {
   error: Error | null;

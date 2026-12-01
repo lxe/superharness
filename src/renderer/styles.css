@@ -272,31 +272,131 @@ body,
 .sh-markdown code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 0.85em;
-  background: rgba(255, 255, 255, 0.07);
-  padding: 0.14rem 0.38rem;
-  border-radius: 5px;
-  color: #eceef2;
+  background: color-mix(in oklab, var(--sh-surface-raised) 78%, transparent);
+  padding: 0.14rem 0.42rem;
+  border-radius: var(--radius-sm, 0.4375rem);
+  color: var(--sh-ink-primary);
+}
+.sh-markdown .sh-code-block {
+  position: relative;
+  margin: 0.75rem 0;
+  border-radius: var(--radius-xl, 1.25rem);
+  background: var(--sh-surface-code);
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.22),
+    0 2px 6px rgba(0, 0, 0, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.045),
+    0 0 0 1px var(--sh-line-hairline);
+  overflow: hidden;
+}
+.sh-markdown .sh-code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  height: 2.125rem;
+  padding: 0 0.5rem 0 1rem;
+  background: var(--sh-surface-subtle);
+  border-bottom: 1px solid var(--sh-line-hairline);
+  user-select: none;
+}
+.sh-markdown .sh-code-lang {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.75rem;
+  font-weight: 500;
+  letter-spacing: 0.015em;
+  color: var(--sh-ink-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sh-markdown .sh-code-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: var(--radius-md, 0.625rem);
+  border: none;
+  background: transparent;
+  color: var(--sh-ink-faint);
+  cursor: pointer;
+  user-select: none;
+  flex-shrink: 0;
+  transition:
+    color 150ms ease,
+    background-color 150ms ease,
+    opacity 150ms ease;
+}
+.sh-markdown .sh-code-copy:hover {
+  color: var(--sh-ink-primary);
+  background: rgba(255, 255, 255, 0.08);
+}
+.sh-markdown .sh-code-copy:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 1px var(--sh-line-strong);
+  color: var(--sh-ink-primary);
+}
+.sh-markdown .sh-code-copy-float {
+  position: absolute;
+  top: 0.55rem;
+  right: 0.55rem;
+  z-index: 2;
+  background: color-mix(in oklab, var(--sh-surface-subtle) 88%, transparent);
+  backdrop-filter: blur(6px);
+  color: var(--sh-ink-muted);
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.24),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05),
+    0 0 0 1px var(--sh-line-hairline);
+}
+.sh-markdown .sh-code-copy-float:hover {
+  background: var(--sh-surface-raised);
+  color: var(--sh-ink-primary);
+}
+.sh-markdown .sh-code-copy .sh-code-check-icon {
+  display: none;
+  color: var(--color-status-success, #34d399);
+}
+.sh-markdown .sh-code-copy[data-copied='true'] .sh-code-copy-icon {
+  display: none;
+}
+.sh-markdown .sh-code-copy[data-copied='true'] .sh-code-check-icon {
+  display: block;
 }
 .sh-markdown pre {
-  margin: 0.7rem 0;
+  margin: 0.75rem 0;
   padding: 0.9rem 1.05rem;
-  background: #101114;
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  border-radius: 10px;
+  background: var(--sh-surface-code);
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.24),
+    0 0 0 1px var(--sh-line-hairline);
+  border-radius: var(--radius-xl, 1.25rem);
   overflow-x: auto;
+}
+.sh-markdown .sh-code-block pre {
+  margin: 0;
+  padding: 0.85rem 1.05rem;
+  background: transparent;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.2);
+  border-radius: 0;
+}
+.sh-markdown .sh-code-block[data-has-lang='false'] pre {
+  padding-right: 2.9rem;
 }
 .sh-markdown pre code {
   background: transparent;
   padding: 0;
+  border-radius: 0;
   font-size: 0.84rem;
   line-height: 1.58;
-  color: #d4d7df;
+  color: var(--sh-ink-secondary);
 }
 .sh-markdown blockquote {
-  border-left: 2px solid rgba(255, 255, 255, 0.16);
+  border-left: 2px solid var(--sh-line-strong);
   margin: 0.6rem 0;
   padding-left: 0.85rem;
-  color: #9ca0ac;
+  color: var(--sh-ink-muted);
 }
 .sh-markdown table {
   width: 100%;
@@ -306,12 +406,12 @@ body,
 }
 .sh-markdown th,
 .sh-markdown td {
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  padding: 0.4rem 0.6rem;
+  border: 1px solid var(--sh-line-hairline);
+  padding: 0.45rem 0.65rem;
   text-align: left;
 }
 .sh-markdown th {
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--sh-surface-subtle);
   font-weight: 600;
 }
 

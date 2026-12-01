@@ -122,6 +122,28 @@ describe('renderMarkdownHtml LRU cache', () => {
     }
     expect(getMarkdownCacheSize()).toBeLessThanOrEqual(600);
   });
+
+  it('renders fenced code blocks with language header or floating copy button and escapes HTML', () => {
+    clearMarkdownCache();
+
+    const tagged = renderMarkdownHtml('```ts\nconst x = a < b && "hi";\n```');
+    expect(tagged).toContain('<div class="sh-code-block" data-has-lang="true">');
+    expect(tagged).toContain('<div class="sh-code-header">');
+    expect(tagged).toContain('<span class="sh-code-lang">ts</span>');
+    expect(tagged).toContain('data-sh-copy-code="true"');
+    expect(tagged).toContain('<code class="language-ts">const x = a &lt; b &amp;&amp; &quot;hi&quot;;</code>');
+
+    const untagged = renderMarkdownHtml('```\nplain <tag> text\n```');
+    expect(untagged).toContain('<div class="sh-code-block" data-has-lang="false">');
+    expect(untagged).not.toContain('sh-code-header');
+    expect(untagged).toContain('sh-code-copy sh-code-copy-float');
+    expect(untagged).toContain('data-sh-copy-code="true"');
+    expect(untagged).toContain('<code>plain &lt;tag&gt; text</code>');
+
+    const xssLang = renderMarkdownHtml('```"onclick=alert(1)\nhi\n```');
+    expect(xssLang).not.toContain('"onclick=');
+    expect(xssLang).toContain('&quot;onclick=alert(1)');
+  });
 });
 
 describe('segmentBlocks', () => {
