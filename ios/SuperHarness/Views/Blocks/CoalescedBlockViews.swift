@@ -781,7 +781,6 @@ public struct ImageLightboxView: View {
     @State private var shareFileURL: URL?
     @State private var tempURLsToCleanup: [URL] = []
     @State private var showChrome: Bool = true
-    @State private var dragProgress: CGFloat = 0
     @State private var isLoadingRemote = false
     @State private var loadFailed = false
 
@@ -809,7 +808,6 @@ public struct ImageLightboxView: View {
     public var body: some View {
         ZStack {
             Color.black
-                .opacity(max(0.0, 1.0 - dragProgress * 0.85))
                 .ignoresSafeArea()
 
             #if canImport(UIKit)
@@ -820,12 +818,6 @@ public struct ImageLightboxView: View {
                         withAnimation(.easeInOut(duration: 0.2)) {
                             showChrome.toggle()
                         }
-                    },
-                    onDragProgress: { progress in
-                        dragProgress = progress
-                    },
-                    onDismiss: {
-                        dismiss()
                     }
                 )
                 .ignoresSafeArea()
@@ -854,12 +846,10 @@ public struct ImageLightboxView: View {
         .overlay(alignment: .top) {
             if showChrome {
                 chromeHeader
-                    .opacity(max(0.0, 1.0 - dragProgress * 2.5))
                     .transition(.opacity)
             }
         }
         .statusBarHidden(!showChrome)
-        .presentationBackground(.clear)
         .accessibilityIdentifier("lightbox.container")
         .task(id: payload.path) {
             #if canImport(UIKit)
@@ -961,28 +951,21 @@ public struct ImageLightboxView: View {
 #if canImport(UIKit)
 /// Idiomatic iOS `UIScrollView`-backed image viewer matching Apple Photos physics:
 /// smooth pinch-to-zoom around the focal point, momentum panning, rubber-band edge bounce,
-/// double-tap to zoom in/out at the tapped point, single-tap chrome toggle, and optional
-/// swipe-down-to-dismiss at 1x zoom.
+/// double-tap to zoom in/out at the tapped point, and single-tap chrome toggle.
 public struct SHZoomableImageView: UIViewRepresentable {
     public let image: UIImage
     public var onSingleTap: (() -> Void)? = nil
-    public var onDragProgress: ((CGFloat) -> Void)? = nil
-    public var onDismiss: (() -> Void)? = nil
 
     public init(
         image: UIImage,
-        onSingleTap: (() -> Void)? = nil,
-        onDragProgress: ((CGFloat) -> Void)? = nil,
-        onDismiss: (() -> Void)? = nil
+        onSingleTap: (() -> Void)? = nil
     ) {
         self.image = image
         self.onSingleTap = onSingleTap
-        self.onDragProgress = onDragProgress
-        self.onDismiss = onDismiss
     }
 
     public func makeCoordinator() -> Coordinator {
-        Coordinator(onSingleTap: onSingleTap, onDragProgress: onDragProgress, onDismiss: onDismiss)
+        Coordinator(onSingleTap: onSingleTap)
     }
 
     public func makeUIView(context: Context) -> SHZoomScrollView {
@@ -1010,22 +993,12 @@ public struct SHZoomableImageView: UIViewRepresentable {
         singleTap.require(toFail: doubleTap)
         scrollView.addGestureRecognizer(singleTap)
 
-        if onDismiss != nil {
-            let dismissPan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDismissPan(_:)))
-            dismissPan.maximumNumberOfTouches = 1
-            dismissPan.delegate = context.coordinator
-            scrollView.addGestureRecognizer(dismissPan)
-            context.coordinator.dismissPan = dismissPan
-        }
-
         context.coordinator.scrollView = scrollView
         return scrollView
     }
 
     public func updateUIView(_ uiView: SHZoomScrollView, context: Context) {
         context.coordinator.onSingleTap = onSingleTap
-        context.coordinator.onDragProgress = onDragProgress
-        context.coordinator.onDismiss = onDismiss
         uiView.setImage(image)
     }
 
@@ -1107,21 +1080,12 @@ public struct SHZoomableImageView: UIViewRepresentable {
         }
     }
 
-    public final class Coordinator: NSObject, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+    public final class Coordinator: NSObject, UIScrollViewDelegate {
         weak var scrollView: SHZoomScrollView?
-        weak var dismissPan: UIPanGestureRecognizer?
         var onSingleTap: (() -> Void)?
-        var onDragProgress: ((CGFloat) -> Void)?
-        var onDismiss: (() -> Void)?
 
-        init(
-            onSingleTap: (() -> Void)?,
-            onDragProgress: ((CGFloat) -> Void)?,
-            onDismiss: (() -> Void)?
-        ) {
+        init(onSingleTap: (() -> Void)?) {
             self.onSingleTap = onSingleTap
-            self.onDragProgress = onDragProgress
-            self.onDismiss = onDismiss
         }
 
         public func viewForZooming(in scrollView: UIScrollView) -> UIView? {
@@ -1152,50 +1116,6 @@ public struct SHZoomableImageView: UIViewRepresentable {
                     height: height
                 )
                 sv.zoom(to: zoomRect, animated: true)
-            }
-        }
-
-        public func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard gestureRecognizer === dismissPan,
-                  let pan = gestureRecognizer as? UIPanGestureRecognizer,
-                  let sv = scrollView else {
-                return true
-            }
-            // Only engage swipe-down-to-dismiss when resting at 1x zoom and dragging downward.
-            guard sv.zoomScale <= sv.minimumZoomScale + 0.01 else { return false }
-            let vel = pan.velocity(in: sv)
-            return vel.y > 0 && abs(vel.y) > abs(vel.x) * 1.2
-        }
-
-        @objc func handleDismissPan(_ pan: UIPanGestureRecognizer) {
-            guard let sv = scrollView else { return }
-            let translation = pan.translation(in: sv.superview)
-            let velocity = pan.velocity(in: sv.superview)
-            let dy = max(0, translation.y)
-            let progress = min(1, dy / 240.0)
-
-            switch pan.state {
-            case .began, .changed:
-                let scale = max(0.85, 1.0 - progress * 0.15)
-                sv.transform = CGAffineTransform(translationX: translation.x * 0.35, y: dy)
-                    .scaledBy(x: scale, y: scale)
-                onDragProgress?(progress)
-            case .ended, .cancelled, .failed:
-                if pan.state == .ended && (dy > 110 || velocity.y > 700) {
-                    onDismiss?()
-                } else {
-                    UIView.animate(
-                        withDuration: 0.28,
-                        delay: 0,
-                        usingSpringWithDamping: 0.85,
-                        initialSpringVelocity: 0
-                    ) {
-                        sv.transform = .identity
-                    }
-                    onDragProgress?(0)
-                }
-            default:
-                break
             }
         }
     }

@@ -31,6 +31,7 @@
 		58DA92CC3EAB3D6188A68482 /* LiveActivityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D90E962AD85B5B7DF666CD95 /* LiveActivityTests.swift */; };
 		641F180A4937B2B8F8D6A4B9 /* HarnessUpdateRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97B83B932E07A08BFBF624EC /* HarnessUpdateRow.swift */; };
 		6DB4EC6056EC873D7153805C /* ComposerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 28A6445834AB007663A5F452 /* ComposerView.swift */; };
+		716312FAFFE38FCD669918A7 /* HarnessLogos.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BEECF71A8B45F2E53DBFC2DC /* HarnessLogos.xcassets */; };
 		731B0B67DDDDF97186403635 /* AppStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 82B60F55D8D64CF5E989B757 /* AppStoreTests.swift */; };
 		8279818A71534B9EF4C250E6 /* QueuedMessagesTrayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0E8B696CC1E4841C38F0508 /* QueuedMessagesTrayView.swift */; };
 		8AEE682717DEB5B2524AD5A1 /* SuperHarnessActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E14F1CDD1E0D3542D3E5371 /* SuperHarnessActivityAttributes.swift */; };
@@ -140,6 +141,7 @@
 		AEC979A2F98EABAB2973B321 /* MarkdownRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownRenderer.swift; sourceTree = "<group>"; };
 		B2CF83C5F080B19E9BD84B9F /* UsageSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UsageSheetView.swift; sourceTree = "<group>"; };
 		BEB22201F11A8A2983A53F4F /* DictationController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DictationController.swift; sourceTree = "<group>"; };
+		BEECF71A8B45F2E53DBFC2DC /* HarnessLogos.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = HarnessLogos.xcassets; sourceTree = "<group>"; };
 		C25C1FAE4FA5DD9E06535457 /* SuperHarnessWidgets.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = SuperHarnessWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		C9E60C2542DCB9551CCD7C45 /* TailcatTunnel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TailcatTunnel.swift; sourceTree = "<group>"; };
 		D0FA9A134E448ABB74F5E662 /* PairingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingTests.swift; sourceTree = "<group>"; };
@@ -268,6 +270,7 @@
 		6894EA969A69BE30F774B36B /* SuperHarnessWidgets */ = {
 			isa = PBXGroup;
 			children = (
+				BEECF71A8B45F2E53DBFC2DC /* HarnessLogos.xcassets */,
 				73FDF655FB2D83D34F12C181 /* SuperHarnessLiveActivity.swift */,
 				F0F7FAFD4F4BDFA6FB34FDC9 /* SuperHarnessWidgetsBundle.swift */,
 			);
@@ -411,6 +414,7 @@
 			buildConfigurationList = A7FDEE24469593C7D53B9E0F /* Build configuration list for PBXNativeTarget "SuperHarnessWidgets" */;
 			buildPhases = (
 				2029BD03A680E09ADE367B62 /* Sources */,
+				5E52046C25833BB9FF1FE21F /* Resources */,
 			);
 			buildRules = (
 			);
@@ -535,6 +539,14 @@
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
+		5E52046C25833BB9FF1FE21F /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				716312FAFFE38FCD669918A7 /* HarnessLogos.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		EE077444D69BA1E0A3B87489 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -796,7 +808,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 4;
+				CURRENT_PROJECT_VERSION = 5;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
@@ -815,7 +827,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
-				MARKETING_VERSION = 1.0.2;
+				MARKETING_VERSION = 1.0.3;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -862,7 +874,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 4;
+				CURRENT_PROJECT_VERSION = 5;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -875,7 +887,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
-				MARKETING_VERSION = 1.0.2;
+				MARKETING_VERSION = 1.0.3;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";

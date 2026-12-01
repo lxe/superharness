@@ -73,12 +73,19 @@ private struct LockScreenLiveActivityView: View {
     let state: SuperHarnessActivityContentState
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let visibleItems = Array(state.items.prefix(2))
+        VStack(alignment: .leading, spacing: 8) {
             headerRow
 
-            if !state.items.isEmpty {
-                VStack(spacing: 6) {
-                    ForEach(state.items.prefix(2)) { item in
+            if !visibleItems.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(visibleItems.enumerated()), id: \.element.id) { index, item in
+                        if index > 0 {
+                            Rectangle()
+                                .fill(Color.white.opacity(0.08))
+                                .frame(height: 0.5)
+                                .padding(.vertical, 6)
+                        }
                         Link(destination: SuperHarnessDeepLink.url(sessionId: item.id)) {
                             SessionItemRow(
                                 item: item,
@@ -113,6 +120,7 @@ private struct LockScreenLiveActivityView: View {
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(WidgetPalette.inkMuted)
                 }
+                .padding(.top, 1)
             }
         }
         .padding(.horizontal, 16)
@@ -324,10 +332,17 @@ private struct ExpandedBodyView: View {
             .padding(.horizontal, 4)
             .padding(.bottom, 2)
         } else {
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(state.items.prefix(2)) { item in
+            let visibleItems = Array(state.items.prefix(2))
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(visibleItems.enumerated()), id: \.element.id) { index, item in
+                    if index > 0 {
+                        Rectangle()
+                            .fill(Color.white.opacity(0.08))
+                            .frame(height: 0.5)
+                            .padding(.vertical, 5)
+                    }
                     Link(destination: SuperHarnessDeepLink.url(sessionId: item.id)) {
-                        SessionItemRow(item: item, showRowTimer: !item.needsAttention)
+                        SessionItemRow(item: item, showRowTimer: !item.needsAttention, compact: true)
                     }
                 }
                 if state.extraCount > 0 {
@@ -337,67 +352,86 @@ private struct ExpandedBodyView: View {
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(WidgetPalette.inkMuted)
                     }
-                    .padding(.horizontal, 2)
+                    .padding(.top, 5)
                 }
             }
+            .padding(.horizontal, 4)
         }
     }
 }
 
 // MARK: - Shared Row & Helpers
 
+/// Flat 2-line agent row mirroring `SessionListRow` in the main app (official harness glyph
+/// inline with the title, trailing `?` or monospaced timer, and full-width subtitle below) —
+/// no nested card boxes or extra chrome.
 private struct SessionItemRow: View {
     let item: SuperHarnessActivityItem
     let showRowTimer: Bool
+    var compact: Bool = false
 
     var body: some View {
-        HStack(spacing: 9) {
-            if item.needsAttention {
-                Image(systemName: "questionmark.circle.fill")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(WidgetPalette.statusAmber)
-                    .frame(width: 16)
-            } else {
-                Circle()
-                    .fill(WidgetPalette.harnessColor(item.harness))
-                    .frame(width: 7.5, height: 7.5)
-                    .frame(width: 16)
-            }
+        VStack(alignment: .leading, spacing: compact ? 2 : 3) {
+            HStack(alignment: .center, spacing: 7) {
+                WidgetHarnessLogo(harness: item.harness, size: compact ? 14 : 15)
 
-            VStack(alignment: .leading, spacing: 1.5) {
                 Text(item.title)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: compact ? 13 : 14, weight: .semibold))
                     .foregroundStyle(WidgetPalette.inkPrimary)
                     .lineLimit(1)
-                Text(item.detail)
-                    .font(.system(size: 11.5, weight: .regular))
-                    .foregroundStyle(item.needsAttention ? WidgetPalette.statusAmber.opacity(0.92) : WidgetPalette.inkMuted)
-                    .lineLimit(1)
+
+                Spacer(minLength: 8)
+
+                if item.needsAttention {
+                    Image(systemName: "questionmark.circle.fill")
+                        .font(.system(size: compact ? 13.5 : 15, weight: .semibold))
+                        .foregroundStyle(WidgetPalette.statusAmber)
+                } else if showRowTimer {
+                    CompactTimerText(
+                        since: item.startedAtDate,
+                        color: WidgetPalette.inkFaint,
+                        size: compact ? 11.5 : 12
+                    )
+                }
             }
 
-            Spacer(minLength: 6)
-
-            if item.needsAttention {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(WidgetPalette.statusAmber.opacity(0.85))
-            } else if showRowTimer {
-                CompactTimerText(since: item.startedAtDate, color: WidgetPalette.inkFaint, size: 11.5)
-            }
+            Text(item.detail)
+                .font(.system(size: compact ? 11.5 : 12.5, weight: .regular))
+                .foregroundStyle(item.needsAttention ? WidgetPalette.statusAmber.opacity(0.92) : WidgetPalette.inkMuted)
+                .lineLimit(1)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7.5)
-        .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(item.needsAttention ? WidgetPalette.statusAmber.opacity(0.11) : WidgetPalette.surfaceRow)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .stroke(
-                    item.needsAttention ? WidgetPalette.statusAmber.opacity(0.24) : Color.white.opacity(0.06),
-                    lineWidth: 0.6
-                )
-        )
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+}
+
+/// Renders the exact same vector harness icon assets used in the main app's session list.
+private struct WidgetHarnessLogo: View {
+    let harness: String
+    let size: CGFloat
+
+    private var assetName: String {
+        switch harness.lowercased() {
+        case "antigravity": return "HarnessAntigravity"
+        case "codex": return "HarnessCodex"
+        case "claude", "claude-tmux", "claude-cli", "claude-desktop": return "HarnessClaude"
+        case "muse": return "HarnessMuse"
+        case "pi": return "HarnessPi"
+        case "opencode": return "HarnessOpencode"
+        case "grok": return "HarnessGrok"
+        case "master": return "HarnessMaster"
+        default: return "HarnessMaster"
+        }
+    }
+
+    var body: some View {
+        Image(assetName)
+            .renderingMode(.original)
+            .resizable()
+            .interpolation(.high)
+            .aspectRatio(contentMode: .fit)
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
     }
 }
 
