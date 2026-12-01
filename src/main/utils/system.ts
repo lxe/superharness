@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { promisify } from 'node:util';
+import { cleanCodexDirectivesForPreview } from '../../shared/codexDirectives';
 
 const execFileAsync = promisify(execFile);
 
@@ -241,7 +242,7 @@ export function normalizeTimestamp(raw: unknown): number {
 
 export function cleanTextPreview(text: string | undefined | null, maxLen = 140): string {
   if (!text) return '';
-  return text
+  return cleanCodexDirectivesForPreview(text)
     .replace(/<USER_REQUEST>|<\/USER_REQUEST>|<ADDITIONAL_METADATA>[\s\S]*$/g, '')
     .replace(/\s+/g, ' ')
     .trim()

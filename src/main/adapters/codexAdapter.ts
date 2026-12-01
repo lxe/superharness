@@ -18,6 +18,7 @@ import type {
   UnifiedMessage,
   UnifiedSession,
 } from '../../shared/types';
+import { parseCodexDirectiveBlocks } from '../../shared/codexDirectives';
 import {
   CodexAppServerClient,
   isCodexTurnInProgressStatus,
@@ -682,7 +683,7 @@ function parseCodexItemToBlocks(itemType: string, raw: Record<string, unknown>):
   if (itemType === 'agentMessage') {
     const text = typeof raw.text === 'string' ? raw.text : '';
     if (!text.trim()) return { role: 'assistant', blocks: [] };
-    return { role: 'assistant', blocks: [{ type: 'text', text }] };
+    return { role: 'assistant', blocks: parseCodexDirectiveBlocks(text) };
   }
 
   if (itemType === 'imageView') {
@@ -1004,7 +1005,13 @@ function parseCodexRolloutLines(lines: string[]): UnifiedMessage[] {
     if (obj.type === 'response_item') {
       const pl = (obj.payload ?? {}) as Record<string, unknown>;
       if (pl.type === 'message' && (pl.role === 'user' || pl.role === 'assistant')) {
-        const blocks = extractCodexContentBlocks(pl.content);
+        const rawBlocks = extractCodexContentBlocks(pl.content);
+        const blocks =
+          pl.role === 'assistant'
+            ? rawBlocks.flatMap((b) =>
+                b.type === 'text' ? parseCodexDirectiveBlocks(b.text) : [b]
+              )
+            : rawBlocks;
         if (blocks.length === 0) continue;
         if (pl.role === 'user') {
           currentAssistant = null;

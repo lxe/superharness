@@ -205,7 +205,7 @@ export const SessionComposer: React.FC<SessionComposerProps> = React.memo(
             onDropFiles(e.dataTransfer.files);
           }
         }}
-        className={`relative rounded-[22px] transition-all ${
+        className={`relative rounded-2xl transition-all ${
           dragOver
             ? 'bg-surface-raised ring-1 ring-inset ring-white/15 sh-shadow-card-focus'
             : 'bg-surface-popover sh-shadow-card focus-within:bg-surface-raised/80 focus-within:sh-shadow-card-focus'

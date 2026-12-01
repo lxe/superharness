@@ -20,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import type { MessageSourceKind, UnifiedBlock, UnifiedMessage } from '../../shared/types';
+import { parseCodexDirectiveBlocks } from '../../shared/codexDirectives';
 import { Badge, Button, CollapsibleCard, DisclosureRow, WorkingIndicator } from '../ui';
 import {
   embedUrlForPath,
@@ -51,8 +52,16 @@ export type BlockSegment =
  * directly visible.
  */
 export function segmentBlocks(blocks: UnifiedBlock[]): BlockSegment[] {
-  const segments: BlockSegment[] = [];
+  const expanded: UnifiedBlock[] = [];
   for (const b of blocks) {
+    if (b.type === 'text' && b.text.includes('::browser-complete{')) {
+      expanded.push(...parseCodexDirectiveBlocks(b.text));
+    } else {
+      expanded.push(b);
+    }
+  }
+  const segments: BlockSegment[] = [];
+  for (const b of expanded) {
     if (isTraceBlock(b)) {
       const last = segments[segments.length - 1];
       if (last && last.kind === 'trace') {
@@ -129,13 +138,23 @@ const CoalescedTerminalGroup: React.FC<{
   );
 };
 
+const SYSTEM_NOTICE_TITLES = new Set([
+  'Context compacted',
+  'Context compacted automatically',
+  'Stopped',
+  'Turn interrupted',
+  'Subagent activity',
+]);
+
 export const CollapsedTraceGroup: React.FC<TraceGroupProps> = React.memo(({ blocks, onOpenPath, onOpenSessionLink }) => {
-  const summary = useMemo(() => {
+  const { summary, hiddenNoticeBlock } = useMemo(() => {
     let thinkCount = 0;
     let cmdCount = 0;
     let fileCount = 0;
     let toolCount = 0;
     let searchCount = 0;
+    let headlineNotice: Extract<UnifiedBlock, { type: 'notice' }> | null = null;
+    let firstNoticeTitle: string | null = null;
 
     for (const b of blocks) {
       if (b.type === 'thinking') thinkCount++;
@@ -143,6 +162,18 @@ export const CollapsedTraceGroup: React.FC<TraceGroupProps> = React.memo(({ bloc
       else if (b.type === 'file_change') fileCount += b.changes.length;
       else if (b.type === 'web_search') searchCount++;
       else if (b.type === 'tool_call') toolCount++;
+      else if (b.type === 'notice' && b.title.trim()) {
+        if (!firstNoticeTitle) firstNoticeTitle = b.title.trim();
+        if (!b.detail && !SYSTEM_NOTICE_TITLES.has(b.title.trim())) {
+          headlineNotice = b;
+        }
+      }
+    }
+
+    // When a browser/CUA tool trace ends with a completion headline (e.g. from
+    // `::browser-complete{title="..."}`), promote that headline to the disclosure label.
+    if (headlineNotice && cmdCount === 0 && fileCount === 0 && searchCount === 0) {
+      return { summary: headlineNotice.title.trim(), hiddenNoticeBlock: headlineNotice };
     }
 
     const parts: string[] = [];
@@ -150,25 +181,30 @@ export const CollapsedTraceGroup: React.FC<TraceGroupProps> = React.memo(({ bloc
     if (fileCount > 0) parts.push(fileCount === 1 ? 'Edited file' : `Edited ${fileCount} files`);
     if (searchCount > 0) parts.push(searchCount === 1 ? 'Searched web' : `${searchCount} searches`);
     if (toolCount > 0) parts.push(toolCount === 1 ? 'Used tool' : `${toolCount} tool calls`);
+    if (headlineNotice) parts.push(headlineNotice.title.trim());
     if (parts.length === 0 && thinkCount > 0) parts.push('Thought');
+    if (parts.length === 0 && firstNoticeTitle) parts.push(firstNoticeTitle);
     if (parts.length === 0) parts.push(`${blocks.length} steps`);
-    return parts.join(' · ');
+    return { summary: parts.join(' · '), hiddenNoticeBlock: headlineNotice };
   }, [blocks]);
 
   // Coalesce all terminal commands in this trace group into one unified terminal block
   const renderItems = useMemo(() => {
-    const allCommands = blocks.filter(
+    const visibleBlocks = hiddenNoticeBlock
+      ? blocks.filter((b) => b !== hiddenNoticeBlock)
+      : blocks;
+    const allCommands = visibleBlocks.filter(
       (b): b is Extract<UnifiedBlock, { type: 'command' }> => b.type === 'command'
     );
     if (allCommands.length <= 1) {
-      return blocks.map((b, i) => ({ kind: 'block' as const, key: `b-${i}`, block: b }));
+      return visibleBlocks.map((b, i) => ({ kind: 'block' as const, key: `b-${i}`, block: b }));
     }
     const items: Array<
       | { kind: 'block'; key: string; block: UnifiedBlock }
       | { kind: 'commands'; key: string; commands: Array<Extract<UnifiedBlock, { type: 'command' }>> }
     > = [];
     let insertedCommands = false;
-    blocks.forEach((b, i) => {
+    visibleBlocks.forEach((b, i) => {
       if (b.type === 'command') {
         if (!insertedCommands) {
           insertedCommands = true;
@@ -179,7 +215,11 @@ export const CollapsedTraceGroup: React.FC<TraceGroupProps> = React.memo(({ bloc
       items.push({ kind: 'block', key: `b-${i}`, block: b });
     });
     return items;
-  }, [blocks]);
+  }, [blocks, hiddenNoticeBlock]);
+
+  if (blocks.length === 1 && blocks[0].type === 'notice' && !blocks[0].detail) {
+    return <div className="my-1 text-caption text-ink-muted">{blocks[0].title}</div>;
+  }
 
   return (
     <DisclosureRow label={summary}>
@@ -429,6 +469,31 @@ export const CoalescedBlockView: React.FC<Props> = React.memo(
   };
 
   if (block.type === 'text') {
+    if (block.text.includes('::browser-complete{')) {
+      const parsed = parseCodexDirectiveBlocks(block.text);
+      if (parsed.some((sub) => sub.type !== 'text')) {
+        return (
+          <div className="space-y-1.5">
+            {parsed.map((sub, i) =>
+              sub.type === 'notice' ? (
+                <div key={i} className="text-caption text-ink-muted">
+                  {sub.title}
+                </div>
+              ) : (
+                <CoalescedBlockView
+                  key={i}
+                  block={sub}
+                  onQuickReply={onQuickReply}
+                  onOpenPath={onOpenPath}
+                  onOpenSessionLink={onOpenSessionLink}
+                  onPreviewImage={onPreviewImage}
+                />
+              )
+            )}
+          </div>
+        );
+      }
+    }
     if (textSegments.length === 1 && textSegments[0].kind === 'markdown') {
       return (
         <div
