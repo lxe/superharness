@@ -1803,7 +1803,7 @@ export const Sidebar: React.FC<Props> = React.memo(({
         {parentRow}
         <div
           data-child-threads-for={s.id}
-          className="ml-[17px] pl-2 pb-0.5 border-l border-white/[0.09] space-y-0.5"
+          className="ml-5 pb-0.5 space-y-0.5"
         >
           {children.map((child) =>
             renamingId === child.id ? (

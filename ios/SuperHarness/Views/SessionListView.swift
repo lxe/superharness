@@ -609,14 +609,7 @@ public struct SessionListView: View {
                                         .accessibilityIdentifier("row.child.\(child.id)")
                                     }
                                 }
-                                .padding(.leading, 10)
-                                .overlay(alignment: .leading) {
-                                    Rectangle()
-                                        .fill(SHColor.lineSubtle)
-                                        .frame(width: 1.5)
-                                        .padding(.vertical, 4)
-                                }
-                                .padding(.leading, 14)
+                                .padding(.leading, 18)
                             }
                             .modifier(PinnedRowFrameReporter(sessionId: session.id) { frame in
                                 pinnedRowFrameBox.frames[session.id] = frame
@@ -1101,15 +1094,8 @@ public struct SessionListView: View {
             .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous))
         }
         .buttonStyle(SHRowTapButtonStyle(isSelected: isSelected))
-        .overlay(alignment: .leading) {
-            Rectangle()
-                .fill(SHColor.lineSubtle)
-                .frame(width: 1.5)
-                .padding(.vertical, 2)
-                .offset(x: -10)
-        }
         .accessibilityIdentifier("row.child.\(child.id)")
-        .listRowInsets(EdgeInsets(top: 1, leading: 30, bottom: isLastChild ? 6 : 1, trailing: 12))
+        .listRowInsets(EdgeInsets(top: 1, leading: 26, bottom: isLastChild ? 6 : 1, trailing: 12))
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
         .contextMenu {
