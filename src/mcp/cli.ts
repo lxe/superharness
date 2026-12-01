@@ -13,7 +13,7 @@ const USAGE = `Usage: superharness <command> [options]
   send <sessionId> [message...] [--queue]     Send a message (reads stdin when no message)
   start <harness> [prompt...] [--cwd <dir>] [--title <t>] [--model <id>]
                                               Start a session (codex, claude-tmux, claude-cli,
-                                              antigravity, muse or pi)
+                                              antigravity, muse, pi, opencode or grok)
   api <METHOD> <path> [json]                  Call any Control API route directly
 
 Add --json to any command for the raw response.`;
