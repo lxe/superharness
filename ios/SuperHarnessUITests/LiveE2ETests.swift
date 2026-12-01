@@ -509,4 +509,32 @@ final class LiveE2ETests: XCTestCase {
         waitForExpectations(timeout: 4.0)
         saveShot("05-after-submit-dismissed.png")
     }
+
+    /// Regression for EXC_BAD_ACCESS in `SHInteractivePopObserverView.attachCoordinatorCompletionIfNeeded()`
+    /// where capturing `UIViewControllerTransitionCoordinatorContext` into an async `Task` crashed on
+    /// `context.isCancelled` (`transitionWasCancelled`) after an interactive swipe-back gesture completed
+    /// or cancelled.
+    func testInteractiveSwipeBackDoesNotCrash() throws {
+        let app = XCUIApplication()
+        app.launchEnvironment["SH_CONNECTION_MODE"] = "demo"
+        app.launch()
+
+        let rowTitle = app.staticTexts["Add Tailscale bind & /api/bootstrap"].firstMatch
+        XCTAssertTrue(rowTitle.waitForExistence(timeout: 10.0))
+        rowTitle.tap()
+
+        let composer = app.descendants(matching: .any)["composer.input"].firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 8.0), "Chat detail must open")
+
+        // 1. Partial interactive swipe-back that cancels (snaps back into chat).
+        let leftEdge = app.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.5))
+        let partialRight = app.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.5))
+        leftEdge.press(forDuration: 0.05, thenDragTo: partialRight)
+        XCTAssertTrue(composer.waitForExistence(timeout: 4.0), "App must remain alive and in chat after cancelled swipe-back")
+
+        // 2. Full interactive swipe-back to session list.
+        let farRight = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5))
+        leftEdge.press(forDuration: 0.05, thenDragTo: farRight)
+        XCTAssertTrue(rowTitle.waitForExistence(timeout: 5.0), "App must remain alive and return to session list after interactive pop")
+    }
 }

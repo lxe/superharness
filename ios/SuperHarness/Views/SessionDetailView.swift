@@ -1405,10 +1405,15 @@ private final class SHInteractivePopObserverView: UIView {
               let coordinator = observedNavController?.transitionCoordinator else { return }
         hasCoordinatorCompletion = true
         coordinator.animate(alongsideTransition: nil) { [weak self] context in
+            // Read `context.isCancelled` synchronously before this completion returns: UIKit's
+            // `_UIViewControllerTransitionCoordinator` holds an unsafe internal transition context
+            // pointer that is freed as soon as this closure exits. Capturing `context` into an
+            // async `Task` causes EXC_BAD_ACCESS in `-[_UIViewControllerTransitionCoordinator isCancelled]`.
+            let wasCancelled = context.isCancelled
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.hasCoordinatorCompletion = false
-                if context.isCancelled {
+                if wasCancelled {
                     self.isPopActive = false
                     self.onInteractivePopChanged(false)
                 }
