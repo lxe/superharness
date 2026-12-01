@@ -145,6 +145,17 @@ export interface ControlServerHooks {
   getHarnessUpdateJobs?: () => HarnessUpdateJob[];
   /** Phone pairing (/api/pair, per-device tokens). Without it only the legacy token works. */
   pairing?: PairingService;
+  /** Opens a short-lived 6-digit pairing window. Exposed ONLY on the loopback control listener. */
+  openPairing?: () => Promise<
+    | {
+        code: string;
+        expiresAt: number;
+        url: string;
+        hosts: string[];
+        tailcatAddress?: string;
+      }
+    | { error: string }
+  >;
   /** Returns this desktop's current mobile endpoints (Tailscale, LAN, Tailcat) for transport negotiation. */
   getMobileEndpoints?: () => Promise<{
     addresses: MobileAddress[];
@@ -1354,6 +1365,20 @@ export class ControlServer {
             ? body.sessionIds.filter((x: unknown): x is string => typeof x === 'string')
             : undefined;
           sendJson(await this.hooks.refreshSummaries({ force: Boolean(body.force), sessionIds }));
+          return;
+        }
+
+        if (!opts.mobile && req.method === 'POST' && url.pathname === '/api/pair/open') {
+          if (!this.hooks.openPairing) {
+            sendJson({ ok: false, error: 'Pairing not configured on host' }, 404);
+            return;
+          }
+          const result = await this.hooks.openPairing();
+          if ('error' in result) {
+            sendJson({ ok: false, error: result.error }, 409);
+            return;
+          }
+          sendJson({ ok: true, ...result });
           return;
         }
 

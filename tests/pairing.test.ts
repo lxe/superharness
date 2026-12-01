@@ -70,6 +70,15 @@ async function setup(opts: { push?: PushNotifier } = {}) {
     async () => {},
     {
       pairing,
+      openPairing: async () => {
+        const { code, expiresAt } = pairing.open();
+        return {
+          code,
+          expiresAt,
+          url: `superharness://pair?v=1&code=${code}&hosts=127.0.0.1`,
+          hosts: ['127.0.0.1'],
+        };
+      },
       ...(opts.push ? { registerPushDevice: (o) => opts.push!.registerDevice(o) } : {}),
     }
   );
@@ -440,5 +449,24 @@ describe('ConfigStore pairing persistence across settings updates and restarts',
       await new Promise<void>((r) => relay.close(() => r()));
       process.env.HOME = prevHome;
     }
+  });
+
+  it('exposes /api/pair/open only on the authenticated loopback control server, never on the mobile listener', async () => {
+    const { server, base } = await setup();
+    const mobileRes = await fetch(`${base}/api/pair/open`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${LEGACY}` },
+    });
+    expect(mobileRes.status).toBe(404);
+
+    const localRes = await fetch(`http://127.0.0.1:${server.port}/api/pair/open`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${server.token}` },
+    });
+    expect(localRes.status).toBe(200);
+    const body = (await localRes.json()) as { ok: boolean; code: string; url: string };
+    expect(body.ok).toBe(true);
+    expect(body.code).toMatch(/^\d{6}$/);
+    expect(body.url).toContain(body.code);
   });
 });

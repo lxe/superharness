@@ -475,6 +475,33 @@ const liveActivitySync = new LiveActivitySyncService({
   getMachineName: () => pairingService.hostName || defaultHostName,
   send: (payload) => pushNotifier.syncLiveActivity(payload),
 });
+
+async function openPairingSession(opts: { includeQr: boolean }): Promise<PairingSession | { error: string }> {
+  const port = controlServerRef?.mobilePort ?? 0;
+  if (!port) return { error: 'Turn on “Allow phones to connect” first.' };
+  const mobile = store.getState().settings.mobileApi;
+  if (mobile?.tailcat !== false) {
+    if (tailcatService.getStatus().phase === 'stopped') {
+      void syncTailcat();
+    }
+    await tailcatService.waitUntilReady(4000);
+  }
+  const hosts = (await getMobileAddressesCached()).map((a) => a.address);
+  const tailcatAddress = tailcatService.getAddress();
+  const { code, expiresAt } = pairingService.open();
+  const url = buildPairingUrl({
+    name: pairingService.hostName,
+    hostId: pairingService.hostId(),
+    port,
+    code,
+    hosts,
+    tailcatAddress,
+  });
+  const qrDataUrl = opts.includeQr
+    ? await QRCode.toDataURL(url, { errorCorrectionLevel: 'M', margin: 1, width: 360 })
+    : '';
+  return { code, expiresAt, url, qrDataUrl, hosts, tailcatAddress };
+}
 const workingTracker = new WorkingCompletionTracker();
 const sessionNotifiedInputIds = new Set<string>();
 const lastNotifiedCompletionBySession = new Map<string, { messageId?: string; body: string }>();
@@ -887,6 +914,12 @@ const controlServer = new ControlServer(
     cancelHarnessUpdate: (harness) => harnessUpdates.cancel(harness),
     getHarnessUpdateJobs: () => harnessUpdates.jobs(),
     pairing: pairingService,
+    openPairing: async () => {
+      const res = await openPairingSession({ includeQr: false });
+      if ('error' in res) return res;
+      const { qrDataUrl: _ignored, ...rest } = res;
+      return rest;
+    },
     sendTestPush: (opts) =>
       pushNotifier.notify(
         {
@@ -1437,30 +1470,9 @@ function registerIpcHandlers(): void {
     bonjour: bonjourAdvertiser.active,
     tailcat: tailcatService.getStatus(),
   }));
-  ipcMain.handle('sh:pairing-open', async (): Promise<PairingSession | { error: string }> => {
-    const port = controlServer.mobilePort;
-    if (!port) return { error: 'Turn on “Allow phones to connect” first.' };
-    const mobile = store.getState().settings.mobileApi;
-    if (mobile?.tailcat !== false) {
-      if (tailcatService.getStatus().phase === 'stopped') {
-        void syncTailcat();
-      }
-      await tailcatService.waitUntilReady(4000);
-    }
-    const hosts = (await getMobileAddressesCached()).map((a) => a.address);
-    const tailcatAddress = tailcatService.getAddress();
-    const { code, expiresAt } = pairingService.open();
-    const url = buildPairingUrl({
-      name: pairingService.hostName,
-      hostId: pairingService.hostId(),
-      port,
-      code,
-      hosts,
-      tailcatAddress,
-    });
-    const qrDataUrl = await QRCode.toDataURL(url, { errorCorrectionLevel: 'M', margin: 1, width: 360 });
-    return { code, expiresAt, url, qrDataUrl, hosts, tailcatAddress };
-  });
+  ipcMain.handle('sh:pairing-open', async (): Promise<PairingSession | { error: string }> =>
+    openPairingSession({ includeQr: true })
+  );
   ipcMain.handle('sh:pairing-close', async () => pairingService.close('cancelled'));
   ipcMain.handle('sh:revoke-device', async (_ev, deviceId: string) => pairingService.revoke(deviceId));
 
