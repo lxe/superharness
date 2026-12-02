@@ -304,6 +304,180 @@ final class TailcatTransportTests: XCTestCase {
         XCTAssertLessThanOrEqual(sheenLate.end, 1.0)
     }
 
+    @MainActor
+    func testSynchronousPrependAnchorPreservesExactScreenPositionOnLiveScrollView() async {
+        // 1. Pure math: anchor row delta wins over total contentHeight delta (immune to streaming growth below)
+        let anchored = SHTranscriptPrependAnchorController.targetContentOffsetY(
+            currentAnchorContentY: 260,
+            armedAnchorInitialContentY: 50,
+            pinnedViewportOffsetY: 164, // 50 - (-114)
+            currentContentHeight: 2600, // +210 above + 390 streaming growth below
+            armedContentHeight: 2000,
+            armedOffsetY: -114,
+            containerHeight: 844,
+            adjustedTopInset: 114,
+            adjustedBottomInset: 0
+        )
+        XCTAssertEqual(anchored ?? -999, 96, accuracy: 0.01, "Must keep anchor row at 260 - 96 == 164, ignoring bottom growth")
+
+        #if canImport(UIKit)
+        // 2. Live UIKit/SwiftUI proof on real iOS Simulator UIScrollView!
+        @MainActor
+        final class HarnessModel: ObservableObject {
+            @Published var messages: [(id: String, height: CGFloat)] = (10...24).map { ("m\($0)", 90) }
+            @Published var hasMore: Bool = true
+            @Published var pinnedAnchorId: String? = nil
+            @Published var isPinnedToBottom: Bool = false
+            let controller = SHTranscriptPrependAnchorController()
+        }
+
+        struct HarnessView: View {
+            @ObservedObject var model: HarnessModel
+            @State private var scrollPosition = ScrollPosition(edge: .bottom)
+
+            var body: some View {
+                let activeAnchorId = model.pinnedAnchorId ?? model.messages.first?.id
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Color.clear.frame(height: 8)
+                        if model.hasMore {
+                            Text("Load earlier messages")
+                                .frame(height: 28)
+                        }
+                        ForEach(model.messages, id: \.id) { item in
+                            Color.blue.opacity(0.2)
+                                .frame(height: item.height)
+                                .background {
+                                    if item.id == activeAnchorId {
+                                        SHTranscriptAnchorRowProbe(
+                                            messageId: item.id,
+                                            controller: model.controller
+                                        )
+                                    }
+                                }
+                                .id(item.id)
+                        }
+                    }
+                    .background {
+                        SHTranscriptScrollViewProbe(controller: model.controller)
+                    }
+                    .scrollTargetLayout()
+                    .transaction { $0.animation = nil }
+                }
+                .scrollPosition($scrollPosition)
+                .defaultScrollAnchor(.bottom, for: .initialOffset)
+                .defaultScrollAnchor(model.isPinnedToBottom ? .bottom : nil, for: .sizeChanges)
+                .safeAreaInset(edge: .top) {
+                    Color.clear.frame(height: 96)
+                }
+            }
+        }
+
+        let model = HarnessModel()
+        let host = UIHostingController(rootView: HarnessView(model: model))
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window: UIWindow = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            model.controller.disarm()
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        host.view.frame = window.bounds
+        host.view.layoutIfNeeded()
+
+        // Wait for initial SwiftUI layout & UIScrollView discovery
+        for _ in 0..<25 {
+            if model.controller.scrollView != nil, (model.controller.scrollView?.contentSize.height ?? 0) > 800 {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+            host.view.layoutIfNeeded()
+        }
+        guard let sv = model.controller.scrollView else {
+            XCTFail("Expected SHTranscriptScrollViewProbe to find enclosing UIScrollView")
+            return
+        }
+
+        // Scroll user all the way to the top (exact state before tapping "Load earlier messages")
+        let topOffsetY = -sv.adjustedContentInset.top
+        sv.contentOffset = CGPoint(x: 0, y: topOffsetY)
+        try? await Task.sleep(for: .milliseconds(60))
+        host.view.layoutIfNeeded()
+
+        func findAnchorView(in root: UIView) -> UIView? {
+            if String(describing: type(of: root)).contains("AnchorView") { return root }
+            for sub in root.subviews {
+                if let hit = findAnchorView(in: sub) { return hit }
+            }
+            return nil
+        }
+
+        guard let anchorViewBefore = findAnchorView(in: sv) else {
+            XCTFail("Expected SHTranscriptAnchorRowProbe AnchorView on m10")
+            return
+        }
+        let beforeScreenY = anchorViewBefore.convert(CGPoint.zero, to: window).y
+        let beforeContentHeight = sv.contentSize.height
+        XCTAssertGreaterThan(beforeContentHeight, 1000)
+
+        // CASE A (pre-prepend streaming): while network request is in flight, bottom message grows
+        // +140pt — m10 must NOT shift by even 1pt!
+        model.pinnedAnchorId = "m10"
+        model.controller.arm(anchorId: "m10")
+        model.messages[model.messages.count - 1] = ("m24", 230)
+        try? await Task.sleep(for: .milliseconds(60))
+        host.view.layoutIfNeeded()
+        XCTAssertEqual(
+            anchorViewBefore.convert(CGPoint.zero, to: window).y,
+            beforeScreenY,
+            accuracy: 1.0,
+            "Streaming growth at the bottom while waiting on network must not nudge m10"
+        )
+
+        // CASE B (exact reproduction of user's video): prepend 1 tall message (+210pt) and hide Load earlier button!
+        model.hasMore = false
+        model.messages.insert(("m9", 210), at: 0)
+
+        try? await Task.sleep(for: .milliseconds(80))
+        host.view.layoutIfNeeded()
+        let afterCaseBScreenY = anchorViewBefore.convert(CGPoint.zero, to: window).y
+        XCTAssertEqual(
+            afterCaseBScreenY,
+            beforeScreenY,
+            accuracy: 1.0,
+            "m10 must stay at exact screen Y (\(beforeScreenY)) after 1-message prepend + button removal, got \(afterCaseBScreenY)"
+        )
+        XCTAssertGreaterThan(sv.contentOffset.y, topOffsetY + 100, "UIScrollView contentOffset.y must advance by prepended height")
+
+        // CASE C: async image inside prepended m9 expands m9 from 210pt -> 310pt (+100pt) 80ms later!
+        model.messages[0] = ("m9", 310)
+        try? await Task.sleep(for: .milliseconds(80))
+        host.view.layoutIfNeeded()
+        let afterAsyncImageScreenY = anchorViewBefore.convert(CGPoint.zero, to: window).y
+        XCTAssertEqual(
+            afterAsyncImageScreenY,
+            beforeScreenY,
+            accuracy: 1.0,
+            "m10 must remain rock-solid when an async image above grows by +100pt"
+        )
+
+        // CASE D: concurrent streaming growth at bottom (+160pt on m24) after prepend must NOT shift m10!
+        model.messages[model.messages.count - 1] = ("m24", 390)
+        try? await Task.sleep(for: .milliseconds(80))
+        host.view.layoutIfNeeded()
+        let afterBottomGrowthScreenY = anchorViewBefore.convert(CGPoint.zero, to: window).y
+        XCTAssertEqual(
+            afterBottomGrowthScreenY,
+            beforeScreenY,
+            accuracy: 1.0,
+            "m10 must remain rock-solid when a streaming message at the bottom grows"
+        )
+        #endif
+    }
+
     func testPreservedOffsetYAfterPrependKeepsExistingMessagesInPlace() {
         // Normal scrollable thread: sitting near top (offsetY=12), content grows from 2000 -> 5200 (+3200)
         let kept = SessionDetailView.preservedOffsetYAfterPrepend(

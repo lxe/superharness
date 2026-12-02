@@ -14,8 +14,9 @@ public struct SessionDetailView: View {
     @State private var sendTrigger: Int = 0
     @State private var isLoadingEarlier: Bool = false
     @State private var isPrependingEarlier: Bool = false
-    @State private var prependBaseline: PrependScrollBaseline? = nil
+    @State private var pinnedPrependAnchorId: String? = nil
     @State private var prependSettleTask: Task<Void, Never>? = nil
+    @State private var prependAnchor = SHTranscriptPrependAnchorController()
     @State private var scrollGeometryBox = ScrollGeometryBox()
     @State private var scrollToBottomTrigger: Int = 0
     @State private var scrollPosition = ScrollPosition(edge: .bottom)
@@ -190,6 +191,7 @@ public struct SessionDetailView: View {
                             if visibleMessages.isEmpty {
                                 emptyTranscriptView(for: currentSession)
                             } else {
+                                let activeAnchorId = pinnedPrependAnchorId ?? visibleMessages.first?.id
                                 ForEach(visibleMessages) { message in
                                     let pendingState = store.pendingDeliveryState(for: session.id, messageId: message.id)
                                     let suppressedQIdx = activeQuestion?.messageId == message.id ? activeQuestion?.blockIndex : nil
@@ -217,6 +219,14 @@ public struct SessionDetailView: View {
                                         }
                                     )
                                     .equatable()
+                                    .background {
+                                        if message.id == activeAnchorId {
+                                            SHTranscriptAnchorRowProbe(
+                                                messageId: message.id,
+                                                controller: prependAnchor
+                                            )
+                                        }
+                                    }
                                     .id(message.id)
                                 }
                             }
@@ -263,13 +273,16 @@ public struct SessionDetailView: View {
                                 .id("transcript-bottom")
                         }
                         .padding(.horizontal, SHLayout.screenPad)
+                        .background {
+                            SHTranscriptScrollViewProbe(controller: prependAnchor)
+                        }
                         .scrollTargetLayout()
                         .transaction { $0.animation = nil }
                     }
                     .accessibilityIdentifier("transcript.scroll")
                     .scrollPosition($scrollPosition)
                     .defaultScrollAnchor(.bottom, for: .initialOffset)
-                    .defaultScrollAnchor(((isPinnedToBottom || isPrependingEarlier) && !isInteractivePopActive) ? .bottom : nil, for: .sizeChanges)
+                    .defaultScrollAnchor((isPinnedToBottom && !isInteractivePopActive) ? .bottom : nil, for: .sizeChanges)
                     .scrollDismissesKeyboard(.never)
                     .background { SHColor.surfaceCanvas.ignoresSafeArea(.all) }
                     .onScrollPhaseChange { _, newPhase in
@@ -277,7 +290,7 @@ public struct SessionDetailView: View {
                         if newPhase == .interacting && isPrependingEarlier && !isLoadingEarlier {
                             cancelPrependAnchor()
                         } else if newPhase == .idle && isLoadingEarlier && isPrependingEarlier {
-                            prependBaseline = scrollGeometryBox.snapshot()
+                            prependAnchor.refreshBaseline()
                         }
                     }
                     .onScrollGeometryChange(for: ScrollBottomZone.self) { geo in
@@ -323,8 +336,8 @@ public struct SessionDetailView: View {
                     .onScrollGeometryChange(for: CGFloat.self) { geo in
                         isPrependingEarlier ? geo.contentSize.height : 0
                     } action: { _, newHeight in
-                        guard isPrependingEarlier, !userIsDragging, newHeight > 0, let baseline = prependBaseline else { return }
-                        reconcilePrependScrollOffset(afterContentHeight: newHeight, baseline: baseline)
+                        guard isPrependingEarlier, !userIsDragging, newHeight > 0 else { return }
+                        prependAnchor.reconcileIfArmed()
                     }
                     .onAppear {
                         anchorBottomIfNeeded(sessionId: session.id, hasMessages: !messages.isEmpty)
@@ -902,16 +915,7 @@ public struct SessionDetailView: View {
         let needsOvershootSnap: Bool
     }
 
-    private struct PrependScrollBaseline: Equatable, Sendable {
-        let offsetY: CGFloat
-        let contentHeight: CGFloat
-        let containerHeight: CGFloat
-        let topInset: CGFloat
-        let bottomInset: CGFloat
-    }
-
-    /// Reference box updated inside `onScrollGeometryChange` without triggering SwiftUI view diffs,
-    /// so tapping "Load earlier messages" always has the exact pre-prepend scroll offset & height.
+    /// Reference box updated inside `onScrollGeometryChange` without triggering SwiftUI view diffs.
     private final class ScrollGeometryBox {
         var contentHeight: CGFloat = 0
         var containerHeight: CGFloat = 0
@@ -932,16 +936,6 @@ public struct SessionDetailView: View {
             self.topInset = topInset
             self.bottomInset = bottomInset
         }
-
-        func snapshot() -> PrependScrollBaseline {
-            PrependScrollBaseline(
-                offsetY: contentOffsetY,
-                contentHeight: contentHeight,
-                containerHeight: containerHeight,
-                topInset: topInset,
-                bottomInset: bottomInset
-            )
-        }
     }
 
     /// Computes the exact new `contentOffset.y` that keeps every existing message below a
@@ -960,24 +954,27 @@ public struct SessionDetailView: View {
         return min(maxOffsetY, max(minOffsetY, beforeOffsetY + delta))
     }
 
-    private func beginPrependAnchor() {
+    private func beginPrependAnchor(anchorId: String?) {
         prependSettleTask?.cancel()
         prependSettleTask = nil
         isPinnedToBottom = false
-        prependBaseline = scrollGeometryBox.snapshot()
+        pinnedPrependAnchorId = anchorId
         isPrependingEarlier = true
+        prependAnchor.arm(anchorId: anchorId)
     }
 
     private func scheduleEndPrependAnchor() {
         prependSettleTask?.cancel()
         prependSettleTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(320))
+            // Keep the anchor armed briefly after messages arrive so any async images decoding
+            // inside the newly prepended messages above the viewport stay compensated too;
+            // user drag immediately disarms via `onScrollPhaseChange`.
+            try? await Task.sleep(for: .milliseconds(900))
             guard !Task.isCancelled else { return }
-            if let baseline = prependBaseline {
-                reconcilePrependScrollOffset(afterContentHeight: scrollGeometryBox.contentHeight, baseline: baseline)
-            }
+            prependAnchor.reconcileIfArmed()
+            prependAnchor.disarm()
             isPrependingEarlier = false
-            prependBaseline = nil
+            pinnedPrependAnchorId = nil
             prependSettleTask = nil
         }
     }
@@ -985,28 +982,9 @@ public struct SessionDetailView: View {
     private func cancelPrependAnchor() {
         prependSettleTask?.cancel()
         prependSettleTask = nil
+        prependAnchor.disarm()
         isPrependingEarlier = false
-        prependBaseline = nil
-    }
-
-    private func reconcilePrependScrollOffset(afterContentHeight: CGFloat, baseline: PrependScrollBaseline) {
-        guard baseline.contentHeight > 0, afterContentHeight != baseline.contentHeight else { return }
-        let expectedY = Self.preservedOffsetYAfterPrepend(
-            beforeOffsetY: baseline.offsetY,
-            beforeContentHeight: baseline.contentHeight,
-            afterContentHeight: afterContentHeight,
-            containerHeight: max(baseline.containerHeight, scrollGeometryBox.containerHeight),
-            topInset: scrollGeometryBox.topInset,
-            bottomInset: scrollGeometryBox.bottomInset
-        )
-        // Only intervene if SwiftUI's `.defaultScrollAnchor(.bottom, for: .sizeChanges)` did not
-        // already keep the exact offset within 2pt.
-        guard abs(scrollGeometryBox.contentOffsetY - expectedY) > 2 else { return }
-        var t = Transaction()
-        t.disablesAnimations = true
-        withTransaction(t) {
-            scrollPosition.scrollTo(y: expectedY)
-        }
+        pinnedPrependAnchorId = nil
     }
 
     /// Computes both how far the viewport is above the bottom of the transcript and whether
@@ -1084,10 +1062,9 @@ public struct SessionDetailView: View {
             Spacer()
             Button {
                 guard !isLoadingEarlier else { return }
-                // Lock `.defaultScrollAnchor(.bottom, for: .sizeChanges)` + capture exact
-                // pre-prepend offset/height so every message below this button stays at its
-                // exact pixel location while earlier messages insert above it.
-                beginPrependAnchor()
+                // Arm synchronous UIKit UIScrollView prepend anchoring to the exact top existing
+                // message so earlier messages insert silently above without moving anything below.
+                beginPrependAnchor(anchorId: topAnchorId)
                 if hasBufferedEarlier {
                     visibleBlockBudget = visibleBlockBudget >= 500 ? Int.max : visibleBlockBudget + 250
                     scheduleEndPrependAnchor()
@@ -1104,22 +1081,26 @@ public struct SessionDetailView: View {
                 }
             } label: {
                 HStack(spacing: 6) {
-                    if isLoadingEarlier {
-                        SHActivityPulse(tint: SHColor.inkSecondary, size: 14)
-                    } else {
-                        Image(systemName: "arrow.up.circle")
-                            .font(.system(size: 12))
+                    ZStack {
+                        if isLoadingEarlier {
+                            SHActivityPulse(tint: SHColor.inkSecondary, size: 13)
+                        } else {
+                            Image(systemName: "arrow.up.circle")
+                                .font(.system(size: 12))
+                        }
                     }
+                    .frame(width: 14, height: 14)
                     Text(isLoadingEarlier ? "Loading earlier…" : "Load earlier messages")
                         .font(SHTypography.micro.weight(.medium))
                 }
                 .foregroundStyle(SHColor.inkSecondary)
                 .padding(.horizontal, 12)
-                .padding(.vertical, 6)
+                .frame(height: 28)
                 .background(SHColor.surfaceSubtle, in: Capsule())
             }
             .buttonStyle(.plain)
             .disabled(isLoadingEarlier)
+            .accessibilityIdentifier("transcript.loadEarlier")
             Spacer()
         }
     }
@@ -2081,3 +2062,327 @@ private struct ForkDividerView: View {
         .accessibilityIdentifier("thread.forkDivider")
     }
 }
+
+// MARK: - Synchronous UIKit prepend scroll anchor
+
+#if canImport(UIKit)
+/// Pins the enclosing `UIScrollView` to an exact message row's visual Y coordinate while earlier
+/// messages prepend above it. Runs synchronously on `UIScrollView.contentSize` KVO, row layout,
+/// and right before CoreAnimation commits the frame (`CFRunLoopObserver .beforeWaiting`), so
+/// prepended content inserts silently above the viewport with zero downward jump or reflow below.
+@MainActor
+final class SHTranscriptPrependAnchorController {
+    private(set) weak var scrollView: UIScrollView?
+    private weak var anchorView: UIView?
+    private var anchorMessageId: String?
+
+    nonisolated(unsafe) private var contentSizeObservation: NSKeyValueObservation?
+    nonisolated(unsafe) private var beforeWaitingObserver: CFRunLoopObserver?
+
+    private(set) var isArmed: Bool = false
+    private var armedAnchorId: String?
+    private var hasAnchorBaseline: Bool = false
+    private var pinnedViewportOffsetY: CGFloat = 0
+    private var armedAnchorInitialContentY: CGFloat = 0
+    private var armedContentHeight: CGFloat = 0
+    private var armedOffsetY: CGFloat = 0
+    private var isAdjusting: Bool = false
+
+    deinit {
+        contentSizeObservation?.invalidate()
+        if let observer = beforeWaitingObserver {
+            CFRunLoopObserverInvalidate(observer)
+        }
+    }
+
+    func attach(scrollView sv: UIScrollView) {
+        if scrollView === sv { return }
+        contentSizeObservation?.invalidate()
+        scrollView = sv
+        contentSizeObservation = sv.observe(\.contentSize, options: [.new]) { [weak self] _, _ in
+            MainActor.assumeIsolated {
+                self?.reconcileIfArmed()
+            }
+        }
+        if isArmed && armedContentHeight <= 0 {
+            refreshBaseline()
+        }
+    }
+
+    func attach(anchorView view: UIView, messageId: String) {
+        if anchorView !== view || anchorMessageId != messageId {
+            anchorView = view
+            anchorMessageId = messageId
+            if scrollView == nil, let found = Self.findEnclosingScrollView(from: view) {
+                attach(scrollView: found)
+            }
+            if isArmed && messageId == armedAnchorId && !hasAnchorBaseline {
+                refreshBaseline()
+            }
+        }
+        if isArmed && messageId == armedAnchorId {
+            reconcileIfArmed()
+        }
+    }
+
+    func arm(anchorId: String?) {
+        armedAnchorId = anchorId
+        isArmed = true
+        refreshBaseline()
+        installBeforeWaitingObserver()
+    }
+
+    func refreshBaseline() {
+        guard let sv = scrollView else { return }
+        let minY = -sv.adjustedContentInset.top
+        let restingOffsetY = max(minY, sv.contentOffset.y)
+        armedContentHeight = sv.contentSize.height
+        armedOffsetY = restingOffsetY
+        if let anchor = anchorView, anchor.window != nil,
+           let expectedId = armedAnchorId, anchorMessageId == expectedId {
+            let anchorY = anchor.convert(CGPoint.zero, to: sv).y
+            armedAnchorInitialContentY = anchorY
+            pinnedViewportOffsetY = anchorY - restingOffsetY
+            hasAnchorBaseline = true
+        } else {
+            hasAnchorBaseline = false
+        }
+    }
+
+    func disarm() {
+        isArmed = false
+        armedAnchorId = nil
+        hasAnchorBaseline = false
+        removeBeforeWaitingObserver()
+    }
+
+    /// Pure offset calculation shared between live anchoring and unit tests.
+    nonisolated static func targetContentOffsetY(
+        currentAnchorContentY: CGFloat?,
+        armedAnchorInitialContentY: CGFloat,
+        pinnedViewportOffsetY: CGFloat,
+        currentContentHeight: CGFloat,
+        armedContentHeight: CGFloat,
+        armedOffsetY: CGFloat,
+        containerHeight: CGFloat,
+        adjustedTopInset: CGFloat,
+        adjustedBottomInset: CGFloat
+    ) -> CGFloat? {
+        let rawTargetY: CGFloat
+        if let anchorY = currentAnchorContentY {
+            // Exact anchor row coordinate: ignores any concurrent streaming growth below the
+            // viewport (even while the earlier-messages network request is still in flight).
+            let anchorDelta = anchorY - armedAnchorInitialContentY
+            guard abs(anchorDelta) > 0.25 else { return nil }
+            rawTargetY = anchorY - pinnedViewportOffsetY
+        } else {
+            guard armedContentHeight > 0 else { return nil }
+            let heightDelta = currentContentHeight - armedContentHeight
+            guard abs(heightDelta) > 0.25 else { return nil }
+            rawTargetY = armedOffsetY + heightDelta
+        }
+        let minY = -adjustedTopInset
+        let maxY = max(minY, currentContentHeight + adjustedBottomInset - containerHeight)
+        return min(maxY, max(minY, rawTargetY))
+    }
+
+    func reconcileIfArmed() {
+        guard isArmed, !isAdjusting, let sv = scrollView else { return }
+        // Never fight the user's finger or momentum scroll.
+        guard !sv.isTracking, !sv.isDragging, !sv.isDecelerating else { return }
+        guard sv.bounds.height > 0, sv.contentSize.height > 0 else { return }
+
+        let liveAnchorY: CGFloat? = {
+            guard hasAnchorBaseline,
+                  let anchor = anchorView,
+                  anchor.window != nil,
+                  let expectedId = armedAnchorId,
+                  anchorMessageId == expectedId else {
+                return nil
+            }
+            return anchor.convert(CGPoint.zero, to: sv).y
+        }()
+
+        guard let targetY = Self.targetContentOffsetY(
+            currentAnchorContentY: liveAnchorY,
+            armedAnchorInitialContentY: armedAnchorInitialContentY,
+            pinnedViewportOffsetY: pinnedViewportOffsetY,
+            currentContentHeight: sv.contentSize.height,
+            armedContentHeight: armedContentHeight,
+            armedOffsetY: armedOffsetY,
+            containerHeight: sv.bounds.height,
+            adjustedTopInset: sv.adjustedContentInset.top,
+            adjustedBottomInset: sv.adjustedContentInset.bottom
+        ) else {
+            return
+        }
+
+        guard abs(sv.contentOffset.y - targetY) > 0.25 else { return }
+        isAdjusting = true
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        sv.contentOffset = CGPoint(x: sv.contentOffset.x, y: targetY)
+        CATransaction.commit()
+        isAdjusting = false
+    }
+
+    private func installBeforeWaitingObserver() {
+        guard beforeWaitingObserver == nil else { return }
+        // Order 1_999_000 runs right before CoreAnimation's implicit transaction commit (2_000_000)
+        // on the main runloop, guaranteeing zero single-frame flash after SwiftUI lays out prepends.
+        let observer = CFRunLoopObserverCreateWithHandler(
+            kCFAllocatorDefault,
+            CFRunLoopActivity.beforeWaiting.rawValue,
+            true,
+            1_999_000
+        ) { [weak self] _, _ in
+            MainActor.assumeIsolated {
+                self?.reconcileIfArmed()
+            }
+        }
+        if let observer {
+            beforeWaitingObserver = observer
+            CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+        }
+    }
+
+    private func removeBeforeWaitingObserver() {
+        if let observer = beforeWaitingObserver {
+            CFRunLoopObserverInvalidate(observer)
+            beforeWaitingObserver = nil
+        }
+    }
+
+    static func findEnclosingScrollView(from view: UIView) -> UIScrollView? {
+        var cursor = view.superview
+        while let current = cursor {
+            if let sv = current as? UIScrollView {
+                return sv
+            }
+            cursor = current.superview
+        }
+        return nil
+    }
+}
+
+struct SHTranscriptScrollViewProbe: UIViewRepresentable {
+    let controller: SHTranscriptPrependAnchorController
+
+    func makeUIView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        view.controller = controller
+        return view
+    }
+
+    func updateUIView(_ uiView: ProbeView, context: Context) {
+        uiView.controller = controller
+        uiView.attachIfPossible()
+    }
+
+    final class ProbeView: UIView {
+        weak var controller: SHTranscriptPrependAnchorController?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            backgroundColor = .clear
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func didMoveToSuperview() {
+            super.didMoveToSuperview()
+            attachIfPossible()
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            attachIfPossible()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            attachIfPossible()
+            controller?.reconcileIfArmed()
+        }
+
+        func attachIfPossible() {
+            guard let sv = SHTranscriptPrependAnchorController.findEnclosingScrollView(from: self) else { return }
+            controller?.attach(scrollView: sv)
+        }
+    }
+}
+
+struct SHTranscriptAnchorRowProbe: UIViewRepresentable {
+    let messageId: String
+    let controller: SHTranscriptPrependAnchorController
+
+    func makeUIView(context: Context) -> AnchorView {
+        let view = AnchorView()
+        view.messageId = messageId
+        view.controller = controller
+        return view
+    }
+
+    func updateUIView(_ uiView: AnchorView, context: Context) {
+        uiView.messageId = messageId
+        uiView.controller = controller
+        uiView.attachIfPossible()
+    }
+
+    final class AnchorView: UIView {
+        var messageId: String = ""
+        weak var controller: SHTranscriptPrependAnchorController?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            backgroundColor = .clear
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func didMoveToSuperview() {
+            super.didMoveToSuperview()
+            attachIfPossible()
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            attachIfPossible()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            attachIfPossible()
+            controller?.reconcileIfArmed()
+        }
+
+        func attachIfPossible() {
+            guard !messageId.isEmpty else { return }
+            controller?.attach(anchorView: self, messageId: messageId)
+        }
+    }
+}
+#else
+@MainActor
+final class SHTranscriptPrependAnchorController {
+    func arm(anchorId: String?) {}
+    func refreshBaseline() {}
+    func disarm() {}
+    func reconcileIfArmed() {}
+}
+
+private struct SHTranscriptScrollViewProbe: View {
+    let controller: SHTranscriptPrependAnchorController
+    var body: some View { Color.clear }
+}
+
+private struct SHTranscriptAnchorRowProbe: View {
+    let messageId: String
+    let controller: SHTranscriptPrependAnchorController
+    var body: some View { Color.clear }
+}
+#endif
