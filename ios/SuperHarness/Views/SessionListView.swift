@@ -769,7 +769,7 @@ public struct SessionListView: View {
                     .accessibilityIdentifier("machine.notice")
                 }
                 #if canImport(UIKit)
-                if #available(iOS 26.0, *), store.dockHarnesses.count <= 5 {
+                if #available(iOS 26.0, *), store.dockHarnesses.count <= HarnessDockLayout.maxPerRow {
                     SHNativeHarnessTabBarHost(store: store)
                 } else {
                     HarnessSwitcherStrip(store: store)
@@ -1735,6 +1735,26 @@ private struct SHNativeHarnessTabBar: UIViewRepresentable {
 
 // MARK: - Harness Switcher (fixed bottom Liquid Glass dock, matches desktop sidebar)
 
+/// Row layout for the bottom harness dock. Six harnesses stay on one line; from seven on the
+/// dock wraps into the fewest balanced rows (7 = 4 + 3, 8 = 4 + 4, 9 = 5 + 4, …), so a short
+/// last row is centred instead of leaving a lone gauge behind.
+enum HarnessDockLayout {
+    static let maxPerRow = 6
+
+    static func columns(for count: Int) -> Int {
+        let count = max(1, count)
+        let rows = Int((Double(count) / Double(maxPerRow)).rounded(.up))
+        return Int((Double(count) / Double(max(rows, 1))).rounded(.up))
+    }
+
+    /// Number of gauges in each row, e.g. 7 → [4, 3], 8 → [4, 4], 12 → [6, 6].
+    static func rowCounts(for count: Int) -> [Int] {
+        guard count > 0 else { return [] }
+        let columns = columns(for: count)
+        return stride(from: 0, to: count, by: columns).map { min(columns, count - $0) }
+    }
+}
+
 private struct HarnessSwitcherStrip: View {
     @Bindable var store: AppStore
 
@@ -1756,21 +1776,20 @@ private struct HarnessSwitcherStrip: View {
     private static let cellSpacing: CGFloat = 4
     private static let stripPadding: CGFloat = 6
     private static let cellDiameter: CGFloat = 52
-    /// At most five gauges per row. With more harnesses the dock wraps onto rows of even
-    /// length, a short last row centred, like the desktop dock (7 = 4 + 3). There is no "All"
-    /// gauge: with no harness selected every harness is shown, and tapping the selected gauge
-    /// deselects it.
-    private static let maxPerRow = 5
+    /// Up to six gauges stay on one line. With more harnesses the dock wraps onto rows of
+    /// even length, a short last row centred, like the desktop dock (7 = 4 + 3). There is no
+    /// "All" gauge: with no harness selected every harness is shown, and tapping the selected
+    /// gauge deselects it.
+    private static let maxPerRow = HarnessDockLayout.maxPerRow
     private static let stripSpace = "harnessStrip"
 
     private var totalSlots: Int {
         max(1, store.dockHarnesses.count)
     }
 
-    /// Gauges per row: all on one row up to five, otherwise spread evenly over the fewest rows.
+    /// Gauges per row: all on one row up to six, otherwise spread evenly over the fewest rows.
     private var columns: Int {
-        let rows = Int((Double(totalSlots) / Double(Self.maxPerRow)).rounded(.up))
-        return Int((Double(totalSlots) / Double(max(rows, 1))).rounded(.up))
+        HarnessDockLayout.columns(for: totalSlots)
     }
 
     /// The docked harnesses split into rows.
@@ -1872,8 +1891,8 @@ private struct HarnessSwitcherStrip: View {
     }
 
     var body: some View {
-        // The pill dock for more than five harnesses (iOS's own tab bar handles five or fewer):
-        // centred rows of at most five gauges. The drag coordinate space is the padded grid
+        // The pill dock for more than six harnesses (iOS's own tab bar handles six or fewer):
+        // balanced centred rows (7 = 4 + 3). The drag coordinate space is the padded grid
         // itself, so a dragged gauge's position maps straight to a slot.
         chipsGrid
             .padding(.horizontal, Self.stripPadding)

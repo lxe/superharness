@@ -525,6 +525,23 @@ final class TailcatTransportTests: XCTestCase {
         ))
     }
 
+    func testHarnessDockLayoutKeepsSixInLineAndSplitsSevenEvenly() {
+        // Up to six harnesses stay on one line.
+        for count in 1...6 {
+            XCTAssertEqual(HarnessDockLayout.columns(for: count), count)
+            XCTAssertEqual(HarnessDockLayout.rowCounts(for: count), [count])
+        }
+
+        // Seven wraps into two balanced rows, never 6 + 1.
+        XCTAssertEqual(HarnessDockLayout.columns(for: 7), 4)
+        XCTAssertEqual(HarnessDockLayout.rowCounts(for: 7), [4, 3])
+        XCTAssertEqual(HarnessDockLayout.rowCounts(for: 8), [4, 4])
+        XCTAssertEqual(HarnessDockLayout.rowCounts(for: 9), [5, 4])
+        XCTAssertEqual(HarnessDockLayout.rowCounts(for: 12), [6, 6])
+
+        XCTAssertEqual(HarnessDockLayout.rowCounts(for: 0), [])
+    }
+
     func testPreservedOffsetYAfterPrependKeepsExistingMessagesInPlace() {
         // Normal scrollable thread: sitting near top (offsetY=12), content grows from 2000 -> 5200 (+3200)
         let kept = SessionDetailView.preservedOffsetYAfterPrepend(
