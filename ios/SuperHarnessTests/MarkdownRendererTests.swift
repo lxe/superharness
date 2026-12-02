@@ -326,5 +326,43 @@ final class MarkdownRendererTests: XCTestCase {
         )
         try snapshot(threeCol, width: 393, filename: "table-3col.png")
     }
+
+    @MainActor
+    func testRenderLightboxChromePreviewWhenEnvSet() throws {
+        guard let outDir = ProcessInfo.processInfo.environment["SH_RENDER_LIGHTBOX_PREVIEW_DIR"], !outDir.isEmpty else {
+            return
+        }
+        try FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+
+        // Create a bright white top + dark bottom test image (like the user's Porkbun screenshot)
+        let imgSize = CGSize(width: 400, height: 800)
+        let img = UIGraphicsImageRenderer(size: imgSize).image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 400, height: 380))
+            UIColor(white: 0.12, alpha: 1).setFill()
+            ctx.fill(CGRect(x: 0, y: 380, width: 400, height: 420))
+        }
+        let png = try XCTUnwrap(img.pngData())
+        let dataUrl = "data:image/png;base64,\(png.base64EncodedString())"
+        let payload = LightboxPayload(title: "Attached image", dataUrl: dataUrl, path: nil)
+
+        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else {
+            XCTFail("No UIWindowScene available in Simulator")
+            return
+        }
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: ImageLightboxView(payload: payload).environment(\.colorScheme, .dark))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+
+        let renderer = UIGraphicsImageRenderer(bounds: window.bounds)
+        let shot = renderer.image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        let outData = try XCTUnwrap(shot.pngData())
+        try outData.write(to: URL(fileURLWithPath: outDir).appendingPathComponent("lightbox-chrome.png"))
+        window.isHidden = true
+    }
     #endif
 }

@@ -806,47 +806,91 @@ public struct ImageLightboxView: View {
     }
 
     public var body: some View {
-        ZStack {
-            Color.black
-                .ignoresSafeArea()
+        NavigationStack {
+            ZStack {
+                Color.black
+                    .ignoresSafeArea()
 
-            #if canImport(UIKit)
-            if let displayImage {
-                SHZoomableImageView(
-                    image: displayImage,
-                    onSingleTap: {
+                #if canImport(UIKit)
+                if let displayImage {
+                    SHZoomableImageView(
+                        image: displayImage,
+                        onSingleTap: {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showChrome.toggle()
+                            }
+                        }
+                    )
+                    .ignoresSafeArea()
+                    .accessibilityIdentifier("lightbox.image")
+                } else if isLoadingRemote || !loadFailed {
+                    SHActivityPulse(tint: SHColor.inkPrimary, size: 22)
+                } else {
+                    VStack(spacing: 10) {
+                        Image(systemName: "photo")
+                            .font(.system(size: 36))
+                            .foregroundStyle(SHColor.inkMuted)
+                        Text(payload.path ?? payload.title)
+                            .font(SHTypography.monoSmall)
+                            .foregroundStyle(SHColor.inkMuted)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal)
+                    }
+                    .onTapGesture {
                         withAnimation(.easeInOut(duration: 0.2)) {
                             showChrome.toggle()
                         }
                     }
-                )
-                .ignoresSafeArea()
-                .accessibilityIdentifier("lightbox.image")
-            } else if isLoadingRemote || !loadFailed {
-                SHActivityPulse(tint: SHColor.inkPrimary, size: 22)
-            } else {
-                VStack(spacing: 10) {
-                    Image(systemName: "photo")
-                        .font(.system(size: 36))
-                        .foregroundStyle(SHColor.inkMuted)
-                    Text(payload.path ?? payload.title)
-                        .font(SHTypography.monoSmall)
-                        .foregroundStyle(SHColor.inkMuted)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal)
                 }
-                .onTapGesture {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        showChrome.toggle()
-                    }
+                #endif
+            }
+            .overlay(alignment: .top) {
+                if showChrome {
+                    LinearGradient(
+                        colors: [Color.black.opacity(0.68), Color.black.opacity(0.28), Color.clear],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 112)
+                    .ignoresSafeArea(edges: .top)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
                 }
             }
-            #endif
-        }
-        .overlay(alignment: .top) {
-            if showChrome {
-                chromeHeader
-                    .transition(.opacity)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.hidden, for: .navigationBar)
+            .toolbarColorScheme(.dark, for: .navigationBar)
+            .toolbarVisibility(showChrome ? .visible : .hidden, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .accessibilityLabel("Close")
+                    .accessibilityIdentifier("lightbox.close")
+                }
+
+                ToolbarItem(placement: .principal) {
+                    Text(payload.title)
+                        .font(SHTypography.label)
+                        .foregroundStyle(SHColor.inkPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .shadow(color: Color.black.opacity(0.55), radius: 3, y: 1)
+                        .accessibilityIdentifier("lightbox.title")
+                }
+
+                if let shareFileURL {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        ShareLink(item: shareFileURL) {
+                            Image(systemName: "square.and.arrow.up")
+                        }
+                        .accessibilityLabel("Share")
+                        .accessibilityIdentifier("lightbox.share")
+                    }
+                }
             }
         }
         .statusBarHidden(!showChrome)
@@ -889,62 +933,6 @@ public struct ImageLightboxView: View {
             }
             tempURLsToCleanup.removeAll()
         }
-    }
-
-    private var chromeHeader: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: SHSpacing.md) {
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(SHColor.inkPrimary)
-                        .frame(width: SHLayout.controlSize, height: SHLayout.controlSize)
-                        .shGlassSurface(in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Close")
-                .accessibilityIdentifier("lightbox.close")
-
-                Text(payload.title)
-                    .font(SHTypography.label)
-                    .foregroundStyle(SHColor.inkPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: .infinity)
-                    .accessibilityIdentifier("lightbox.title")
-
-                if let shareFileURL {
-                    ShareLink(item: shareFileURL) {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(SHColor.inkPrimary)
-                            .frame(width: SHLayout.controlSize, height: SHLayout.controlSize)
-                            .shGlassSurface(in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Share")
-                    .accessibilityIdentifier("lightbox.share")
-                } else {
-                    Color.clear
-                        .frame(width: SHLayout.controlSize, height: SHLayout.controlSize)
-                }
-            }
-            .padding(.horizontal, SHSpacing.lg)
-            .padding(.top, SHSpacing.sm)
-            .padding(.bottom, SHSpacing.md)
-        }
-        .background(
-            LinearGradient(
-                colors: [Color.black.opacity(0.68), Color.black.opacity(0.28), Color.clear],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .ignoresSafeArea(edges: .top)
-        )
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("lightbox.chrome")
     }
 }
 
