@@ -3,14 +3,43 @@ import Network
 import Observation
 import SwiftUI
 
+private struct NetworkPathSignature: Equatable, Sendable {
+    let status: NWPath.Status
+    let interfaces: [String]
+    let isExpensive: Bool
+    let isConstrained: Bool
+
+    init(_ path: NWPath) {
+        self.status = path.status
+        self.interfaces = path.availableInterfaces
+            .map { "\($0.name):\($0.type)" }
+            .sorted()
+        self.isExpensive = path.isExpensive
+        self.isConstrained = path.isConstrained
+    }
+}
+
 private final class NetworkPathWatcher: @unchecked Sendable {
     private let monitor = NWPathMonitor()
     private let queue = DispatchQueue(label: "com.lxe.superharness.network-path")
+    private let lock = NSLock()
+    private var lastSignature: NetworkPathSignature?
 
-    init(onSatisfied: @escaping @Sendable () -> Void) {
-        monitor.pathUpdateHandler = { path in
-            if path.status == .satisfied {
-                onSatisfied()
+    /// Fires whenever the active network path meaningfully changes (including VPN `utun`
+    /// interfaces such as Tailscale coming up or going down while Wi-Fi/Cellular stay satisfied).
+    init(onSatisfiedChange: @escaping @Sendable () -> Void) {
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let next = NetworkPathSignature(path)
+            self.lock.lock()
+            let previous = self.lastSignature
+            self.lastSignature = next
+            self.lock.unlock()
+
+            // Skip the initial snapshot on monitor startup and ignore duplicate identical updates.
+            guard let previous, previous != next else { return }
+            if next.status == .satisfied {
+                onSatisfiedChange()
             }
         }
         monitor.start(queue: queue)
@@ -271,6 +300,11 @@ public final class AppStore {
     /// True when the most recent failure that moved health to `.offline` was a request timeout
     /// (as opposed to a dropped connection / unreachable socket).
     private var lastOfflineErrorWasTimeout: Bool = false
+    /// True when the most recent offline failure was `URLError.cannotConnectToHost` (-1004),
+    /// e.g. a dead/obsolete local Tailcat loopback listener or refused Tailscale socket.
+    private var lastOfflineErrorWasConnectionRefused: Bool = false
+    /// Count of consecutive auto-reconnect attempts for bounded exponential backoff.
+    private var autoReconnectAttempt: Int = 0
     /// Last time `refreshHarnessUpdateJobs()` ran, to avoid redundant fetches during flaky SSE reconnects.
     private var lastHarnessUpdateJobsFetchAt: Date = .distantPast
     /// True when measured host latency indicates a high-RTT / congested network (e.g. plane Wi-Fi).
@@ -311,10 +345,18 @@ public final class AppStore {
     public var activeMachine: PairedMachine? { machines.first { $0.id == activeMachineId } }
     /// Negotiated transport for the active machine (`tailscale`, `tailcat`, or `lan`).
     public private(set) var activeTransport: MobileTransport = .tailcat
-    @ObservationIgnored private var tailcatProxy: TailcatLoopbackProxy?
+    @ObservationIgnored private var tailcatProxy: (any TailcatProxyProtocol)?
+    @ObservationIgnored private var currentLiveClientBaseURL: URL?
     @ObservationIgnored private var didInitialTransportNegotiation = false
     @ObservationIgnored private var wasInBackground = false
     @ObservationIgnored private var isReconnectingTransport = false
+    @ObservationIgnored private var isProbingTailscaleUpgrade = false
+    @ObservationIgnored private var lastTailscaleProbeAt: Date = .distantPast
+    @ObservationIgnored private var tailscaleUpgradeTask: Task<Void, Never>?
+    @ObservationIgnored private var networkPathDebounceTask: Task<Void, Never>?
+    static let tailscaleUpgradeMonitorInterval: Duration = .seconds(60)
+    static let tailscaleProbeMinInterval: TimeInterval = 4.0
+    static let networkPathDebounceDelay: Duration = .milliseconds(300)
 
     /// True on cold launch before `bootstrap()` has negotiated Tailscale vs Tailcat transport
     /// and pointed `client` at the live endpoint. Requests fired before this completes would hit
@@ -554,6 +596,10 @@ public final class AppStore {
     public private(set) var pinnedOrder: [String] = []
     private let snapshotFileURL: URL?
     private let clientFactory: (@MainActor (PairedMachine, String) -> SuperHarnessClientProtocol)?
+    private let transportProbeService: PairingServiceProtocol?
+    private let tailcatProxyFactory: (@Sendable (String, UInt16) -> any TailcatProxyProtocol)?
+    private let liveClientBuilder: (@MainActor (URL, String, MobileTransport) -> SuperHarnessClientProtocol)?
+    private let tailscaleUpgradeMonitorIntervalNs: UInt64?
     @ObservationIgnored private var machineCacheById: [String: MachineRuntimeCache] = [:]
     @ObservationIgnored private var machineSwitchGeneration: UInt64 = 0
     private static let maxCachedTranscriptsPerMachine = 24
@@ -571,12 +617,20 @@ public final class AppStore {
         reconnectIntervalNs: UInt64 = 2_000_000_000,
         snapshotFileURL: URL? = nil,
         pairingService: PairingServiceProtocol? = nil,
-        clientFactory: (@MainActor (PairedMachine, String) -> SuperHarnessClientProtocol)? = nil
+        clientFactory: (@MainActor (PairedMachine, String) -> SuperHarnessClientProtocol)? = nil,
+        transportProbeService: PairingServiceProtocol? = nil,
+        tailcatProxyFactory: (@Sendable (String, UInt16) -> any TailcatProxyProtocol)? = nil,
+        liveClientBuilder: (@MainActor (URL, String, MobileTransport) -> SuperHarnessClientProtocol)? = nil,
+        tailscaleUpgradeMonitorIntervalNs: UInt64? = nil
     ) {
         self.keychain = keychain
         self.defaults = defaults
         self.reconnectIntervalNs = reconnectIntervalNs
         self.clientFactory = clientFactory
+        self.transportProbeService = transportProbeService
+        self.tailcatProxyFactory = tailcatProxyFactory
+        self.liveClientBuilder = liveClientBuilder
+        self.tailscaleUpgradeMonitorIntervalNs = tailscaleUpgradeMonitorIntervalNs
         let mockPairing = environment["SH_MOCK_PAIRING"] != nil
         self.usesMockPairing = mockPairing
         self.pairingService = pairingService ?? (mockPairing ? MockPairingService() : HTTPPairingService())
@@ -751,7 +805,10 @@ public final class AppStore {
             }
         } else if resolvedMode == .live, !savedHost.isEmpty, !savedToken.isEmpty,
                   let url = try? LiveSuperHarnessClient.normalizeBaseURL(savedHost) {
-            self.client = LiveSuperHarnessClient(baseURL: url, token: savedToken)
+            let resolvedTransport = MobileTransport.classify(url: url)
+            self.client = liveClientBuilder?(url, savedToken, resolvedTransport)
+                ?? LiveSuperHarnessClient(baseURL: url, token: savedToken, transport: resolvedTransport)
+            self.currentLiveClientBaseURL = url
             self.connectionHealth = .connecting
         } else if resolvedMode == .live {
             // Not paired yet: the pairing screen shows and nothing is fetched. The stand-in
@@ -764,7 +821,8 @@ public final class AppStore {
             self.connectionHealth = .demo
         }
 
-        self.snapshotFileURL = snapshotFileURL ?? (client == nil && clientFactory == nil ? MobileSnapshotDiskStore.defaultFileURL : nil)
+        let isRealRuntime = client == nil && clientFactory == nil && liveClientBuilder == nil
+        self.snapshotFileURL = snapshotFileURL ?? (isRealRuntime ? MobileSnapshotDiskStore.defaultFileURL : nil)
 
         // Hydrate synchronously from on-disk Caches snapshot for instant zero-skeleton cold launch.
         // Always scrub stale running/isWorking flags from cached disk data so reopening after idle
@@ -774,11 +832,11 @@ public final class AppStore {
         }
 
         // Only start NWPathMonitor in real app runtime (keep unit tests deterministic when client is injected)
-        if client == nil && clientFactory == nil {
+        if isRealRuntime {
             enableDraftPersistence()
             self.pathWatcher = NetworkPathWatcher { [weak self] in
                 Task { @MainActor [weak self] in
-                    self?.triggerImmediateReconnectIfOffline()
+                    self?.handleNetworkPathChanged()
                 }
             }
         }
@@ -1090,7 +1148,7 @@ public final class AppStore {
            let machine = activeMachine, !bearerToken.isEmpty {
             didInitialTransportNegotiation = true
             isReconnectingTransport = true
-            await configureLiveTransport(for: machine, token: bearerToken, generation: generation)
+            _ = await configureLiveTransport(for: machine, token: bearerToken, generation: generation)
             guard machineSwitchGeneration == generation else { return }
             isReconnectingTransport = false
         }
@@ -1103,6 +1161,8 @@ public final class AppStore {
             lastHostRoundTripSeconds = Date().timeIntervalSince(fetchStart)
             consecutiveNetworkTimeouts = 0
             lastOfflineErrorWasTimeout = false
+            lastOfflineErrorWasConnectionRefused = false
+            autoReconnectAttempt = 0
             applyBootstrap(payload)
             syncTransportFromBootstrap(payload)
             hasBootstrapped = true
@@ -1118,6 +1178,9 @@ public final class AppStore {
             stopAutoReconnectLoop()
             if !quiet || sseTask == nil {
                 startEventStream()
+            }
+            if connectionMode == .live {
+                startTailscaleUpgradeMonitorIfNeeded()
             }
             if let sid = selectedSessionId {
                 let shouldReloadSelected = !quiet || detailRoute == .session(sid) || transcriptsBySessionId[sid] == nil
@@ -1141,7 +1204,9 @@ public final class AppStore {
             }
             reportError(error)
             if connectionMode == .live, !hostAnsweredBadly(error, during: "bootstrap") {
-                let isTimeout = (error as? URLError)?.code == .timedOut
+                let urlCode = (error as? URLError)?.code
+                let isTimeout = urlCode == .timedOut
+                let isConnectionRefused = urlCode == .cannotConnectToHost
                 if isTimeout {
                     consecutiveNetworkTimeouts += 1
                     lastOfflineErrorWasTimeout = true
@@ -1149,6 +1214,7 @@ public final class AppStore {
                     consecutiveNetworkTimeouts = 0
                     lastOfflineErrorWasTimeout = false
                 }
+                lastOfflineErrorWasConnectionRefused = isConnectionRefused
                 healthChangeSource = "bootstrap-fail"
                 connectionHealth = .offline(error.localizedDescription)
                 if sseTask == nil {
@@ -1167,6 +1233,23 @@ public final class AppStore {
         let generation = machineSwitchGeneration
         isRefreshing = true
         lastError = nil
+        if connectionMode == .live,
+           case .offline = connectionHealth,
+           !hasInjectedClient,
+           !isReconnectingTransport,
+           let machine = activeMachine,
+           !bearerToken.isEmpty {
+            isReconnectingTransport = true
+            stopEventStreamKeepReconnectLoop()
+            _ = await configureLiveTransport(
+                for: machine,
+                token: bearerToken,
+                generation: generation,
+                forceRecreateTailcatListener: lastOfflineErrorWasConnectionRefused
+            )
+            guard machineSwitchGeneration == generation else { return }
+            isReconnectingTransport = false
+        }
         do {
             let fetchStart = Date()
             let payload = try await client.fetchBootstrap()
@@ -1174,7 +1257,10 @@ public final class AppStore {
             lastHostRoundTripSeconds = Date().timeIntervalSince(fetchStart)
             consecutiveNetworkTimeouts = 0
             lastOfflineErrorWasTimeout = false
+            lastOfflineErrorWasConnectionRefused = false
+            autoReconnectAttempt = 0
             applyBootstrap(payload)
+            syncTransportFromBootstrap(payload)
             hasBootstrapped = true
             lastError = nil
             if let sid = selectedSessionId {
@@ -1191,6 +1277,12 @@ public final class AppStore {
                 if sseTask == nil {
                     startEventStream()
                 }
+                startTailscaleUpgradeMonitorIfNeeded()
+                if activeTransport != .tailscale {
+                    Task { [weak self] in
+                        _ = await self?.probeAndPromoteToTailscaleIfNeeded(reason: "manual-refresh", force: true)
+                    }
+                }
             }
         } catch {
             guard machineSwitchGeneration == generation else { return }
@@ -1200,7 +1292,9 @@ public final class AppStore {
             }
             reportError(error)
             if connectionMode == .live, !hostAnsweredBadly(error, during: "refresh") {
-                let isTimeout = (error as? URLError)?.code == .timedOut
+                let urlCode = (error as? URLError)?.code
+                let isTimeout = urlCode == .timedOut
+                let isConnectionRefused = urlCode == .cannotConnectToHost
                 if isTimeout {
                     consecutiveNetworkTimeouts += 1
                     lastOfflineErrorWasTimeout = true
@@ -1208,6 +1302,7 @@ public final class AppStore {
                     consecutiveNetworkTimeouts = 0
                     lastOfflineErrorWasTimeout = false
                 }
+                lastOfflineErrorWasConnectionRefused = isConnectionRefused
                 healthChangeSource = "refresh-fail"
                 connectionHealth = .offline(error.localizedDescription)
                 startAutoReconnectLoop()
@@ -1240,7 +1335,10 @@ public final class AppStore {
             lastHostRoundTripSeconds = Date().timeIntervalSince(fetchStart)
             consecutiveNetworkTimeouts = 0
             lastOfflineErrorWasTimeout = false
+            lastOfflineErrorWasConnectionRefused = false
+            autoReconnectAttempt = 0
             applyBootstrap(payload, stageWhileFrozen: true)
+            syncTransportFromBootstrap(payload)
             hasBootstrapped = true
             lastHostFetchOkAt = Date()
             // The host answered: that is connected, before the open thread finishes reloading.
@@ -1248,6 +1346,7 @@ public final class AppStore {
                 healthChangeSource = "resync-ok"
                 connectionHealth = .connected
                 stopAutoReconnectLoop()
+                startTailscaleUpgradeMonitorIfNeeded()
             }
             lastError = nil
             if isSceneActive { thawList() }
@@ -1261,9 +1360,10 @@ public final class AppStore {
             if handleAuthFailure(error) { return }
             if isSceneActive { thawList() }
             if connectionMode == .live, !hostAnsweredBadly(error, during: "resync") {
-                let isRetryable = LiveSuperHarnessClient.isRetryableTransportError(error)
-                let isTimeout = (error as? URLError)?.code == .timedOut
-                if isRetryable {
+                let urlCode = (error as? URLError)?.code
+                let isTimeout = urlCode == .timedOut
+                let isConnectionRefused = urlCode == .cannotConnectToHost
+                if isTimeout {
                     consecutiveNetworkTimeouts += 1
                 } else {
                     consecutiveNetworkTimeouts = 0
@@ -1271,14 +1371,17 @@ public final class AppStore {
                 // If the live SSE stream is currently up and this was a single transient
                 // timeout on a slow link (e.g. plane Wi-Fi), stay connected instead of
                 // flashing Offline and triggering an unnecessary tunnel tear-down.
+                // Never suppress connection-refused (-1004) or host-unreachable errors:
+                // those indicate a dead local Tailcat listener or dropped VPN route.
                 if connectionHealth == .connected,
                    streamConnectedAt != nil,
-                   isRetryable,
+                   isTimeout,
                    consecutiveNetworkTimeouts < 2 {
                     clientLog("resync transient failure (\(consecutiveNetworkTimeouts)): \(error.localizedDescription)")
                     return
                 }
                 lastOfflineErrorWasTimeout = isTimeout
+                lastOfflineErrorWasConnectionRefused = isConnectionRefused
                 healthChangeSource = "resync-fail"
                 connectionHealth = .offline(error.localizedDescription)
                 startAutoReconnectLoop()
@@ -1304,6 +1407,9 @@ public final class AppStore {
                 persistSnapshotNow()
             }
             stopAutoReconnectLoop()
+            stopTailscaleUpgradeMonitor()
+            networkPathDebounceTask?.cancel()
+            networkPathDebounceTask = nil
             freezeList()
         case .inactive:
             break
@@ -1316,29 +1422,60 @@ public final class AppStore {
         isSceneActive = true
         let resumedFromBackground = wasInBackground
         wasInBackground = false
+        autoReconnectAttempt = 0
         startListThawTimeout()
+        let generation = machineSwitchGeneration
         if connectionMode == .live {
-            // Re-establish Tailcat cleanly ONLY when waking from a real background suspension
-            // (never during initial cold-launch bootstrap or transient .inactive dips), and finish
-            // reconnecting BEFORE resync/SSE fire so in-flight requests aren't killed mid-flight.
-            if resumedFromBackground, !isBootstrapping, let proxy = tailcatProxy {
-                isReconnectingTransport = true
-                stopEventStream()
-                await proxy.reconnect()
-                isReconnectingTransport = false
-            }
             if !hasBootstrapped {
                 thawList()
                 await bootstrap(quiet: !sessions.isEmpty)
             } else if !isBootstrapping {
+                if resumedFromBackground, !hasInjectedClient,
+                   let machine = activeMachine, !bearerToken.isEmpty {
+                    if activeTransport != .tailscale || tailcatProxy != nil || connectionHealth != .connected {
+                        // On real foreground wake when on Tailcat/LAN or offline:
+                        // 1. Re-probe Tailscale FIRST so turning Tailscale on while backgrounded
+                        //    immediately promotes to direct Tailscale without reopening the app.
+                        // 2. If Tailscale is still unavailable and Tailcat is used, recreate the
+                        //    local NWListener + TailcatClient and point `client` at the fresh port
+                        //    so OS-reclaimed loopback ports never cause -1004 connection refused.
+                        isReconnectingTransport = true
+                        stopEventStreamKeepReconnectLoop()
+                        _ = await configureLiveTransport(
+                            for: machine,
+                            token: bearerToken,
+                            generation: generation,
+                            forceRecreateTailcatListener: true
+                        )
+                        guard machineSwitchGeneration == generation else { return }
+                        isReconnectingTransport = false
+                    }
+                } else if !resumedFromBackground, activeTransport != .tailscale {
+                    // Returning from .inactive (e.g. Control Center / VPN toggle):
+                    // non-disruptively upgrade to Tailscale if it just became reachable.
+                    _ = await probeAndPromoteToTailscaleIfNeeded(reason: "scene-active", force: true)
+                    guard machineSwitchGeneration == generation else { return }
+                }
+
                 await resync()
-                if sseTask == nil {
+                guard machineSwitchGeneration == generation else { return }
+                if connectionHealth == .connected, sseTask == nil {
                     startEventStream()
+                }
+                // If we woke up on Tailscale and resync failed (e.g. Tailscale dropped while
+                // backgrounded), immediately renegotiate transport to fall back to Tailcat.
+                if case .offline = connectionHealth, !hasInjectedClient {
+                    await attemptAutoReconnect(reason: "foreground-fallback", forceTransportRenegotiation: true)
+                    guard machineSwitchGeneration == generation else { return }
+                    if connectionHealth == .connected, sseTask == nil {
+                        startEventStream()
+                    }
                 }
             }
             // A resync that was skipped (one already running) or failed must not leave the
             // app offline with nothing retrying.
             if connectionHealth != .connected && !isBootstrapping { startAutoReconnectLoop() }
+            if connectionHealth == .connected { startTailscaleUpgradeMonitorIfNeeded() }
         } else if hasBootstrapped {
             await resync()
         }
@@ -1368,7 +1505,7 @@ public final class AppStore {
         }
     }
 
-    public func stopEventStream() {
+    private func stopEventStreamKeepReconnectLoop() {
         sseTask?.cancel()
         sseTask = nil
         listFlushTask?.cancel()
@@ -1379,7 +1516,6 @@ public final class AppStore {
         stagedBootstrap = nil
         listInboxOldestAt = nil
         isListFrozen = false
-        stopAutoReconnectLoop()
         prefetchTask?.cancel()
         prefetchTask = nil
         for task in transcriptFallbackTasks.values {
@@ -1388,11 +1524,20 @@ public final class AppStore {
         transcriptFallbackTasks.removeAll()
     }
 
+    public func stopEventStream() {
+        stopEventStreamKeepReconnectLoop()
+        stopAutoReconnectLoop()
+        stopTailscaleUpgradeMonitor()
+        networkPathDebounceTask?.cancel()
+        networkPathDebounceTask = nil
+    }
+
     private func healthDidChange(from old: ConnectionHealth) {
         let source = healthChangeSource
         healthChangeSource = "?"
         switch connectionHealth {
         case .offline:
+            stopTailscaleUpgradeMonitor()
             if offlineSince == nil {
                 offlineSince = Date()
                 offlineConfirmTask?.cancel()
@@ -1407,6 +1552,8 @@ public final class AppStore {
             offlineConfirmTask?.cancel()
             offlineConfirmTask = nil
             if isOfflineConfirmed { isOfflineConfirmed = false }
+            autoReconnectAttempt = 0
+            lastOfflineErrorWasConnectionRefused = false
         case .connecting:
             break
         }
@@ -1461,11 +1608,22 @@ public final class AppStore {
         return true
     }
 
+    /// Bounded exponential backoff for offline retries: `base * 2^attempt` capped at 30s
+    /// (or `base` if a test specifies a larger base interval).
+    nonisolated static func autoReconnectDelayNs(baseIntervalNs: UInt64, attempt: Int) -> UInt64 {
+        let clampedAttempt = max(0, min(attempt, 4))
+        let multiplier = UInt64(1 << clampedAttempt)
+        let cap = max(baseIntervalNs, 30_000_000_000)
+        let scaled = baseIntervalNs.multipliedReportingOverflow(by: multiplier)
+        if scaled.overflow { return cap }
+        return min(scaled.partialValue, cap)
+    }
+
     private func startAutoReconnectLoop() {
         guard connectionMode == .live, isSceneActive, connectionHealth != .connected else { return }
         guard autoReconnectTask == nil else { return }
 
-        let interval = reconnectIntervalNs
+        let baseInterval = reconnectIntervalNs
         clientLog("reconnect loop start")
         let loopId = UUID()
         autoReconnectLoopId = loopId
@@ -1484,14 +1642,19 @@ public final class AppStore {
                       self.connectionHealth != .connected else {
                     break
                 }
-                try? await Task.sleep(nanoseconds: interval)
+                let delay = Self.autoReconnectDelayNs(
+                    baseIntervalNs: baseInterval,
+                    attempt: self.autoReconnectAttempt
+                )
+                try? await Task.sleep(nanoseconds: delay)
                 guard !Task.isCancelled else { break }
                 guard self.connectionMode == .live,
                       self.isSceneActive,
                       self.connectionHealth != .connected else {
                     break
                 }
-                await self.attemptAutoReconnect()
+                self.autoReconnectAttempt = min(self.autoReconnectAttempt + 1, 10)
+                await self.attemptAutoReconnect(reason: "timer")
                 if self.connectionHealth == .connected {
                     break
                 }
@@ -1505,22 +1668,116 @@ public final class AppStore {
         autoReconnectLoopId = nil
     }
 
-    private func attemptAutoReconnect() async {
+    private func attemptAutoReconnect(
+        reason: String = "timer",
+        forceTransportRenegotiation: Bool = false
+    ) async {
         guard connectionMode == .live, isSceneActive, connectionHealth != .connected,
               !needsInitialTransportNegotiation, !isBootstrapping, !isReconnectingTransport else { return }
-        // On slow networks (plane Wi-Fi / high-RTT DERP), tearing down and rebuilding the
-        // Tailcat DERP + WireGuard tunnel on the very first timeout wastes several seconds and
-        // disrupts an otherwise valid tunnel. Retry once over the live tunnel before rebuilding it.
-        let shouldRebuildTunnel = !lastOfflineErrorWasTimeout || consecutiveNetworkTimeouts >= 2
-        if let proxy = tailcatProxy, case .offline = connectionHealth, shouldRebuildTunnel {
+        let generation = machineSwitchGeneration
+
+        let listenerHealthy: Bool
+        if let proxy = tailcatProxy {
+            listenerHealthy = await proxy.isListenerHealthy
+            guard machineSwitchGeneration == generation else { return }
+        } else {
+            listenerHealthy = true
+        }
+
+        // On slow networks (plane Wi-Fi / high-RTT DERP), avoid tearing down an existing
+        // healthy Tailcat tunnel on a single transient timeout; retry once before rebuilding.
+        // Connection refused (-1004), a dead/obsolete local listener, non-timeout errors,
+        // network/foreground triggers, or >=2 timeouts ALWAYS re-negotiate transport:
+        // probing Tailscale candidates first and recreating the Tailcat listener if needed.
+        let shouldRenegotiate = forceTransportRenegotiation
+            || lastOfflineErrorWasConnectionRefused
+            || !listenerHealthy
+            || !lastOfflineErrorWasTimeout
+            || consecutiveNetworkTimeouts >= 2
+            || activeTransport != .tailcat
+
+        if shouldRenegotiate, !hasInjectedClient,
+           let machine = activeMachine, !bearerToken.isEmpty {
             isReconnectingTransport = true
-            await proxy.reconnect()
+            stopEventStreamKeepReconnectLoop()
+            let forceRecreateListener = forceTransportRenegotiation
+                || lastOfflineErrorWasConnectionRefused
+                || !listenerHealthy
+                || (tailcatProxy != nil && (!lastOfflineErrorWasTimeout || consecutiveNetworkTimeouts >= 2))
+            _ = await configureLiveTransport(
+                for: machine,
+                token: bearerToken,
+                generation: generation,
+                forceRecreateTailcatListener: forceRecreateListener
+            )
+            guard machineSwitchGeneration == generation else { return }
             isReconnectingTransport = false
         }
+
         if !hasBootstrapped {
             await bootstrap(quiet: true)
         } else {
             await resync()
+        }
+        guard machineSwitchGeneration == generation else { return }
+        if connectionHealth == .connected, sseTask == nil {
+            startEventStream()
+        }
+    }
+
+    /// Reacts to iOS network path changes (Wi-Fi/Cellular/VPN `utun` transitions):
+    /// - Offline: resets backoff and immediately renegotiates transport (preferring Tailscale).
+    /// - Connected over Tailcat/LAN: non-disruptively probes Tailscale and promotes if reachable.
+    /// - Connected over Tailscale: verifies connectivity via lightweight resync and falls back to
+    ///   Tailcat immediately if the Tailscale route dropped.
+    public func handleNetworkPathChanged() {
+        guard connectionMode == .live, isSceneActive, !needsPairing else { return }
+        let generation = machineSwitchGeneration
+        networkPathDebounceTask?.cancel()
+        networkPathDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.networkPathDebounceDelay)
+            guard !Task.isCancelled, let self, self.machineSwitchGeneration == generation else { return }
+            await self.handleNetworkPathChangedNow()
+        }
+    }
+
+    /// Synchronous-entry version of `handleNetworkPathChanged()` (no debounce sleep) for
+    /// immediate recovery and deterministic unit tests.
+    func handleNetworkPathChangedNow() async {
+        guard connectionMode == .live, isSceneActive, !needsPairing,
+              !needsInitialTransportNegotiation, !isBootstrapping, !isReconnectingTransport else { return }
+        let generation = machineSwitchGeneration
+        autoReconnectAttempt = 0
+
+        if case .offline = connectionHealth {
+            await attemptAutoReconnect(reason: "network-path", forceTransportRenegotiation: true)
+            guard machineSwitchGeneration == generation else { return }
+            if connectionHealth == .connected && sseTask == nil {
+                startEventStream()
+            } else if connectionHealth != .connected {
+                startAutoReconnectLoop()
+            }
+            return
+        }
+
+        guard connectionHealth == .connected else { return }
+
+        if activeTransport != .tailscale {
+            _ = await probeAndPromoteToTailscaleIfNeeded(reason: "network-path", force: true)
+        } else {
+            // Confirm Tailscale still works after an interface/VPN change without breaking SSE.
+            // If Tailscale just disconnected, resync fails and immediately falls back to Tailcat.
+            await resync()
+            guard machineSwitchGeneration == generation else { return }
+            if case .offline = connectionHealth, !hasInjectedClient {
+                await attemptAutoReconnect(reason: "tailscale-drop", forceTransportRenegotiation: true)
+                guard machineSwitchGeneration == generation else { return }
+                if connectionHealth == .connected && sseTask == nil {
+                    startEventStream()
+                } else if connectionHealth != .connected {
+                    startAutoReconnectLoop()
+                }
+            }
         }
     }
 
@@ -1529,13 +1786,131 @@ public final class AppStore {
               case .offline = connectionHealth,
               !needsInitialTransportNegotiation, !isBootstrapping, !isReconnectingTransport else { return }
         Task { [weak self] in
-            guard let self else { return }
-            await self.attemptAutoReconnect()
-            if self.connectionHealth == .connected && self.sseTask == nil {
-                self.startEventStream()
+            await self?.handleNetworkPathChangedNow()
+        }
+    }
+
+    /// Probes the active machine's Tailscale addresses WITHOUT interrupting the existing Tailcat/LAN
+    /// stream. Only switches `client`, stops `tailcatProxy`, and restarts SSE when a Tailscale
+    /// candidate confirms it reaches the expected host.
+    @discardableResult
+    func probeAndPromoteToTailscaleIfNeeded(reason: String, force: Bool = false) async -> Bool {
+        guard connectionMode == .live,
+              isSceneActive,
+              !needsPairing,
+              !hasInjectedClient,
+              activeTransport != .tailscale,
+              !isBootstrapping,
+              !isReconnectingTransport,
+              !isProbingTailscaleUpgrade,
+              let machine = activeMachine,
+              !bearerToken.isEmpty else {
+            return false
+        }
+        let candidates = tailscaleCandidateURLs(for: machine)
+        guard !candidates.isEmpty else { return false }
+
+        let now = Date()
+        if !force, now.timeIntervalSince(lastTailscaleProbeAt) < Self.tailscaleProbeMinInterval {
+            return false
+        }
+        lastTailscaleProbeAt = now
+        isProbingTailscaleUpgrade = true
+        defer { isProbingTailscaleUpgrade = false }
+
+        let generation = machineSwitchGeneration
+        let targetMachineId = machine.id
+        let token = bearerToken
+        let expectedId = machine.id.hasPrefix("legacy-") ? "" : machine.id
+        let probeService = transportProbeService ?? HTTPPairingService(infoTimeout: 2.5)
+
+        guard let hit = try? await PairingFlow.firstReachable(
+            candidates,
+            expectedHostId: expectedId,
+            service: probeService
+        ) else {
+            return false
+        }
+
+        guard machineSwitchGeneration == generation,
+              activeMachineId == targetMachineId,
+              connectionMode == .live,
+              activeTransport != .tailscale else {
+            return false
+        }
+
+        isReconnectingTransport = true
+        stopEventStreamKeepReconnectLoop()
+        updateActiveMachineTransport(.tailscale, canonicalURL: hit.url.absoluteString)
+        client = makeLiveClient(baseURL: hit.url, token: token, transport: .tailscale)
+        let oldProxy = tailcatProxy
+        tailcatProxy = nil
+        if let oldProxy {
+            await oldProxy.stop()
+        }
+        guard machineSwitchGeneration == generation else { return false }
+        isReconnectingTransport = false
+        stopTailscaleUpgradeMonitor()
+        clientLog("promoted transport to tailscale (\(hit.url.host ?? "?")) [\(reason)]", force: true)
+
+        if !hasBootstrapped {
+            await bootstrap(quiet: !sessions.isEmpty)
+        } else {
+            await resync()
+            guard machineSwitchGeneration == generation else { return false }
+            if connectionHealth == .connected, sseTask == nil {
+                startEventStream()
             }
         }
-        startAutoReconnectLoop()
+        return activeTransport == .tailscale
+    }
+
+    private func startTailscaleUpgradeMonitorIfNeeded() {
+        guard connectionMode == .live,
+              isSceneActive,
+              !needsPairing,
+              !hasInjectedClient,
+              connectionHealth == .connected,
+              activeTransport != .tailscale,
+              let machine = activeMachine,
+              !tailscaleCandidateURLs(for: machine).isEmpty else {
+            stopTailscaleUpgradeMonitor()
+            return
+        }
+        // In unit tests using `liveClientBuilder`, only start the periodic upgrade timer when
+        // explicitly configured via `tailscaleUpgradeMonitorIntervalNs`.
+        if liveClientBuilder != nil && tailscaleUpgradeMonitorIntervalNs == nil {
+            return
+        }
+        guard tailscaleUpgradeTask == nil else { return }
+
+        let generation = machineSwitchGeneration
+        let intervalNs = tailscaleUpgradeMonitorIntervalNs ?? 60_000_000_000
+        tailscaleUpgradeTask = Task { [weak self] in
+            defer {
+                if let self, self.machineSwitchGeneration == generation {
+                    self.tailscaleUpgradeTask = nil
+                }
+            }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: intervalNs)
+                guard !Task.isCancelled, let self,
+                      self.machineSwitchGeneration == generation,
+                      self.connectionMode == .live,
+                      self.isSceneActive,
+                      self.connectionHealth == .connected,
+                      self.activeTransport != .tailscale else {
+                    break
+                }
+                let promoted = await self.probeAndPromoteToTailscaleIfNeeded(reason: "periodic", force: false)
+                if promoted { break }
+            }
+        }
+    }
+
+    private func stopTailscaleUpgradeMonitor() {
+        tailscaleUpgradeTask?.cancel()
+        tailscaleUpgradeTask = nil
     }
 
     private func startBackgroundPrefetch() {
@@ -1874,11 +2249,14 @@ public final class AppStore {
                 let livedSeconds = streamConnectedAt.map { Date().timeIntervalSince($0) } ?? 0
                 streamConnectedAt = nil
                 quickStreamDrops = livedSeconds < 5 ? quickStreamDrops + 1 : 0
+                let isRefused = reason?.localizedCaseInsensitiveContains("Could not connect") == true
                 let fetchFresh = lastHostFetchOkAt.map { Date().timeIntervalSince($0) < hostFetchFreshness } ?? false
-                if connectionHealth == .connected, fetchFresh || quickStreamDrops < 3 {
+                let deadLocalLoopback = isRefused && activeTransport == .tailcat && quickStreamDrops >= 2
+                if !deadLocalLoopback, connectionHealth == .connected, fetchFresh || quickStreamDrops < 3 {
                     clientLog("sse dropped after \(Int(livedSeconds))s: \(reason ?? "?") (staying connected, drops=\(quickStreamDrops))")
                 } else {
                     lastOfflineErrorWasTimeout = false
+                    lastOfflineErrorWasConnectionRefused = isRefused
                     healthChangeSource = "sse-disconnected: \(reason ?? "?")"
                     connectionHealth = .offline(reason ?? "Disconnected")
                     startAutoReconnectLoop()
@@ -4765,13 +5143,10 @@ public final class AppStore {
 
         // Start a temporary Tailcat loopback proxy when a `tc...` address is in the QR code so
         // pairing negotiation works even off-LAN and without system Tailscale installed.
-        var tempProxy: TailcatLoopbackProxy?
+        var tempProxy: (any TailcatProxyProtocol)?
         var proxyURL: URL?
         if let tcAddr, !usesMockPairing {
-            let proxy = TailcatLoopbackProxy(
-                tailcatAddress: tcAddr,
-                remotePort: UInt16(clamping: port)
-            )
+            let proxy = makeTailcatProxy(address: tcAddr, port: UInt16(clamping: port))
             if let url = try? await proxy.start() {
                 tempProxy = proxy
                 proxyURL = url
@@ -4840,7 +5215,7 @@ public final class AppStore {
     private func completePairing(
         _ grant: PairGrant,
         canonicalURLString: String? = nil,
-        activeProxy: TailcatLoopbackProxy? = nil
+        activeProxy: (any TailcatProxyProtocol)? = nil
     ) async {
         pairedHostName = grant.hostName
         pairedHostId = grant.hostId
@@ -4915,86 +5290,175 @@ public final class AppStore {
         PushNotificationCoordinator.shared.syncCurrentTokenIfAvailable()
     }
 
+    private func makeLiveClient(
+        baseURL: URL,
+        token: String,
+        transport: MobileTransport
+    ) -> SuperHarnessClientProtocol {
+        currentLiveClientBaseURL = baseURL
+        if let builder = liveClientBuilder {
+            return builder(baseURL, token, transport)
+        }
+        return LiveSuperHarnessClient(baseURL: baseURL, token: token, transport: transport)
+    }
+
+    private func makeTailcatProxy(address: String, port: UInt16) -> any TailcatProxyProtocol {
+        if let factory = tailcatProxyFactory {
+            return factory(address, port)
+        }
+        return TailcatLoopbackProxy(tailcatAddress: address, remotePort: port)
+    }
+
+    nonisolated static func allCandidateURLs(for machine: PairedMachine) -> [URL] {
+        var raw = machine.candidateURLs ?? []
+        if !machine.urlString.isEmpty { raw.append(machine.urlString) }
+        var seen = Set<String>()
+        return raw.compactMap { s -> URL? in
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { return nil }
+            return try? LiveSuperHarnessClient.normalizeBaseURL(trimmed)
+        }
+    }
+
+    /// Returns a machine's advertised Tailscale candidates ordered IPv4 first (immune to stale
+    /// MagicDNS negative-cache right after VPN reconnect), followed by IPv6 and `*.ts.net` MagicDNS.
+    nonisolated static func tailscaleCandidateURLs(for machine: PairedMachine) -> [URL] {
+        let ts = allCandidateURLs(for: machine).filter { MobileTransport.classify(url: $0) == .tailscale }
+        return ts.sorted { lhs, rhs in
+            tailscaleCandidatePriority(lhs) < tailscaleCandidatePriority(rhs)
+        }
+    }
+
+    private nonisolated static func tailscaleCandidatePriority(_ url: URL) -> Int {
+        let host = (url.host ?? "").lowercased()
+        let parts = host.split(separator: ".").compactMap { Int($0) }
+        if parts.count == 4, parts[0] == 100, (64...127).contains(parts[1]) {
+            return 0 // Tailscale IPv4 — no DNS dependency
+        }
+        if host.hasPrefix("fd7a:115c:a1e0:") {
+            return 1 // Tailscale IPv6
+        }
+        return 2 // MagicDNS (*.ts.net)
+    }
+
+    private func tailscaleCandidateURLs(for machine: PairedMachine) -> [URL] {
+        Self.tailscaleCandidateURLs(for: machine)
+    }
+
     /// Negotiates the active transport for a paired machine:
     ///   1. If a Tailscale address reaches this desktop (same tailnet) -> use Tailscale.
-    ///   2. Otherwise, if a Tailcat address is available -> use Tailcat by default.
-    ///   3. Otherwise -> fall back to the saved direct URL (LAN).
+    ///   2. Otherwise, if a Tailcat address is available -> ensure/recreate live Tailcat loopback proxy.
+    ///   3. Otherwise -> fall back to a non-loopback direct URL (LAN or legacy setup without Tailcat).
+    /// Returns `true` when the active client or transport changed.
+    @discardableResult
     private func configureLiveTransport(
         for machine: PairedMachine,
         token: String,
-        generation: UInt64
-    ) async {
-        let allCandidates: [URL] = {
-            var raw = machine.candidateURLs ?? []
-            if !machine.urlString.isEmpty { raw.append(machine.urlString) }
-            var seen = Set<String>()
-            return raw.compactMap { s -> URL? in
-                guard !s.isEmpty, seen.insert(s).inserted else { return nil }
-                return try? LiveSuperHarnessClient.normalizeBaseURL(s)
-            }
-        }()
-        let tailscaleCandidates = allCandidates.filter { MobileTransport.classify(url: $0) == .tailscale }
+        generation: UInt64,
+        forceRecreateTailcatListener: Bool = false
+    ) async -> Bool {
+        let allCandidates = Self.allCandidateURLs(for: machine)
+        let tailscaleCandidates = Self.tailscaleCandidateURLs(for: machine)
         let expectedId = machine.id.hasPrefix("legacy-") ? "" : machine.id
 
         // 1. Check whether we share a Tailscale network with this desktop.
         if !tailscaleCandidates.isEmpty {
-            let fastProbe = HTTPPairingService(infoTimeout: 2.5)
+            let probeService = transportProbeService ?? HTTPPairingService(infoTimeout: 2.5)
             if let hit = try? await PairingFlow.firstReachable(
                 tailscaleCandidates,
                 expectedHostId: expectedId,
-                service: fastProbe
+                service: probeService
             ) {
-                guard machineSwitchGeneration == generation else { return }
+                guard machineSwitchGeneration == generation else { return false }
+                let alreadySameTailscale = activeTransport == .tailscale
+                    && tailcatProxy == nil
+                    && currentLiveClientBaseURL == hit.url
                 if let old = tailcatProxy {
                     tailcatProxy = nil
                     await old.stop()
-                    guard machineSwitchGeneration == generation else { return }
+                    guard machineSwitchGeneration == generation else { return false }
                 }
                 updateActiveMachineTransport(.tailscale, canonicalURL: hit.url.absoluteString)
-                client = LiveSuperHarnessClient(baseURL: hit.url, token: token, transport: .tailscale)
-                return
+                if !alreadySameTailscale {
+                    client = makeLiveClient(baseURL: hit.url, token: token, transport: .tailscale)
+                    return true
+                }
+                return false
             }
-            guard machineSwitchGeneration == generation else { return }
+            guard machineSwitchGeneration == generation else { return false }
         }
 
         // 2. Not on Tailscale (or Tailscale unreachable): use Tailcat by default when available.
         if let tcAddr = machine.tailcatAddress, !tcAddr.isEmpty {
             let port = UInt16(clamping: machine.remotePort ?? PairingLink.defaultPort)
-            let proxy: TailcatLoopbackProxy
+            let proxy: any TailcatProxyProtocol
+            let createdFreshProxy: Bool
             if let existing = tailcatProxy, existing.tailcatAddress == tcAddr, existing.remotePort == port {
                 proxy = existing
+                createdFreshProxy = false
             } else {
                 if let old = tailcatProxy {
                     tailcatProxy = nil
                     await old.stop()
-                    guard machineSwitchGeneration == generation else { return }
+                    guard machineSwitchGeneration == generation else { return false }
                 }
-                proxy = TailcatLoopbackProxy(tailcatAddress: tcAddr, remotePort: port)
+                proxy = makeTailcatProxy(address: tcAddr, port: port)
                 tailcatProxy = proxy
+                createdFreshProxy = true
             }
-            if let proxyURL = try? await proxy.start() {
+
+            let resolvedProxyURL: URL?
+            if forceRecreateTailcatListener && !createdFreshProxy {
+                resolvedProxyURL = try? await proxy.reconnect(recreateListener: true)
+            } else {
+                resolvedProxyURL = try? await proxy.ensureReady(forceRecreateListener: forceRecreateTailcatListener)
+            }
+
+            if let proxyURL = resolvedProxyURL {
                 guard machineSwitchGeneration == generation else {
                     if tailcatProxy === proxy { tailcatProxy = nil }
                     await proxy.stop()
-                    return
+                    return false
                 }
+                let alreadySameTailcat = activeTransport == .tailcat
+                    && currentLiveClientBaseURL == proxyURL
+                    && !forceRecreateTailcatListener
                 updateActiveMachineTransport(.tailcat, canonicalURL: nil)
-                client = LiveSuperHarnessClient(baseURL: proxyURL, token: token, transport: .tailcat)
-                return
+                if !alreadySameTailcat {
+                    client = makeLiveClient(baseURL: proxyURL, token: token, transport: .tailcat)
+                    return true
+                }
+                return false
             }
-            guard machineSwitchGeneration == generation else { return }
+            guard machineSwitchGeneration == generation else { return false }
         }
 
-        // 3. Fallback: direct URL (LAN or legacy setup without Tailcat).
-        if let url = try? LiveSuperHarnessClient.normalizeBaseURL(machine.urlString) {
+        // 3. Fallback: non-loopback direct URL (LAN or legacy setup without Tailcat).
+        // Never point `client` at an obsolete stored `127.0.0.1:<port>` loopback URL.
+        if let url = allCandidates.first(where: { !MobileTransport.isLoopbackHost($0.host ?? "") }) {
+            if let old = tailcatProxy {
+                tailcatProxy = nil
+                await old.stop()
+                guard machineSwitchGeneration == generation else { return false }
+            }
             let resolved = MobileTransport.classify(url: url)
+            let alreadySame = activeTransport == resolved && currentLiveClientBaseURL == url
             updateActiveMachineTransport(resolved, canonicalURL: nil)
-            client = LiveSuperHarnessClient(baseURL: url, token: token, transport: resolved)
+            if !alreadySame {
+                client = makeLiveClient(baseURL: url, token: token, transport: resolved)
+                return true
+            }
         }
+        return false
     }
 
     private func updateActiveMachineTransport(_ transport: MobileTransport, canonicalURL: String?) {
         activeTransport = transport
+        if let canonicalURL, !canonicalURL.isEmpty,
+           !MobileTransport.isLoopbackHost(URL(string: canonicalURL)?.host ?? "") {
+            hostURLString = canonicalURL
+            defaults.set(canonicalURL, forKey: StorageKey.hostURL)
+        }
         guard let idx = machines.firstIndex(where: { $0.id == activeMachineId }) else { return }
         var updated = machines[idx]
         var changed = false
@@ -5016,6 +5480,7 @@ public final class AppStore {
     private func syncTransportFromBootstrap(_ payload: BootstrapPayload) {
         guard let idx = machines.firstIndex(where: { $0.id == activeMachineId }) else { return }
         var updated = machines[idx]
+        let previousTailscaleCandidates = Self.tailscaleCandidateURLs(for: updated)
         var changed = false
         if let reported = payload.transport, updated.transport != reported {
             updated.transport = reported
@@ -5040,6 +5505,16 @@ public final class AppStore {
         if changed {
             machines[idx] = updated
             persistMachines()
+        }
+        let nextTailscaleCandidates = Self.tailscaleCandidateURLs(for: updated)
+        if activeTransport != .tailscale,
+           !nextTailscaleCandidates.isEmpty,
+           nextTailscaleCandidates != previousTailscaleCandidates,
+           connectionMode == .live,
+           !hasInjectedClient {
+            Task { [weak self] in
+                _ = await self?.probeAndPromoteToTailscaleIfNeeded(reason: "endpoints-updated", force: false)
+            }
         }
     }
 
@@ -5177,9 +5652,14 @@ public final class AppStore {
         isLoadingUsage = false
         isCheckingDictation = false
         isReconnectingTransport = false
+        isProbingTailscaleUpgrade = false
+        lastTailscaleProbeAt = .distantPast
+        currentLiveClientBaseURL = nil
         lastHostRoundTripSeconds = 0
         consecutiveNetworkTimeouts = 0
         lastOfflineErrorWasTimeout = false
+        lastOfflineErrorWasConnectionRefused = false
+        autoReconnectAttempt = 0
         quickStreamDrops = 0
         streamConnectedAt = nil
         lastHostFetchOkAt = nil
@@ -5448,7 +5928,20 @@ public final class AppStore {
             guard machineSwitchGeneration == generation else { return }
         }
         connectionMode = mode
-        hostURLString = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedURL = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Avoid persisting ephemeral local Tailcat loopback ports into UserDefaults when the
+        // machine record already has a non-loopback canonical address.
+        let canonicalPersistedURL: String = {
+            if preserveTailcatProxy,
+               MobileTransport.isLoopbackHost(URL(string: trimmedURL)?.host ?? ""),
+               let machineURL = activeMachine?.urlString.trimmingCharacters(in: .whitespacesAndNewlines),
+               !machineURL.isEmpty,
+               !MobileTransport.isLoopbackHost(URL(string: machineURL)?.host ?? "") {
+                return machineURL
+            }
+            return trimmedURL
+        }()
+        hostURLString = canonicalPersistedURL
         bearerToken = token
 
         defaults.set(mode.rawValue, forKey: StorageKey.connectionMode)
@@ -5488,6 +5981,7 @@ public final class AppStore {
 
         switch mode {
         case .demo:
+            currentLiveClientBaseURL = nil
             client = MockSuperHarnessClient()
             connectionHealth = .demo
         case .live:
@@ -5499,14 +5993,14 @@ public final class AppStore {
             } else if !preserveTailcatProxy, let machine = activeMachine, !didInitialTransportNegotiation {
                 didInitialTransportNegotiation = true
                 connectionHealth = .connecting
-                await configureLiveTransport(for: machine, token: token, generation: generation)
+                _ = await configureLiveTransport(for: machine, token: token, generation: generation)
                 guard machineSwitchGeneration == generation else { return }
             } else {
                 do {
-                    let url = try LiveSuperHarnessClient.normalizeBaseURL(hostURLString)
+                    let url = try LiveSuperHarnessClient.normalizeBaseURL(trimmedURL)
                     let resolved = transport ?? MobileTransport.classify(url: url)
                     activeTransport = resolved
-                    client = LiveSuperHarnessClient(baseURL: url, token: token, transport: resolved)
+                    client = makeLiveClient(baseURL: url, token: token, transport: resolved)
                     connectionHealth = .connecting
                 } catch {
                     connectionHealth = .offline(error.localizedDescription)

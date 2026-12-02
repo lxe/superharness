@@ -1,4 +1,5 @@
 import AVFoundation
+import Network
 import SwiftUI
 import XCTest
 @testable import SuperHarness
@@ -327,6 +328,621 @@ final class TailcatTransportTests: XCTestCase {
             bottomInset: 0
         )
         XCTAssertEqual(clamped, 3600, accuracy: 0.01)
+    }
+
+    func testAutoReconnectExponentialBackoffIsBoundedAndTailscaleCandidatesPreferIPv4() {
+        let base: UInt64 = 2_000_000_000
+        XCTAssertEqual(AppStore.autoReconnectDelayNs(baseIntervalNs: base, attempt: 0), 2_000_000_000)
+        XCTAssertEqual(AppStore.autoReconnectDelayNs(baseIntervalNs: base, attempt: 1), 4_000_000_000)
+        XCTAssertEqual(AppStore.autoReconnectDelayNs(baseIntervalNs: base, attempt: 2), 8_000_000_000)
+        XCTAssertEqual(AppStore.autoReconnectDelayNs(baseIntervalNs: base, attempt: 3), 16_000_000_000)
+        XCTAssertEqual(AppStore.autoReconnectDelayNs(baseIntervalNs: base, attempt: 4), 30_000_000_000)
+        XCTAssertEqual(AppStore.autoReconnectDelayNs(baseIntervalNs: base, attempt: 8), 30_000_000_000)
+
+        let machine = PairedMachine(
+            id: "host-arch",
+            name: "Arch",
+            urlString: "http://192.168.0.10:47890",
+            tailcatAddress: "tcDUMMY",
+            remotePort: 47890,
+            candidateURLs: [
+                "http://archlinux.tail6026.ts.net:47890",
+                "http://192.168.0.10:47890",
+                "http://100.76.24.95:47890",
+            ],
+            transport: .tailcat
+        )
+        let ts = AppStore.tailscaleCandidateURLs(for: machine)
+        XCTAssertEqual(
+            ts.map(\.absoluteString),
+            ["http://100.76.24.95:47890", "http://archlinux.tail6026.ts.net:47890"],
+            "Tailscale IPv4 should be probed first so VPN reconnects bypass stale negative MagicDNS caches"
+        )
+    }
+
+    func testTailcatLoopbackProxyDetectsDeadListenerAndRebindsFreshPort() async throws {
+        let proxy = TailcatLoopbackProxy(tailcatAddress: "tcTESTONLY", remotePort: 47890)
+        defer { Task { await proxy.stop() } }
+
+        let firstURL = try await proxy.bindFreshLoopbackListener()
+        let firstPort = try XCTUnwrap(firstURL.port)
+        XCTAssertGreaterThan(firstPort, 0)
+        let healthy1 = await proxy.isListenerHealthy
+        XCTAssertTrue(healthy1)
+        let reported1 = await proxy.proxyURL
+        XCTAssertEqual(reported1, firstURL)
+
+        // Simulate iOS reclaiming/cancelling the loopback listener in background.
+        await proxy.simulateListenerCancelledForTesting()
+        let healthyAfterCancel = await proxy.isListenerHealthy
+        XCTAssertFalse(healthyAfterCancel, "Dead NWListener must immediately clear health flag")
+        let reportedAfterCancel = await proxy.proxyURL
+        XCTAssertNil(reportedAfterCancel, "Dead NWListener must never return an obsolete loopback URL")
+
+        // Rebinding allocates a live listening socket that accepts local TCP connections.
+        let secondURL = try await proxy.bindFreshLoopbackListener()
+        let secondPort = try XCTUnwrap(secondURL.port)
+        XCTAssertGreaterThan(secondPort, 0)
+        let healthy2 = await proxy.isListenerHealthy
+        XCTAssertTrue(healthy2)
+        let reported2 = await proxy.proxyURL
+        XCTAssertEqual(reported2, secondURL)
+
+        // Verify the rebound loopback port actually accepts a TCP handshake instead of ECONNREFUSED.
+        let connected = await Self.canConnectLoopback(port: UInt16(secondPort))
+        XCTAssertTrue(connected, "Rebound loopback NWListener must actively accept TCP connections")
+
+        await proxy.stop()
+        let healthyAfterStop = await proxy.isListenerHealthy
+        XCTAssertFalse(healthyAfterStop)
+        let reportedAfterStop = await proxy.proxyURL
+        XCTAssertNil(reportedAfterStop)
+    }
+
+    @MainActor
+    func testTailcatFallbackPromotesToTailscaleOnNetworkChangeWithoutDisruptingHealthyStream() async throws {
+        let suiteName = "TailcatTransportTests.promote.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let machine = PairedMachine(
+            id: "host-arch",
+            name: "Arch",
+            urlString: "http://192.168.0.10:47890",
+            tailcatAddress: "tcARCHTEST",
+            remotePort: 47890,
+            candidateURLs: [
+                "http://archlinux.tail6026.ts.net:47890",
+                "http://100.76.24.95:47890",
+            ],
+            transport: .tailcat
+        )
+        let keychain = InMemoryKeychainStore()
+        try keychain.saveToken("arch-token", for: machine.tokenAccount)
+        try keychain.saveToken("arch-token", for: "desktop-control-server")
+
+        defaults.set(true, forKey: "sh.didLaunch")
+        defaults.set(ConnectionMode.live.rawValue, forKey: "sh.connectionMode")
+        defaults.set(machine.urlString, forKey: "sh.hostURL")
+        defaults.set(machine.name, forKey: "sh.pairedHostName")
+        defaults.set(machine.id, forKey: "sh.pairedHostId")
+        defaults.set(PairedMachines.encode([machine]), forKey: "sh.machines")
+        defaults.set(machine.id, forKey: "sh.activeMachineId")
+
+        // Tailscale is initially unavailable.
+        let probeService = MockPairingService(reachableHosts: ["none"], hostId: "host-arch", hostName: "Arch")
+        let fakeProxy = FakeTailcatProxy(tailcatAddress: "tcARCHTEST", remotePort: 47890, initialPort: 56099)
+        let router = TransportClientRouter()
+
+        let store = AppStore(
+            keychain: keychain,
+            defaults: defaults,
+            environment: [:],
+            reconnectIntervalNs: 40_000_000,
+            pairingService: probeService,
+            transportProbeService: probeService,
+            tailcatProxyFactory: { _, _ in fakeProxy },
+            liveClientBuilder: { url, _, transport in router.client(for: url, transport: transport) }
+        )
+        defer { store.stopEventStream() }
+
+        // 1. Cold bootstrap falls back to Tailcat because Tailscale is unreachable.
+        await store.bootstrap()
+        XCTAssertEqual(store.activeTransport, .tailcat)
+        XCTAssertEqual(store.connectionHealth, .connected)
+        XCTAssertFalse(store.sessions.isEmpty)
+        let cachedSessionId = try XCTUnwrap(store.sessions.first(where: { !$0.isMaster })?.id)
+        await store.loadTranscript(for: cachedSessionId)
+        XCTAssertNotNil(store.transcriptsBySessionId[cachedSessionId])
+        let tailcatClient = try XCTUnwrap(router.existingClient(for: "http://127.0.0.1:56099"))
+        let initialSSECount = await tailcatClient.eventStreamStartCount
+        XCTAssertEqual(initialSSECount, 1)
+
+        // 2. Network change while Tailscale is STILL unreachable must NOT interrupt the healthy Tailcat stream.
+        await store.handleNetworkPathChangedNow()
+        XCTAssertEqual(store.activeTransport, .tailcat)
+        XCTAssertEqual(store.connectionHealth, .connected)
+        let stopCountWhileUnreachable = await fakeProxy.stopCount
+        XCTAssertEqual(stopCountWhileUnreachable, 0)
+        let sseCountAfterNoopChange = await tailcatClient.eventStreamStartCount
+        XCTAssertEqual(sseCountAfterNoopChange, 1, "Unreachable Tailscale probe must not disrupt a healthy Tailcat SSE stream")
+
+        // 3. Tailscale comes online -> network path change automatically promotes directly to Tailscale.
+        probeService.reachableHosts = ["100.76.24.95"]
+        await store.handleNetworkPathChangedNow()
+        XCTAssertEqual(store.activeTransport, .tailscale)
+        XCTAssertEqual(store.connectionHealth, .connected)
+        XCTAssertEqual(store.hostURLString, "http://100.76.24.95:47890")
+        XCTAssertEqual(store.activeMachine?.transport, .tailscale)
+        XCTAssertEqual(store.activeMachineId, "host-arch")
+        XCTAssertEqual(store.bearerToken, "arch-token")
+        XCTAssertNotNil(store.transcriptsBySessionId[cachedSessionId], "Promoting transport must preserve cached transcripts")
+        let stopCountAfterPromote = await fakeProxy.stopCount
+        XCTAssertEqual(stopCountAfterPromote, 1, "Old Tailcat proxy should be stopped after promoting to Tailscale")
+        let tsClient = try XCTUnwrap(router.existingClient(for: "http://100.76.24.95:47890"))
+        let tsSSECount = await tsClient.eventStreamStartCount
+        XCTAssertEqual(tsSSECount, 1, "SSE stream must reconnect cleanly on the direct Tailscale client")
+    }
+
+    @MainActor
+    func testTailscaleDisconnectFallsBackToTailcatAndForegroundWakeRediscoversTailscale() async throws {
+        let suiteName = "TailcatTransportTests.foreground.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let machine = PairedMachine(
+            id: "host-arch",
+            name: "Arch",
+            urlString: "http://100.76.24.95:47890",
+            tailcatAddress: "tcARCHTEST",
+            remotePort: 47890,
+            candidateURLs: [
+                "http://100.76.24.95:47890",
+                "http://archlinux.tail6026.ts.net:47890",
+            ],
+            transport: .tailscale
+        )
+        let keychain = InMemoryKeychainStore()
+        try keychain.saveToken("arch-token", for: machine.tokenAccount)
+        try keychain.saveToken("arch-token", for: "desktop-control-server")
+
+        defaults.set(true, forKey: "sh.didLaunch")
+        defaults.set(ConnectionMode.live.rawValue, forKey: "sh.connectionMode")
+        defaults.set(machine.urlString, forKey: "sh.hostURL")
+        defaults.set(machine.name, forKey: "sh.pairedHostName")
+        defaults.set(machine.id, forKey: "sh.pairedHostId")
+        defaults.set(PairedMachines.encode([machine]), forKey: "sh.machines")
+        defaults.set(machine.id, forKey: "sh.activeMachineId")
+
+        let probeService = MockPairingService(reachableHosts: ["100.76.24.95"], hostId: "host-arch", hostName: "Arch")
+        let fakeProxy = FakeTailcatProxy(tailcatAddress: "tcARCHTEST", remotePort: 47890, initialPort: 56200)
+        let router = TransportClientRouter()
+
+        let store = AppStore(
+            keychain: keychain,
+            defaults: defaults,
+            environment: [:],
+            reconnectIntervalNs: 40_000_000,
+            pairingService: probeService,
+            transportProbeService: probeService,
+            tailcatProxyFactory: { _, _ in fakeProxy },
+            liveClientBuilder: { url, _, transport in router.client(for: url, transport: transport) }
+        )
+        defer { store.stopEventStream() }
+
+        // 1. Start healthy on Tailscale.
+        await store.bootstrap()
+        XCTAssertEqual(store.activeTransport, .tailscale)
+        XCTAssertEqual(store.connectionHealth, .connected)
+
+        // 2. Tailscale disconnects while app is running -> falls back to Tailcat automatically.
+        probeService.reachableHosts = ["none"]
+        let tsClient = try XCTUnwrap(router.existingClient(for: "http://100.76.24.95:47890"))
+        await tsClient.setFailBootstrapWith(URLError(.cannotConnectToHost))
+        await store.handleNetworkPathChangedNow()
+        XCTAssertEqual(store.activeTransport, .tailcat)
+        XCTAssertEqual(store.connectionHealth, .connected)
+
+        // 3. App backgrounds, Tailscale reconnects, user foregrounds app -> rediscovers Tailscale without relaunch.
+        await store.handleScenePhaseChanged(.background)
+        probeService.reachableHosts = ["100.76.24.95"]
+        await tsClient.setFailBootstrapWith(nil)
+        await store.handleScenePhaseChanged(.active)
+
+        XCTAssertEqual(store.activeTransport, .tailscale)
+        XCTAssertEqual(store.connectionHealth, .connected)
+        let stopCount = await fakeProxy.stopCount
+        XCTAssertGreaterThanOrEqual(stopCount, 1)
+    }
+
+    @MainActor
+    func testDeadLocalTailcatListenerConnectionRefusedRecoversWithoutStuckObsoletePort() async throws {
+        let suiteName = "TailcatTransportTests.staleport.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let machine = PairedMachine(
+            id: "host-arch",
+            name: "Arch",
+            urlString: "http://127.0.0.1:56099",
+            tailcatAddress: "tcARCHTEST",
+            remotePort: 47890,
+            candidateURLs: [
+                "http://100.76.24.95:47890",
+                "http://archlinux.tail6026.ts.net:47890",
+            ],
+            transport: .tailcat
+        )
+        let keychain = InMemoryKeychainStore()
+        try keychain.saveToken("arch-token", for: machine.tokenAccount)
+        try keychain.saveToken("arch-token", for: "desktop-control-server")
+
+        defaults.set(true, forKey: "sh.didLaunch")
+        defaults.set(ConnectionMode.live.rawValue, forKey: "sh.connectionMode")
+        defaults.set(machine.urlString, forKey: "sh.hostURL")
+        defaults.set(machine.name, forKey: "sh.pairedHostName")
+        defaults.set(machine.id, forKey: "sh.pairedHostId")
+        defaults.set(PairedMachines.encode([machine]), forKey: "sh.machines")
+        defaults.set(machine.id, forKey: "sh.activeMachineId")
+
+        let probeService = MockPairingService(reachableHosts: ["none"], hostId: "host-arch", hostName: "Arch")
+        let fakeProxy = FakeTailcatProxy(tailcatAddress: "tcARCHTEST", remotePort: 47890, initialPort: 56099)
+        let router = TransportClientRouter()
+
+        let store = AppStore(
+            keychain: keychain,
+            defaults: defaults,
+            environment: [:],
+            reconnectIntervalNs: 40_000_000,
+            pairingService: probeService,
+            transportProbeService: probeService,
+            tailcatProxyFactory: { _, _ in fakeProxy },
+            liveClientBuilder: { url, _, transport in router.client(for: url, transport: transport) }
+        )
+        defer { store.stopEventStream() }
+
+        // 1. Start on Tailcat port 56099 (Tailscale unavailable).
+        await store.bootstrap()
+        XCTAssertEqual(store.activeTransport, .tailcat)
+        XCTAssertEqual(store.connectionHealth, .connected)
+
+        // 2. Local NWListener on 56099 dies -> URLSession fails with -1004 (cannotConnectToHost).
+        let deadPortClient = try XCTUnwrap(router.existingClient(for: "http://127.0.0.1:56099"))
+        await deadPortClient.setFailBootstrapWith(URLError(.cannotConnectToHost))
+        await fakeProxy.markListenerDead()
+
+        // Resync hits -1004, immediately enters offline (no slow-link timeout grace), and auto-reconnect
+        // recreates the listener on a fresh port (56100) and updates `client` to recover!
+        await store.resync()
+        for _ in 0..<30 {
+            if store.connectionHealth == .connected,
+               router.existingClient(for: "http://127.0.0.1:56100") != nil {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(store.connectionHealth, .connected, "Auto-reconnect must bind a fresh Tailcat port instead of looping on dead 56099")
+        XCTAssertEqual(store.activeTransport, .tailcat)
+        let reconnectCalls = await fakeProxy.reconnectWithNewListenerCount
+        XCTAssertGreaterThanOrEqual(reconnectCalls, 1)
+        XCTAssertNotNil(router.existingClient(for: "http://127.0.0.1:56100"))
+
+        // 3. Now port 56100 dies AND Tailscale becomes reachable -> offline auto-reconnect prefers Tailscale!
+        let secondPortClient = try XCTUnwrap(router.existingClient(for: "http://127.0.0.1:56100"))
+        await secondPortClient.setFailBootstrapWith(URLError(.cannotConnectToHost))
+        await fakeProxy.markListenerDead()
+        probeService.reachableHosts = ["100.76.24.95"]
+
+        await store.resync()
+        for _ in 0..<30 {
+            if store.connectionHealth == .connected && store.activeTransport == .tailscale { break }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(store.activeTransport, .tailscale, "Offline recovery must prefer Tailscale as soon as it becomes reachable")
+        XCTAssertEqual(store.connectionHealth, .connected)
+        XCTAssertEqual(store.hostURLString, "http://100.76.24.95:47890")
+    }
+
+    @MainActor
+    func testPeriodicTailscaleUpgradeAndInactiveReturnPromoteWithoutRelaunch() async throws {
+        let suiteName = "TailcatTransportTests.periodic.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let machine = PairedMachine(
+            id: "host-arch",
+            name: "Arch",
+            urlString: "http://192.168.0.10:47890",
+            tailcatAddress: "tcARCHTEST",
+            remotePort: 47890,
+            candidateURLs: [
+                "http://100.76.24.95:47890",
+                "http://archlinux.tail6026.ts.net:47890",
+            ],
+            transport: .tailcat
+        )
+        let keychain = InMemoryKeychainStore()
+        try keychain.saveToken("arch-token", for: machine.tokenAccount)
+        try keychain.saveToken("arch-token", for: "desktop-control-server")
+
+        defaults.set(true, forKey: "sh.didLaunch")
+        defaults.set(ConnectionMode.live.rawValue, forKey: "sh.connectionMode")
+        defaults.set(machine.urlString, forKey: "sh.hostURL")
+        defaults.set(machine.name, forKey: "sh.pairedHostName")
+        defaults.set(machine.id, forKey: "sh.pairedHostId")
+        defaults.set(PairedMachines.encode([machine]), forKey: "sh.machines")
+        defaults.set(machine.id, forKey: "sh.activeMachineId")
+
+        let probeService = MockPairingService(reachableHosts: ["none"], hostId: "host-arch", hostName: "Arch")
+        let fakeProxy = FakeTailcatProxy(tailcatAddress: "tcARCHTEST", remotePort: 47890, initialPort: 56300)
+        let router = TransportClientRouter()
+
+        // 1. Periodic foreground upgrade promotes even with no NWPath event and no backgrounding.
+        let store = AppStore(
+            keychain: keychain,
+            defaults: defaults,
+            environment: [:],
+            reconnectIntervalNs: 40_000_000,
+            pairingService: probeService,
+            transportProbeService: probeService,
+            tailcatProxyFactory: { _, _ in fakeProxy },
+            liveClientBuilder: { url, _, transport in router.client(for: url, transport: transport) },
+            tailscaleUpgradeMonitorIntervalNs: 30_000_000
+        )
+        defer { store.stopEventStream() }
+
+        await store.bootstrap()
+        XCTAssertEqual(store.activeTransport, .tailcat)
+        XCTAssertEqual(store.connectionHealth, .connected)
+
+        // Tailscale silently becomes reachable while app stays foregrounded on Tailcat.
+        probeService.reachableHosts = ["100.76.24.95"]
+        for _ in 0..<30 {
+            if store.activeTransport == .tailscale && store.connectionHealth == .connected { break }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(store.activeTransport, .tailscale, "Periodic foreground check must promote to Tailscale when it silently recovers")
+        XCTAssertEqual(store.connectionHealth, .connected)
+
+        // 2. Drop back to Tailcat, then simulate Control Center VPN toggle (.inactive -> .active).
+        probeService.reachableHosts = ["none"]
+        let tsClient = try XCTUnwrap(router.existingClient(for: "http://100.76.24.95:47890"))
+        await tsClient.setFailBootstrapWith(URLError(.cannotConnectToHost))
+        await store.handleNetworkPathChangedNow()
+        XCTAssertEqual(store.activeTransport, .tailcat)
+
+        await store.handleScenePhaseChanged(.inactive)
+        probeService.reachableHosts = ["100.76.24.95"]
+        await tsClient.setFailBootstrapWith(nil)
+        await store.handleScenePhaseChanged(.active)
+        XCTAssertEqual(store.activeTransport, .tailscale, "Returning from .inactive (e.g. Control Center VPN toggle) must promote to Tailscale")
+        XCTAssertEqual(store.connectionHealth, .connected)
+    }
+
+    private static func canConnectLoopback(port: UInt16) async -> Bool {
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else { return false }
+        final class ProbeState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var finished = false
+            private let conn: NWConnection
+            private let continuation: CheckedContinuation<Bool, Never>
+
+            init(conn: NWConnection, continuation: CheckedContinuation<Bool, Never>) {
+                self.conn = conn
+                self.continuation = continuation
+            }
+
+            func finish(_ ok: Bool) {
+                lock.lock()
+                let first = !finished
+                finished = true
+                lock.unlock()
+                if first {
+                    conn.cancel()
+                    continuation.resume(returning: ok)
+                }
+            }
+        }
+        let conn = NWConnection(host: .ipv4(.loopback), port: nwPort, using: .tcp)
+        let q = DispatchQueue(label: "sh.test.loopback-probe")
+        return await withCheckedContinuation { continuation in
+            let state = ProbeState(conn: conn, continuation: continuation)
+            conn.stateUpdateHandler = { connState in
+                switch connState {
+                case .ready: state.finish(true)
+                case .failed, .cancelled: state.finish(false)
+                default: break
+                }
+            }
+            conn.start(queue: q)
+            q.asyncAfter(deadline: .now() + .seconds(2)) { state.finish(false) }
+        }
+    }
+}
+
+private final class TransportClientRouter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var clientsByURL: [String: TransportSpyClient] = [:]
+
+    func client(for url: URL, transport: MobileTransport) -> TransportSpyClient {
+        lock.lock()
+        defer { lock.unlock() }
+        let key = url.absoluteString
+        if let existing = clientsByURL[key] {
+            return existing
+        }
+        let created = TransportSpyClient(baseURL: url, transport: transport)
+        clientsByURL[key] = created
+        return created
+    }
+
+    func existingClient(for urlString: String) -> TransportSpyClient? {
+        lock.lock()
+        defer { lock.unlock() }
+        return clientsByURL[urlString]
+    }
+}
+
+private actor FakeTailcatProxy: TailcatProxyProtocol {
+    nonisolated let tailcatAddress: String
+    nonisolated let remotePort: UInt16
+
+    private var nextPort: UInt16
+    private var activePort: UInt16 = 0
+    private var healthy: Bool = false
+
+    private(set) var startCount: Int = 0
+    private(set) var reconnectWithNewListenerCount: Int = 0
+    private(set) var stopCount: Int = 0
+
+    init(tailcatAddress: String, remotePort: UInt16, initialPort: UInt16) {
+        self.tailcatAddress = tailcatAddress
+        self.remotePort = remotePort
+        self.nextPort = initialPort
+    }
+
+    var proxyURL: URL? {
+        guard healthy, activePort != 0 else { return nil }
+        return URL(string: "http://127.0.0.1:\(activePort)")
+    }
+
+    var isListenerHealthy: Bool {
+        healthy && activePort != 0
+    }
+
+    func markListenerDead() {
+        healthy = false
+        activePort = 0
+    }
+
+    func start() async throws -> URL {
+        try await ensureReady(forceRecreateListener: false)
+    }
+
+    func ensureReady(forceRecreateListener: Bool) async throws -> URL {
+        if !forceRecreateListener, healthy, activePort != 0,
+           let url = URL(string: "http://127.0.0.1:\(activePort)") {
+            return url
+        }
+        startCount += 1
+        activePort = nextPort
+        nextPort += 1
+        healthy = true
+        return URL(string: "http://127.0.0.1:\(activePort)")!
+    }
+
+    @discardableResult
+    func reconnect(recreateListener: Bool) async throws -> URL {
+        if !recreateListener, healthy, activePort != 0,
+           let url = URL(string: "http://127.0.0.1:\(activePort)") {
+            return url
+        }
+        reconnectWithNewListenerCount += 1
+        activePort = nextPort
+        nextPort += 1
+        healthy = true
+        return URL(string: "http://127.0.0.1:\(activePort)")!
+    }
+
+    func stop() async {
+        stopCount += 1
+        healthy = false
+        activePort = 0
+    }
+}
+
+private final class AtomicIntBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Int = 0
+
+    func increment() {
+        lock.lock()
+        storage += 1
+        lock.unlock()
+    }
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
+}
+
+private actor TransportSpyClient: SuperHarnessClientProtocol {
+    nonisolated let baseURL: URL
+    nonisolated let transport: MobileTransport
+    private let base = MockSuperHarnessClient()
+    private var failError: Error?
+    private let sseStartsBox = AtomicIntBox()
+
+    init(baseURL: URL, transport: MobileTransport) {
+        self.baseURL = baseURL
+        self.transport = transport
+    }
+
+    var eventStreamStartCount: Int {
+        sseStartsBox.value
+    }
+
+    func setFailBootstrapWith(_ error: Error?) {
+        failError = error
+    }
+
+    func fetchBootstrap() async throws -> BootstrapPayload {
+        try await fetchBootstrap(lite: false)
+    }
+
+    func fetchBootstrap(lite: Bool) async throws -> BootstrapPayload {
+        if let failError { throw failError }
+        var payload = try await base.fetchBootstrap()
+        payload.transport = transport
+        return payload
+    }
+
+    func fetchSessions(query: String?, harness: HarnessGroup?, liveOnly: Bool) async throws -> [UnifiedSession] {
+        try await base.fetchSessions(query: query, harness: harness, liveOnly: liveOnly)
+    }
+    func fetchHarnesses() async throws -> [HarnessDetection] { try await base.fetchHarnesses() }
+    func fetchTranscript(sessionId: String, limit: Int) async throws -> SessionTranscriptResult {
+        try await base.fetchTranscript(sessionId: sessionId, limit: limit)
+    }
+    func fetchUsage(force: Bool) async throws -> UsageSnapshot? { try await base.fetchUsage(force: force) }
+    func fetchCatalog(force: Bool) async throws -> HarnessCatalog? { try await base.fetchCatalog(force: force) }
+    func watchSession(sessionId: String?, limit: Int) async { await base.watchSession(sessionId: sessionId, limit: limit) }
+    func fetchMedia(path: String) async throws -> Data { try await base.fetchMedia(path: path) }
+    func fetchDictationStatus() async -> DictationStatusResponse? { await base.fetchDictationStatus() }
+    func transcribeAudio(wavData: Data) async throws -> String { try await base.transcribeAudio(wavData: wavData) }
+    func sendMessage(sessionId: String, message: String, attachments: [ImageAttachment]) async throws -> SendMessageResult {
+        try await base.sendMessage(sessionId: sessionId, message: message, attachments: attachments)
+    }
+    func abortRun(sessionId: String) async throws -> Bool { try await base.abortRun(sessionId: sessionId) }
+    func startSession(_ request: StartSessionRequest) async throws -> StartSessionResponse {
+        try await base.startSession(request)
+    }
+    func organize(actions: [OrganizeAction]) async throws -> OrganizeResponse {
+        try await base.organize(actions: actions)
+    }
+    func archiveSession(sessionId: String, killTmux: Bool) async throws -> ArchiveResponse {
+        try await base.archiveSession(sessionId: sessionId, killTmux: killTmux)
+    }
+    func forkSession(sessionId: String) async throws -> ForkSessionResult {
+        try await base.forkSession(sessionId: sessionId)
+    }
+    func setSessionUnread(sessionId: String, unread: Bool) async throws {
+        try await base.setSessionUnread(sessionId: sessionId, unread: unread)
+    }
+    func controlHarness(harness: HarnessGroup, action: HarnessControlAction) async throws -> ControlHarnessResponse {
+        try await base.controlHarness(harness: harness, action: action)
+    }
+    func uploadAttachment(dataUrl: String, filename: String?) async throws -> ImageAttachment {
+        try await base.uploadAttachment(dataUrl: dataUrl, filename: filename)
+    }
+    func testConnection() async throws -> ConnectionTestResult { try await base.testConnection() }
+    nonisolated func eventStream() -> AsyncStream<SuperHarnessServerEvent> {
+        sseStartsBox.increment()
+        return AsyncStream { continuation in
+            continuation.yield(.connected)
+        }
     }
 }
 

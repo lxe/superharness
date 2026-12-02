@@ -77,16 +77,48 @@ public enum TailcatProxyError: LocalizedError, Sendable {
     }
 }
 
+/// Interface for a local loopback TCP proxy forwarding to a remote Tailcat endpoint.
+public protocol TailcatProxyProtocol: AnyObject, Sendable {
+    nonisolated var tailcatAddress: String { get }
+    nonisolated var remotePort: UInt16 { get }
+    var proxyURL: URL? { get async }
+    var isListenerHealthy: Bool { get async }
+    func start() async throws -> URL
+    func ensureReady(forceRecreateListener: Bool) async throws -> URL
+    @discardableResult
+    func reconnect(recreateListener: Bool) async throws -> URL
+    func stop() async
+}
+
+public extension TailcatProxyProtocol {
+    func ensureReady() async throws -> URL {
+        try await ensureReady(forceRecreateListener: false)
+    }
+
+    @discardableResult
+    func reconnect() async throws -> URL {
+        try await reconnect(recreateListener: true)
+    }
+}
+
 /// Exposes a remote Desktop's `tailcat` service on a local loopback port (`127.0.0.1:<ephemeral>`)
 /// so `URLSession` REST, SSE, dictation, and `AVPlayer` traffic flow over end-to-end encrypted
 /// Tailcat WireGuard/DERP/magicsock tunnels without needing a VPN profile or Tailscale account.
-public actor TailcatLoopbackProxy {
+public actor TailcatLoopbackProxy: TailcatProxyProtocol {
     public nonisolated let tailcatAddress: String
     public nonisolated let remotePort: UInt16
 
+    private enum ListenerLifecycleEvent: Sendable {
+        case ready(UInt16?)
+        case waiting
+        case stopped
+    }
+
     private let queue = DispatchQueue(label: "com.lxe.superharness.tailcat-proxy", qos: .userInitiated)
     private var listener: NWListener?
+    private var listenerGeneration: UInt64 = 0
     private var localPort: UInt16 = 0
+    private var isListenerReady: Bool = false
     private var activeTasks: [UUID: Task<Void, Never>] = [:]
     #if canImport(TailcatKit)
     private var client: TailcatClient?
@@ -97,71 +129,49 @@ public actor TailcatLoopbackProxy {
         self.remotePort = remotePort
     }
 
-    /// Starts the local loopback TCP listener and returns `http://127.0.0.1:<port>`.
+    public var isListenerHealthy: Bool {
+        isListenerReady && listener != nil && localPort != 0
+    }
+
+    /// Starts the local loopback TCP listener (or recreates it if iOS tore it down)
+    /// and returns `http://127.0.0.1:<port>`.
     public func start() async throws -> URL {
+        try await ensureReady(forceRecreateListener: false)
+    }
+
+    /// Ensures both the `TailcatClient` and local loopback `NWListener` are live and accepting
+    /// connections, recreating a dead/failed listener (or forcing a fresh socket) when needed.
+    public func ensureReady(forceRecreateListener: Bool = false) async throws -> URL {
         #if canImport(TailcatKit)
-        if localPort != 0, listener != nil, let url = URL(string: "http://127.0.0.1:\(localPort)") {
+        if !forceRecreateListener, isListenerHealthy, client != nil,
+           let url = URL(string: "http://127.0.0.1:\(localPort)") {
             return url
         }
-        guard !tailcatAddress.isEmpty, tailcatAddress.hasPrefix("tc"),
-              let parsedAddr = TailcatAddress(rawValue: tailcatAddress) else {
-            throw TailcatProxyError.invalidAddress
+        if client == nil {
+            let tcClient = try makeTailcatClient()
+            self.client = tcClient
+            Task { _ = try? await tcClient.ping(timeout: .seconds(15)) }
         }
-        let tcClient = try TailcatClient(address: parsedAddr)
-        self.client = tcClient
-        Task { _ = try? await tcClient.ping(timeout: .seconds(15)) }
-
-        let params = NWParameters.tcp
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
-        let nwListener = try NWListener(using: params)
-        self.listener = nwListener
-
-        let boundPort: UInt16 = try await withCheckedThrowingContinuation { continuation in
-            let resumed = LockedFlag()
-            nwListener.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    if let port = nwListener.port?.rawValue, port != 0, resumed.trySet() {
-                        continuation.resume(returning: port)
-                    }
-                case .failed(let error):
-                    if resumed.trySet() {
-                        continuation.resume(throwing: TailcatProxyError.listenerFailed(error.localizedDescription))
-                    }
-                case .cancelled:
-                    if resumed.trySet() {
-                        continuation.resume(throwing: TailcatProxyError.listenerFailed("Cancelled"))
-                    }
-                default:
-                    break
-                }
-            }
-            nwListener.newConnectionHandler = { [weak self] nwConn in
-                Task { [weak self] in
-                    await self?.handleIncoming(nwConn)
-                }
-            }
-            nwListener.start(queue: queue)
+        if !forceRecreateListener, isListenerHealthy,
+           let url = URL(string: "http://127.0.0.1:\(localPort)") {
+            return url
         }
-
-        self.localPort = boundPort
-        guard let url = URL(string: "http://127.0.0.1:\(boundPort)") else {
-            throw TailcatProxyError.listenerFailed("Invalid loopback port \(boundPort)")
-        }
-        return url
+        return try await bindFreshLoopbackListener()
         #else
         throw TailcatProxyError.unavailable
         #endif
     }
 
     public var proxyURL: URL? {
-        guard localPort != 0 else { return nil }
+        guard isListenerHealthy else { return nil }
         return URL(string: "http://127.0.0.1:\(localPort)")
     }
 
-    /// Rebuilds the underlying `TailcatClient` after iOS foreground wake or network path change
-    /// so stale DERP/UDP sockets are dropped immediately instead of waiting for TCP timeouts.
-    public func reconnect() async {
+    /// Rebuilds the underlying `TailcatClient` (and by default rebinds a fresh loopback `NWListener`)
+    /// after iOS foreground wake, network path change, or `-1004` connection refused so stale DERP/UDP
+    /// sockets and OS-reclaimed loopback listeners are never retried indefinitely.
+    @discardableResult
+    public func reconnect(recreateListener: Bool = true) async throws -> URL {
         #if canImport(TailcatKit)
         for task in activeTasks.values { task.cancel() }
         activeTasks.removeAll()
@@ -170,21 +180,24 @@ public actor TailcatLoopbackProxy {
         if let oldClient {
             await oldClient.close()
         }
-        guard !tailcatAddress.isEmpty, tailcatAddress.hasPrefix("tc"),
-              let parsedAddr = TailcatAddress(rawValue: tailcatAddress) else { return }
-        if let fresh = try? TailcatClient(address: parsedAddr) {
-            self.client = fresh
-            Task { _ = try? await fresh.ping(timeout: .seconds(15)) }
+        let fresh = try makeTailcatClient()
+        self.client = fresh
+        Task { _ = try? await fresh.ping(timeout: .seconds(15)) }
+
+        if !recreateListener, isListenerHealthy,
+           let url = URL(string: "http://127.0.0.1:\(localPort)") {
+            return url
         }
+        return try await bindFreshLoopbackListener()
+        #else
+        throw TailcatProxyError.unavailable
         #endif
     }
 
     public func stop() async {
         for task in activeTasks.values { task.cancel() }
         activeTasks.removeAll()
-        listener?.cancel()
-        listener = nil
-        localPort = 0
+        tearDownListener()
         #if canImport(TailcatKit)
         if let oldClient = client {
             client = nil
@@ -193,13 +206,133 @@ public actor TailcatLoopbackProxy {
         #endif
     }
 
+    private func tearDownListener() {
+        listenerGeneration &+= 1
+        let old = listener
+        listener = nil
+        localPort = 0
+        isListenerReady = false
+        old?.stateUpdateHandler = nil
+        old?.newConnectionHandler = nil
+        old?.cancel()
+    }
+
+    private func handleListenerEvent(_ event: ListenerLifecycleEvent, generation: UInt64) {
+        guard listenerGeneration == generation, listener != nil else { return }
+        switch event {
+        case .ready(let port):
+            if let port, port != 0 {
+                localPort = port
+                isListenerReady = true
+            }
+        case .waiting:
+            // Listener is not currently accepting connections; force recreation on next readiness check.
+            isListenerReady = false
+        case .stopped:
+            tearDownListener()
+        }
+    }
+
+    /// Binds a brand-new TCP `NWListener` on `127.0.0.1:0` and installs continuous state tracking
+    /// so post-startup `.failed`/`.cancelled` transitions (e.g. after iOS background suspension)
+    /// immediately invalidate `localPort` and `proxyURL`.
+    func bindFreshLoopbackListener() async throws -> URL {
+        tearDownListener()
+        let gen = listenerGeneration
+
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+        let nwListener = try NWListener(using: params)
+        self.listener = nwListener
+
+        do {
+            let boundPort: UInt16 = try await withCheckedThrowingContinuation { continuation in
+                let resumed = LockedFlag()
+                nwListener.stateUpdateHandler = { [weak self] state in
+                    let event: ListenerLifecycleEvent?
+                    switch state {
+                    case .ready:
+                        let port = nwListener.port?.rawValue
+                        if let port, port != 0, resumed.trySet() {
+                            continuation.resume(returning: port)
+                        }
+                        event = .ready(port)
+                    case .waiting:
+                        event = .waiting
+                    case .failed(let error):
+                        if resumed.trySet() {
+                            continuation.resume(throwing: TailcatProxyError.listenerFailed(error.localizedDescription))
+                        }
+                        event = .stopped
+                    case .cancelled:
+                        if resumed.trySet() {
+                            continuation.resume(throwing: TailcatProxyError.listenerFailed("Cancelled"))
+                        }
+                        event = .stopped
+                    default:
+                        event = nil
+                    }
+                    if let event {
+                        Task { [weak self] in
+                            await self?.handleListenerEvent(event, generation: gen)
+                        }
+                    }
+                }
+                nwListener.newConnectionHandler = { [weak self] nwConn in
+                    Task { [weak self] in
+                        #if canImport(TailcatKit)
+                        await self?.handleIncoming(nwConn)
+                        #else
+                        nwConn.cancel()
+                        #endif
+                    }
+                }
+                nwListener.start(queue: queue)
+            }
+
+            guard self.listenerGeneration == gen, self.listener === nwListener else {
+                nwListener.cancel()
+                throw TailcatProxyError.listenerFailed("Superseded")
+            }
+            self.localPort = boundPort
+            self.isListenerReady = true
+            guard let url = URL(string: "http://127.0.0.1:\(boundPort)") else {
+                tearDownListener()
+                throw TailcatProxyError.listenerFailed("Invalid loopback port \(boundPort)")
+            }
+            return url
+        } catch {
+            if self.listenerGeneration == gen {
+                tearDownListener()
+            } else {
+                nwListener.cancel()
+            }
+            throw error
+        }
+    }
+
+    #if DEBUG
+    /// Simulates iOS tearing down the local loopback listener (e.g. during background suspension)
+    /// so unit tests can assert that `proxyURL` clears and recovery binds a live replacement port.
+    func simulateListenerCancelledForTesting() {
+        let gen = listenerGeneration
+        listener?.cancel()
+        handleListenerEvent(.stopped, generation: gen)
+    }
+    #endif
+
     #if canImport(TailcatKit)
-    private func currentClient() throws -> TailcatClient {
-        if let existing = client { return existing }
-        guard let parsedAddr = TailcatAddress(rawValue: tailcatAddress) else {
+    private func makeTailcatClient() throws -> TailcatClient {
+        guard !tailcatAddress.isEmpty, tailcatAddress.hasPrefix("tc"),
+              let parsedAddr = TailcatAddress(rawValue: tailcatAddress) else {
             throw TailcatProxyError.invalidAddress
         }
-        let fresh = try TailcatClient(address: parsedAddr)
+        return try TailcatClient(address: parsedAddr)
+    }
+
+    private func currentClient() throws -> TailcatClient {
+        if let existing = client { return existing }
+        let fresh = try makeTailcatClient()
         client = fresh
         return fresh
     }
