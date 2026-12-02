@@ -215,4 +215,45 @@ final class MarkdownRendererTests: XCTestCase {
             .remoteURL(URL(string: "https://example.com/a.png")!)
         )
     }
+
+    func testTableLayoutColumnWidthsTruncationAndMarkdownExport() {
+        let headers = ["Project", "What matches your design", "What it lacks"]
+        let rows = [
+            [
+                "**Station**",
+                "Room-based agent messaging with shareable links and [docs](https://example.com/station).",
+                "Its own docs say it doesn't work from headless sandboxes without a persistent broker.",
+            ],
+            ["Yobiru", "Short match", "No multi-agent rooms"],
+        ]
+
+        XCTAssertEqual(SHMarkdownTableLayout.plainTextLength(of: "**Station**"), 7)
+        XCTAssertEqual(SHMarkdownTableLayout.plainTextLength(of: "[docs](https://example.com/very/long/url)"), 4)
+
+        let widths = SHMarkdownTableLayout.columnWidths(headers: headers, rows: rows)
+        XCTAssertEqual(widths.count, 3)
+        // Short first column stays compact while prose columns expand up to max width
+        XCTAssertLessThan(widths[0], 110)
+        XCTAssertGreaterThan(widths[1], 200)
+        XCTAssertGreaterThan(widths[2], 200)
+
+        // Long prose row is flagged as truncatable (>2 lines); compact row is not
+        XCTAssertTrue(SHMarkdownTableLayout.rowLikelyTruncates(row: rows[0], columnWidths: widths))
+        XCTAssertFalse(SHMarkdownTableLayout.rowLikelyTruncates(row: rows[1], columnWidths: widths))
+
+        // Markdown export round-trips cleanly with escaped pipes and alignment markers
+        let exported = SHMarkdownTableLayout.markdownString(
+            headers: ["Name", "Rule"],
+            alignments: [.leading, .trailing],
+            rows: [["Alpha", "a | b"]]
+        )
+        XCTAssertEqual(
+            exported,
+            """
+            | Name | Rule |
+            | --- | ---: |
+            | Alpha | a \\| b |
+            """
+        )
+    }
 }
