@@ -1071,7 +1071,7 @@ public final class DictationController {
         meterTask?.cancel()
         meterTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 70_000_000)
+                try? await Task.sleep(nanoseconds: 45_000_000)
                 guard !Task.isCancelled, let self, self.state == .recording else { break }
                 if let startedAt = self.startedAt {
                     self.elapsedSeconds = Date().timeIntervalSince(startedAt)

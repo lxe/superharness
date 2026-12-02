@@ -277,33 +277,31 @@ final class TailcatTransportTests: XCTestCase {
 
     @MainActor
     func testCircularDictationGaugeGeometryAndLevels() {
-        // 1. Audio fill floor + monotonic mapping matching DictationController levels
-        XCTAssertEqual(SHCircularGaugeMetrics.audioFillFraction(for: 0.0), 0.10, accuracy: 0.001)
-        XCTAssertEqual(SHCircularGaugeMetrics.audioFillFraction(for: 0.5), 0.55, accuracy: 0.001)
-        XCTAssertEqual(SHCircularGaugeMetrics.audioFillFraction(for: 1.0), 1.0, accuracy: 0.001)
-        XCTAssertEqual(SHCircularGaugeMetrics.audioFillFraction(for: -0.3), 0.10, accuracy: 0.001)
-        XCTAssertEqual(SHCircularGaugeMetrics.audioFillFraction(for: 1.4), 1.0, accuracy: 0.001)
+        // 1. Audio fill floor + sensitive gain curve so normal clear speech reaches the top easily
+        let quiet = SHCircularGaugeMetrics.audioFillFraction(for: 0.0)
+        let conversational = SHCircularGaugeMetrics.audioFillFraction(for: 0.45)
+        let clearSpeech = SHCircularGaugeMetrics.audioFillFraction(for: 0.62)
+        let peak = SHCircularGaugeMetrics.audioFillFraction(for: 1.0)
+        XCTAssertEqual(quiet, 0.06, accuracy: 0.001)
+        XCTAssertGreaterThan(conversational, 0.75, "Normal speech should sweep past 75% of the gauge")
+        XCTAssertEqual(clearSpeech, 1.0, accuracy: 0.001, "Clear speech (~-14 dB) should top out without shouting")
+        XCTAssertEqual(peak, 1.0, accuracy: 0.001)
+        XCTAssertEqual(SHCircularGaugeMetrics.audioFillFraction(for: -0.3), 0.06, accuracy: 0.001)
 
-        // 2. Taper thickness grows monotonically from minThickness at 0% to maxThickness at 100%
-        let t0 = SHCircularGaugeMetrics.thickness(at: 0.0)
-        let tMid = SHCircularGaugeMetrics.thickness(at: 0.5)
-        let t1 = SHCircularGaugeMetrics.thickness(at: 1.0)
-        XCTAssertEqual(t0, SHCircularGaugeMetrics.minThickness, accuracy: 0.001)
-        XCTAssertEqual(t1, SHCircularGaugeMetrics.maxThickness, accuracy: 0.001)
-        XCTAssertGreaterThan(tMid, t0)
-        XCTAssertLessThan(tMid, t1)
+        // 2. Constant-width recessed geometry keeps clear margin inside 38pt button and around center icon
+        XCTAssertEqual(SHCircularGaugeMetrics.strokeWidth, 2.1, accuracy: 0.001)
+        XCTAssertEqual(SHCircularGaugeMetrics.outerInset, 4.25, accuracy: 0.001)
+        XCTAssertEqual(SHCircularGaugeMetrics.sweepFraction, 0.75, accuracy: 0.001)
+        let innerRadius = (ComposerView.controlSize / 2) - SHCircularGaugeMetrics.outerInset - SHCircularGaugeMetrics.strokeWidth
+        XCTAssertGreaterThan(innerRadius, 12.0, "Inner radius must leave clean negative space around center icon")
 
-        // 3. Shape produces non-empty closed path bounded inside the 38x38 circular button
-        let bounds = CGRect(x: 0, y: 0, width: ComposerView.controlSize, height: ComposerView.controlSize)
-        XCTAssertTrue(SHCircularTaperedGaugeArc(fill: 0).path(in: bounds).isEmpty)
-        let partialPath = SHCircularTaperedGaugeArc(fill: 0.55).path(in: bounds)
-        XCTAssertFalse(partialPath.isEmpty)
-        let fullPath = SHCircularTaperedGaugeArc(fill: 1.0).path(in: bounds)
-        XCTAssertFalse(fullPath.isEmpty)
-        XCTAssertGreaterThanOrEqual(fullPath.boundingRect.minX, 0)
-        XCTAssertGreaterThanOrEqual(fullPath.boundingRect.minY, 0)
-        XCTAssertLessThanOrEqual(fullPath.boundingRect.maxX, bounds.width + 0.5)
-        XCTAssertLessThanOrEqual(fullPath.boundingRect.maxY, bounds.height + 0.5)
+        // 3. Transcribing sheen glides left-to-right across [0, 1]
+        let sheenEarly = SHCircularGaugeMetrics.transcribingSheenRange(phase: 0.1)
+        let sheenMid = SHCircularGaugeMetrics.transcribingSheenRange(phase: 0.5)
+        let sheenLate = SHCircularGaugeMetrics.transcribingSheenRange(phase: 0.9)
+        XCTAssertLessThan(sheenEarly.start, sheenMid.start)
+        XCTAssertLessThan(sheenMid.start, sheenLate.start)
+        XCTAssertLessThanOrEqual(sheenLate.end, 1.0)
     }
 
     func testPreservedOffsetYAfterPrependKeepsExistingMessagesInPlace() {

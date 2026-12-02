@@ -707,40 +707,29 @@ public struct ComposerView: View {
                     tint: SHColor.statusDanger,
                     trackTint: SHColor.statusDanger.opacity(0.20),
                     centerSystemImage: "stop.fill",
-                    centerSymbolSize: 10,
+                    centerSymbolSize: 9.5,
                     centerTint: SHColor.statusDanger,
                     surfaceFill: SHColor.surfaceBubble,
                     surfaceWash: SHColor.statusDanger.opacity(0.08),
-                    isBreathing: false,
-                    fillAnimation: .linear(duration: 0.07)
+                    fillAnimation: .easeOut(duration: 0.06)
                 )
             }
+            .id("mic.recording")
             .buttonStyle(.plain)
             .accessibilityLabel("Stop recording and transcribe")
             .accessibilityValue("\(Int((max(0, min(1, Double(liveLevel))) * 100).rounded())) percent input level")
             .accessibilityIdentifier("composer.mic")
 
         case .transcribing:
-            let uploadFill = DictationController.barFillFraction(for: dictation.uploadProgress)
             let isAwaitingTranscript = dictation.uploadProgress >= 0.999
             Button {
                 triggerHaptic(.light)
                 pendingSendMode = nil
                 dictation.cancel()
             } label: {
-                SHDictationCircularGauge(
-                    fill: uploadFill,
-                    tint: SHColor.accentInfo,
-                    trackTint: SHColor.accentInfo.opacity(0.20),
-                    centerSystemImage: "xmark",
-                    centerSymbolSize: 10.5,
-                    centerTint: SHColor.inkMuted,
-                    surfaceFill: SHColor.surfaceBubble,
-                    surfaceWash: nil,
-                    isBreathing: isAwaitingTranscript,
-                    fillAnimation: .easeOut(duration: 0.16)
-                )
+                SHDictationUploadCircularGauge(progress: dictation.uploadProgress)
             }
+            .id("mic.transcribing")
             .buttonStyle(.plain)
             .accessibilityLabel(isAwaitingTranscript ? "Transcribing voice audio, tap to cancel" : "Uploading voice audio, tap to cancel")
             .accessibilityValue("\(Int((dictation.uploadProgress * 100).rounded())) percent")
@@ -1516,133 +1505,49 @@ enum ComposerDictation {
     }
 }
 
-/// Pure geometry & level-mapping constants for the circular tapered dictation gauges.
+/// Pure geometry & level-mapping constants for the circular constant-width dictation gauges.
 enum SHCircularGaugeMetrics {
     /// Bottom-left start angle (~7:30 on a clock face in SwiftUI's y-down coordinates).
     static let startAngleDegrees: Double = 135
     /// 270° symmetric clockwise sweep over 12 o'clock to bottom-right (~4:30), leaving a 90° open base.
     static let sweepAngleDegrees: Double = 270
-    /// Starting thickness at 0% (quiet / upload start).
-    static let minThickness: CGFloat = 1.6
-    /// Peak thickness at 100% (loud speech / upload complete), thickening inward from the constant outer radius.
-    static let maxThickness: CGFloat = 4.0
-    /// Concentric inset from the circular button's outer radius.
-    static let outerInset: CGFloat = 2.25
-
-    /// Smoothly increasing radial thickness along the gauge (`0...1`).
-    static func thickness(at normalizedPosition: Double) -> CGFloat {
-        let u = max(0, min(1, normalizedPosition))
-        return minThickness + (maxThickness - minThickness) * CGFloat(pow(u, 0.85))
-    }
+    /// Normalized fraction of a full 360° circle spanned by the gauge track (`0.75`).
+    static let sweepFraction: Double = sweepAngleDegrees / 360.0
+    /// Crisp constant stroke width around the entire gauge arc.
+    static let strokeWidth: CGFloat = 2.1
+    /// Outer inset from the 38pt circular button rim so the gauge sits neatly tucked toward the center.
+    static let outerInset: CGFloat = 4.25
+    /// Inset from the button edge to the stroke centerline used by `Circle().inset(by:)`.
+    static var centerlineInset: CGFloat { outerInset + strokeWidth / 2 }
+    /// Duration of the brisk left-to-right upload sweep when streaming finishes almost immediately.
+    static let uploadInitialSweepSeconds: Double = 0.34
 
     /// Maps normalized audio level (`0...1`, already dB-curved & smoothed by `DictationController`)
-    /// to gauge sweep fraction (`0.10...1.0`) so silence retains a crisp living indicator stub.
+    /// to gauge sweep fraction (`0.06...1.0`) with a sensitive gain curve so normal clear speech
+    /// reaches full sweep cleanly without requiring a loud voice.
     static func audioFillFraction(for level: CGFloat) -> Double {
         let clamped = max(0, min(1, Double(level)))
-        return 0.10 + clamped * 0.90
-    }
-}
-
-/// Open-bottom 270° circular gauge arc whose radial thickness tapers smoothly from thin (`minThickness`)
-/// at the start to bold (`maxThickness`) at peak fill, anchored concentrically to the outer rim with
-/// true semicircular rounded caps at both ends.
-struct SHCircularTaperedGaugeArc: Shape {
-    var fill: Double
-    var startAngleDegrees: Double = SHCircularGaugeMetrics.startAngleDegrees
-    var sweepAngleDegrees: Double = SHCircularGaugeMetrics.sweepAngleDegrees
-    var minThickness: CGFloat = SHCircularGaugeMetrics.minThickness
-    var maxThickness: CGFloat = SHCircularGaugeMetrics.maxThickness
-    var outerInset: CGFloat = SHCircularGaugeMetrics.outerInset
-
-    var animatableData: Double {
-        get { fill }
-        set { fill = newValue }
+        let boosted = pow(min(1.0, clamped * 1.65), 0.82)
+        return 0.06 + boosted * 0.94
     }
 
-    func path(in rect: CGRect) -> Path {
-        let clampedFill = max(0, min(1, fill))
-        guard clampedFill > 0.0001 else { return Path() }
-
-        let center = CGPoint(x: rect.midX, y: rect.midY)
-        let outerR = max(2, min(rect.width, rect.height) / 2 - outerInset)
-        let startRad = startAngleDegrees * .pi / 180.0
-        let sweepRad = sweepAngleDegrees * .pi / 180.0
-
-        func thicknessAt(_ u: Double) -> CGFloat {
-            let clamped = max(0, min(1, u))
-            let raw = minThickness + (maxThickness - minThickness) * CGFloat(pow(clamped, 0.85))
-            return min(outerR * 0.45, raw)
-        }
-
-        let arcSteps = max(14, Int(ceil(clampedFill * 64)))
-        let capSteps = 10
-        var path = Path()
-
-        // 1. Outer constant-radius arc (clockwise in SwiftUI's y-down space).
-        for i in 0...arcSteps {
-            let u = clampedFill * Double(i) / Double(arcSteps)
-            let theta = startRad + u * sweepRad
-            let pt = CGPoint(
-                x: center.x + outerR * CGFloat(cos(theta)),
-                y: center.y + outerR * CGFloat(sin(theta))
-            )
-            if i == 0 {
-                path.move(to: pt)
-            } else {
-                path.addLine(to: pt)
-            }
-        }
-
-        // 2. Rounded semicircular leading cap at `u = clampedFill`.
-        let endTheta = startRad + clampedFill * sweepRad
-        let endCapR = thicknessAt(clampedFill) / 2
-        let endMidR = outerR - endCapR
-        let endCapCenter = CGPoint(
-            x: center.x + endMidR * CGFloat(cos(endTheta)),
-            y: center.y + endMidR * CGFloat(sin(endTheta))
-        )
-        for k in 1...capSteps {
-            let a = endTheta + (Double(k) / Double(capSteps)) * .pi
-            path.addLine(to: CGPoint(
-                x: endCapCenter.x + endCapR * CGFloat(cos(a)),
-                y: endCapCenter.y + endCapR * CGFloat(sin(a))
-            ))
-        }
-
-        // 3. Inner variable-radius spiral returning from `u = clampedFill` back to `u = 0`.
-        for i in stride(from: arcSteps - 1, through: 0, by: -1) {
-            let u = clampedFill * Double(i) / Double(arcSteps)
-            let theta = startRad + u * sweepRad
-            let innerR = outerR - thicknessAt(u)
-            path.addLine(to: CGPoint(
-                x: center.x + innerR * CGFloat(cos(theta)),
-                y: center.y + innerR * CGFloat(sin(theta))
-            ))
-        }
-
-        // 4. Rounded semicircular trailing cap at `u = 0`.
-        let startCapR = thicknessAt(0) / 2
-        let startMidR = outerR - startCapR
-        let startCapCenter = CGPoint(
-            x: center.x + startMidR * CGFloat(cos(startRad)),
-            y: center.y + startMidR * CGFloat(sin(startRad))
-        )
-        for k in 1...capSteps {
-            let a = startRad + .pi + (Double(k) / Double(capSteps)) * .pi
-            path.addLine(to: CGPoint(
-                x: startCapCenter.x + startCapR * CGFloat(cos(a)),
-                y: startCapCenter.y + startCapR * CGFloat(sin(a))
-            ))
-        }
-
-        path.closeSubpath()
-        return path
+    /// Computes the `(from, to)` normalized trim range (`0...1` of the 270° gauge) for the
+    /// subtle clockwise sheen while waiting for speech-to-text after upload reaches 100%.
+    static func transcribingSheenRange(phase: Double) -> (start: Double, end: Double) {
+        let wrapped = phase.truncatingRemainder(dividingBy: 1.0)
+        let norm = wrapped < 0 ? wrapped + 1.0 : wrapped
+        let segWidth = 0.34
+        let travel = 1.0 + segWidth
+        let head = norm * travel
+        let start = max(0.0, min(1.0, head - segWidth))
+        let end = max(0.0, min(1.0, head))
+        return (start, end)
     }
 }
 
 /// Circular dictation control keeping the exact `ComposerView.controlSize` (`38×38`) circle geometry
-/// across recording and upload/transcribing states: a tapered 270° perimeter gauge surrounds the
-/// centered action glyph (`stop.fill` while recording, `xmark` while uploading/transcribing).
+/// across recording and upload/transcribing states: a sleek constant-width 270° circular gauge
+/// tucked concentrically around the centered action glyph (`stop.fill` or `xmark`).
 struct SHDictationCircularGauge: View {
     let fill: Double
     let tint: Color
@@ -1652,29 +1557,53 @@ struct SHDictationCircularGauge: View {
     let centerTint: Color
     let surfaceFill: Color
     var surfaceWash: Color? = nil
-    var isBreathing: Bool = false
-    var fillAnimation: Animation = .easeOut(duration: 0.14)
+    /// When true (upload at 100%, awaiting speech-to-text), glides a bright highlight arc
+    /// smoothly left-to-right across the filled gauge so it never appears frozen.
+    var showsActiveSheen: Bool = false
+    var fillAnimation: Animation? = .easeOut(duration: 0.14)
     var size: CGFloat = ComposerView.controlSize
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: reduceMotion || !isBreathing)) { context in
-            let pulseOpacity: Double = {
-                guard isBreathing, !reduceMotion else { return 1.0 }
-                let wave = (sin(context.date.timeIntervalSinceReferenceDate * 4.5) + 1) / 2
-                return 0.56 + 0.44 * wave
-            }()
+        let clampedFill = max(0, min(1, fill))
+        let stroke = StrokeStyle(lineWidth: SHCircularGaugeMetrics.strokeWidth, lineCap: .round)
+        let inset = SHCircularGaugeMetrics.centerlineInset
+        let sweep = SHCircularGaugeMetrics.sweepFraction
+
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion || !showsActiveSheen)) { context in
+            let sheen = SHCircularGaugeMetrics.transcribingSheenRange(
+                phase: context.date.timeIntervalSinceReferenceDate * 0.95
+            )
             ZStack {
                 if let surfaceWash {
                     Circle().fill(surfaceWash)
                 }
-                SHCircularTaperedGaugeArc(fill: 1.0)
-                    .fill(trackTint)
-                SHCircularTaperedGaugeArc(fill: fill)
-                    .fill(tint)
-                    .opacity(pulseOpacity)
-                    .animation(fillAnimation, value: fill)
+
+                // Recessed 270° track
+                Circle()
+                    .inset(by: inset)
+                    .trim(from: 0, to: sweep)
+                    .stroke(trackTint, style: stroke)
+                    .rotationEffect(.degrees(SHCircularGaugeMetrics.startAngleDegrees))
+
+                // Active constant-width filled gauge arc
+                Circle()
+                    .inset(by: inset)
+                    .trim(from: 0, to: sweep * clampedFill)
+                    .stroke(tint.opacity(showsActiveSheen && !reduceMotion ? 0.45 : 1.0), style: stroke)
+                    .rotationEffect(.degrees(SHCircularGaugeMetrics.startAngleDegrees))
+                    .animation(fillAnimation, value: clampedFill)
+
+                // Gliding highlight arc once upload reaches 100% while waiting on transcription
+                if showsActiveSheen && !reduceMotion && sheen.end > sheen.start {
+                    Circle()
+                        .inset(by: inset)
+                        .trim(from: sweep * sheen.start, to: sweep * sheen.end)
+                        .stroke(tint, style: stroke)
+                        .rotationEffect(.degrees(SHCircularGaugeMetrics.startAngleDegrees))
+                }
+
                 Image(systemName: centerSystemImage)
                     .font(.system(size: centerSymbolSize, weight: .bold))
                     .foregroundStyle(centerTint)
@@ -1683,6 +1612,70 @@ struct SHDictationCircularGauge: View {
             .shRaisedControl(surfaceFill, in: Circle())
         }
         .accessibilityHidden(true)
+    }
+}
+
+/// Upload + transcription circular gauge sharing the exact geometry of the recording gauge.
+/// Always sweeps briskly left-to-right from 0% on entry (even when live streaming already
+/// uploaded 100% of audio bytes) and glides a subtle sheen while waiting on speech-to-text.
+struct SHDictationUploadCircularGauge: View {
+    let progress: Double
+    var size: CGFloat = ComposerView.controlSize
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var displayedFill: Double = 0
+    @State private var initialSweepSettled: Bool = false
+
+    private var targetFill: Double {
+        DictationController.barFillFraction(for: progress)
+    }
+
+    private var isAwaitingTranscript: Bool {
+        progress >= 0.999
+    }
+
+    var body: some View {
+        SHDictationCircularGauge(
+            fill: displayedFill,
+            tint: SHColor.accentInfo,
+            trackTint: SHColor.accentInfo.opacity(0.20),
+            centerSystemImage: "xmark",
+            centerSymbolSize: 10,
+            centerTint: SHColor.inkMuted,
+            surfaceFill: SHColor.surfaceBubble,
+            surfaceWash: nil,
+            showsActiveSheen: isAwaitingTranscript && initialSweepSettled,
+            fillAnimation: nil,
+            size: size
+        )
+        .task {
+            if reduceMotion {
+                displayedFill = targetFill
+                initialSweepSettled = true
+                return
+            }
+            // Commit frame 0 at 0% on the left, then sweep smoothly clockwise to current upload progress.
+            displayedFill = 0
+            initialSweepSettled = false
+            try? await Task.sleep(for: .milliseconds(20))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: SHCircularGaugeMetrics.uploadInitialSweepSeconds)) {
+                displayedFill = targetFill
+            }
+            try? await Task.sleep(for: .milliseconds(Int(SHCircularGaugeMetrics.uploadInitialSweepSeconds * 1000)))
+            guard !Task.isCancelled else { return }
+            initialSweepSettled = true
+        }
+        .onChange(of: targetFill) { _, next in
+            let clamped = max(displayedFill, next)
+            if reduceMotion {
+                displayedFill = clamped
+            } else {
+                withAnimation(.easeOut(duration: 0.20)) {
+                    displayedFill = clamped
+                }
+            }
+        }
     }
 }
 

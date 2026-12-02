@@ -381,23 +381,13 @@ public struct DesignSystemCatalogView: View {
                         tint: SHColor.statusDanger,
                         trackTint: SHColor.statusDanger.opacity(0.20),
                         centerSystemImage: "stop.fill",
-                        centerSymbolSize: 10,
+                        centerSymbolSize: 9.5,
                         centerTint: SHColor.statusDanger,
                         surfaceFill: SHColor.surfaceBubble,
                         surfaceWash: SHColor.statusDanger.opacity(0.08),
-                        isBreathing: false,
-                        fillAnimation: .linear(duration: 0.12)
+                        fillAnimation: .easeOut(duration: 0.10)
                     )
-                    SHDictationCircularGauge(
-                        fill: 0.65,
-                        tint: SHColor.accentInfo,
-                        trackTint: SHColor.accentInfo.opacity(0.20),
-                        centerSystemImage: "xmark",
-                        centerSymbolSize: 10.5,
-                        centerTint: SHColor.inkMuted,
-                        surfaceFill: SHColor.surfaceBubble,
-                        isBreathing: false
-                    )
+                    SHDictationUploadCircularGauge(progress: 0.65)
                     Spacer(minLength: 0)
                 }
                 .task {
