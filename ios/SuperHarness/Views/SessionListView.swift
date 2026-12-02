@@ -769,7 +769,7 @@ public struct SessionListView: View {
                     .accessibilityIdentifier("machine.notice")
                 }
                 #if canImport(UIKit)
-                if #available(iOS 26.0, *), store.dockHarnesses.count <= HarnessDockLayout.maxPerRow {
+                if #available(iOS 26.0, *), store.dockHarnesses.count <= HarnessDockLayout.nativeTabBarMaxItems {
                     SHNativeHarnessTabBarHost(store: store)
                 } else {
                     HarnessSwitcherStrip(store: store)
@@ -1739,6 +1739,9 @@ private struct SHNativeHarnessTabBar: UIViewRepresentable {
 /// dock wraps into the fewest balanced rows (7 = 4 + 3, 8 = 4 + 4, 9 = 5 + 4, …), so a short
 /// last row is centred instead of leaving a lone gauge behind.
 enum HarnessDockLayout {
+    /// The native iOS 26 tab bar is only used up to five. Six stays on the custom pill dock so
+    /// the native Liquid Glass selection transitions don't come back with it.
+    static let nativeTabBarMaxItems = 5
     static let maxPerRow = 6
 
     static func columns(for count: Int) -> Int {
@@ -1891,8 +1894,8 @@ private struct HarnessSwitcherStrip: View {
     }
 
     var body: some View {
-        // The pill dock for more than six harnesses (iOS's own tab bar handles six or fewer):
-        // balanced centred rows (7 = 4 + 3). The drag coordinate space is the padded grid
+        // The pill dock for six or more harnesses (the native tab bar handles five or fewer):
+        // six stays on one line, then balanced centred rows (7 = 4 + 3). The drag coordinate space is the padded grid
         // itself, so a dragged gauge's position maps straight to a slot.
         chipsGrid
             .padding(.horizontal, Self.stripPadding)
