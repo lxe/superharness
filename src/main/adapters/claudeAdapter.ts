@@ -34,9 +34,12 @@ import {
   SUMMARIZER_CWD_BASENAME,
 } from '../services/sessionSummarizer';
 import {
+  captureLocalClaudeTmuxPane,
   dismissLocalClaudeQuestionTmux,
   driveLocalClaudeQuestionTmux,
   extractPendingQuestionBlock,
+  invalidateLocalClaudeTmuxPaneCache,
+  parseClaudeQuestionFromTmuxPane,
   resolveClaudeQuestionAnswers,
 } from './claudeQuestionTui';
 import {
@@ -3015,6 +3018,25 @@ export function createClaudeDriver(): HarnessDriver {
         detectClaude(processes, maxSessions, showArchived),
         remote.sessions().catch(() => [] as UnifiedSession[]),
       ]);
+      // Promote any live local Claude tmux session currently parked on an interactive
+      // AskUserQuestion picker to `waiting_input` even when Claude has not flushed the
+      // tool_use to JSONL yet. Keeps sidebar badges, Live Activity, and composer Stop state accurate.
+      await Promise.all(
+        local.sessions
+          .filter(
+            (s) =>
+              s.isLive &&
+              s.tmuxTarget &&
+              s.status !== 'waiting_input' &&
+              s.status !== 'archived'
+          )
+          .map(async (s) => {
+            const pane = await captureLocalClaudeTmuxPane(s.tmuxTarget!);
+            if (parseClaudeQuestionFromTmuxPane(pane)) {
+              s.status = 'waiting_input';
+            }
+          })
+      );
       const localIds = new Set(local.sessions.map((s) => s.id));
       const extra = remoteSessions.filter((s) => !localIds.has(s.id));
       if (extra.length === 0) return local;
@@ -3042,7 +3064,13 @@ export function createClaudeDriver(): HarnessDriver {
         ? computeFileFingerprint(path.join(CLAUDE_SESSIONS_DIR, `${session.pid}.json`))
         : '';
       const subFp = computeClaudeSubagentsFingerprint(resolved);
-      return `${mainFp}|${pidFp}|${subFp}`;
+      let tmuxQuestionFp = '';
+      if (session.isLive && session.tmuxTarget) {
+        const pane = await captureLocalClaudeTmuxPane(session.tmuxTarget);
+        const parsed = parseClaudeQuestionFromTmuxPane(pane);
+        if (parsed) tmuxQuestionFp = parsed.signature;
+      }
+      return `${mainFp}|${pidFp}|${subFp}|${tmuxQuestionFp}`;
     },
 
     async loadTranscript(session, limit) {
@@ -3058,7 +3086,7 @@ export function createClaudeDriver(): HarnessDriver {
         session.transcriptPath || resolveClaudeTranscriptPath(session.nativeId, session.cwd);
       // Reading and JSON-parsing a multi-MB tail runs on a worker thread so it never stalls
       // the main (browser UI) thread.
-      return offloadPool.run(
+      const result = await offloadPool.run(
         'loadClaudeTranscript',
         session.id,
         session.nativeId,
@@ -3067,6 +3095,37 @@ export function createClaudeDriver(): HarnessDriver {
         limit,
         { isLive: session.isLive, pid: session.pid }
       );
+      // Claude Code often buffers an active AskUserQuestion tool_use in memory until answered
+      // (especially multi-tab/multi-select prompts), leaving the JSONL file behind the live TUI.
+      // When no trailing unanswered question is in the JSONL yet, synthesize the live picker
+      // directly from the tmux pane so Desktop and iOS render the interactive question card.
+      if (session.isLive && session.tmuxTarget && !extractPendingQuestionBlock(result)) {
+        const pane = await captureLocalClaudeTmuxPane(session.tmuxTarget);
+        const parsed = parseClaudeQuestionFromTmuxPane(pane);
+        if (parsed) {
+          const hash = crypto.createHash('sha1').update(parsed.signature).digest('hex').slice(0, 12);
+          const lastTs = result.messages[result.messages.length - 1]?.timestamp ?? 0;
+          result.messages.push({
+            id: `claude-tmux-q:${hash}`,
+            role: 'assistant',
+            timestamp: Math.max(Date.now(), lastTs + 1),
+            blocks: [
+              {
+                type: 'question',
+                questions: [parsed.question],
+                answered: false,
+              },
+            ],
+          });
+          result.totalCount += 1;
+          result.liveActivity = {
+            ...(result.liveActivity ?? { isWorking: false }),
+            isWorking: false,
+            focus: undefined,
+          };
+        }
+      }
+      return result;
     },
 
     getGlobalWatchDirs(): HarnessWatchSpec[] {
@@ -3164,11 +3223,18 @@ export function createClaudeDriver(): HarnessDriver {
 
           // If Claude is waiting on an interactive AskUserQuestion TUI picker, drive the
           // arrow/Enter wizard directly instead of typing raw text into the option list.
-          // When a free-form message can't map onto a multi-question picker (or carries
-          // attachments), dismiss the picker with Escape first so the turn lands cleanly
-          // in Claude's normal input instead of getting swallowed by Option 1.
-          if (transcriptPath) {
-            try {
+          // Check BOTH the JSONL transcript AND the live tmux pane (since Claude Code may
+          // display a multi-tab/multi-select picker before flushing AskUserQuestion to JSONL).
+          // When a free-form message doesn't match the picker (or carries attachments), dismiss
+          // the picker with Escape first so the turn lands cleanly in Claude's normal input.
+          try {
+            let pendingQuestions = null as ReturnType<typeof extractPendingQuestionBlock> extends infer B
+              ? B extends { questions: infer Q }
+                ? Q | null
+                : never
+              : never;
+            let fromLivePane = false;
+            if (transcriptPath) {
               const recent = await loadClaudeTranscript(
                 session.id,
                 session.nativeId,
@@ -3178,30 +3244,44 @@ export function createClaudeDriver(): HarnessDriver {
               );
               const pendingQ = extractPendingQuestionBlock(recent);
               if (pendingQ) {
-                const choices = !attachments?.length
-                  ? resolveClaudeQuestionAnswers(pendingQ.questions, prompt)
-                  : null;
-                if (choices) {
-                  const handled = await driveLocalClaudeQuestionTmux(
-                    target,
-                    pendingQ.questions,
-                    choices
-                  );
-                  if (handled) {
-                    ctx.triggerRefresh(800);
-                    ctx.triggerRefresh(2200);
-                    return {
-                      ok: true,
-                      dispatchedVia: `tmux question picker → ${target}`,
-                    };
-                  }
-                } else {
-                  await dismissLocalClaudeQuestionTmux(target, pendingQ.questions);
-                }
+                pendingQuestions = pendingQ.questions;
               }
-            } catch {
-              // Non-fatal: fall through to standard typing.
             }
+            if (!pendingQuestions) {
+              const livePane = await captureLocalClaudeTmuxPane(target, { fresh: true });
+              const parsedLive = parseClaudeQuestionFromTmuxPane(livePane);
+              if (parsedLive) {
+                pendingQuestions = [parsedLive.question];
+                fromLivePane = true;
+              }
+            }
+            if (pendingQuestions) {
+              const choices = !attachments?.length
+                ? resolveClaudeQuestionAnswers(pendingQuestions, prompt, {
+                    strictSingleMatch: fromLivePane,
+                  })
+                : null;
+              if (choices) {
+                const handled = await driveLocalClaudeQuestionTmux(
+                  target,
+                  pendingQuestions,
+                  choices
+                );
+                if (handled) {
+                  invalidateLocalClaudeTmuxPaneCache(target);
+                  ctx.triggerRefresh(600);
+                  ctx.triggerRefresh(1800);
+                  return {
+                    ok: true,
+                    dispatchedVia: `tmux question picker → ${target}`,
+                  };
+                }
+              } else {
+                await dismissLocalClaudeQuestionTmux(target, pendingQuestions);
+              }
+            }
+          } catch {
+            // Non-fatal: fall through to standard typing.
           }
 
           await typeIntoClaudeTmux(target, promptWithImages);

@@ -3738,6 +3738,18 @@ public final class AppStore {
         _ pending: PendingOutgoingMessage,
         in messages: [UnifiedMessage]
     ) -> Bool {
+        // Live tmux-synthesized question cards (`claude-tmux-q:<hash>`) are ephemeral:
+        // once the host drives the picker and the baseline synthetic ID disappears (either
+        // advancing to the next wizard tab with a new hash, or submitting/dismissing the picker),
+        // the pending answer has been consumed and must not block the next tab's question card.
+        if pending.state == .sent,
+           let baselineId = pending.baselineLastPersistedId,
+           baselineId.hasPrefix("claude-tmux-q:"),
+           (pending.handledByQuestionPicker || pending.baselineHadUnansweredQuestion),
+           !messages.contains(where: { $0.id == baselineId }) {
+            return true
+        }
+
         let normPending = normalizeForDedup(pending.text)
         let candidateAssistants: [UnifiedMessage]
         if let baselineId = pending.baselineLastPersistedId,

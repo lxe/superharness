@@ -1867,6 +1867,45 @@ final class AppStoreTests: XCTestCase {
         store.reconcilePendingOutgoing(for: sid, transcript: trFirstLanded, nowMs: baseTs + 31_500)
         XCTAssertEqual(store.pendingOutgoingBySessionId[sid]?.map(\.id), ["p-second"])
         XCTAssertEqual(store.messages(for: sid).map(\.id), ["a-q", "u-next", "u-first", "pending-p-second"])
+
+        // 5. Ephemeral live tmux question (`claude-tmux-q:<hash1>`) retires as soon as the wizard
+        //    advances to the next tab (`claude-tmux-q:<hash2>`), so Tab 2's card isn't blocked.
+        let tab1Question = UnifiedMessage(
+            id: "claude-tmux-q:aaa111",
+            role: .assistant,
+            timestamp: baseTs + 40_000,
+            blocks: [.question(questions: [QuestionItem(question: "Audience?", options: ["Devs", "Founders"], multiSelect: false)], answered: false)]
+        )
+        let tab2Question = UnifiedMessage(
+            id: "claude-tmux-q:bbb222",
+            role: .assistant,
+            timestamp: baseTs + 42_000,
+            blocks: [.question(questions: [QuestionItem(question: "Commitments?", options: ["Keep tagline", "No constraints"], multiSelect: true)], answered: false)]
+        )
+        store.pendingOutgoingBySessionId[sid] = [
+            PendingOutgoingMessage(
+                id: "p-tab1",
+                text: "Audience?: Devs",
+                createdAt: baseTs + 41_000,
+                state: .sent,
+                baselineLastPersistedId: "claude-tmux-q:aaa111",
+                baselineHadUnansweredQuestion: true,
+                handledByQuestionPicker: true
+            )
+        ]
+        let trTab1StillOpen = SessionTranscriptResult(sessionId: sid, messages: [tab1Question], totalCount: 1, hasMore: false)
+        store.transcriptsBySessionId[sid] = trTab1StillOpen
+        store.reconcilePendingOutgoing(for: sid, transcript: trTab1StillOpen, nowMs: baseTs + 41_200)
+        XCTAssertEqual(store.pendingOutgoingBySessionId[sid]?.map(\.id), ["p-tab1"])
+
+        let trTab2Open = SessionTranscriptResult(sessionId: sid, messages: [tab2Question], totalCount: 1, hasMore: false)
+        store.transcriptsBySessionId[sid] = trTab2Open
+        store.reconcilePendingOutgoing(for: sid, transcript: trTab2Open, nowMs: baseTs + 42_200)
+        XCTAssertNil(store.pendingOutgoingBySessionId[sid])
+        XCTAssertEqual(
+            SessionDetailView.extractActivePendingQuestion(from: store.messages(for: sid))?.messageId,
+            "claude-tmux-q:bbb222"
+        )
     }
 
     @MainActor
@@ -1920,6 +1959,33 @@ final class AppStoreTests: XCTestCase {
         XCTAssertEqual(LiveStepsBarView.resolvedTitle(for: oneAgent), "Harness abstraction review")
         XCTAssertNil(LiveStepsBarView.resolvedBadge(for: oneAgent))
         XCTAssertFalse(LiveStepsBarView.canExpand(for: oneAgent))
+
+        // Single background task whose command duplicates summary must not expand to show the same text twice.
+        let oneTaskDuplicateCmd = LiveActivityState(
+            isWorking: false,
+            runningTasks: [
+                RunningTaskItem(
+                    id: "b1",
+                    summary: "Wait in background until site serves",
+                    command: "Wait in background until site serves"
+                )
+            ]
+        )
+        XCTAssertEqual(LiveStepsBarView.resolvedTitle(for: oneTaskDuplicateCmd), "Wait in background until site serves")
+        XCTAssertFalse(LiveStepsBarView.canExpand(for: oneTaskDuplicateCmd))
+
+        // Single background task with distinct shell command stays expandable to reveal the command.
+        let oneTaskDistinctCmd = LiveActivityState(
+            isWorking: false,
+            runningTasks: [
+                RunningTaskItem(
+                    id: "b2",
+                    summary: "Wait in background until site serves",
+                    command: "until curl -sf https://example.com; do sleep 5; done"
+                )
+            ]
+        )
+        XCTAssertTrue(LiveStepsBarView.canExpand(for: oneTaskDistinctCmd))
 
         // Foreground focus plus background tasks shows focus + task count badge and stays expandable.
         let focusPlusTasks = LiveActivityState(

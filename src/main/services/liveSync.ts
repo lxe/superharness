@@ -10,6 +10,8 @@ interface PaneWatch {
   watchers: fs.FSWatcher[];
   debounceTimer: NodeJS.Timeout | null;
   lastFingerprint: string;
+  lastDriverFingerprint: string | null;
+  checkingDriverFp: boolean;
   watchedFiles: string[];
 }
 
@@ -46,13 +48,38 @@ export class LiveSyncService {
       if (this.globalWatchSignature() !== this.globalWatchedSig) this.rebuildGlobalWatchers();
     }, 60_000);
     this.globalRescanTimer.unref?.();
-    // Lightweight stat fallback every 1.2s for active panes (covers mmap/WAL writes)
+    // Lightweight stat fallback every 1.2s for active panes (covers mmap/WAL writes
+    // and live tmux TUI states such as Claude AskUserQuestion before JSONL flush)
     this.safetyTimer = setInterval(() => {
       for (const pw of this.paneWatches.values()) {
         const fp = this.computeFilesFingerprint(pw.watchedFiles);
         if (fp !== pw.lastFingerprint) {
           pw.lastFingerprint = fp;
           this.schedulePanePush(pw, 20);
+          continue;
+        }
+        const session = this.registry.getSession(pw.sessionId);
+        if (session?.isLive && session.tmuxTarget && session.harnessGroup !== 'master' && !pw.checkingDriverFp) {
+          const driver = this.registry.getDriver(session.harnessGroup);
+          if (driver) {
+            pw.checkingDriverFp = true;
+            driver
+              .getTranscriptFingerprint(session)
+              .then((driverFp) => {
+                if (this.paneWatches.get(pw.paneId) !== pw) return;
+                if (pw.lastDriverFingerprint !== null && driverFp !== pw.lastDriverFingerprint) {
+                  pw.lastDriverFingerprint = driverFp;
+                  this.schedulePanePush(pw, 20);
+                  this.scheduleGlobalRefresh();
+                } else {
+                  pw.lastDriverFingerprint = driverFp;
+                }
+              })
+              .catch(() => {})
+              .finally(() => {
+                pw.checkingDriverFp = false;
+              });
+          }
         }
       }
     }, 1200);
@@ -194,6 +221,8 @@ export class LiveSyncService {
       debounceTimer: null,
       watchedFiles,
       lastFingerprint: this.computeFilesFingerprint(watchedFiles),
+      lastDriverFingerprint: null,
+      checkingDriverFp: false,
     };
 
     // Watch parent directories so atomic renames/appends & WAL writes always fire reliably

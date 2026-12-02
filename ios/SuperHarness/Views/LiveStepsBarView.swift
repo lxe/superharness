@@ -39,8 +39,12 @@ public struct LiveStepsBarView: View {
         if tasks.count > 1 { return true }
         if let only = tasks.first {
             let hasFocus = !(activity.focus?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-            let hasCommand = !(only.command?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-            return hasFocus || hasCommand
+            if hasFocus { return true }
+            let summary = only.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            let command = only.command?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            // Only expand a single background task when the expanded body actually adds command detail
+            // beyond the title already displayed on the collapsed row.
+            return !command.isEmpty && command != summary
         }
         return false
     }
@@ -126,16 +130,29 @@ public struct LiveStepsBarView: View {
                                 .lineLimit(2)
                         }
                     }
+                    let titleShowsSingleTaskSummary = steps.isEmpty
+                        && runningTasks.count == 1
+                        && (activity.focus?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
                     ForEach(runningTasks) { task in
-                        HStack(alignment: .firstTextBaseline, spacing: 7) {
-                            Image(systemName: "apple.terminal")
-                                .font(.system(size: 11))
-                                .foregroundStyle(accentColor)
-                                .frame(width: 14)
-                            Text(task.summary.isEmpty ? (task.command ?? "Running task") : task.summary)
-                                .font(SHTypography.caption)
-                                .foregroundStyle(SHColor.inkSecondary)
-                                .lineLimit(1)
+                        let summary = task.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let command = task.command?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        if titleShowsSingleTaskSummary && !command.isEmpty && command != summary {
+                            Text(command)
+                                .font(SHTypography.monoSmall)
+                                .foregroundStyle(SHColor.inkMuted)
+                                .lineLimit(3)
+                                .padding(.leading, 21)
+                        } else {
+                            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                                Image(systemName: "apple.terminal")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(accentColor)
+                                    .frame(width: 14)
+                                Text(summary.isEmpty ? (command.isEmpty ? "Running task" : command) : summary)
+                                    .font(SHTypography.caption)
+                                    .foregroundStyle(SHColor.inkSecondary)
+                                    .lineLimit(1)
+                            }
                         }
                     }
                 }
