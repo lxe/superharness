@@ -12,6 +12,37 @@ const KEEP_TTL = 45 * 86400; // 45 days
 const LA_UPDATE_MAX_AGE_MS = 12 * 3600 * 1000; // Apple caps Live Activities at 8-12h
 const LA_START_COOLDOWN_MS = 25_000; // Prevent duplicate push-to-start while phone wakes to upload update token
 const LA_ATTRIBUTES_TYPE = "SuperHarnessActivityAttributes";
+// A token the phone re-sends unchanged keeps its old timestamp, and the record is rewritten only
+// when something in it changed or this long has passed (to renew KEEP_TTL). The app re-sends every
+// token each time it opens or goes to the background, which used to cost a KV write each time.
+const REFRESH_MS = 24 * 3600 * 1000;
+
+// Writes the device record if it differs from what was read (`before`) or is due for a refresh.
+// Returns false when KV refuses the write (e.g. a daily quota), so callers that already
+// delivered a push don't turn that into an error.
+async function saveRecord(env, rid, rec, before) {
+  const nowMs = Date.now();
+  const { savedAt, ...body } = rec;
+  if (before !== null && JSON.stringify(body) === before && savedAt && nowMs - savedAt < REFRESH_MS) {
+    return true;
+  }
+  try {
+    await env.DEVICES.put(`d:${rid}`, JSON.stringify({ ...body, savedAt: nowMs }), { expirationTtl: KEEP_TTL });
+    return true;
+  } catch (e) {
+    console.error("kv put failed", rid.slice(0, 8), String((e && e.message) || e));
+    return false;
+  }
+}
+const snapshot = (rec) => {
+  if (!rec) return null;
+  const { savedAt, ...body } = rec;
+  return JSON.stringify(body);
+};
+// Same token and APNs environment, refreshed recently: keep the existing entry untouched.
+const fresh = (meta, apnsEnv, nowMs, token) =>
+  !!meta && meta.env === apnsEnv && (token === undefined || meta.token === token) &&
+  typeof meta.updatedAt === "number" && nowMs - meta.updatedAt < REFRESH_MS;
 
 const json = (body, status = 200) =>
   new Response(JSON.stringify(body), {
@@ -88,7 +119,11 @@ async function apnsJwt(env) {
     enc.encode(`${head}.${claims}`)
   );
   jwtCache = { token: `${head}.${claims}.${b64url(sig)}`, iat: now };
-  await env.DEVICES.put("_jwt", JSON.stringify(jwtCache), { expirationTtl: 3600 });
+  try {
+    await env.DEVICES.put("_jwt", JSON.stringify(jwtCache), { expirationTtl: 3600 });
+  } catch (e) {
+    console.error("kv put failed _jwt", String((e && e.message) || e));
+  }
   return jwtCache.token;
 }
 
@@ -266,6 +301,7 @@ export default {
         return fail(400, "bad JSON");
       }
       let rec = await env.DEVICES.get(`d:${rid}`, "json");
+      const before = snapshot(rec);
       let keyBytes;
       if (!rec) {
         if (typeof b.key !== "string") return fail(404, "not registered");
@@ -287,7 +323,7 @@ export default {
         const token = b.device.trim().toLowerCase();
         if (!TOKEN_RE.test(token)) return fail(400, "invalid device token");
         rec.tokens = rec.tokens || {};
-        rec.tokens[token] = { env: apnsEnv, updatedAt: nowMs };
+        if (!fresh(rec.tokens[token], apnsEnv, nowMs)) rec.tokens[token] = { env: apnsEnv, updatedAt: nowMs };
         rec.tokens = pruneMapByUpdatedAt(rec.tokens, 4, 0, nowMs);
         updatedAny = true;
       }
@@ -307,7 +343,7 @@ export default {
           const st = b.laStartToken.trim().toLowerCase();
           if (!TOKEN_RE.test(st)) return fail(400, "invalid live activity start token");
           rec.laStartTokens = rec.laStartTokens || {};
-          rec.laStartTokens[st] = { env: apnsEnv, updatedAt: nowMs };
+          if (!fresh(rec.laStartTokens[st], apnsEnv, nowMs)) rec.laStartTokens[st] = { env: apnsEnv, updatedAt: nowMs };
           rec.laStartTokens = pruneMapByUpdatedAt(rec.laStartTokens, 4, 0, nowMs);
           updatedAny = true;
         }
@@ -329,7 +365,9 @@ export default {
             ? b.laActivityId.trim().slice(0, 128)
             : "active";
         rec.laUpdateTokens = pruneMapByUpdatedAt(rec.laUpdateTokens || {}, 4, LA_UPDATE_MAX_AGE_MS, nowMs);
-        rec.laUpdateTokens[actId] = { token: ut, env: apnsEnv, updatedAt: nowMs };
+        if (!fresh(rec.laUpdateTokens[actId], apnsEnv, nowMs, ut)) {
+          rec.laUpdateTokens[actId] = { token: ut, env: apnsEnv, updatedAt: nowMs };
+        }
         rec.laUpdateTokens = pruneMapByUpdatedAt(rec.laUpdateTokens, 4, LA_UPDATE_MAX_AGE_MS, nowMs);
         rec.lastLaStartAt = 0;
         updatedAny = true;
@@ -337,7 +375,9 @@ export default {
 
       if (!updatedAny) return fail(400, "invalid device token");
 
-      await env.DEVICES.put(`d:${rid}`, JSON.stringify(rec), { expirationTtl: KEEP_TTL });
+      // Registration must be saved for later pushes to reach this phone, so a failed write is an
+      // error the app sees (and retries on its next launch), not a silent success.
+      if (!(await saveRecord(env, rid, rec, before))) return fail(503, "storage unavailable");
       return json({
         ok: true,
         rid,
@@ -352,6 +392,7 @@ export default {
       const rid = pushMatch[1];
       const rec = await env.DEVICES.get(`d:${rid}`, "json");
       if (!rec) return fail(404, "unknown device");
+      const before = snapshot(rec);
       if (!(await verify(req, url, body, unb64url(rec.key)))) return fail(401, "bad signature");
       let b;
       try {
@@ -391,7 +432,7 @@ export default {
         lastReason = res.reason;
       }
       if (changed) {
-        await env.DEVICES.put(`d:${rid}`, JSON.stringify(rec), { expirationTtl: KEEP_TTL });
+        await saveRecord(env, rid, rec, before);
       }
       return json({ ok: lastStatus === 200, status: lastStatus, reason: lastReason }, lastStatus === 200 ? 200 : 502);
     }
@@ -401,6 +442,7 @@ export default {
       const rid = laMatch[1];
       const rec = await env.DEVICES.get(`d:${rid}`, "json");
       if (!rec) return fail(404, "unknown device");
+      const before = snapshot(rec);
       if (!(await verify(req, url, body, unb64url(rec.key)))) return fail(401, "bad signature");
       let b;
       try {
@@ -431,7 +473,7 @@ export default {
             changed = true;
           }
           if (changed) {
-            await env.DEVICES.put(`d:${rid}`, JSON.stringify(rec), { expirationTtl: KEEP_TTL });
+            await saveRecord(env, rid, rec, before);
           }
           return json({ ok: true, action: "noop", sent: 0, status: 200 });
         }
@@ -456,7 +498,7 @@ export default {
         }
         rec.laUpdateTokens = {};
         rec.lastLaStartAt = 0;
-        await env.DEVICES.put(`d:${rid}`, JSON.stringify(rec), { expirationTtl: KEEP_TTL });
+        await saveRecord(env, rid, rec, before);
         return json({ ok: sent > 0, action: "end", sent, status: lastStatus, reason: lastReason }, sent > 0 ? 200 : 502);
       }
 
@@ -497,14 +539,14 @@ export default {
         }
         if (updated > 0) {
           if (changed) {
-            await env.DEVICES.put(`d:${rid}`, JSON.stringify(rec), { expirationTtl: KEEP_TTL });
+            await saveRecord(env, rid, rec, before);
           }
           return json({ ok: true, action: "update", sent: updated, status: 200 });
         }
         // All existing update tokens failed/expired; fall through to push-to-start if allowed.
         if (!allowStart) {
           if (changed) {
-            await env.DEVICES.put(`d:${rid}`, JSON.stringify(rec), { expirationTtl: KEEP_TTL });
+            await saveRecord(env, rid, rec, before);
           }
           return json({ ok: false, action: "update", sent: 0, status: lastStatus, reason: lastReason }, 502);
         }
@@ -512,14 +554,14 @@ export default {
 
       if (!allowStart) {
         if (changed) {
-          await env.DEVICES.put(`d:${rid}`, JSON.stringify(rec), { expirationTtl: KEEP_TTL });
+          await saveRecord(env, rid, rec, before);
         }
         return json({ ok: true, action: "skipped_start", sent: 0, status: 200 });
       }
 
       if (rec.lastLaStartAt && nowMs - rec.lastLaStartAt < LA_START_COOLDOWN_MS) {
         if (changed) {
-          await env.DEVICES.put(`d:${rid}`, JSON.stringify(rec), { expirationTtl: KEEP_TTL });
+          await saveRecord(env, rid, rec, before);
         }
         return json({ ok: true, action: "start_pending", sent: 0, status: 202 });
       }
@@ -527,7 +569,7 @@ export default {
       const startEntries = Object.entries(rec.laStartTokens || {});
       if (startEntries.length === 0) {
         if (changed) {
-          await env.DEVICES.put(`d:${rid}`, JSON.stringify(rec), { expirationTtl: KEEP_TTL });
+          await saveRecord(env, rid, rec, before);
         }
         return fail(410, "NoLiveActivityToken");
       }
@@ -564,7 +606,7 @@ export default {
         changed = true;
       }
       if (changed) {
-        await env.DEVICES.put(`d:${rid}`, JSON.stringify(rec), { expirationTtl: KEEP_TTL });
+        await saveRecord(env, rid, rec, before);
       }
       return json({ ok: started > 0, action: "start", sent: started, status: lastStatus, reason: lastReason }, started > 0 ? 200 : 502);
     }
