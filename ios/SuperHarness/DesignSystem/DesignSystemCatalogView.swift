@@ -417,7 +417,7 @@ public struct DesignSystemCatalogView: View {
                         .tint(SHColor.toggleOn)
                 }
                 SHCardDivider()
-                SHCardRow(icon: "plus", title: "Pair Another Machine") {
+                SHCardRow(icon: "desktopcomputer", title: "Pair") {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(SHColor.inkFaint)

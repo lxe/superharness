@@ -296,20 +296,26 @@ public struct ConnectionStatusPill: View {
             if machines.count > 1 {
                 Menu {
                     Section("Machines") {
-                        ForEach(machines) { machine in
-                            Button {
-                                onSwitchMachine(machine.id)
-                            } label: {
-                                if machine.id == activeMachineId {
-                                    Label(machine.displayName, systemImage: "checkmark")
-                                } else {
-                                    Text(machine.displayName)
+                        Picker(
+                            "Machines",
+                            selection: Binding(
+                                get: { activeMachineId },
+                                set: { newId in
+                                    if newId != activeMachineId {
+                                        onSwitchMachine(newId)
+                                    }
                                 }
+                            )
+                        ) {
+                            ForEach(machines) { machine in
+                                Label(machine.displayName, systemImage: machine.symbolName)
+                                    .tag(machine.id)
                             }
                         }
+                        .pickerStyle(.inline)
                     }
                     Button(action: onPairAnother) {
-                        Label("Pair Another Machine", systemImage: "plus")
+                        Label("Pair", image: "GlyphComputerPlus")
                     }
                     Button(action: action) {
                         Label("Settings", systemImage: "gearshape")

@@ -282,6 +282,12 @@ final class PairingTests: XCTestCase {
         XCTAssertEqual(MachineSwipe.direction(translation: CGSize(width: 30, height: 2), predicted: CGSize(width: 200, height: 2)), -1)
         XCTAssertEqual(MachineSwipe.direction(translation: CGSize(width: 30, height: 2), predicted: CGSize(width: 40, height: 2)), 0)
         XCTAssertEqual(MachineSwipe.direction(translation: CGSize(width: -70, height: 60), predicted: CGSize(width: -200, height: 60)), 0)
+
+        // Machine hardware glyph selection: laptops get laptopcomputer, desktops/workstations get desktopcomputer.
+        XCTAssertEqual(PairedMachine(id: "m1", name: "workstation", urlString: "http://100.64.0.1:47890").symbolName, "desktopcomputer")
+        XCTAssertEqual(PairedMachine(id: "m2", name: "MacBook Pro", urlString: "http://100.64.0.2:47890").symbolName, "laptopcomputer")
+        XCTAssertEqual(PairedMachine(id: "m3", name: "devbook-2021", urlString: "http://100.64.0.3:47890").symbolName, "laptopcomputer")
+        XCTAssertEqual(PairedMachine(id: "m4", name: "repair-node", urlString: "http://100.64.0.4:47890").symbolName, "desktopcomputer")
     }
 
     @MainActor func testAnExistingPairingBecomesTheFirstMachine() {

@@ -64,6 +64,23 @@ public struct PairedMachine: Codable, Identifiable, Equatable, Sendable {
         name.isEmpty ? address : name
     }
 
+    /// SF Symbol for this paired machine (`laptopcomputer` for laptop-like hostnames, `desktopcomputer` otherwise).
+    public var symbolName: String {
+        let tokens = displayName
+            .lowercased()
+            .split { !$0.isLetter && !$0.isNumber }
+            .map(String.init)
+        let isLaptop = tokens.contains { token in
+            token.contains("book")
+                || token.contains("laptop")
+                || token.contains("thinkpad")
+                || token.contains("framework")
+                || token == "air"
+                || token == "xps"
+        }
+        return isLaptop ? "laptopcomputer" : "desktopcomputer"
+    }
+
     /// Keychain account that holds this machine's token.
     public var tokenAccount: String { Self.tokenAccount(for: id) }
 

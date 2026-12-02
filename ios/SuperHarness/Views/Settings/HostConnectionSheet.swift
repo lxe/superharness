@@ -182,7 +182,21 @@ public struct HostConnectionSheet: View {
             Button {
                 isPairingSheetPresented = true
             } label: {
-                row(icon: "plus", title: store.machines.isEmpty ? "Pair a Machine" : "Pair Another Machine") { EmptyView() }
+                HStack(spacing: Self.iconGap) {
+                    Image("GlyphComputerPlus")
+                        .renderingMode(.template)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 19, height: 19)
+                        .foregroundStyle(SHColor.inkSecondary)
+                        .frame(width: Self.iconColumn, height: Self.iconColumn)
+                    Text("Pair")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(SHColor.inkPrimary)
+                    Spacer(minLength: 8)
+                }
+                .modifier(RowPadding())
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("settings.pairAnother")
@@ -215,7 +229,7 @@ public struct HostConnectionSheet: View {
                 Task { await store.switchMachine(to: machine.id) }
             } label: {
                 HStack(spacing: Self.iconGap) {
-                    Image(systemName: "desktopcomputer")
+                    Image(systemName: machine.symbolName)
                         .font(.system(size: 16, weight: .medium))
                         .foregroundStyle(SHColor.inkSecondary)
                         .frame(width: Self.iconColumn, height: Self.iconColumn)
