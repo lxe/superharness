@@ -27,6 +27,8 @@ public struct DraftChatView: View {
 
     @State private var isStarting: Bool = false
     @State private var didApplyInitialHarness: Bool = false
+    @State private var openingLoginFor: HarnessGroup? = nil
+    @State private var loginLaunchMessage: String? = nil
 
     public init(
         store: AppStore,
@@ -52,6 +54,14 @@ public struct DraftChatView: View {
             get: { store.draftInputs[draftKey] ?? "" },
             set: { store.draftInputs[draftKey] = $0 }
         )
+    }
+
+    private var pickableHarnesses: [StartHarnessKind] {
+        store.pickableStartHarnesses
+    }
+
+    private var hasStartableHarness: Bool {
+        !pickableHarnesses.isEmpty
     }
 
     private var availableProjects: [HarnessProjectOption] {
@@ -108,8 +118,13 @@ public struct DraftChatView: View {
                     Spacer(minLength: SHSpacing.lg)
                     hero
                     Spacer(minLength: SHSpacing.lg)
-                    harnessGrid
-                    optionsCard
+                    if hasStartableHarness {
+                        harnessGrid
+                        optionsCard
+                    }
+                    if !store.harnessesNeedingLogin.isEmpty {
+                        needsLoginCard
+                    }
                 }
                 .padding(.horizontal, SHSpacing.lg)
                 .padding(.vertical, SHSpacing.md)
@@ -120,105 +135,107 @@ public struct DraftChatView: View {
         .scrollDismissesKeyboard(.interactively)
         .background { SHColor.surfaceCanvas.ignoresSafeArea(.all) }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: SHSpacing.sm) {
-                // Why the new session did not start, shown where it was being started.
-                if let notice = store.sessionNotices[AppStore.newThreadDraftKey] {
-                    SessionNoticeRow(notice: notice) { store.dismissSessionNotice(for: AppStore.newThreadDraftKey) }
-                }
-                ComposerView(
-                    harness: selectedHarness.kind,
-                    model: selectedModelId.isEmpty ? currentModel?.id : selectedModelId,
-                    reasoningEffort: selectedReasoning.isEmpty ? nil : selectedReasoning,
-                    placeholder: "Message \(Self.cardTitle(selectedHarness))…",
-                    allowsQueueMenu: false,
-                    modelMenuIdentifier: "draft.model",
-                    text: promptText,
-                    attachments: attachments,
-                    uploadingAttachmentIds: store.uploadingAttachmentIds,
-                    availableModels: availableModels,
-                    reasoningLevels: reasoningLevels,
-                    harnessDefaultEffort: store.catalog?.defaultReasoning(for: selectedHarness.harnessGroup),
-                    isSending: isStarting,
-                    isStreaming: false,
-                    isAgentBusy: false,
-                    onPickPhotoData: { data, filename in
-                        Task { await store.addAttachment(for: draftKey, jpegData: data, filename: filename) }
-                    },
-                    onPickFileData: { data, mimeType, filename, previewData in
-                        Task {
-                            await store.addFileAttachment(
-                                for: draftKey,
-                                data: data,
-                                mimeType: mimeType,
-                                filename: filename,
-                                previewImageData: previewData
+            if hasStartableHarness {
+                VStack(spacing: SHSpacing.sm) {
+                    // Why the new session did not start, shown where it was being started.
+                    if let notice = store.sessionNotices[AppStore.newThreadDraftKey] {
+                        SessionNoticeRow(notice: notice) { store.dismissSessionNotice(for: AppStore.newThreadDraftKey) }
+                    }
+                    ComposerView(
+                        harness: selectedHarness.kind,
+                        model: selectedModelId.isEmpty ? currentModel?.id : selectedModelId,
+                        reasoningEffort: selectedReasoning.isEmpty ? nil : selectedReasoning,
+                        placeholder: "Message \(Self.cardTitle(selectedHarness))…",
+                        allowsQueueMenu: false,
+                        modelMenuIdentifier: "draft.model",
+                        text: promptText,
+                        attachments: attachments,
+                        uploadingAttachmentIds: store.uploadingAttachmentIds,
+                        availableModels: availableModels,
+                        reasoningLevels: reasoningLevels,
+                        harnessDefaultEffort: store.catalog?.defaultReasoning(for: selectedHarness.harnessGroup),
+                        isSending: isStarting,
+                        isStreaming: false,
+                        isAgentBusy: false,
+                        onPickPhotoData: { data, filename in
+                            Task { await store.addAttachment(for: draftKey, jpegData: data, filename: filename) }
+                        },
+                        onPickFileData: { data, mimeType, filename, previewData in
+                            Task {
+                                await store.addFileAttachment(
+                                    for: draftKey,
+                                    data: data,
+                                    mimeType: mimeType,
+                                    filename: filename,
+                                    previewImageData: previewData
+                                )
+                            }
+                        },
+                        dictationUnavailableReason: store.dictationUnavailableReason,
+                        onRemoveAttachment: { attId in
+                            store.removeAttachment(for: draftKey, attachmentId: attId)
+                        },
+                        onTapAttachment: { att in
+                            store.lightboxPayload = LightboxPayload(
+                                title: att.name,
+                                dataUrl: att.previewDataUrl,
+                                path: att.path
                             )
-                        }
-                    },
-                    dictationUnavailableReason: store.dictationUnavailableReason,
-                    onRemoveAttachment: { attId in
-                        store.removeAttachment(for: draftKey, attachmentId: attId)
-                    },
-                    onTapAttachment: { att in
-                        store.lightboxPayload = LightboxPayload(
-                            title: att.name,
-                            dataUrl: att.previewDataUrl,
-                            path: att.path
-                        )
-                    },
-                    onSelectModel: { modelOption in
-                        let resolved = ComposerView.resolveModelSelection(
-                            picked: modelOption,
-                            currentEffort: selectedReasoning.isEmpty ? nil : selectedReasoning,
-                            availableModels: availableModels,
-                            allowExtreme: store.allowExtremeReasoning,
-                            harnessDefault: store.catalog?.defaultReasoning(for: selectedHarness.harnessGroup),
-                            preferHarnessDefault: selectedHarness.harnessGroup != .antigravity
-                        )
-                        store.newThreadConfig.modelId = resolved.modelId
-                        store.newThreadConfig.reasoning = resolved.effort ?? ""
-                    },
-                    onSelectReasoningEffort: { effort in
-                        let resolved = ComposerView.resolveEffortSelection(
-                            effort: effort,
-                            currentModel: selectedModelId.isEmpty ? currentModel?.id : selectedModelId,
-                            availableModels: availableModels
-                        )
-                        if let nextModel = resolved.modelId {
-                            store.newThreadConfig.modelId = nextModel
-                        }
-                        store.newThreadConfig.reasoning = resolved.effort
-                    },
-                    onSelectModelAndEffort: { modelOption, draftedEffort in
-                        let resolved = ComposerView.resolveModelSelection(
-                            picked: modelOption,
-                            currentEffort: draftedEffort ?? (selectedReasoning.isEmpty ? nil : selectedReasoning),
-                            availableModels: availableModels,
-                            allowExtreme: store.allowExtremeReasoning,
-                            harnessDefault: store.catalog?.defaultReasoning(for: selectedHarness.harnessGroup),
-                            preferHarnessDefault: selectedHarness.harnessGroup != .antigravity
-                        )
-                        store.newThreadConfig.modelId = resolved.modelId
-                        store.newThreadConfig.reasoning = resolved.effort ?? ""
-                    },
-                    onTranscribeAudio: { wavData, onProgress in
-                        try await store.transcribeDictation(wavData: wavData, onProgress: onProgress)
-                    },
-                    onStartDictationStream: { contentType, onBytesUploaded in
-                        store.startStreamingDictationUpload(contentType: contentType, onBytesUploaded: onBytesUploaded)
-                    },
-                    onDictationStart: {
-                        await store.prewarmDictation()
-                    },
-                    onSend: { _ in
-                        Task { await startAndSend() }
-                    },
-                    onAbort: {}
-                )
+                        },
+                        onSelectModel: { modelOption in
+                            let resolved = ComposerView.resolveModelSelection(
+                                picked: modelOption,
+                                currentEffort: selectedReasoning.isEmpty ? nil : selectedReasoning,
+                                availableModels: availableModels,
+                                allowExtreme: store.allowExtremeReasoning,
+                                harnessDefault: store.catalog?.defaultReasoning(for: selectedHarness.harnessGroup),
+                                preferHarnessDefault: selectedHarness.harnessGroup != .antigravity
+                            )
+                            store.newThreadConfig.modelId = resolved.modelId
+                            store.newThreadConfig.reasoning = resolved.effort ?? ""
+                        },
+                        onSelectReasoningEffort: { effort in
+                            let resolved = ComposerView.resolveEffortSelection(
+                                effort: effort,
+                                currentModel: selectedModelId.isEmpty ? currentModel?.id : selectedModelId,
+                                availableModels: availableModels
+                            )
+                            if let nextModel = resolved.modelId {
+                                store.newThreadConfig.modelId = nextModel
+                            }
+                            store.newThreadConfig.reasoning = resolved.effort
+                        },
+                        onSelectModelAndEffort: { modelOption, draftedEffort in
+                            let resolved = ComposerView.resolveModelSelection(
+                                picked: modelOption,
+                                currentEffort: draftedEffort ?? (selectedReasoning.isEmpty ? nil : selectedReasoning),
+                                availableModels: availableModels,
+                                allowExtreme: store.allowExtremeReasoning,
+                                harnessDefault: store.catalog?.defaultReasoning(for: selectedHarness.harnessGroup),
+                                preferHarnessDefault: selectedHarness.harnessGroup != .antigravity
+                            )
+                            store.newThreadConfig.modelId = resolved.modelId
+                            store.newThreadConfig.reasoning = resolved.effort ?? ""
+                        },
+                        onTranscribeAudio: { wavData, onProgress in
+                            try await store.transcribeDictation(wavData: wavData, onProgress: onProgress)
+                        },
+                        onStartDictationStream: { contentType, onBytesUploaded in
+                            store.startStreamingDictationUpload(contentType: contentType, onBytesUploaded: onBytesUploaded)
+                        },
+                        onDictationStart: {
+                            await store.prewarmDictation()
+                        },
+                        onSend: { _ in
+                            Task { await startAndSend() }
+                        },
+                        onAbort: {}
+                    )
+                }
+                .padding(.horizontal, SHSpacing.md)
+                .padding(.bottom, SHSpacing.sm)
+                .padding(.top, SHSpacing.xs)
             }
-            .padding(.horizontal, SHSpacing.md)
-            .padding(.bottom, SHSpacing.sm)
-            .padding(.top, SHSpacing.xs)
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
@@ -226,12 +243,24 @@ public struct DraftChatView: View {
             // The route's harness applies once per visit; after that the user's pick on this page wins.
             if !didApplyInitialHarness {
                 didApplyInitialHarness = true
-                selectHarness(initialHarness)
+                if let resolved = store.resolvedStartHarness(preferred: initialHarness.harnessGroup) {
+                    selectHarness(resolved)
+                }
+            } else {
+                ensureValidSelectedHarness()
             }
             syncSetupForCurrentHarness()
         }
         .onChange(of: initialHarness) { _, next in
-            selectHarness(next)
+            if let resolved = store.resolvedStartHarness(preferred: next.harnessGroup) {
+                selectHarness(resolved)
+            }
+        }
+        .onChange(of: store.harnesses) { _, _ in
+            ensureValidSelectedHarness()
+        }
+        .onChange(of: store.settings.enabledHarnesses) { _, _ in
+            ensureValidSelectedHarness()
         }
         .onChange(of: store.catalog) { _, _ in
             syncSetupForCurrentHarness()
@@ -243,21 +272,42 @@ public struct DraftChatView: View {
     /// The selected harness's logo on a raised tile, with a title that names it.
     private var hero: some View {
         VStack(spacing: 10) {
-            HarnessLogoView(harness: selectedHarness.kind, size: 24)
-                .frame(width: 48, height: 48)
-                .shRaisedSurface(SHColor.surfacePopover, cornerRadius: SHRadius.lg, elevation: .card)
-                .id(selectedHarness)
-                .transition(.opacity.combined(with: .scale(scale: 0.9)))
-            Text("Start a new \(Self.cardTitle(selectedHarness)) thread")
-                .font(SHTypography.title)
-                .foregroundStyle(SHColor.inkPrimary)
-                .multilineTextAlignment(.center)
-                .contentTransition(.opacity)
-            Text("Choose a project and model below, then send your first message.")
-                .font(SHTypography.caption)
-                .foregroundStyle(SHColor.inkMuted)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
+            if hasStartableHarness {
+                HarnessLogoView(harness: selectedHarness.kind, size: 24)
+                    .frame(width: 48, height: 48)
+                    .shRaisedSurface(SHColor.surfacePopover, cornerRadius: SHRadius.lg, elevation: .card)
+                    .id(selectedHarness)
+                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                Text("Start a new \(Self.cardTitle(selectedHarness)) thread")
+                    .font(SHTypography.title)
+                    .foregroundStyle(SHColor.inkPrimary)
+                    .multilineTextAlignment(.center)
+                    .contentTransition(.opacity)
+                Text("Choose a project and model below, then send your first message.")
+                    .font(SHTypography.caption)
+                    .foregroundStyle(SHColor.inkMuted)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Image(systemName: store.harnessesNeedingLogin.isEmpty ? "tray" : "terminal")
+                    .font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(SHColor.inkSecondary)
+                    .frame(width: 48, height: 48)
+                    .shRaisedSurface(SHColor.surfacePopover, cornerRadius: SHRadius.lg, elevation: .card)
+                Text(store.harnessesNeedingLogin.isEmpty ? "No available harnesses" : "Sign in required")
+                    .font(SHTypography.title)
+                    .foregroundStyle(SHColor.inkPrimary)
+                    .multilineTextAlignment(.center)
+                Text(
+                    store.harnessesNeedingLogin.isEmpty
+                        ? "Install or enable a harness in Settings to start a new thread."
+                        : "Sign in to an installed harness in your desktop terminal to start threads here."
+                )
+                    .font(SHTypography.caption)
+                    .foregroundStyle(SHColor.inkMuted)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .frame(maxWidth: 300)
         .frame(maxWidth: .infinity)
@@ -282,9 +332,9 @@ public struct DraftChatView: View {
         }
     }
 
-    /// The harnesses as raised cards, two to a row. An odd one out takes a full row.
+    /// The available, enabled, signed-in harnesses as raised cards, two to a row. An odd one out takes a full row.
     private var harnessGrid: some View {
-        let kinds = StartHarnessKind.pickable
+        let kinds = pickableHarnesses
         let rows = stride(from: 0, to: kinds.count, by: 2).map { Array(kinds[$0..<min($0 + 2, kinds.count)]) }
         return VStack(spacing: 10) {
             ForEach(rows, id: \.self) { row in
@@ -295,6 +345,64 @@ public struct DraftChatView: View {
                 }
             }
         }
+    }
+
+    private var needsLoginCard: some View {
+        let hostName = store.pairedHostName.isEmpty ? "desktop" : store.pairedHostName
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "terminal")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.orange.opacity(0.9))
+                Text("Sign in required on \(hostName)")
+                    .font(SHTypography.caption.weight(.semibold))
+                    .foregroundStyle(SHColor.inkPrimary)
+            }
+            ForEach(store.harnessesNeedingLogin) { detection in
+                let cmd = detection.auth?.loginCommand ?? detection.id.rawValue
+                let isOpening = openingLoginFor == detection.id
+                HStack(spacing: 10) {
+                    HarnessLogoView(group: detection.id, size: 17)
+                        .frame(width: 20, height: 20)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(detection.id.title)
+                            .font(SHTypography.label.weight(.semibold))
+                            .foregroundStyle(SHColor.inkPrimary)
+                        Text("Run `\(cmd)` in terminal to sign in")
+                            .font(SHTypography.micro)
+                            .foregroundStyle(SHColor.inkMuted)
+                    }
+                    Spacer(minLength: 6)
+                    Button {
+                        Task {
+                            openingLoginFor = detection.id
+                            await store.controlHarness(detection.id, action: .openLoginTerminal)
+                            openingLoginFor = nil
+                            loginLaunchMessage = "Opened terminal on \(hostName) for \(detection.id.title)."
+                        }
+                    } label: {
+                        Text(isOpening ? "Opening…" : "Open Terminal")
+                            .font(SHTypography.micro.weight(.semibold))
+                            .foregroundStyle(SHColor.inkPrimary)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(SHColor.surfaceRaised)
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isOpening)
+                }
+            }
+            if let msg = loginLaunchMessage {
+                Text(msg)
+                    .font(SHTypography.micro)
+                    .foregroundStyle(SHColor.inkSecondary)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .shRaisedSurface(SHColor.surfaceSubtle, cornerRadius: SHRadius.lg, elevation: .tile)
+        .accessibilityIdentifier("draft.needsLogin")
     }
 
     private func harnessCard(_ kind: StartHarnessKind) -> some View {
@@ -393,6 +501,14 @@ public struct DraftChatView: View {
     }
 
     // MARK: - Actions & Sync
+
+    private func ensureValidSelectedHarness() {
+        let valid = pickableHarnesses
+        guard !valid.isEmpty else { return }
+        if !valid.contains(selectedHarness), let first = valid.first {
+            selectHarness(first)
+        }
+    }
 
     private func selectHarness(_ kind: StartHarnessKind) {
         if store.newThreadConfig.harness != kind {

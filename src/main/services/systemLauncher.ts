@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import { resolveOpencodeBinary } from './opencodeClient';
 import { resolveGrokBinary } from '../adapters/grokAdapter';
 import fs from 'node:fs';
@@ -10,9 +11,10 @@ import type {
   DetectedSystemApps,
   ExternalAppsSettings,
   FilePreviewData,
+  HarnessGroup,
   UnifiedSession,
 } from '../../shared/types';
-import { whichBinary } from '../utils/system';
+import { resolveCodexBinary, whichBinary } from '../utils/system';
 
 const execFileAsync = promisify(execFile);
 
@@ -53,6 +55,8 @@ export async function detectSystemApps(): Promise<DetectedSystemApps> {
     { id: 'foot', label: 'Foot', bin: 'foot', tpl: 'foot --working-directory {cwd}' },
     { id: 'konsole', label: 'Konsole', bin: 'konsole', tpl: 'konsole --workdir {cwd}' },
     { id: 'gnome-terminal', label: 'GNOME Terminal', bin: 'gnome-terminal', tpl: 'gnome-terminal --working-directory={cwd}' },
+    { id: 'x-terminal-emulator', label: 'System Terminal', bin: 'x-terminal-emulator', tpl: 'x-terminal-emulator' },
+    { id: 'xterm', label: 'XTerm', bin: 'xterm', tpl: 'xterm' },
   ];
 
   const resolveList = async (
@@ -458,23 +462,126 @@ async function launchTerminalWithCommand(
   cmdArgv: string[],
   cwd: string,
   apps: ExternalAppsSettings
-): Promise<void> {
-  const detected = await detectSystemApps();
+): Promise<string> {
   const safeCwd = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
+  const configured = apps.terminalCommand?.trim();
+
+  // macOS: unless the user configured a custom terminal command, open a temporary `.command`
+  // script via `open` so macOS launches their default terminal (Terminal.app, iTerm2, Ghostty,
+  // Warp, etc.) with zero TCC Automation permission prompts.
+  if (process.platform === 'darwin' && !configured) {
+    const scriptPath = path.join(
+      os.tmpdir(),
+      `super-harness-term-${crypto.randomBytes(6).toString('hex')}.command`
+    );
+    const quotedCmd = cmdArgv.map(shSingleQuote).join(' ');
+    const script = [
+      '#!/bin/sh',
+      'export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"',
+      `rm -f ${shSingleQuote(scriptPath)}`,
+      `cd ${shSingleQuote(safeCwd)} || exit 1`,
+      `exec ${quotedCmd}`,
+      '',
+    ].join('\n');
+    fs.writeFileSync(scriptPath, script, { mode: 0o700 });
+    spawnDetached(['open', scriptPath], safeCwd);
+    return 'Default Terminal';
+  }
+
+  // Windows: prefer Windows Terminal (`wt.exe`) if available, otherwise fall back to `cmd.exe`.
+  if (process.platform === 'win32' && !configured) {
+    const wtBin = await whichBinary('wt');
+    if (wtBin) {
+      spawnDetached([wtBin, '-d', safeCwd, ...cmdArgv], safeCwd);
+      return 'Windows Terminal';
+    }
+    const quoted = cmdArgv.map((a) => (/\s/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a)).join(' ');
+    spawnDetached(['cmd.exe', '/c', 'start', '""', '/D', safeCwd, 'cmd.exe', '/k', quoted], safeCwd);
+    return 'Command Prompt';
+  }
+
+  const detected = await detectSystemApps();
+  const envTerminal = process.env.TERMINAL?.trim();
   const tpl =
-    apps.terminalCommand?.trim() ||
+    configured ||
+    (envTerminal ? envTerminal : '') ||
     detected.terminals[0]?.command ||
     'kitty --directory {cwd}';
   const argv = splitCommandArgs(tpl, { cwd: safeCwd, path: safeCwd });
   const firstBin = path.basename(argv[0] || '');
   if (firstBin === 'kitty') {
     argv.push(...cmdArgv);
-  } else if (firstBin === 'wezterm') {
+  } else if (firstBin === 'wezterm' || firstBin === 'gnome-terminal') {
     argv.push('--', ...cmdArgv);
   } else {
     argv.push('-e', ...cmdArgv);
   }
   spawnDetached(argv, safeCwd);
+  return firstBin || 'terminal';
+}
+
+/**
+ * Opens the user's default terminal and runs the given harness CLI directly so they can
+ * complete interactive sign-in / OAuth onboarding in one click.
+ */
+export async function openHarnessLoginTerminal(
+  harness: HarnessGroup,
+  apps: ExternalAppsSettings,
+  cwd?: string
+): Promise<{ ok: boolean; output?: string; error?: string }> {
+  const safeCwd = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
+  let bin: string | null = null;
+  let fallbackName: string = harness;
+  switch (harness) {
+    case 'claude':
+      bin = await whichBinary('claude');
+      fallbackName = 'claude';
+      break;
+    case 'codex':
+      bin = await resolveCodexBinary();
+      fallbackName = 'codex';
+      break;
+    case 'antigravity':
+      bin = await whichBinary('agy');
+      fallbackName = 'agy';
+      break;
+    case 'muse':
+      bin = await whichBinary('muse');
+      fallbackName = 'muse';
+      break;
+    case 'pi':
+      bin = await whichBinary('pi');
+      fallbackName = 'pi';
+      break;
+    case 'opencode':
+      bin = await resolveOpencodeBinary();
+      fallbackName = 'opencode';
+      break;
+    case 'grok':
+      bin = await resolveGrokBinary();
+      fallbackName = 'grok';
+      break;
+  }
+
+  if (!bin) {
+    return {
+      ok: false,
+      error: `Could not find the \`${fallbackName}\` CLI on PATH. Install it first, then try again.`,
+    };
+  }
+
+  try {
+    const via = await launchTerminalWithCommand([bin], safeCwd, apps);
+    return {
+      ok: true,
+      output: `Opened ${via} running \`${path.basename(bin)}\` for sign-in.`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 /**

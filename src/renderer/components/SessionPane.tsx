@@ -3,6 +3,7 @@ import { HARNESS_TITLES } from '../utils/harnessMeta';
 import { ArrowDown, ChevronDown, ChevronRight, FileText, GitFork, SquareTerminal, Terminal } from 'lucide-react';
 import type {
   HarnessCatalog,
+  HarnessDetection,
   HarnessGroup,
   ImageAttachment,
   LiveActivityState,
@@ -147,6 +148,8 @@ interface Props {
   onClearMaster: () => void;
   /** Master Orchestrator engine (harness + model) shown and changed from the composer chip. */
   masterConfig?: MasterEngineConfig;
+  harnesses?: HarnessDetection[];
+  enabledHarnesses?: Partial<Record<HarnessGroup, boolean>>;
   onChangeMasterEngine?: (patch: { harness?: HarnessGroup; model?: string }) => void;
 }
 
@@ -177,6 +180,8 @@ export const SessionPane: React.FC<Props> = ({
   onCloseSplit,
   onClearMaster,
   masterConfig,
+  harnesses,
+  enabledHarnesses,
   onChangeMasterEngine,
 }) => {
   const [messages, setMessages] = useState<UnifiedMessage[]>([]);
@@ -1349,6 +1354,8 @@ export const SessionPane: React.FC<Props> = ({
             isMaster={isMaster}
             catalog={catalog}
             masterConfig={masterConfig}
+            harnesses={harnesses}
+            enabledHarnesses={enabledHarnesses}
             onChangeMasterEngine={onChangeMasterEngine}
             onChangeModel={(patch) => {
               onOrganize([

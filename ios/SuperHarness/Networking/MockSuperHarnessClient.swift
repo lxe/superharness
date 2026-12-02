@@ -1315,6 +1315,8 @@ public actor MockSuperHarnessClient: SuperHarnessClientProtocol {
                 harnesses[idx].remoteControlEnabled = false
             case .openDesktop:
                 harnesses[idx].desktopAppRunning = true
+            case .openLoginTerminal:
+                harnesses[idx].auth = HarnessAuthStatus(loggedIn: true)
             }
             broadcast(.sessions(harnesses: harnesses, sessions: sessions))
         }

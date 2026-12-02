@@ -14,9 +14,12 @@ import type {
 } from '../../shared/types';
 import type { HarnessRegistry } from '../adapters/registry';
 import { canForkSession } from '../../shared/forking';
+import { isHarnessEnabled } from '../../shared/harnessAvailability';
 import type { DaemonControlAction, DispatchContext } from '../adapters/types';
 import { moveFileAttachmentsIntoPrompt } from '../adapters/types';
 import type { ConfigStore } from '../store/configStore';
+import { resetHarnessAuthCache } from './harnessAuth';
+import { openHarnessLoginTerminal } from './systemLauncher';
 
 /**
  * Which driver starts a new session. Exhaustive on purpose: a harness missing here is a type
@@ -396,6 +399,22 @@ export class HarnessDispatcher {
     if (!driver) {
       return { ok: false, error: `Unknown harness: ${req.harness}` };
     }
+    const settings = this.store.getState().settings;
+    if (!isHarnessEnabled(group, settings.enabledHarnesses)) {
+      return { ok: false, error: `${driver.displayName} is disabled in Settings.` };
+    }
+    const detection = this.registry.getCached().harnesses.find((h) => h.id === group);
+    if (detection && (!detection.installed || !detection.capabilities.canStartNew)) {
+      return { ok: false, error: `${driver.displayName} is not installed or unavailable on this machine.` };
+    }
+    if (detection?.auth?.loggedIn === false) {
+      return {
+        ok: false,
+        error:
+          detection.auth.message ||
+          `${driver.displayName} is not signed in. Open your terminal and run \`${detection.auth.loginCommand || group}\` to sign in.`,
+      };
+    }
     const moved = moveFileAttachmentsIntoPrompt(req.prompt ?? '', req.attachments);
     return driver.startSession(
       { ...req, prompt: moved.prompt, attachments: moved.attachments },
@@ -442,6 +461,11 @@ export class HarnessDispatcher {
     const driver = this.registry.getDriver(harness);
     if (!driver) {
       return { ok: false, error: `Unknown harness: ${harness}` };
+    }
+    if (action === 'open_login_terminal') {
+      resetHarnessAuthCache();
+      const settings = this.store.getState().settings;
+      return openHarnessLoginTerminal(harness, settings.apps, settings.defaultNewSessionCwd);
     }
     try {
       return await driver.controlDaemon(action, this.createContext());

@@ -1282,7 +1282,13 @@ private struct SHNativeHarnessTabBarHost: View {
                         ),
                         titleVisibility: .visible
                     ) {
-                        Button("New \(group.title) Session") { store.openDraftChat(for: group) }
+                        if store.isHarnessAvailableToStart(group) {
+                            Button("New \(group.title) Session") { store.openDraftChat(for: group) }
+                        } else if store.harnessesNeedingLogin.contains(where: { $0.id == group }) {
+                            Button("Open Terminal to Sign In") {
+                                Task { await store.controlHarness(group, action: .openLoginTerminal) }
+                            }
+                        }
                         Button("\(group.title) Usage") { store.openUsageSheet(for: group) }
                     } message: {
                         Text("Hold and drag a gauge to reorder the harnesses.")
@@ -1819,7 +1825,13 @@ private struct HarnessSwitcherStrip: View {
                 ),
                 titleVisibility: .visible
             ) {
-                Button("New \(group.title) Session") { store.openDraftChat(for: group) }
+                if store.isHarnessAvailableToStart(group) {
+                    Button("New \(group.title) Session") { store.openDraftChat(for: group) }
+                } else if store.harnessesNeedingLogin.contains(where: { $0.id == group }) {
+                    Button("Open Terminal to Sign In") {
+                        Task { await store.controlHarness(group, action: .openLoginTerminal) }
+                    }
+                }
                 Button("\(group.title) Usage") { store.openUsageSheet(for: group) }
             } message: {
                 Text("Hold and drag a gauge to reorder the harnesses.")

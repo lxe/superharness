@@ -5071,6 +5071,46 @@ public final class AppStore {
         settings.enabledHarnesses?[harness.rawValue] ?? true
     }
 
+    /// True when the harness is enabled, installed on the paired desktop, can start new threads,
+    /// and is not flagged as logged out. Before the first bootstrap populates `harnesses`, falls
+    /// back to `isHarnessEnabled(_:)` so cold launches stay usable.
+    public func isHarnessAvailableToStart(_ harness: HarnessGroup) -> Bool {
+        guard isHarnessEnabled(harness) else { return false }
+        guard !harnesses.isEmpty else { return true }
+        guard let detection = harnesses.first(where: { $0.id == harness }) else { return false }
+        guard detection.installed, detection.capabilities.canStartNew else { return false }
+        if detection.auth?.loggedIn == false { return false }
+        return true
+    }
+
+    /// Harnesses offered in the New Chat / New Session picker: only enabled, installed,
+    /// startable, and signed-in harnesses.
+    public var pickableStartHarnesses: [StartHarnessKind] {
+        StartHarnessKind.pickable.filter { isHarnessAvailableToStart($0.harnessGroup) }
+    }
+
+    /// Installed and enabled harnesses on the paired desktop that require terminal sign-in.
+    public var harnessesNeedingLogin: [HarnessDetection] {
+        harnesses.filter {
+            isHarnessEnabled($0.id)
+                && $0.installed
+                && $0.capabilities.canStartNew
+                && $0.auth?.loggedIn == false
+        }
+    }
+
+    /// Resolves a valid startable harness for New Chat, preferring `preferred`, then the
+    /// currently stored draft harness, and otherwise the first available harness.
+    public func resolvedStartHarness(preferred: HarnessGroup? = nil) -> StartHarnessKind? {
+        if let preferred, isHarnessAvailableToStart(preferred) {
+            return preferred.defaultStartHarness
+        }
+        if isHarnessAvailableToStart(newThreadConfig.harness.harnessGroup) {
+            return newThreadConfig.harness
+        }
+        return pickableStartHarnesses.first
+    }
+
     /// The harnesses the bottom dock shows: the saved order without the disabled ones.
     public var dockHarnesses: [HarnessGroup] {
         harnessOrder.filter { isHarnessEnabled($0) }
@@ -6017,9 +6057,12 @@ public final class AppStore {
     }
 
     public func openDraftChat(for harness: HarnessGroup? = nil, projectPath: String? = nil) {
-        // An explicit harness (filter chip, long-press) wins; otherwise reopen the draft where it was left.
-        if let harness, newThreadConfig.harness.harnessGroup != harness {
-            newThreadConfig.harness = harness.defaultStartHarness
+        // Prefer an explicitly requested harness only if it is available, enabled, and signed in;
+        // otherwise keep the saved draft harness if valid or fall back to the first startable one.
+        if let resolved = resolvedStartHarness(preferred: harness) {
+            if newThreadConfig.harness != resolved {
+                newThreadConfig.harness = resolved
+            }
         }
         if let projectPath {
             let trimmed = projectPath.trimmingCharacters(in: .whitespacesAndNewlines)

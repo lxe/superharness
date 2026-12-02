@@ -21,6 +21,7 @@ import type {
   SuperHarnessSettings,
 } from '../shared/types';
 import { HarnessRegistry } from './adapters/registry';
+import { resolveMasterHarness } from '../shared/harnessAvailability';
 import { createProjectDirectory, HarnessCatalogService } from './services/catalogService';
 import { ControlServer } from './services/controlServer';
 import { LiveModelApplier } from './services/liveModelApplier';
@@ -1357,7 +1358,7 @@ function registerIpcHandlers(): void {
     async (
       _ev,
       harness: HarnessGroup,
-      action: 'start_remote' | 'stop_remote' | 'open_desktop' | 'apply_setup'
+      action: 'start_remote' | 'stop_remote' | 'open_desktop' | 'apply_setup' | 'open_login_terminal'
     ) => {
       const res = await dispatcher.controlHarness(harness, action);
       void refreshAndBroadcast();
@@ -1408,7 +1409,20 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('sh:update-settings', async (_ev, patch: Partial<SuperHarnessSettings>) => {
-    const next = store.updateSettings(patch);
+    let next = store.updateSettings(patch);
+    if (patch.enabledHarnesses) {
+      const { harnesses } = registry.getCached();
+      const resolvedMaster = resolveMasterHarness(
+        next.settings.master.harness,
+        harnesses,
+        next.settings.enabledHarnesses
+      );
+      if (resolvedMaster && resolvedMaster !== next.settings.master.harness) {
+        next = store.updateSettings({
+          master: { ...next.settings.master, harness: resolvedMaster, model: '' },
+        });
+      }
+    }
     if (patch.dictation && patch.dictation.mode === 'external' && localDictation.isRunning()) {
       void localDictation.stop();
     }

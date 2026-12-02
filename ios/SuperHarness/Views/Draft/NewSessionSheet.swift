@@ -22,7 +22,8 @@ public struct NewSessionSheet: View {
     ) {
         self.store = store
         self.onCreated = onCreated
-        _selectedHarness = State(initialValue: initialHarness)
+        let initial = store.resolvedStartHarness(preferred: initialHarness.harnessGroup) ?? initialHarness
+        _selectedHarness = State(initialValue: initial)
         let defaultPath = store.catalog?.projects.first?.path ?? store.settings.defaultNewSessionCwd
         _selectedProjectPath = State(initialValue: defaultPath)
     }
@@ -45,7 +46,7 @@ public struct NewSessionSheet: View {
                 // Harness Picker Grid
                 Section("Harness") {
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-                        ForEach(StartHarnessKind.pickable) { kind in
+                        ForEach(store.pickableStartHarnesses) { kind in
                             harnessCard(kind)
                         }
                     }

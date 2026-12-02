@@ -2661,6 +2661,114 @@ final class AppStoreTests: XCTestCase {
         XCTAssertEqual(store.activeMachineId, machineA.id)
         XCTAssertEqual(store.sessions.map(\.id), [sessionA.id], "Stale bootstrap from previous machine must never overwrite the active machine")
     }
+
+    func testPickableStartHarnessesHidesUnavailableDisabledAndLoggedOut() async {
+        let store = await makeStore()
+        defer { store.stopEventStream() }
+
+        store.harnesses = [
+            HarnessDetection(
+                id: .claude,
+                name: "Claude Code",
+                installed: true,
+                binaryPath: "/usr/local/bin/claude",
+                capabilities: HarnessCapabilities(canStartNew: true),
+                auth: HarnessAuthStatus(loggedIn: false, message: "Claude is not signed in.", loginCommand: "claude")
+            ),
+            HarnessDetection(
+                id: .codex,
+                name: "Codex",
+                installed: true,
+                binaryPath: "/usr/local/bin/codex",
+                capabilities: HarnessCapabilities(canStartNew: true),
+                auth: HarnessAuthStatus(loggedIn: true)
+            ),
+            HarnessDetection(
+                id: .antigravity,
+                name: "Antigravity",
+                installed: false,
+                binaryPath: nil,
+                capabilities: HarnessCapabilities(canStartNew: true)
+            ),
+            HarnessDetection(
+                id: .muse,
+                name: "Muse",
+                installed: true,
+                binaryPath: "/usr/local/bin/muse",
+                capabilities: HarnessCapabilities(canStartNew: true),
+                auth: HarnessAuthStatus(loggedIn: true)
+            ),
+            HarnessDetection(
+                id: .pi,
+                name: "Pi",
+                installed: true,
+                binaryPath: "/usr/local/bin/pi",
+                capabilities: HarnessCapabilities(canStartNew: false),
+                auth: HarnessAuthStatus(loggedIn: true)
+            ),
+        ]
+        store.settings.enabledHarnesses = [
+            "muse": false,
+            "claude": true,
+            "codex": true,
+            "antigravity": true,
+            "pi": true,
+        ]
+
+        // Only Codex is enabled, installed, startable, and signed in.
+        XCTAssertEqual(store.pickableStartHarnesses, [.codex])
+        XCTAssertFalse(store.isHarnessAvailableToStart(.claude))
+        XCTAssertFalse(store.isHarnessAvailableToStart(.antigravity))
+        XCTAssertFalse(store.isHarnessAvailableToStart(.muse))
+        XCTAssertFalse(store.isHarnessAvailableToStart(.pi))
+        XCTAssertTrue(store.isHarnessAvailableToStart(.codex))
+
+        // Only Claude should prompt for terminal sign-in.
+        XCTAssertEqual(store.harnessesNeedingLogin.map(\.id), [.claude])
+
+        // Opening New Chat with a disabled/logged-out preference falls back to Codex.
+        store.newThreadConfig.harness = .claudeTmux
+        store.openDraftChat(for: .claude)
+        XCTAssertEqual(store.newThreadConfig.harness, .codex)
+        XCTAssertEqual(store.detailRoute, .draft(.codex))
+
+        store.openDraftChat(for: .muse)
+        XCTAssertEqual(store.newThreadConfig.harness, .codex)
+        XCTAssertEqual(store.detailRoute, .draft(.codex))
+    }
+
+    func testHarnessAuthDecodingAndOpenLoginTerminalControlAction() async throws {
+        let json = """
+        {
+          "id": "claude",
+          "name": "Claude Code",
+          "installed": true,
+          "binaryPath": "/usr/local/bin/claude",
+          "capabilities": { "canStartNew": true },
+          "auth": {
+            "loggedIn": false,
+            "message": "Claude is not signed in.",
+            "loginCommand": "claude"
+          }
+        }
+        """
+        let decoded = try JSONDecoder().decode(HarnessDetection.self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.id, .claude)
+        XCTAssertEqual(decoded.auth?.loggedIn, false)
+        XCTAssertEqual(decoded.auth?.loginCommand, "claude")
+        XCTAssertEqual(HarnessControlAction.openLoginTerminal.rawValue, "open_login_terminal")
+
+        let mock = MockSuperHarnessClient()
+        let response = try await mock.controlHarness(harness: .claude, action: .openLoginTerminal)
+        XCTAssertTrue(response.ok)
+        XCTAssertTrue((response.output ?? "").localizedCaseInsensitiveContains("terminal"))
+
+        let store = await makeStore()
+        defer { store.stopEventStream() }
+        store.lastError = nil
+        await store.controlHarness(.claude, action: .openLoginTerminal)
+        XCTAssertNil(store.lastError)
+    }
 }
 
 private actor MachineCacheSpyClient: SuperHarnessClientProtocol {

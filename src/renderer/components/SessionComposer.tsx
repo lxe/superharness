@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import type {
   HarnessCatalog,
+  HarnessDetection,
   HarnessGroup,
   ImageAttachment,
   MasterEngineConfig,
@@ -46,6 +47,8 @@ export interface SessionComposerProps {
   onChangeModel?: (patch: { model?: string; reasoningEffort?: string }) => void;
   /** Master Orchestrator only: its engine settings and how to change them from the chip. */
   masterConfig?: MasterEngineConfig;
+  harnesses?: HarnessDetection[];
+  enabledHarnesses?: Partial<Record<HarnessGroup, boolean>>;
   onChangeMasterEngine?: (patch: { harness?: HarnessGroup; model?: string }) => void;
   input: string;
   attachments: ImageAttachment[];
@@ -79,6 +82,8 @@ export const SessionComposer: React.FC<SessionComposerProps> = React.memo(
     catalog,
     onChangeModel,
     masterConfig,
+    harnesses,
+    enabledHarnesses,
     onChangeMasterEngine,
     input,
     attachments,
@@ -309,6 +314,8 @@ export const SessionComposer: React.FC<SessionComposerProps> = React.memo(
               <MasterEngineMenu
                 config={masterConfig}
                 catalog={catalog}
+                harnesses={harnesses}
+                enabledHarnesses={enabledHarnesses}
                 onChange={onChangeMasterEngine}
               />
             ) : canSwitchModel && modelControls ? (

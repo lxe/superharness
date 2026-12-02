@@ -11,8 +11,10 @@ import type {
   UnifiedSession,
 } from '../../shared/types';
 import { canForkSession } from '../../shared/forking';
+import { resolveMasterHarness } from '../../shared/harnessAvailability';
 import { TranscriptCache } from '../services/transcriptCache';
 import { canonicalClaudeModelId } from '../services/catalogService';
+import { detectHarnessAuth } from '../services/harnessAuth';
 import type { ConfigStore } from '../store/configStore';
 import { listProcesses } from '../utils/system';
 import { captureTmuxPane } from './claudeAdapter';
@@ -150,9 +152,41 @@ export class HarnessRegistry {
 
     const harnesses = results.map((r) => {
       const update = r.detection.installed ? this.updateLookup(r.detection) : undefined;
-      return update ? { ...r.detection, update } : r.detection;
+      const auth =
+        enabledHarnesses[r.detection.id] !== false
+          ? detectHarnessAuth(r.detection.id, {
+              installed: r.detection.installed,
+              binaryPath: r.detection.binaryPath,
+              desktopAppRunning: r.detection.desktopAppRunning,
+              daemonRunning: r.detection.daemonRunning,
+              activeSessionCount: r.detection.activeSessionCount,
+              totalSessionCount: r.detection.totalSessionCount,
+            })
+          : undefined;
+      return {
+        ...r.detection,
+        ...(update ? { update } : {}),
+        ...(auth ? { auth } : {}),
+      };
     });
     const mergedRaw = results.flatMap((r) => r.sessions);
+
+    // Ensure the Master Orchestrator never stays pinned to an unavailable, disabled, or logged-out
+    // harness (such as the default `claude` on machines where Claude is not installed/enabled/signed in).
+    const resolvedMasterHarness = resolveMasterHarness(
+      state.settings.master.harness,
+      harnesses,
+      enabledHarnesses
+    );
+    let effectiveMaster = state.settings.master;
+    if (resolvedMasterHarness && resolvedMasterHarness !== state.settings.master.harness) {
+      effectiveMaster = {
+        ...state.settings.master,
+        harness: resolvedMasterHarness,
+        model: '',
+      };
+      this.store.updateSettings({ master: effectiveMaster });
+    }
 
     const masterSession: UnifiedSession = {
       id: 'master:root',
@@ -160,10 +194,14 @@ export class HarnessRegistry {
       harness: 'master',
       harnessGroup: 'master',
       title: 'Master Orchestrator',
-      preview: `Engine: ${state.settings.master.harness} • Full Superharness MCP control`,
-      cwd: state.settings.master.cwd,
+      preview: resolvedMasterHarness
+        ? `Engine: ${effectiveMaster.harness} • Full Superharness MCP control`
+        : 'No available orchestrator harness — enable or sign in to a harness',
+      cwd: effectiveMaster.cwd,
       projectName: 'Superharness',
-      model: state.settings.master.model || `${state.settings.master.harness} (default)`,
+      model: resolvedMasterHarness
+        ? effectiveMaster.model || `${effectiveMaster.harness} (default)`
+        : 'unavailable',
       status: 'running',
       isLive: true,
       isRemote: false,

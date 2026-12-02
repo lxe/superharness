@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type {
+  HarnessDetection,
   HarnessGroup,
   ImageAttachment,
   MasterSegment,
@@ -13,6 +14,13 @@ import type {
   UnifiedBlock,
   UnifiedMessage,
 } from '../../shared/types';
+import {
+  getAvailableMasterHarnesses,
+  getNeedsLoginHarnesses,
+  isHarnessEnabled,
+  MASTER_ENGINE_HARNESSES,
+  resolveMasterHarness,
+} from '../../shared/harnessAvailability';
 import type { HarnessRegistry } from '../adapters/registry';
 import { formatPromptWithImagePaths, isImageAttachment } from '../adapters/types';
 import type { ConfigStore } from '../store/configStore';
@@ -52,6 +60,7 @@ export class MasterEngine {
    */
   private hideLegacyOrchestratorSessions(): void {
     if (this.store.getMasterThread().legacyScanDone) return;
+    if (!isHarnessEnabled('claude', this.store.getState().settings.enabledHarnesses)) return;
     const found: string[] = [];
     try {
       const cwd = this.store.getState().settings.master.cwd || os.homedir();
@@ -88,6 +97,49 @@ export class MasterEngine {
     this.activeChild = null;
     this.emitStream({ sessionId: 'master:root', runId: 'abort', kind: 'done' });
     return true;
+  }
+
+  /**
+   * Resolves a runnable orchestrator harness (enabled, installed, and signed in).
+   * If the stored harness is unavailable/disabled/logged out, falls back automatically
+   * to the first available orchestrator engine and persists the switch.
+   */
+  private resolveEffectiveEngine(): {
+    engine: HarnessGroup | null;
+    model: string;
+    available: HarnessGroup[];
+    harnesses: HarnessDetection[];
+  } {
+    const state = this.store.getState();
+    const { harnesses } = this.registry.getCached();
+    const available = getAvailableMasterHarnesses(harnesses, state.settings.enabledHarnesses);
+    const resolved = resolveMasterHarness(
+      state.settings.master.harness,
+      harnesses,
+      state.settings.enabledHarnesses
+    );
+    if (!resolved) {
+      return { engine: null, model: '', available, harnesses };
+    }
+    if (resolved !== state.settings.master.harness) {
+      this.store.updateSettings({
+        master: { ...state.settings.master, harness: resolved, model: '' },
+      });
+      return { engine: resolved, model: '', available, harnesses };
+    }
+    return { engine: resolved, model: state.settings.master.model, available, harnesses };
+  }
+
+  private unavailableEngineMessage(harnesses: HarnessDetection[]): string {
+    const enabledMap = this.store.getState().settings.enabledHarnesses;
+    const needsLogin = getNeedsLoginHarnesses(harnesses, enabledMap).filter((h) =>
+      MASTER_ENGINE_HARNESSES.includes(h.id)
+    );
+    if (needsLogin.length > 0) {
+      const names = needsLogin.map((h) => ENGINE_NAMES[h.id] ?? h.name).join(', ');
+      return `No signed-in Master Orchestrator harness is ready. Sign in to ${names} in your terminal (Settings → Harnesses) and try again.`;
+    }
+    return 'No Master Orchestrator harness is available and enabled. Install and enable Claude, Codex, Antigravity, or Muse in Settings → Harnesses.';
   }
 
   async handlePrompt(
@@ -135,17 +187,35 @@ export class MasterEngine {
       }
     }
 
-    // 2. Run the turn on the orchestrator's persistent native session (queued behind any
+    // 2. Verify an available, enabled, and signed-in orchestrator harness exists before queueing.
+    const { engine, harnesses } = this.resolveEffectiveEngine();
+    if (!engine) {
+      const errMsg = this.unavailableEngineMessage(harnesses);
+      this.store.appendMasterMessage({
+        id: `m-a-${crypto.randomBytes(4).toString('hex')}`,
+        role: 'assistant',
+        timestamp: Date.now(),
+        blocks: [{ type: 'text', text: errMsg }],
+        error: errMsg,
+      });
+      return { ok: false, error: errMsg };
+    }
+
+    // 3. Run the turn on the orchestrator's persistent native session (queued behind any
     //    turn or compaction already in flight, so the thread stays one ordered conversation).
     this.turnChain = this.turnChain
       .catch(() => {})
       .then(() => this.runOrchestratorTurn(effectivePrompt, attachments));
-    const engine = this.store.getState().settings.master.harness;
     return { ok: true, dispatchedVia: `Master → ${engine} (persistent orchestrator thread)` };
   }
 
   /** Current segment, starting (and, on a harness switch, compacting into) a new one when needed. */
-  private async ensureSegment(engine: HarnessGroup, model: string, cwd: string): Promise<{ seg: MasterSegment; firstTurn: boolean; switchedFrom?: HarnessGroup }> {
+  private async ensureSegment(
+    engine: HarnessGroup,
+    model: string,
+    cwd: string,
+    availableEngines: HarnessGroup[]
+  ): Promise<{ seg: MasterSegment; firstTurn: boolean; switchedFrom?: HarnessGroup }> {
     const thread = this.store.getMasterThread();
     const current = thread.segments[thread.segments.length - 1];
     if (current && current.engine === engine) {
@@ -157,7 +227,8 @@ export class MasterEngine {
       }
       return { seg: { ...current, model: model || current.model }, firstTurn: !current.nativeId || !current.turns };
     }
-    if (current?.nativeId) {
+    const canCompactOutgoing = Boolean(current?.nativeId && availableEngines.includes(current.engine));
+    if (canCompactOutgoing && current) {
       await this.compactSegment(current, engine, cwd);
     }
     const seg: MasterSegment = {
@@ -177,7 +248,9 @@ export class MasterEngine {
           {
             type: 'notice',
             title: `Orchestrator switched from ${ENGINE_NAMES[current.engine] ?? current.engine} to ${ENGINE_NAMES[engine] ?? engine}`,
-            detail: `${ENGINE_NAMES[current.engine] ?? current.engine} compacted this conversation into the orchestrator memory; ${ENGINE_NAMES[engine] ?? engine} continues from it.`,
+            detail: canCompactOutgoing
+              ? `${ENGINE_NAMES[current.engine] ?? current.engine} compacted this conversation into the orchestrator memory; ${ENGINE_NAMES[engine] ?? engine} continues from it.`
+              : `${ENGINE_NAMES[engine] ?? engine} continues from the orchestrator memory.`,
           },
         ],
       });
@@ -187,10 +260,20 @@ export class MasterEngine {
 
   private async runOrchestratorTurn(effectivePrompt: string, attachments?: ImageAttachment[]): Promise<void> {
     const state = this.store.getState();
-    const engine = state.settings.master.harness;
-    const model = state.settings.master.model;
+    const { engine, model, available, harnesses } = this.resolveEffectiveEngine();
+    if (!engine) {
+      const errMsg = this.unavailableEngineMessage(harnesses);
+      this.store.appendMasterMessage({
+        id: `m-a-${crypto.randomBytes(4).toString('hex')}`,
+        role: 'assistant',
+        timestamp: Date.now(),
+        blocks: [{ type: 'text', text: errMsg }],
+        error: errMsg,
+      });
+      return;
+    }
     const cwd = fs.existsSync(state.settings.master.cwd) ? state.settings.master.cwd : os.homedir();
-    const { seg, firstTurn, switchedFrom } = await this.ensureSegment(engine, model, cwd);
+    const { seg, firstTurn, switchedFrom } = await this.ensureSegment(engine, model, cwd, available);
 
     const memorySeed = firstTurn ? this.buildMemorySeed(switchedFrom) : '';
     const prompt = `${memorySeed}${effectivePrompt}`;
@@ -671,13 +754,20 @@ export class MasterEngine {
     }
 
     if (cmd === '/engine') {
+      const { available } = this.resolveEffectiveEngine();
       if (arg === 'claude' || arg === 'codex' || arg === 'antigravity' || arg === 'muse') {
+        if (!available.includes(arg)) {
+          const hint = available.length > 0 ? ` Available: ${available.join(', ')}.` : '';
+          reply(`Cannot switch Master Orchestrator to **${arg}** because it is disabled, unavailable, or not signed in.${hint}`);
+          return true;
+        }
         const cur = this.store.getState().settings.master;
-        this.store.updateSettings({ master: { ...cur, harness: arg } });
+        this.store.updateSettings({ master: { ...cur, harness: arg, model: '' } });
         await this.triggerRefresh();
         reply(`Switched Master Orchestrator engine to **${arg}**.`);
       } else {
-        reply('Usage: `/engine <claude|codex|antigravity|muse>`');
+        const list = available.length > 0 ? available.join('|') : 'claude|codex|antigravity|muse';
+        reply(`Usage: \`/engine <${list}>\``);
       }
       return true;
     }

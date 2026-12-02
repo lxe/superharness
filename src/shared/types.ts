@@ -45,6 +45,20 @@ export interface HarnessDetection {
    * (Settings shows Configure; `controlHarness(id, 'apply_setup')` makes it).
    */
   setup?: HarnessSetupOffer;
+  /**
+   * Authentication / sign-in status for an installed harness. When `loggedIn` is false,
+   * Superharness prompts the user to open their terminal and sign in with one click.
+   */
+  auth?: HarnessAuthStatus;
+}
+
+export interface HarnessAuthStatus {
+  /** True when credentials or a configured provider are detected, false when login is required. */
+  loggedIn: boolean;
+  /** Short explanation when `loggedIn` is false. */
+  message?: string;
+  /** CLI command to run in the user's default terminal to sign in (e.g. `claude`, `codex`). */
+  loginCommand?: string;
 }
 
 export interface HarnessSetupOffer {
@@ -934,7 +948,7 @@ export interface SuperHarnessApi {
   }>;
   controlHarness: (
     harness: HarnessGroup,
-    action: 'start_remote' | 'stop_remote' | 'open_desktop' | 'apply_setup'
+    action: 'start_remote' | 'stop_remote' | 'open_desktop' | 'apply_setup' | 'open_login_terminal'
   ) => Promise<{ ok: boolean; output?: string; error?: string }>;
   organize: (actions: OrganizeAction[]) => Promise<SuperHarnessState>;
   archiveSession: (

@@ -41,7 +41,12 @@ export interface DispatchContext {
   triggerRefresh(delayMs?: number): void;
 }
 
-export type DaemonControlAction = 'start_remote' | 'stop_remote' | 'open_desktop' | 'apply_setup';
+export type DaemonControlAction =
+  | 'start_remote'
+  | 'stop_remote'
+  | 'open_desktop'
+  | 'apply_setup'
+  | 'open_login_terminal';
 
 /**
  * Cohesive contract encapsulating all harness-specific "tendrils" (local paths,

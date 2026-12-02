@@ -14,6 +14,7 @@ import {
   Pin,
   Search,
   SquarePen,
+  Terminal,
   X,
 } from 'lucide-react';
 import type {
@@ -76,6 +77,7 @@ import { SuperHarnessMark } from './SuperHarnessMark';
 import { harnessUpdateNotice } from '../utils/harnessUpdates';
 import { HarnessUsageHoverCard } from './HarnessUsageHoverCard';
 import { SidebarContextMenu } from './SidebarContextMenu';
+import { isHarnessAvailableToStart, isHarnessNeedsLogin } from '../../shared/harnessAvailability';
 
 /** On macOS the window's close, minimise and zoom buttons sit over the top-left corner. */
 const IS_MAC = typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent);
@@ -88,6 +90,7 @@ type FilterTab = SidebarFilterTab;
 interface Props {
   width: number;
   harnesses: HarnessDetection[];
+  enabledHarnesses?: Partial<Record<Exclude<HarnessGroup, 'master'>, boolean>>;
   sessions: UnifiedSession[];
   draftConversations: DraftConversation[];
   usage: UsageSnapshot | null;
@@ -498,6 +501,7 @@ function orderGaugeItems<T extends { id: string }>(
 export const Sidebar: React.FC<Props> = React.memo(({
   width,
   harnesses,
+  enabledHarnesses,
   sessions,
   draftConversations,
   usage,
@@ -2366,7 +2370,13 @@ export const Sidebar: React.FC<Props> = React.memo(({
                       }}
                       onAdd={
                         grp.harnessLogo
-                          ? () => onNewSession(grp.harnessLogo!)
+                          ? harnesses.length === 0 ||
+                            isHarnessAvailableToStart(
+                              harnesses.find((h) => h.id === grp.harnessLogo),
+                              enabledHarnesses
+                            )
+                            ? () => onNewSession(grp.harnessLogo!)
+                            : undefined
                           : () =>
                               onNewSession(filter, {
                                 cwd: resolveGroupCwd(grp.items ?? [], Boolean(grp.isUngrouped)),
@@ -2426,10 +2436,18 @@ export const Sidebar: React.FC<Props> = React.memo(({
                                   e.stopPropagation();
                                   openSectionMenu(sec.label, sec.items, e.clientX, e.clientY);
                                 }}
-                                onAdd={() =>
-                                  onNewSession(grp.harnessLogo || filter, {
-                                    cwd: resolveGroupCwd(sec.items, isSecUngrouped),
-                                  })
+                                onAdd={
+                                  grp.harnessLogo &&
+                                  harnesses.length > 0 &&
+                                  !isHarnessAvailableToStart(
+                                    harnesses.find((h) => h.id === grp.harnessLogo),
+                                    enabledHarnesses
+                                  )
+                                    ? undefined
+                                    : () =>
+                                        onNewSession(grp.harnessLogo || filter, {
+                                          cwd: resolveGroupCwd(sec.items, isSecUngrouped),
+                                        })
                                 }
                                 addLabel={`New ${grp.label} conversation in ${sec.label}`}
                                 label={sec.label}
@@ -2661,16 +2679,36 @@ export const Sidebar: React.FC<Props> = React.memo(({
           <MenuHeader icon={<HarnessLogo harness={harnessCtxMenu.harness} size={13} />}>
             {DOCK_HARNESS_LABELS[harnessCtxMenu.harness]}
           </MenuHeader>
-          <MenuItem
-            icon={<SquarePen className="w-3.5 h-3.5" />}
-            onClick={() => {
-              const targetHarness = harnessCtxMenu.harness;
-              setHarnessCtxMenu(null);
-              onNewSession(targetHarness);
-            }}
-          >
-            New session
-          </MenuItem>
+          {harnesses.length === 0 ||
+          isHarnessAvailableToStart(
+            harnesses.find((h) => h.id === harnessCtxMenu.harness),
+            enabledHarnesses
+          ) ? (
+            <MenuItem
+              icon={<SquarePen className="w-3.5 h-3.5" />}
+              onClick={() => {
+                const targetHarness = harnessCtxMenu.harness;
+                setHarnessCtxMenu(null);
+                onNewSession(targetHarness);
+              }}
+            >
+              New session
+            </MenuItem>
+          ) : isHarnessNeedsLogin(
+              harnesses.find((h) => h.id === harnessCtxMenu.harness),
+              enabledHarnesses
+            ) ? (
+            <MenuItem
+              icon={<Terminal className="w-3.5 h-3.5" />}
+              onClick={() => {
+                const targetHarness = harnessCtxMenu.harness;
+                setHarnessCtxMenu(null);
+                void window.superHarness.controlHarness(targetHarness, 'open_login_terminal');
+              }}
+            >
+              Open terminal to sign in
+            </MenuItem>
+          ) : null}
         </PopoverSurface>
       )}
 

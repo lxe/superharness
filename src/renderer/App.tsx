@@ -14,6 +14,7 @@ import type {
   UsageSnapshot,
 } from '../shared/types';
 import { DraftSessionPane, type DraftConversation } from './components/DraftSessionPane';
+import { getStartableHarnessGroups } from '../shared/harnessAvailability';
 import { FilePreviewDrawer, type PreviewTarget } from './components/FilePreviewDrawer';
 import { SessionPane } from './components/SessionPane';
 import { EMPTY_DRAFT, getComposerDraft, setComposerDraft } from './utils/composerDraftStore';
@@ -386,13 +387,20 @@ export const App: React.FC = () => {
       const f =
         activeFilter ??
         ((localStorage.getItem('sh:sidebarFilter') as SidebarFilterTab | null) || 'all');
-      const preselectedHarness: StartSessionRequest['harness'] | null =
+      const startableGroups = getStartableHarnessGroups(
+        harnesses,
+        state?.settings.enabledHarnesses
+      );
+      const startableSet = new Set(startableGroups);
+      const groupToStartHarness = (g: HarnessGroup): StartSessionRequest['harness'] =>
+        g === 'claude' ? 'claude-tmux' : g;
+      const requestedGroup: HarnessGroup | null =
         f === 'antigravity'
           ? 'antigravity'
           : f === 'codex'
             ? 'codex'
             : f === 'claude' || f === 'tmux'
-              ? 'claude-tmux'
+              ? 'claude'
               : f === 'muse'
                 ? 'muse'
                 : f === 'pi'
@@ -402,6 +410,13 @@ export const App: React.FC = () => {
                     : f === 'grok'
                       ? 'grok'
                       : null;
+
+      let preselectedHarness: StartSessionRequest['harness'] | null = null;
+      if (requestedGroup && (harnesses.length === 0 || startableSet.has(requestedGroup))) {
+        preselectedHarness = groupToStartHarness(requestedGroup);
+      } else if (startableGroups.length === 1) {
+        preselectedHarness = groupToStartHarness(startableGroups[0]);
+      }
 
       const defaultCwd = opts?.cwd?.trim() || state?.settings.defaultNewSessionCwd || '~';
       const newDraft: DraftConversation = {
@@ -417,7 +432,7 @@ export const App: React.FC = () => {
       setDraftConversations((prev) => [newDraft, ...prev]);
       setActiveSessionId(newDraft.id);
     },
-    [state?.settings.defaultNewSessionCwd]
+    [harnesses, state?.settings.defaultNewSessionCwd, state?.settings.enabledHarnesses]
   );
 
   const handleUpdateDraftConversation = useCallback(
@@ -1046,6 +1061,7 @@ export const App: React.FC = () => {
       <Sidebar
         width={sidebarWidth}
         harnesses={harnesses}
+        enabledHarnesses={state?.settings.enabledHarnesses}
         sessions={effectiveSessions}
         draftConversations={draftConversations}
         usage={usage}
@@ -1100,6 +1116,8 @@ export const App: React.FC = () => {
           <DraftSessionPane
             draft={activeDraft}
             catalog={catalog}
+            harnesses={harnesses}
+            enabledHarnesses={state?.settings.enabledHarnesses}
             onRefreshCatalog={handleRefreshCatalog}
             onUpdateDraft={(patch) => handleUpdateDraftConversation(activeDraft.id, patch)}
             onDiscard={() => handleDiscardDraftConversation(activeDraft.id)}
@@ -1229,6 +1247,8 @@ export const App: React.FC = () => {
             onToggleSplit={handleToggleSplitPrimary}
             onClearMaster={handleClearMaster}
             masterConfig={state?.settings.master}
+            harnesses={harnesses}
+            enabledHarnesses={state?.settings.enabledHarnesses}
             onChangeMasterEngine={handleChangeMasterEngine}
           />
         )}
@@ -1255,6 +1275,8 @@ export const App: React.FC = () => {
             onCloseSplit={handleCloseSplit}
             onClearMaster={handleClearMaster}
             masterConfig={state?.settings.master}
+            harnesses={harnesses}
+            enabledHarnesses={state?.settings.enabledHarnesses}
             onChangeMasterEngine={handleChangeMasterEngine}
           />
         )}

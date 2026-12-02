@@ -320,6 +320,18 @@ public struct HarnessCapabilities: Codable, Sendable, Equatable {
     }
 }
 
+public struct HarnessAuthStatus: Codable, Sendable, Equatable {
+    public var loggedIn: Bool
+    public var message: String?
+    public var loginCommand: String?
+
+    public init(loggedIn: Bool, message: String? = nil, loginCommand: String? = nil) {
+        self.loggedIn = loggedIn
+        self.message = message
+        self.loginCommand = loginCommand
+    }
+}
+
 public struct HarnessDetection: Codable, Identifiable, Sendable, Equatable {
     public var id: HarnessGroup
     public var name: String
@@ -336,6 +348,8 @@ public struct HarnessDetection: Codable, Identifiable, Sendable, Equatable {
     public var notes: String?
     /// Installed and latest versions, and how to update. Absent on hosts that do not check.
     public var update: HarnessUpdateInfo?
+    /// Sign-in / authentication status detected on the desktop host.
+    public var auth: HarnessAuthStatus?
 
     public init(
         id: HarnessGroup,
@@ -351,12 +365,14 @@ public struct HarnessDetection: Codable, Identifiable, Sendable, Equatable {
         totalSessionCount: Int = 0,
         capabilities: HarnessCapabilities = HarnessCapabilities(),
         notes: String? = nil,
-        update: HarnessUpdateInfo? = nil
+        update: HarnessUpdateInfo? = nil,
+        auth: HarnessAuthStatus? = nil
     ) {
         self.id = id
         self.name = name
         self.installed = installed
         self.update = update
+        self.auth = auth
         self.binaryPath = binaryPath
         self.version = version
         self.runningProcesses = runningProcesses
@@ -385,6 +401,7 @@ public struct HarnessDetection: Codable, Identifiable, Sendable, Equatable {
         capabilities = try c.decodeIfPresent(HarnessCapabilities.self, forKey: .capabilities) ?? HarnessCapabilities()
         notes = try c.decodeIfPresent(String.self, forKey: .notes)
         update = try? c.decodeIfPresent(HarnessUpdateInfo.self, forKey: .update)
+        auth = try? c.decodeIfPresent(HarnessAuthStatus.self, forKey: .auth)
     }
 }
 
@@ -1576,6 +1593,7 @@ public enum HarnessControlAction: String, Codable, Sendable {
     case startRemote = "start_remote"
     case stopRemote = "stop_remote"
     case openDesktop = "open_desktop"
+    case openLoginTerminal = "open_login_terminal"
 }
 
 public struct ControlHarnessResponse: Codable, Sendable, Equatable {

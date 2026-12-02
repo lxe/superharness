@@ -16,6 +16,7 @@ import {
   Search,
   Sliders,
   Sparkles,
+  Terminal,
   Trash2,
   X,
 } from 'lucide-react';
@@ -30,6 +31,12 @@ import type {
   SuperHarnessSettings,
   SuperHarnessState,
 } from '../../shared/types';
+import {
+  getAvailableMasterHarnesses,
+  getNeedsLoginHarnesses,
+  MASTER_ENGINE_HARNESSES,
+  resolveMasterHarness,
+} from '../../shared/harnessAvailability';
 import {
   Button,
   Checkbox,
@@ -264,7 +271,7 @@ export const SettingsModal: React.FC<Props> = ({
 
   const handleControl = async (
     harness: HarnessGroup,
-    action: 'start_remote' | 'stop_remote'
+    action: 'start_remote' | 'stop_remote' | 'open_login_terminal'
   ) => {
     setBusyHarness(`${harness}:${action}`);
     setActionMsg(null);
@@ -903,11 +910,14 @@ export const SettingsModal: React.FC<Props> = ({
 
                   // A switched-off harness is not scanned, so it reads as not installed; say Off
                   // instead and keep its switch usable so it can be turned back on.
+                  const needsLogin = enabled && h.installed && h.auth?.loggedIn === false;
                   const summaryLine = !enabled
                     ? 'Off'
                     : !h.installed
                       ? 'Not found on PATH'
-                      : `${h.activeSessionCount} active · ${h.totalSessionCount} threads`;
+                      : needsLogin
+                        ? `Not signed in · run \`${h.auth?.loginCommand || h.id}\` in terminal`
+                        : `${h.activeSessionCount} active · ${h.totalSessionCount} threads`;
 
                   return (
                     <div
@@ -966,6 +976,19 @@ export const SettingsModal: React.FC<Props> = ({
                           </div>
                           {enabled && h.installed && (
                             <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-2 empty:hidden">
+                          {needsLogin && (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              disabled={busyHarness !== null}
+                              iconLeft={<Terminal className="w-3.5 h-3.5 text-amber-300" />}
+                              onClick={() => void handleControl(h.id, 'open_login_terminal')}
+                            >
+                              {busyHarness === `${h.id}:open_login_terminal`
+                                ? 'Opening terminal…'
+                                : 'Open Terminal to Sign In'}
+                            </Button>
+                          )}
                           {h.installed && h.capabilities.canControlDaemon && (
                             h.id === 'claude' ? (
                               <span className="inline-flex items-center gap-1.5 text-caption text-ink-muted whitespace-nowrap">
@@ -1313,43 +1336,90 @@ export const SettingsModal: React.FC<Props> = ({
             )}
 
             {/* MASTER AGENT */}
-            {tab === 'master' && (
+            {tab === 'master' && (() => {
+              const allMasterOptions: Array<{
+                value: HarnessGroup;
+                label: string;
+                icon: React.ReactNode;
+              }> = [
+                {
+                  value: 'claude',
+                  label: 'Claude',
+                  icon: <HarnessLogo harness="claude" size={13} />,
+                },
+                {
+                  value: 'codex',
+                  label: 'Codex',
+                  icon: <HarnessLogo harness="codex" size={13} />,
+                },
+                {
+                  value: 'antigravity',
+                  label: 'AGY',
+                  icon: <HarnessLogo harness="antigravity" size={13} />,
+                },
+                {
+                  value: 'muse',
+                  label: 'Muse',
+                  icon: <HarnessLogo harness="muse" size={13} />,
+                },
+              ];
+              const availableMaster = getAvailableMasterHarnesses(harnesses, settings.enabledHarnesses);
+              const availableOptions = allMasterOptions.filter((opt) =>
+                availableMaster.includes(opt.value)
+              );
+              const effectiveMasterHarness =
+                resolveMasterHarness(settings.master.harness, harnesses, settings.enabledHarnesses) ??
+                settings.master.harness;
+              const masterNeedingLogin = getNeedsLoginHarnesses(
+                harnesses,
+                settings.enabledHarnesses
+              ).filter((h) => MASTER_ENGINE_HARNESSES.includes(h.id));
+
+              return (
               <div className="space-y-7">
                 <SettingsGroup title="Orchestrator">
                   <SettingsRow
                     label="Run with"
-                    description="Which harness executes Master Orchestrator turns"
+                    description="Only enabled, installed, and signed-in harnesses are offered"
                     control={
-                      <ChoicePills<HarnessGroup>
-                        value={settings.master.harness}
-                        onChange={(eng) =>
-                          onUpdateSettings({ master: { ...settings.master, harness: eng } })
-                        }
-                        options={[
-                          {
-                            value: 'claude',
-                            label: 'Claude',
-                            icon: <HarnessLogo harness="claude" size={13} />,
-                          },
-                          {
-                            value: 'codex',
-                            label: 'Codex',
-                            icon: <HarnessLogo harness="codex" size={13} />,
-                          },
-                          {
-                            value: 'antigravity',
-                            label: 'AGY',
-                            icon: <HarnessLogo harness="antigravity" size={13} />,
-                          },
-                          {
-                            value: 'muse',
-                            label: 'Muse',
-                            icon: <HarnessLogo harness="muse" size={13} />,
-                          },
-                        ]}
-                      />
+                      availableOptions.length > 0 ? (
+                        <ChoicePills<HarnessGroup>
+                          value={effectiveMasterHarness}
+                          onChange={(eng) =>
+                            onUpdateSettings({ master: { ...settings.master, harness: eng, model: '' } })
+                          }
+                          options={availableOptions}
+                        />
+                      ) : (
+                        <span className="text-caption text-amber-300">
+                          No orchestrator harness ready
+                        </span>
+                      )
                     }
                   />
+
+                  {masterNeedingLogin.length > 0 && (
+                    <SettingsRow
+                      label="Sign in required"
+                      description={`Sign in via terminal to use ${masterNeedingLogin.map((h) => h.name).join(', ')} as orchestrator`}
+                      control={
+                        <div className="flex flex-wrap items-center gap-2">
+                          {masterNeedingLogin.map((h) => (
+                            <Button
+                              key={h.id}
+                              size="sm"
+                              variant="secondary"
+                              disabled={busyHarness !== null}
+                              iconLeft={<Terminal className="w-3.5 h-3.5 text-amber-300" />}
+                              onClick={() => void handleControl(h.id, 'open_login_terminal')}
+                            >
+                              Sign in to {h.name}
+                            </Button>
+                          ))}
+                        </div>
+                      }
+                    />
+                  )}
 
                   <SettingsRow
                     label="Model"
@@ -1411,7 +1481,8 @@ export const SettingsModal: React.FC<Props> = ({
                   />
                 </SettingsGroup>
               </div>
-            )}
+              );
+            })()}
           </div>
         </div>
       </div>
