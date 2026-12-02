@@ -201,8 +201,11 @@ public struct DraftChatView: View {
                         store.newThreadConfig.modelId = resolved.modelId
                         store.newThreadConfig.reasoning = resolved.effort ?? ""
                     },
-                    onTranscribeAudio: { wavData in
-                        try await store.transcribeDictation(wavData: wavData)
+                    onTranscribeAudio: { wavData, onProgress in
+                        try await store.transcribeDictation(wavData: wavData, onProgress: onProgress)
+                    },
+                    onStartDictationStream: { contentType, onBytesUploaded in
+                        store.startStreamingDictationUpload(contentType: contentType, onBytesUploaded: onBytesUploaded)
                     },
                     onDictationStart: {
                         await store.prewarmDictation()

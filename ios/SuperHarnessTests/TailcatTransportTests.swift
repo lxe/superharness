@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 @testable import SuperHarness
 
@@ -192,6 +193,108 @@ final class TailcatTransportTests: XCTestCase {
         if case .offline = store.connectionHealth {} else {
             XCTFail("Expected .offline after second consecutive timeout, got \(store.connectionHealth)")
         }
+    }
+
+    func testADTSHeaderMatchesISO13818AndLiveEncoderProducesValidFrames() throws {
+        // Verify exact 7-byte ADTS header for 16 kHz mono AAC-LC (matches ffmpeg fff16040...)
+        let hdr = LiveADTSAACEncoder.adtsHeader(payloadLength: 197, sampleRate: 16_000, channels: 1)
+        XCTAssertEqual(hdr.count, 7)
+        XCTAssertEqual(hdr[0], 0xFF)
+        XCTAssertEqual(hdr[1], 0xF1)
+        XCTAssertEqual(hdr[2], 0x60)
+        XCTAssertEqual(hdr[3] & 0xFC, 0x40)
+        let decodedLen = ((Int(hdr[3] & 0x03)) << 11) | (Int(hdr[4]) << 3) | (Int(hdr[5] >> 5))
+        XCTAssertEqual(decodedLen, 7 + 197)
+
+        // Verify audioContentType detects WAV, ADTS AAC, and M4A accurately
+        XCTAssertEqual(LiveSuperHarnessClient.audioContentType(for: Data([0x52, 0x49, 0x46, 0x46, 0x00])), "audio/wav")
+        XCTAssertEqual(LiveSuperHarnessClient.audioContentType(for: hdr), "audio/aac")
+        XCTAssertEqual(LiveSuperHarnessClient.audioContentType(for: Data([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70])), "audio/mp4")
+
+        // Encode synthetic 48 kHz sine wave PCM -> 16 kHz mono ADTS AAC frames
+        let inFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: false)!
+        let encoder = try XCTUnwrap(LiveADTSAACEncoder(inputFormat: inFormat))
+        let buf = AVAudioPCMBuffer(pcmFormat: inFormat, frameCapacity: 9600)! // 200ms @ 48 kHz
+        buf.frameLength = 9600
+        let ch = buf.floatChannelData![0]
+        for i in 0..<9600 {
+            ch[i] = sin(2.0 * .pi * 440.0 * Float(i) / 48_000.0) * 0.4
+        }
+
+        var adts = encoder.encode(buf)
+        adts.append(encoder.flush())
+        XCTAssertGreaterThan(adts.count, 200, "Encoder should emit valid ADTS AAC frames")
+
+        // Walk every ADTS frame and verify syncword + exact frame boundaries sum to adts.count
+        var offset = 0
+        var frameCount = 0
+        while offset + 7 <= adts.count {
+            XCTAssertEqual(adts[offset], 0xFF)
+            XCTAssertEqual(adts[offset + 1] & 0xF0, 0xF0)
+            let frameLen = ((Int(adts[offset + 3] & 0x03)) << 11) | (Int(adts[offset + 4]) << 3) | (Int(adts[offset + 5] >> 5))
+            XCTAssertGreaterThan(frameLen, 7)
+            offset += frameLen
+            frameCount += 1
+        }
+        XCTAssertEqual(offset, adts.count, "ADTS stream must end cleanly on a frame boundary")
+        XCTAssertGreaterThanOrEqual(frameCount, 3)
+    }
+
+    @MainActor
+    func testDictationUploadProgressAndCleanCancellation() async {
+        XCTAssertEqual(DictationController.barFillFraction(for: 0.0), 0.08, accuracy: 0.001)
+        XCTAssertEqual(DictationController.barFillFraction(for: 0.5), 0.47, accuracy: 0.001)
+        XCTAssertEqual(DictationController.barFillFraction(for: 1.0), 1.0, accuracy: 0.001)
+
+        let controller = DictationController()
+        let task = Task { @MainActor in
+            await controller.runBufferedTranscription(wavData: Data(repeating: 0xAA, count: 512)) { _, onProgress in
+                onProgress(0.45)
+                try await Task.sleep(for: .seconds(5))
+                return "should not finish"
+            }
+        }
+
+        // Wait briefly for progress callback to land while in .transcribing
+        for _ in 0..<20 {
+            if controller.state == .transcribing && controller.uploadProgress >= 0.4 { break }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(controller.state, .transcribing)
+        XCTAssertGreaterThanOrEqual(controller.uploadProgress, 0.44)
+
+        // Cancel mid-upload: returns immediately to idle with zero error banner
+        controller.cancel()
+        let result = await task.value
+        XCTAssertNil(result)
+        XCTAssertTrue(controller.wasCancelled)
+        XCTAssertEqual(controller.state, .idle)
+        XCTAssertEqual(controller.uploadProgress, 0)
+        XCTAssertNil(controller.errorMessage)
+    }
+
+    func testPreservedOffsetYAfterPrependKeepsExistingMessagesInPlace() {
+        // Normal scrollable thread: sitting near top (offsetY=12), content grows from 2000 -> 5200 (+3200)
+        let kept = SessionDetailView.preservedOffsetYAfterPrepend(
+            beforeOffsetY: 12,
+            beforeContentHeight: 2000,
+            afterContentHeight: 5200,
+            containerHeight: 800,
+            topInset: 96,
+            bottomInset: 0
+        )
+        XCTAssertEqual(kept, 3212, accuracy: 0.01)
+
+        // Short thread (< 1 screen before loading): clamps to maxOffsetY instead of overshooting into blank space
+        let clamped = SessionDetailView.preservedOffsetYAfterPrepend(
+            beforeOffsetY: -96,
+            beforeContentHeight: 400,
+            afterContentHeight: 4400,
+            containerHeight: 800,
+            topInset: 96,
+            bottomInset: 0
+        )
+        XCTAssertEqual(clamped, 3600, accuracy: 0.01)
     }
 }
 

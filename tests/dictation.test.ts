@@ -64,6 +64,7 @@ describe('dictation settings helpers', () => {
 
   it('maps content types to upload extensions', () => {
     expect(audioExtensionFor('audio/webm;codecs=opus')).toBe('webm');
+    expect(audioExtensionFor('audio/aac')).toBe('aac');
     expect(audioExtensionFor('audio/mp4')).toBe('m4a');
     expect(audioExtensionFor('audio/ogg')).toBe('ogg');
     expect(audioExtensionFor('audio/wav')).toBe('wav');

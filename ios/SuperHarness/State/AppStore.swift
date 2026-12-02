@@ -4275,8 +4275,18 @@ public final class AppStore {
         }
     }
 
-    public func transcribeDictation(wavData: Data) async throws -> String {
-        try await client.transcribeAudio(wavData: wavData)
+    public func transcribeDictation(
+        wavData: Data,
+        onProgress: (@Sendable (Double) -> Void)? = nil
+    ) async throws -> String {
+        try await client.transcribeAudio(wavData: wavData, onProgress: onProgress)
+    }
+
+    public func startStreamingDictationUpload(
+        contentType: String,
+        onBytesUploaded: @escaping @Sendable (Int64) -> Void
+    ) -> (any DictationUploadStream)? {
+        client.startStreamingDictationUpload(contentType: contentType, onBytesUploaded: onBytesUploaded)
     }
 
     public func startSession(_ request: StartSessionRequest) async -> String? {

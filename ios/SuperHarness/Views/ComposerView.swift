@@ -48,7 +48,8 @@ public struct ComposerView: View {
     public let onSelectModel: ((HarnessModelOption) -> Void)?
     public let onSelectReasoningEffort: ((String) -> Void)?
     public let onSelectModelAndEffort: ((HarnessModelOption, String?) -> Void)?
-    public let onTranscribeAudio: ((Data) async throws -> String)?
+    public let onTranscribeAudio: DictationController.TranscribeHandler?
+    public let onStartDictationStream: DictationController.StreamFactory?
     /// Runs when recording starts, so the host connection can be opened while the user speaks.
     public let onDictationStart: (@MainActor () async -> Void)?
     public let onSend: (SendMode) -> Void
@@ -96,7 +97,8 @@ public struct ComposerView: View {
         onSelectModel: ((HarnessModelOption) -> Void)? = nil,
         onSelectReasoningEffort: ((String) -> Void)? = nil,
         onSelectModelAndEffort: ((HarnessModelOption, String?) -> Void)? = nil,
-        onTranscribeAudio: ((Data) async throws -> String)? = nil,
+        onTranscribeAudio: DictationController.TranscribeHandler? = nil,
+        onStartDictationStream: DictationController.StreamFactory? = nil,
         onDictationStart: (@MainActor () async -> Void)? = nil,
         onSend: @escaping (SendMode) -> Void,
         onAbort: @escaping () -> Void = {}
@@ -128,6 +130,7 @@ public struct ComposerView: View {
         self.onSelectReasoningEffort = onSelectReasoningEffort
         self.onSelectModelAndEffort = onSelectModelAndEffort
         self.onTranscribeAudio = onTranscribeAudio
+        self.onStartDictationStream = onStartDictationStream
         self.onDictationStart = onDictationStart
         self.onSend = onSend
         self.onAbort = onAbort
@@ -152,7 +155,8 @@ public struct ComposerView: View {
         onSelectModel: ((HarnessModelOption) -> Void)? = nil,
         onSelectReasoningEffort: ((String) -> Void)? = nil,
         onSelectModelAndEffort: ((HarnessModelOption, String?) -> Void)? = nil,
-        onTranscribeAudio: ((Data) async throws -> String)? = nil,
+        onTranscribeAudio: DictationController.TranscribeHandler? = nil,
+        onStartDictationStream: DictationController.StreamFactory? = nil,
         onDictationStart: (@MainActor () async -> Void)? = nil,
         onSend: @escaping (SendMode) -> Void,
         onAbort: @escaping () -> Void
@@ -184,6 +188,7 @@ public struct ComposerView: View {
             onSelectReasoningEffort: onSelectReasoningEffort,
             onSelectModelAndEffort: onSelectModelAndEffort,
             onTranscribeAudio: onTranscribeAudio,
+            onStartDictationStream: onStartDictationStream,
             onDictationStart: onDictationStart,
             onSend: onSend,
             onAbort: onAbort
@@ -513,6 +518,7 @@ public struct ComposerView: View {
                         }
                     if onTranscribeAudio != nil {
                         micButton
+                            .animation(.spring(response: 0.25, dampingFraction: 0.86), value: dictation.state)
                     }
                     actionButton
                 }
@@ -568,7 +574,7 @@ public struct ComposerView: View {
             stopDebounceTask?.cancel()
             stopDebounceTask = nil
             postSendHoldUntil = .distantPast
-            if dictation.state == .recording {
+            if dictation.state != .idle {
                 dictation.cancel()
             }
         }
@@ -711,23 +717,47 @@ public struct ComposerView: View {
             .accessibilityIdentifier("composer.mic")
 
         case .transcribing:
-            SHActivityPulse(tint: SHColor.accentInfo, size: 12)
-                .frame(width: Self.controlSize, height: Self.controlSize)
-                .shRaisedControl(SHColor.surfaceBubble, in: Circle())
-                .accessibilityLabel("Transcribing voice dictation")
-                .accessibilityIdentifier("composer.mic")
+            Button {
+                triggerHaptic(.light)
+                pendingSendMode = nil
+                dictation.cancel()
+            } label: {
+                HStack(spacing: 7) {
+                    SHDictationUploadBar(
+                        progress: dictation.uploadProgress,
+                        tint: SHColor.accentInfo
+                    )
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(SHColor.inkMuted)
+                }
+                .padding(.horizontal, 12)
+                .frame(height: ComposerView.controlSize)
+                .shRaisedControl(SHColor.surfaceBubble, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(dictation.uploadProgress < 0.999 ? "Uploading voice audio, tap to cancel" : "Transcribing voice audio, tap to cancel")
+            .accessibilityValue("\(Int((dictation.uploadProgress * 100).rounded())) percent")
+            .accessibilityIdentifier("composer.mic")
         }
     }
 
     private func handleDictationTap() async {
         guard let transcribe = onTranscribeAudio else { return }
         let wasRecording = dictation.state == .recording
-        let spoken = await dictation.toggleRecording(prewarm: onDictationStart, transcribe: transcribe)
+        let spoken = await dictation.toggleRecording(
+            prewarm: onDictationStart,
+            streamFactory: onStartDictationStream,
+            transcribe: transcribe
+        )
         if let spoken, !spoken.isEmpty {
             text = ComposerDictation.appending(spoken, to: text)
             scrollToEndToken += 1
         }
-        guard wasRecording, let mode = pendingSendMode else { return }
+        guard wasRecording, !dictation.wasCancelled, let mode = pendingSendMode else {
+            if dictation.wasCancelled { pendingSendMode = nil }
+            return
+        }
         pendingSendMode = nil
         // A failed transcription leaves the composer text as it is and sends nothing.
         if ComposerDictation.shouldSendAfterFinalizing(text: text, hasAttachments: !attachments.isEmpty, errorMessage: dictation.errorMessage) {
@@ -1498,6 +1528,46 @@ struct SHAudioLevelBars: View {
         }
         .frame(height: height)
         .animation(.linear(duration: 0.07), value: levels)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Compact upload + transcribing progress bar shown inside the mic pill after stopping dictation.
+/// Advances smoothly as audio bytes upload, then breathes gently at 100% while waiting on speech-to-text.
+struct SHDictationUploadBar: View {
+    let progress: Double
+    let tint: Color
+    var width: CGFloat = 46
+    var height: CGFloat = 4.5
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var fillFraction: Double {
+        DictationController.barFillFraction(for: progress)
+    }
+
+    private var isAwaitingTranscript: Bool {
+        progress >= 0.999
+    }
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: reduceMotion || !isAwaitingTranscript)) { context in
+            let pulseOpacity: Double = {
+                guard isAwaitingTranscript, !reduceMotion else { return 1.0 }
+                let wave = (sin(context.date.timeIntervalSinceReferenceDate * 4.5) + 1) / 2
+                return 0.58 + 0.42 * wave
+            }()
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(SHColor.inkFaint.opacity(0.32))
+                    .frame(width: width, height: height)
+                Capsule()
+                    .fill(tint)
+                    .opacity(pulseOpacity)
+                    .frame(width: max(height, width * CGFloat(fillFraction)), height: height)
+                    .animation(.easeOut(duration: 0.16), value: fillFraction)
+            }
+        }
         .accessibilityHidden(true)
     }
 }

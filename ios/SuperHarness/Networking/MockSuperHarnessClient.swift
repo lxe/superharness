@@ -943,9 +943,20 @@ public actor MockSuperHarnessClient: SuperHarnessClientProtocol {
     }
 
     public func transcribeAudio(wavData: Data) async throws -> String {
+        try await transcribeAudio(wavData: wavData, onProgress: nil)
+    }
+
+    public func transcribeAudio(wavData: Data, onProgress: (@Sendable (Double) -> Void)?) async throws -> String {
         // SH_MOCK_TRANSCRIBE_DELAY_MS lengthens the demo transcription so UI tests can observe the in-flight state.
-        let delayMs = ProcessInfo.processInfo.environment["SH_MOCK_TRANSCRIBE_DELAY_MS"].flatMap(UInt64.init) ?? 250
-        try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+        let delayMs = ProcessInfo.processInfo.environment["SH_MOCK_TRANSCRIBE_DELAY_MS"].flatMap(UInt64.init) ?? 400
+        let steps = 4
+        let stepNs = (delayMs * 1_000_000) / UInt64(steps)
+        onProgress?(0.0)
+        for step in 1...steps {
+            try await Task.sleep(nanoseconds: stepNs)
+            try Task.checkCancellation()
+            onProgress?(Double(step) / Double(steps))
+        }
         return "Run the simulator build and verify all unit tests pass."
     }
 

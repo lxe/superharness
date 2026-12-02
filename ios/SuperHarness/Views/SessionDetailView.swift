@@ -13,6 +13,10 @@ public struct SessionDetailView: View {
     @State private var userIsDragging: Bool = false
     @State private var sendTrigger: Int = 0
     @State private var isLoadingEarlier: Bool = false
+    @State private var isPrependingEarlier: Bool = false
+    @State private var prependBaseline: PrependScrollBaseline? = nil
+    @State private var prependSettleTask: Task<Void, Never>? = nil
+    @State private var scrollGeometryBox = ScrollGeometryBox()
     @State private var scrollToBottomTrigger: Int = 0
     @State private var scrollPosition = ScrollPosition(edge: .bottom)
     @State private var anchoredSessionId: String? = nil
@@ -265,13 +269,25 @@ public struct SessionDetailView: View {
                     .accessibilityIdentifier("transcript.scroll")
                     .scrollPosition($scrollPosition)
                     .defaultScrollAnchor(.bottom, for: .initialOffset)
-                    .defaultScrollAnchor((isPinnedToBottom && !isInteractivePopActive) ? .bottom : nil, for: .sizeChanges)
+                    .defaultScrollAnchor(((isPinnedToBottom || isPrependingEarlier) && !isInteractivePopActive) ? .bottom : nil, for: .sizeChanges)
                     .scrollDismissesKeyboard(.never)
                     .background { SHColor.surfaceCanvas.ignoresSafeArea(.all) }
                     .onScrollPhaseChange { _, newPhase in
                         userIsDragging = (newPhase == .interacting || newPhase == .decelerating)
+                        if newPhase == .interacting && isPrependingEarlier && !isLoadingEarlier {
+                            cancelPrependAnchor()
+                        } else if newPhase == .idle && isLoadingEarlier && isPrependingEarlier {
+                            prependBaseline = scrollGeometryBox.snapshot()
+                        }
                     }
                     .onScrollGeometryChange(for: ScrollBottomZone.self) { geo in
+                        scrollGeometryBox.update(
+                            contentHeight: geo.contentSize.height,
+                            containerHeight: geo.containerSize.height,
+                            contentOffsetY: geo.contentOffset.y,
+                            topInset: geo.contentInsets.top,
+                            bottomInset: geo.contentInsets.bottom
+                        )
                         let m = Self.scrollBottomMetrics(
                             contentHeight: geo.contentSize.height,
                             containerHeight: geo.containerSize.height,
@@ -290,7 +306,7 @@ public struct SessionDetailView: View {
                         if isPastLatestThreshold != zone.isPastLatestThreshold {
                             isPastLatestThreshold = zone.isPastLatestThreshold
                         }
-                        if !userIsDragging && zone.needsOvershootSnap {
+                        if !userIsDragging && !isPrependingEarlier && !isLoadingEarlier && zone.needsOvershootSnap {
                             // Self-heal if contentSize ever shrinks beneath the current bottom offset
                             // (e.g. collapsed card or async text/media sizing), preventing blank void below content.
                             isPinnedToBottom = true
@@ -298,16 +314,23 @@ public struct SessionDetailView: View {
                             snapToBottomWithoutAnimation()
                             return
                         }
-                        if zone.isNearBottom {
+                        if zone.isNearBottom && !isLoadingEarlier && !isPrependingEarlier {
                             if !isPinnedToBottom { isPinnedToBottom = true }
                         } else if zone.isPastLatestThreshold && userIsDragging && Date() >= suppressUnpinUntil {
                             if isPinnedToBottom { isPinnedToBottom = false }
                         }
                     }
+                    .onScrollGeometryChange(for: CGFloat.self) { geo in
+                        isPrependingEarlier ? geo.contentSize.height : 0
+                    } action: { _, newHeight in
+                        guard isPrependingEarlier, !userIsDragging, newHeight > 0, let baseline = prependBaseline else { return }
+                        reconcilePrependScrollOffset(afterContentHeight: newHeight, baseline: baseline)
+                    }
                     .onAppear {
                         anchorBottomIfNeeded(sessionId: session.id, hasMessages: !messages.isEmpty)
                     }
                     .onChange(of: session.id) { _, newId in
+                        cancelPrependAnchor()
                         anchoredSessionId = nil
                         isPinnedToBottom = true
                         isPastLatestThreshold = false
@@ -321,7 +344,7 @@ public struct SessionDetailView: View {
                         }
                     }
                     .onChange(of: messages.count) { oldCount, newCount in
-                        guard newCount > oldCount, isPinnedToBottom, !userIsDragging else { return }
+                        guard newCount > oldCount, isPinnedToBottom, !userIsDragging, !isLoadingEarlier, !isPrependingEarlier else { return }
                         snapToBottomWithoutAnimation()
                     }
                     .onChange(of: sendTrigger) { _, _ in
@@ -469,8 +492,11 @@ public struct SessionDetailView: View {
                         reasoningEffort: resolved.effort
                     )
                 },
-                onTranscribeAudio: { wavData in
-                    try await store.transcribeDictation(wavData: wavData)
+                onTranscribeAudio: { wavData, onProgress in
+                    try await store.transcribeDictation(wavData: wavData, onProgress: onProgress)
+                },
+                onStartDictationStream: { contentType, onBytesUploaded in
+                    store.startStreamingDictationUpload(contentType: contentType, onBytesUploaded: onBytesUploaded)
                 },
                 onDictationStart: {
                     await store.prewarmDictation()
@@ -876,6 +902,113 @@ public struct SessionDetailView: View {
         let needsOvershootSnap: Bool
     }
 
+    private struct PrependScrollBaseline: Equatable, Sendable {
+        let offsetY: CGFloat
+        let contentHeight: CGFloat
+        let containerHeight: CGFloat
+        let topInset: CGFloat
+        let bottomInset: CGFloat
+    }
+
+    /// Reference box updated inside `onScrollGeometryChange` without triggering SwiftUI view diffs,
+    /// so tapping "Load earlier messages" always has the exact pre-prepend scroll offset & height.
+    private final class ScrollGeometryBox {
+        var contentHeight: CGFloat = 0
+        var containerHeight: CGFloat = 0
+        var contentOffsetY: CGFloat = 0
+        var topInset: CGFloat = 0
+        var bottomInset: CGFloat = 0
+
+        func update(
+            contentHeight: CGFloat,
+            containerHeight: CGFloat,
+            contentOffsetY: CGFloat,
+            topInset: CGFloat,
+            bottomInset: CGFloat
+        ) {
+            self.contentHeight = contentHeight
+            self.containerHeight = containerHeight
+            self.contentOffsetY = contentOffsetY
+            self.topInset = topInset
+            self.bottomInset = bottomInset
+        }
+
+        func snapshot() -> PrependScrollBaseline {
+            PrependScrollBaseline(
+                offsetY: contentOffsetY,
+                contentHeight: contentHeight,
+                containerHeight: containerHeight,
+                topInset: topInset,
+                bottomInset: bottomInset
+            )
+        }
+    }
+
+    /// Computes the exact new `contentOffset.y` that keeps every existing message below a
+    /// top-prepended batch at its exact screen position, clamped to valid scroll bounds.
+    nonisolated static func preservedOffsetYAfterPrepend(
+        beforeOffsetY: CGFloat,
+        beforeContentHeight: CGFloat,
+        afterContentHeight: CGFloat,
+        containerHeight: CGFloat,
+        topInset: CGFloat,
+        bottomInset: CGFloat
+    ) -> CGFloat {
+        let delta = afterContentHeight - beforeContentHeight
+        let minOffsetY = -topInset
+        let maxOffsetY = max(minOffsetY, afterContentHeight + bottomInset - containerHeight)
+        return min(maxOffsetY, max(minOffsetY, beforeOffsetY + delta))
+    }
+
+    private func beginPrependAnchor() {
+        prependSettleTask?.cancel()
+        prependSettleTask = nil
+        isPinnedToBottom = false
+        prependBaseline = scrollGeometryBox.snapshot()
+        isPrependingEarlier = true
+    }
+
+    private func scheduleEndPrependAnchor() {
+        prependSettleTask?.cancel()
+        prependSettleTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(320))
+            guard !Task.isCancelled else { return }
+            if let baseline = prependBaseline {
+                reconcilePrependScrollOffset(afterContentHeight: scrollGeometryBox.contentHeight, baseline: baseline)
+            }
+            isPrependingEarlier = false
+            prependBaseline = nil
+            prependSettleTask = nil
+        }
+    }
+
+    private func cancelPrependAnchor() {
+        prependSettleTask?.cancel()
+        prependSettleTask = nil
+        isPrependingEarlier = false
+        prependBaseline = nil
+    }
+
+    private func reconcilePrependScrollOffset(afterContentHeight: CGFloat, baseline: PrependScrollBaseline) {
+        guard baseline.contentHeight > 0, afterContentHeight != baseline.contentHeight else { return }
+        let expectedY = Self.preservedOffsetYAfterPrepend(
+            beforeOffsetY: baseline.offsetY,
+            beforeContentHeight: baseline.contentHeight,
+            afterContentHeight: afterContentHeight,
+            containerHeight: max(baseline.containerHeight, scrollGeometryBox.containerHeight),
+            topInset: scrollGeometryBox.topInset,
+            bottomInset: scrollGeometryBox.bottomInset
+        )
+        // Only intervene if SwiftUI's `.defaultScrollAnchor(.bottom, for: .sizeChanges)` did not
+        // already keep the exact offset within 2pt.
+        guard abs(scrollGeometryBox.contentOffsetY - expectedY) > 2 else { return }
+        var t = Transaction()
+        t.disablesAnimations = true
+        withTransaction(t) {
+            scrollPosition.scrollTo(y: expectedY)
+        }
+    }
+
     /// Computes both how far the viewport is above the bottom of the transcript and whether
     /// `contentOffsetY` has overshot past the maximum valid scroll offset (leaving blank space
     /// below the last message).
@@ -951,36 +1084,23 @@ public struct SessionDetailView: View {
             Spacer()
             Button {
                 guard !isLoadingEarlier else { return }
-                // Unpin from bottom so prepending earlier messages above does not yank the
-                // viewport down; lock scroll to the current top visible message instead.
-                isPinnedToBottom = false
+                // Lock `.defaultScrollAnchor(.bottom, for: .sizeChanges)` + capture exact
+                // pre-prepend offset/height so every message below this button stays at its
+                // exact pixel location while earlier messages insert above it.
+                beginPrependAnchor()
                 if hasBufferedEarlier {
                     visibleBlockBudget = visibleBlockBudget >= 500 ? Int.max : visibleBlockBudget + 250
-                    if let anchorId = topAnchorId {
-                        Task { @MainActor in
-                            await Task.yield()
-                            var t = Transaction()
-                            t.disablesAnimations = true
-                            withTransaction(t) {
-                                scrollPosition.scrollTo(id: anchorId, anchor: .top)
-                            }
-                        }
-                    }
+                    scheduleEndPrependAnchor()
                     return
                 }
                 Task {
                     isLoadingEarlier = true
-                    defer { isLoadingEarlier = false }
+                    defer {
+                        isLoadingEarlier = false
+                        scheduleEndPrependAnchor()
+                    }
                     visibleBlockBudget = Int.max
                     await store.loadEarlierMessages(for: session.id)
-                    if let anchorId = topAnchorId {
-                        await Task.yield()
-                        var t = Transaction()
-                        t.disablesAnimations = true
-                        withTransaction(t) {
-                            scrollPosition.scrollTo(id: anchorId, anchor: .top)
-                        }
-                    }
                 }
             } label: {
                 HStack(spacing: 6) {

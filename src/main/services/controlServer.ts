@@ -15,24 +15,29 @@ const execFileAsync = promisify(execFile);
 const WEBP_CACHE_DIR = path.join(os.tmpdir(), 'sh-media-webp-cache');
 const TRANSCODABLE_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff']);
 
-const COMPACT_CMD_MAX = 320;
-const COMPACT_OUT_MAX = 400;
+const COMPACT_CMD_MAX = 260;
+const COMPACT_OUT_MAX = 320;
+const COMPACT_THINKING_MAX = 600;
+const COMPACT_DIFF_MAX = 1200;
+const SSE_BACKPRESSURE_BYTES = 16 * 1024;
 
 /**
- * Compacts collapsed historical command/tool blocks for mobile delivery (`?compact=1` and SSE pushes)
- * so 60-message sessions transfer ~3x less data over Tailscale cellular while keeping prose, diffs,
- * thinking, and actively running commands untouched. Opt-in on GET /api/transcript so MCP tools
- * always receive full untruncated output.
+ * Compacts collapsed historical command/tool/thinking/diff blocks for mobile delivery
+ * (`?compact=1` and SSE pushes) so long coding threads transfer far less data over slow links
+ * while keeping all conversation prose, images, the 3 most recent messages' thinking/diffs,
+ * and actively running blocks intact. Opt-in on GET /api/transcript so MCP tools always get full output.
  */
-function compactTranscriptForMobile<T>(tr: T): T {
+export function compactTranscriptForMobile<T>(tr: T): T {
   if (!tr || typeof tr !== 'object') return tr;
   const obj = tr as { messages?: unknown[] };
   if (!Array.isArray(obj.messages)) return tr;
+  const totalMessages = obj.messages.length;
   let changed = false;
-  const messages = obj.messages.map((rawMsg) => {
+  const messages = obj.messages.map((rawMsg, msgIdx) => {
     if (!rawMsg || typeof rawMsg !== 'object') return rawMsg;
     const msg = rawMsg as { blocks?: unknown[] };
     if (!Array.isArray(msg.blocks)) return rawMsg;
+    const isHistorical = msgIdx < totalMessages - 3;
     let msgChanged = false;
     const blocks = msg.blocks.map((rawBlock) => {
       if (!rawBlock || typeof rawBlock !== 'object') return rawBlock;
@@ -66,6 +71,24 @@ function compactTranscriptForMobile<T>(tr: T): T {
           ...(needOut ? { outputTruncated: true, outputLength: out.length } : {}),
         };
       }
+      if (isHistorical && b.type === 'thinking') {
+        const text = typeof b.text === 'string' ? b.text : '';
+        if (text.length <= COMPACT_THINKING_MAX) return rawBlock;
+        msgChanged = true;
+        return {
+          ...b,
+          text: `${text.slice(0, COMPACT_THINKING_MAX)}…`,
+        };
+      }
+      if (isHistorical && b.type === 'file_change') {
+        const diff = typeof b.diff === 'string' ? b.diff : '';
+        if (diff.length <= COMPACT_DIFF_MAX) return rawBlock;
+        msgChanged = true;
+        return {
+          ...b,
+          diff: `${diff.slice(0, COMPACT_DIFF_MAX)}\n…`,
+        };
+      }
       return rawBlock;
     });
     if (!msgChanged) return rawMsg;
@@ -73,6 +96,14 @@ function compactTranscriptForMobile<T>(tr: T): T {
     return { ...msg, blocks };
   });
   return changed ? ({ ...obj, messages } as T) : tr;
+}
+
+function sseCoalesceKey(event: string, sessionId?: string): string | null {
+  if (event === 'transcript' && sessionId) return `transcript:${sessionId}`;
+  if (event === 'state' || event === 'activity' || event === 'usage' || event === 'sessions') {
+    return event;
+  }
+  return null;
 }
 import type {
   DictationSettings,
@@ -267,7 +298,12 @@ export class ControlServer {
   private sseClients = new Set<http.ServerResponse>();
   private sseGzipByRes = new Map<http.ServerResponse, zlib.Gzip>();
   private sseClientIdByRes = new Map<http.ServerResponse, string>();
+  private ssePendingByRes = new Map<http.ServerResponse, Map<string, string>>();
+  private sseDrainArmed = new Set<http.ServerResponse>();
+  private sseDrainTimerByRes = new Map<http.ServerResponse, NodeJS.Timeout>();
   private watchedSessionByClient = new Map<string, string | null>();
+  private watchedLimitByClient = new Map<string, number>();
+  private lastTranscriptJsonBySession = new Map<string, string>();
   private webpInFlight = new Map<string, Promise<string | null>>();
   /** Open sockets per paired device, so revoking a device cuts its SSE stream and keep-alives. */
   private socketsByDevice = new Map<string, Set<net.Socket>>();
@@ -304,6 +340,21 @@ export class ControlServer {
     return false;
   }
 
+  private maxWatchedLimitForSession(sessionId: string): number {
+    let best = 0;
+    for (const [clientId, watched] of this.watchedSessionByClient.entries()) {
+      if (watched !== sessionId) continue;
+      const lim = this.watchedLimitByClient.get(clientId) ?? 20;
+      if (lim > best) best = lim;
+    }
+    return best > 0 ? Math.min(best, 20) : 20;
+  }
+
+  private clientQueuedBytes(res: http.ServerResponse): number {
+    const gz = this.sseGzipByRes.get(res);
+    return (res.socket?.writableLength ?? 0) + res.writableLength + (gz?.writableLength ?? 0);
+  }
+
   private writeSseFrame(res: http.ServerResponse, frame: string): void {
     const gz = this.sseGzipByRes.get(res);
     if (gz) {
@@ -314,9 +365,72 @@ export class ControlServer {
     }
   }
 
+  private flushPendingSseFrames(res: http.ServerResponse): void {
+    const timer = this.sseDrainTimerByRes.get(res);
+    if (timer) {
+      clearTimeout(timer);
+      this.sseDrainTimerByRes.delete(res);
+    }
+    this.sseDrainArmed.delete(res);
+    if (!this.sseClients.has(res)) return;
+    const pending = this.ssePendingByRes.get(res);
+    if (!pending || pending.size === 0) return;
+    if (this.clientQueuedBytes(res) > SSE_BACKPRESSURE_BYTES) {
+      this.armSseDrain(res);
+      return;
+    }
+    const frames = Array.from(pending.values());
+    pending.clear();
+    try {
+      this.writeSseFrame(res, frames.join(''));
+    } catch {
+      this.removeSseClient(res);
+    }
+  }
+
+  private armSseDrain(res: http.ServerResponse): void {
+    if (this.sseDrainArmed.has(res)) return;
+    this.sseDrainArmed.add(res);
+    const onDrain = () => this.flushPendingSseFrames(res);
+    res.once('drain', onDrain);
+    res.socket?.once('drain', onDrain);
+    const gz = this.sseGzipByRes.get(res);
+    gz?.once('drain', onDrain);
+    const timer = setTimeout(onDrain, 300);
+    timer.unref?.();
+    this.sseDrainTimerByRes.set(res, timer);
+  }
+
+  private deliverSseFrame(res: http.ServerResponse, frame: string, coalesceKey: string | null): void {
+    if (coalesceKey && this.clientQueuedBytes(res) > SSE_BACKPRESSURE_BYTES) {
+      // Backpressure active on this slow connection: keep only the latest snapshot per key
+      // instead of piling megabytes of obsolete snapshots into the TCP Send-Q.
+      let pending = this.ssePendingByRes.get(res);
+      if (!pending) {
+        pending = new Map();
+        this.ssePendingByRes.set(res, pending);
+      }
+      pending.set(coalesceKey, frame);
+      this.armSseDrain(res);
+      return;
+    }
+    if (coalesceKey) {
+      // Clear any older superseded snapshot waiting to drain for this key.
+      this.ssePendingByRes.get(res)?.delete(coalesceKey);
+    }
+    this.writeSseFrame(res, frame);
+  }
+
   private removeSseClient(res: http.ServerResponse): void {
     this.sseClients.delete(res);
     this.sseClientIdByRes.delete(res);
+    this.ssePendingByRes.delete(res);
+    this.sseDrainArmed.delete(res);
+    const timer = this.sseDrainTimerByRes.get(res);
+    if (timer) {
+      clearTimeout(timer);
+      this.sseDrainTimerByRes.delete(res);
+    }
     const gz = this.sseGzipByRes.get(res);
     if (gz) {
       this.sseGzipByRes.delete(res);
@@ -446,7 +560,7 @@ export class ControlServer {
       return;
     }
 
-    // Cap mobile SSE transcript payloads to the tail 20 messages and compact collapsed command/tool output.
+    // Cap mobile SSE transcript payloads to the watched tail (max 20) and compact collapsed blocks.
     // Slim SSE `state` broadcasts so every read-mark/setting change sends ~2 KB instead of ~470 KB
     // of uncompressed `masterMessages` / `overrides` / `readMarks` down the SSE pipe.
     let payload: unknown = data;
@@ -455,15 +569,25 @@ export class ControlServer {
     }
     if (event === 'transcript' && data && typeof data === 'object') {
       const tr = data as { messages?: unknown[]; hasMore?: boolean };
+      const tailCap = sessionId ? this.maxWatchedLimitForSession(sessionId) : 20;
       const capped =
-        Array.isArray(tr.messages) && tr.messages.length > 20
-          ? { ...tr, messages: tr.messages.slice(-20), hasMore: true }
+        Array.isArray(tr.messages) && tr.messages.length > tailCap
+          ? { ...tr, messages: tr.messages.slice(-tailCap), hasMore: true }
           : tr;
       payload = compactTranscriptForMobile(capped);
     }
 
+    const serializedPayload = JSON.stringify(payload);
+    if (event === 'transcript' && sessionId) {
+      if (this.lastTranscriptJsonBySession.get(sessionId) === serializedPayload) {
+        return;
+      }
+      this.lastTranscriptJsonBySession.set(sessionId, serializedPayload);
+    }
+
+    const coalesceKey = sseCoalesceKey(event, sessionId);
     const seq = ++this.eventSeq;
-    const frame = `id: ${seq}\nevent: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
+    const frame = `id: ${seq}\nevent: ${event}\ndata: ${serializedPayload}\n\n`;
     const item: BufferedEvent = {
       seq,
       event,
@@ -478,7 +602,7 @@ export class ControlServer {
     for (const client of this.sseClients) {
       if (!this.shouldDeliver(client, item)) continue;
       try {
-        this.writeSseFrame(client, frame);
+        this.deliverSseFrame(client, frame, coalesceKey);
       } catch {
         this.removeSseClient(client);
       }
@@ -766,10 +890,21 @@ export class ControlServer {
                 })}\n\n`;
               } else {
                 if (clientId) this.sseClientIdByRes.set(res, clientId);
-                for (const item of this.eventBuffer) {
-                  if (item.seq > lastSeq && this.shouldDeliver(res, item)) {
-                    initialBurst += item.frame;
-                  }
+                // Deduplicate replaceable snapshot events (transcript/state/activity/usage/sessions)
+                // during Last-Event-ID replay so a reconnecting phone never receives dozens of
+                // obsolete full snapshots back-to-back over a slow link.
+                const replayable = this.eventBuffer.filter(
+                  (item) => item.seq > lastSeq && this.shouldDeliver(res, item)
+                );
+                const lastSeqByCoalesceKey = new Map<string, number>();
+                for (const item of replayable) {
+                  const key = sseCoalesceKey(item.event, item.sessionId);
+                  if (key) lastSeqByCoalesceKey.set(key, item.seq);
+                }
+                for (const item of replayable) {
+                  const key = sseCoalesceKey(item.event, item.sessionId);
+                  if (key && lastSeqByCoalesceKey.get(key) !== item.seq) continue;
+                  initialBurst += item.frame;
                 }
               }
             }
@@ -782,7 +917,12 @@ export class ControlServer {
           req.on('close', () => {
             this.removeSseClient(res);
             if (clientId && ![...this.sseClientIdByRes.values()].includes(clientId)) {
+              const prevSession = this.watchedSessionByClient.get(clientId);
               this.watchedSessionByClient.delete(clientId);
+              this.watchedLimitByClient.delete(clientId);
+              if (prevSession && !this.hasWatcherForSession(prevSession)) {
+                this.lastTranscriptJsonBySession.delete(prevSession);
+              }
             }
             if (clientId && this.hooks.watchSession) {
               void this.hooks.watchSession(`mobile:${clientId}`, null);
@@ -846,7 +986,16 @@ export class ControlServer {
           const clientId = String(body.clientId || 'default').replace(/[^a-zA-Z0-9._-]/g, '_');
           const sessionId = body.sessionId ? String(body.sessionId) : null;
           const limit = body.limit ? Number(body.limit) : 80;
+          const prevSession = this.watchedSessionByClient.get(clientId);
           this.watchedSessionByClient.set(clientId, sessionId);
+          if (sessionId) {
+            this.watchedLimitByClient.set(clientId, Math.max(1, Math.min(Number.isFinite(limit) ? limit : 20, 20)));
+          } else {
+            this.watchedLimitByClient.delete(clientId);
+          }
+          if (prevSession && prevSession !== sessionId && !this.hasWatcherForSession(prevSession)) {
+            this.lastTranscriptJsonBySession.delete(prevSession);
+          }
           await this.hooks.watchSession(`mobile:${clientId}`, sessionId, limit);
           if (sessionId) {
             // Persist the read mark immediately on open rather than waiting for the next
@@ -1479,8 +1628,10 @@ export class ControlServer {
       );
       // Keep phone connections open between requests. Node's 5s default closes the connection
       // between a mic tap and the audio upload, so every dictation paid for a new handshake.
+      // Allow up to 5 minutes per request so live-streamed voice dictations upload smoothly while speaking.
       srv.keepAliveTimeout = 75_000;
       srv.headersTimeout = 80_000;
+      srv.requestTimeout = 5 * 60_000;
       srv.on('error', (err) => {
         console.error('[ControlServer] Mobile API listener failed:', err);
         this.mobileServer = null;
@@ -1517,6 +1668,14 @@ export class ControlServer {
       clearInterval(this.sseKeepaliveTimer);
       this.sseKeepaliveTimer = null;
     }
+    for (const timer of this.sseDrainTimerByRes.values()) {
+      clearTimeout(timer);
+    }
+    this.sseDrainTimerByRes.clear();
+    this.ssePendingByRes.clear();
+    this.sseDrainArmed.clear();
+    this.watchedLimitByClient.clear();
+    this.lastTranscriptJsonBySession.clear();
     for (const client of this.sseClients) {
       try {
         client.end();

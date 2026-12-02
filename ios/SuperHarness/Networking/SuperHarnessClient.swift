@@ -47,6 +47,17 @@ public enum SuperHarnessAPIError: LocalizedError, Sendable {
     }
 }
 
+/// Live streaming audio upload handle opened as soon as voice dictation starts so compressed
+/// audio frames upload continuously while the user is still speaking.
+public protocol DictationUploadStream: AnyObject, Sendable {
+    /// Queues an encoded audio chunk (e.g. ADTS AAC frames) onto the live HTTP request body.
+    func append(_ data: Data)
+    /// Signals end-of-audio (EOF) and awaits the desktop's transcribed text.
+    func finishAndTranscribe() async throws -> String
+    /// Immediately aborts the upload and closes the underlying stream.
+    func cancel()
+}
+
 public protocol SuperHarnessClientProtocol: Sendable {
     func fetchBootstrap() async throws -> BootstrapPayload
     func fetchBootstrap(lite: Bool) async throws -> BootstrapPayload
@@ -63,6 +74,13 @@ public protocol SuperHarnessClientProtocol: Sendable {
     /// Dictation always goes through the host, which proxies to the server set on the desktop.
     func fetchDictationStatus() async -> DictationStatusResponse?
     func transcribeAudio(wavData: Data) async throws -> String
+    func transcribeAudio(wavData: Data, onProgress: (@Sendable (Double) -> Void)?) async throws -> String
+    /// Opens a live streaming `POST /api/dictate` upload while the user is speaking.
+    /// Returns `nil` when live streaming is unavailable (caller uses buffered `transcribeAudio`).
+    func startStreamingDictationUpload(
+        contentType: String,
+        onBytesUploaded: @escaping @Sendable (Int64) -> Void
+    ) -> (any DictationUploadStream)?
     func sendMessage(sessionId: String, message: String, attachments: [ImageAttachment]) async throws -> SendMessageResult
     func sendMessage(sessionId: String, message: String, attachments: [ImageAttachment], mode: SendMode) async throws -> SendMessageResult
     func abortRun(sessionId: String) async throws -> Bool
@@ -102,6 +120,16 @@ public extension SuperHarnessClientProtocol {
     func fetchBootstrap(lite: Bool) async throws -> BootstrapPayload {
         try await fetchBootstrap()
     }
+    func transcribeAudio(wavData: Data, onProgress: (@Sendable (Double) -> Void)?) async throws -> String {
+        onProgress?(0.0)
+        let text = try await transcribeAudio(wavData: wavData)
+        onProgress?(1.0)
+        return text
+    }
+    func startStreamingDictationUpload(
+        contentType: String,
+        onBytesUploaded: @escaping @Sendable (Int64) -> Void
+    ) -> (any DictationUploadStream)? { nil }
     func mediaStreamRequest(path: String) -> (url: URL, headers: [String: String])? { nil }
     func postClientLog(_ line: String) async {}
     func fetchFilePreview(path: String, startLine: Int?, endLine: Int?) async throws -> FilePreviewData {
@@ -441,23 +469,80 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
         return try? decoder.decode(DictationStatusResponse.self, from: data)
     }
 
+    public static func audioContentType(for data: Data) -> String {
+        if data.count >= 4,
+           data[data.startIndex] == 0x52,
+           data[data.startIndex + 1] == 0x49,
+           data[data.startIndex + 2] == 0x46,
+           data[data.startIndex + 3] == 0x46 {
+            return "audio/wav"
+        }
+        // Raw ADTS AAC stream syncword (12 bits of 1: 0xFFF)
+        if data.count >= 2,
+           data[data.startIndex] == 0xFF,
+           (data[data.startIndex + 1] & 0xF0) == 0xF0 {
+            return "audio/aac"
+        }
+        return "audio/mp4"
+    }
+
     public func transcribeAudio(wavData: Data) async throws -> String {
+        try await transcribeAudio(wavData: wavData, onProgress: nil)
+    }
+
+    public func transcribeAudio(
+        wavData: Data,
+        onProgress: (@Sendable (Double) -> Void)?
+    ) async throws -> String {
         guard let url = makeURL(path: "/api/dictate") else {
             throw SuperHarnessAPIError.invalidURL("/api/dictate")
         }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 45
-        req.httpBody = wavData
-        let isWav = wavData.count >= 4 && wavData[wavData.startIndex] == 0x52 && wavData[wavData.startIndex + 1] == 0x49 && wavData[wavData.startIndex + 2] == 0x46 && wavData[wavData.startIndex + 3] == 0x46
-        req.setValue(isWav ? "audio/wav" : "audio/mp4", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 60
+        req.setValue(Self.audioContentType(for: wavData), forHTTPHeaderField: "Content-Type")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         if !token.isEmpty {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
         let requestStartedAt = CFAbsoluteTimeGetCurrent()
-        let (data, response) = try await session.data(for: req)
+        onProgress?(0.0)
+        let progressDelegate = onProgress.map { handler in
+            UploadProgressDelegate(expectedBytes: Int64(wavData.count), onProgress: handler)
+        }
+        let (data, response) = try await session.upload(for: req, from: wavData, delegate: progressDelegate)
+        onProgress?(1.0)
+        return try Self.parseDictationResponse(
+            data: data,
+            response: response,
+            byteCount: wavData.count,
+            startedAt: requestStartedAt,
+            decoder: decoder
+        )
+    }
+
+    public func startStreamingDictationUpload(
+        contentType: String,
+        onBytesUploaded: @escaping @Sendable (Int64) -> Void
+    ) -> (any DictationUploadStream)? {
+        guard let url = makeURL(path: "/api/dictate") else { return nil }
+        return LiveDictationUploadStream(
+            url: url,
+            token: token,
+            transport: transport,
+            contentType: contentType,
+            onBytesUploaded: onBytesUploaded
+        )
+    }
+
+    fileprivate static func parseDictationResponse(
+        data: Data,
+        response: URLResponse?,
+        byteCount: Int,
+        startedAt: CFAbsoluteTime,
+        decoder: JSONDecoder
+    ) throws -> String {
         guard let http = response as? HTTPURLResponse else {
             throw SuperHarnessAPIError.httpError(0, "Invalid HTTP response")
         }
@@ -468,12 +553,12 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
             struct Timing: Decodable { var readMs: Double?; var yapyapMs: Double? }
             var timing: Timing?
         }
-        let totalMs = (CFAbsoluteTimeGetCurrent() - requestStartedAt) * 1000
+        let totalMs = (CFAbsoluteTimeGetCurrent() - startedAt) * 1000
         if let timing = (try? decoder.decode(TimingEnvelope.self, from: data))?.timing, let yapyapMs = timing.yapyapMs {
             print(String(format: "PERF dictate bytes=%d total_ms=%.0f yapyap_ms=%.0f host_read_ms=%.0f overhead_ms=%.0f",
-                         wavData.count, totalMs, yapyapMs, timing.readMs ?? 0, totalMs - yapyapMs))
+                         byteCount, totalMs, yapyapMs, timing.readMs ?? 0, totalMs - yapyapMs))
         } else {
-            print(String(format: "PERF dictate bytes=%d total_ms=%.0f (host sent no timing)", wavData.count, totalMs))
+            print(String(format: "PERF dictate bytes=%d total_ms=%.0f (host sent no timing)", byteCount, totalMs))
         }
         #endif
         if http.statusCode == 401 {
@@ -1097,5 +1182,322 @@ public enum MediaRetryLoader {
             }
         }
         return nil
+    }
+}
+
+private final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let expectedBytes: Int64
+    private let onProgress: @Sendable (Double) -> Void
+
+    init(expectedBytes: Int64, onProgress: @escaping @Sendable (Double) -> Void) {
+        self.expectedBytes = expectedBytes
+        self.onProgress = onProgress
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didSendBodyData bytesSent: Int64,
+        totalBytesSent: Int64,
+        totalBytesExpectedToSend: Int64
+    ) {
+        let total = totalBytesExpectedToSend > 0 ? totalBytesExpectedToSend : expectedBytes
+        guard total > 0 else { return }
+        let fraction = min(1.0, max(0.0, Double(totalBytesSent) / Double(total)))
+        onProgress(fraction)
+    }
+}
+
+/// Streams live-encoded audio chunks (`POST /api/dictate`, HTTP/1.1 chunked body) while the
+/// user is speaking so bytes are already arriving at the host before Stop is tapped.
+private final class LiveDictationUploadStream: NSObject, DictationUploadStream, URLSessionDataDelegate, StreamDelegate, @unchecked Sendable {
+    private let url: URL
+    private let token: String
+    private let transport: MobileTransport
+    private let contentType: String
+    private let onBytesUploaded: @Sendable (Int64) -> Void
+    private let decoder = JSONDecoder()
+
+    // Protected by `lock` (accessed from URLSession delegate queue and caller tasks).
+    private let lock = NSLock()
+    private var inputStreamForTask: InputStream?
+    private var responseData = Data()
+    private var responseObj: URLResponse?
+    private var completionResult: Result<String, Error>?
+    private var continuation: CheckedContinuation<String, Error>?
+    private var isCancelled = false
+    private var totalAppendedBytes = 0
+    private var startedAt: CFAbsoluteTime = 0
+
+    // Accessed strictly on MainQueue / RunLoop.main for non-blocking OutputStream draining.
+    private var urlSession: URLSession?
+    private var uploadTask: URLSessionUploadTask?
+    private var outputStream: OutputStream?
+    private var pendingChunks: [Data] = []
+    private var pendingOffset = 0
+    private var started = false
+    private var eofRequested = false
+    private var outputClosed = false
+
+    init(
+        url: URL,
+        token: String,
+        transport: MobileTransport,
+        contentType: String,
+        onBytesUploaded: @escaping @Sendable (Int64) -> Void
+    ) {
+        self.url = url
+        self.token = token
+        self.transport = transport
+        self.contentType = contentType
+        self.onBytesUploaded = onBytesUploaded
+    }
+
+    func append(_ data: Data) {
+        guard !data.isEmpty else { return }
+        lock.lock()
+        let cancelled = isCancelled
+        if !cancelled { totalAppendedBytes += data.count }
+        lock.unlock()
+        guard !cancelled else { return }
+
+        DispatchQueue.main.async { [self] in
+            guard !self.isCancelledSnapshot() else { return }
+            if !self.started {
+                self.startUploadOnMain()
+            }
+            self.pendingChunks.append(data)
+            self.drainPendingOnMain()
+        }
+    }
+
+    func finishAndTranscribe() async throws -> String {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<String, Error>) in
+                lock.lock()
+                if let existing = completionResult {
+                    lock.unlock()
+                    cont.resume(with: existing)
+                    return
+                }
+                if isCancelled {
+                    lock.unlock()
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                continuation = cont
+                lock.unlock()
+
+                DispatchQueue.main.async { [self] in
+                    self.eofRequested = true
+                    if !self.started {
+                        self.resolve(.success(""))
+                        return
+                    }
+                    self.drainPendingOnMain()
+                }
+            }
+        } onCancel: {
+            self.cancel()
+        }
+    }
+
+    func cancel() {
+        lock.lock()
+        isCancelled = true
+        lock.unlock()
+        resolve(.failure(CancellationError()))
+        DispatchQueue.main.async { [self] in
+            self.pendingChunks.removeAll()
+            self.pendingOffset = 0
+            self.closeOutputOnMain()
+            self.uploadTask?.cancel()
+            self.uploadTask = nil
+            self.urlSession?.invalidateAndCancel()
+            self.urlSession = nil
+        }
+    }
+
+    private func isCancelledSnapshot() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isCancelled
+    }
+
+    private func startUploadOnMain() {
+        guard !started else { return }
+        started = true
+        lock.lock()
+        startedAt = CFAbsoluteTimeGetCurrent()
+        lock.unlock()
+
+        var inStream: InputStream?
+        var outStream: OutputStream?
+        Stream.getBoundStreams(withBufferSize: 65_536, inputStream: &inStream, outputStream: &outStream)
+        guard let input = inStream, let output = outStream else {
+            resolve(.failure(SuperHarnessAPIError.httpError(0, "Could not open audio upload stream")))
+            return
+        }
+
+        lock.lock()
+        inputStreamForTask = input
+        lock.unlock()
+
+        output.delegate = self
+        output.schedule(in: .main, forMode: .common)
+        output.open()
+        self.outputStream = output
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.waitsForConnectivity = false
+        cfg.timeoutIntervalForRequest = 120
+        cfg.timeoutIntervalForResource = 300
+        cfg.httpAdditionalHeaders = ["X-SuperHarness-Transport": transport.rawValue]
+        let session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+        self.urlSession = session
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 120
+        req.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+
+        let task = session.uploadTask(withStreamedRequest: req)
+        self.uploadTask = task
+        task.resume()
+    }
+
+    private func drainPendingOnMain() {
+        guard let output = outputStream, !outputClosed else { return }
+        while !pendingChunks.isEmpty && output.hasSpaceAvailable {
+            let chunk = pendingChunks[0]
+            let remaining = chunk.count - pendingOffset
+            if remaining <= 0 {
+                pendingChunks.removeFirst()
+                pendingOffset = 0
+                continue
+            }
+            let written: Int = chunk.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return -1 }
+                return output.write(base.advanced(by: pendingOffset), maxLength: remaining)
+            }
+            if written > 0 {
+                pendingOffset += written
+                if pendingOffset >= chunk.count {
+                    pendingChunks.removeFirst()
+                    pendingOffset = 0
+                }
+            } else {
+                break
+            }
+        }
+        if pendingChunks.isEmpty && eofRequested && !outputClosed {
+            closeOutputOnMain()
+        }
+    }
+
+    private func closeOutputOnMain() {
+        guard let output = outputStream, !outputClosed else { return }
+        outputClosed = true
+        output.delegate = nil
+        output.remove(from: .main, forMode: .common)
+        output.close()
+        outputStream = nil
+    }
+
+    private func resolve(_ result: Result<String, Error>) {
+        lock.lock()
+        guard completionResult == nil else {
+            lock.unlock()
+            return
+        }
+        completionResult = result
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume(with: result)
+    }
+
+    // MARK: StreamDelegate
+
+    func stream(_ aStream: Stream, handle eventCode: Stream.Event) {
+        switch eventCode {
+        case .hasSpaceAvailable:
+            drainPendingOnMain()
+        case .errorOccurred, .endEncountered:
+            closeOutputOnMain()
+        default:
+            break
+        }
+    }
+
+    // MARK: URLSessionDataDelegate & URLSessionTaskDelegate
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, needNewBodyStream completionHandler: @escaping (InputStream?) -> Void) {
+        lock.lock()
+        let stream = inputStreamForTask
+        inputStreamForTask = nil
+        lock.unlock()
+        completionHandler(stream)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didSendBodyData bytesSent: Int64,
+        totalBytesSent: Int64,
+        totalBytesExpectedToSend: Int64
+    ) {
+        onBytesUploaded(totalBytesSent)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        lock.lock()
+        responseObj = response
+        lock.unlock()
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        responseData.append(data)
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        session.finishTasksAndInvalidate()
+        DispatchQueue.main.async { [self] in
+            self.closeOutputOnMain()
+            self.uploadTask = nil
+            self.urlSession = nil
+        }
+
+        if let error {
+            resolve(.failure(error))
+            return
+        }
+
+        lock.lock()
+        let data = responseData
+        let resp = responseObj ?? task.response
+        let bytes = totalAppendedBytes
+        let start = startedAt
+        lock.unlock()
+
+        do {
+            let text = try LiveSuperHarnessClient.parseDictationResponse(
+                data: data,
+                response: resp,
+                byteCount: bytes,
+                startedAt: start,
+                decoder: decoder
+            )
+            resolve(.success(text))
+        } catch {
+            resolve(.failure(error))
+        }
     }
 }

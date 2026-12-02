@@ -133,7 +133,8 @@ export async function checkDictationServer(
 }
 
 const AUDIO_EXT_BY_TYPE: Array<[RegExp, string]> = [
-  [/m4a|mp4|aac/, 'm4a'],
+  [/aac/, 'aac'],
+  [/m4a|mp4/, 'm4a'],
   [/ogg|opus/, 'ogg'],
   [/webm/, 'webm'],
   [/mpeg|mp3/, 'mp3'],

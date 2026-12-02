@@ -6,7 +6,7 @@ import type {
   UnifiedSession,
   UsageSnapshot,
 } from '../src/shared/types';
-import { ControlServer, slimStateForBootstrap } from '../src/main/services/controlServer';
+import { ControlServer, compactTranscriptForMobile, slimStateForBootstrap } from '../src/main/services/controlServer';
 import type { HarnessRegistry } from '../src/main/adapters/registry';
 import type { ConfigStore } from '../src/main/store/configStore';
 import type { HarnessDispatcher } from '../src/main/services/dispatcher';
@@ -453,5 +453,71 @@ describe('ControlServer mobile API gateway', () => {
     expect(stateFrame).toContain('Pinned');
     expect(stateFrame).not.toContain('SHOULD_NOT_BE_SENT');
     expect(stateFrame).not.toContain('readMarks');
+  });
+
+  it('compacts older thinking/diffs while keeping recent messages intact and deduplicates SSE transcript replays', async () => {
+    const longThinking = 'T'.repeat(2000);
+    const longDiff = 'D'.repeat(3000);
+    const compacted = compactTranscriptForMobile({
+      sessionId: 'codex:t1',
+      messages: [
+        { id: 'old-0', role: 'assistant', timestamp: 1, blocks: [{ type: 'thinking', text: longThinking }, { type: 'file_change', path: 'a.ts', diff: longDiff }] },
+        { id: 'recent-1', role: 'assistant', timestamp: 2, blocks: [{ type: 'text', text: 'prose' }] },
+        { id: 'recent-2', role: 'assistant', timestamp: 3, blocks: [{ type: 'thinking', text: longThinking }] },
+        { id: 'recent-3', role: 'assistant', timestamp: 4, blocks: [{ type: 'file_change', path: 'b.ts', diff: longDiff }] },
+      ],
+    });
+    const oldBlocks = compacted.messages[0].blocks as Array<{ text?: string; diff?: string }>;
+    const recentThinking = compacted.messages[2].blocks as Array<{ text?: string }>;
+    const recentDiff = compacted.messages[3].blocks as Array<{ diff?: string }>;
+    expect(oldBlocks[0].text!.length).toBeLessThan(700);
+    expect(oldBlocks[1].diff!.length).toBeLessThan(1300);
+    // Most recent 3 messages stay full-fidelity
+    expect(recentThinking[0].text).toBe(longThinking);
+    expect(recentDiff[0].diff).toBe(longDiff);
+
+    const { server } = makeFixtureServer();
+    activeServer = server;
+    await server.start();
+    const mobilePort = await server.syncMobileListener({
+      enabled: true,
+      bindHost: '127.0.0.1',
+      port: 0,
+      token: 'test-mobile-token',
+    });
+    const base = `http://127.0.0.1:${mobilePort}`;
+    const headers = { Authorization: 'Bearer test-mobile-token' };
+
+    await fetch(`${base}/api/watch`, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientId: 'replay-client', sessionId: 'codex:t1', limit: 15 }),
+    });
+
+    // Broadcast 3 updates (plus 1 identical duplicate) while client is disconnected
+    const makeTr = (tag: string) => ({
+      sessionId: 'codex:t1',
+      messages: [{ id: tag, role: 'assistant', timestamp: 1, blocks: [{ type: 'text', text: tag }] }],
+      totalCount: 1,
+      hasMore: false,
+      sourceMtimeMs: 1,
+    });
+    server.broadcastEvent('transcript', makeTr('SNAP_1'));
+    server.broadcastEvent('transcript', makeTr('SNAP_1')); // identical duplicate -> skipped
+    server.broadcastEvent('transcript', makeTr('SNAP_2'));
+    server.broadcastEvent('transcript', makeTr('SNAP_3'));
+
+    // Reconnect with Last-Event-ID=1: should ONLY replay the latest snapshot (SNAP_3), not SNAP_1/SNAP_2
+    const ac = new AbortController();
+    const sseRes = await fetch(`${base}/api/events?clientId=replay-client`, {
+      headers: { ...headers, 'Last-Event-ID': '1' },
+      signal: ac.signal,
+    });
+    const reader = sseRes.body!.getReader();
+    const burst = new TextDecoder().decode((await reader.read()).value);
+    ac.abort();
+    expect(burst).toContain('SNAP_3');
+    expect(burst).not.toContain('SNAP_1');
+    expect(burst).not.toContain('SNAP_2');
   });
 });
