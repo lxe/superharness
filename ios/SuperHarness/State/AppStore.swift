@@ -99,10 +99,11 @@ public struct VisibleStreamingOverlay: Sendable, Equatable {
 }
 
 
-// MARK: - On-Disk Cold-Launch Snapshot Cache (Zero Skeleton Flash on Relaunch)
+// MARK: - On-Disk Cold-Launch Snapshot Cache (Zero Skeleton Flash on Relaunch & Machine Switch)
 
 private struct CachedMobileSnapshot: Codable, Sendable {
     var version: Int = 1
+    var machineId: String? = nil
     var hostURL: String
     var savedAt: Double
     var harnesses: [HarnessDetection]
@@ -114,20 +115,77 @@ private struct CachedMobileSnapshot: Codable, Sendable {
     var recentTranscripts: [String: SessionTranscriptResult]
 }
 
+private struct MachineRuntimeCache {
+    var harnesses: [HarnessDetection]
+    var sessions: [UnifiedSession]
+    var folders: [SessionFolder]
+    var settings: SuperHarnessSettings
+    var usage: UsageSnapshot?
+    var catalog: HarnessCatalog?
+    var dictationStatus: DictationStatusResponse?
+    var harnessUpdateJobs: [HarnessGroup: HarnessUpdateJob]
+    var transcriptsBySessionId: [String: SessionTranscriptResult]
+    var transcriptLimitsBySessionId: [String: Int]
+    var recentTranscriptOrder: [String]
+    var mediaCache: [String: Data]
+    var pinnedOrder: [String]
+    var harnessOrder: [HarnessGroup]
+    var groupBy: SidebarGroupBy
+    var protocolVersion: Int?
+    var lastBootstrapSeq: Int?
+    var hasBootstrapped: Bool
+    var savedAt: Date
+}
+
+private enum MachineCacheHydration {
+    case none
+    case disk
+    case memory
+}
+
 private enum MobileSnapshotDiskStore {
+    /// Serializes reads, writes, and deletes so a queued save from a previous machine can
+    /// never outrace a subsequent load or an unpair delete for the same snapshot file.
+    private static let ioQueue = DispatchQueue(label: "com.lxe.superharness.snapshot-disk", qos: .utility)
+
     static var defaultFileURL: URL? {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
             .appendingPathComponent("sh-mobile-snapshot-v1.json")
     }
 
+    static func sanitizedMachineKey(_ machineId: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        let cleaned = machineId.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
+        let str = String(cleaned)
+        return str.isEmpty ? "default" : String(str.prefix(96))
+    }
+
+    /// Resolves a dedicated sibling cache file for each paired machine (`<stem>-<id>.<ext>`),
+    /// while returning `baseURL` unchanged when `machineId` is empty (single-host / legacy tests).
+    static func fileURL(forMachineId machineId: String, baseURL: URL?) -> URL? {
+        guard let baseURL else { return nil }
+        guard !machineId.isEmpty else { return baseURL }
+        let ext = baseURL.pathExtension
+        let stem = ext.isEmpty ? baseURL.lastPathComponent : baseURL.deletingPathExtension().lastPathComponent
+        let fileName = ext.isEmpty
+            ? "\(stem)-\(sanitizedMachineKey(machineId))"
+            : "\(stem)-\(sanitizedMachineKey(machineId)).\(ext)"
+        return baseURL.deletingLastPathComponent().appendingPathComponent(fileName)
+    }
+
     static func load(from url: URL?) -> CachedMobileSnapshot? {
-        guard let url, let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(CachedMobileSnapshot.self, from: data)
+        guard let url else { return nil }
+        return ioQueue.sync {
+            guard let data = try? Data(contentsOf: url) else { return nil }
+            return try? JSONDecoder().decode(CachedMobileSnapshot.self, from: data)
+        }
     }
 
     static func remove(at url: URL?) {
         guard let url else { return }
-        try? FileManager.default.removeItem(at: url)
+        ioQueue.sync {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     static func save(_ snapshot: CachedMobileSnapshot, to url: URL?, synchronous: Bool = false) {
@@ -141,9 +199,9 @@ private enum MobileSnapshotDiskStore {
             try? data.write(to: url, options: .atomic)
         }
         if synchronous {
-            writeBlock()
+            ioQueue.sync(execute: writeBlock)
         } else {
-            DispatchQueue.global(qos: .utility).async(execute: writeBlock)
+            ioQueue.async(execute: writeBlock)
         }
     }
 }
@@ -495,6 +553,13 @@ public final class AppStore {
     /// `settings.pinnedOrder`.
     public private(set) var pinnedOrder: [String] = []
     private let snapshotFileURL: URL?
+    private let clientFactory: (@MainActor (PairedMachine, String) -> SuperHarnessClientProtocol)?
+    @ObservationIgnored private var machineCacheById: [String: MachineRuntimeCache] = [:]
+    @ObservationIgnored private var machineSwitchGeneration: UInt64 = 0
+    private static let maxCachedTranscriptsPerMachine = 24
+    private static let maxCachedMediaEntriesPerMachine = 64
+    private static let maxCachedMediaBytesPerMachine = 16 * 1024 * 1024
+    private static let inMemoryWorkingScrubThresholdSeconds: TimeInterval = 15
     private var recentTranscriptOrder: [String] = []
     private var saveSnapshotTask: Task<Void, Never>?
 
@@ -505,11 +570,13 @@ public final class AppStore {
         environment: [String: String] = ProcessInfo.processInfo.environment,
         reconnectIntervalNs: UInt64 = 2_000_000_000,
         snapshotFileURL: URL? = nil,
-        pairingService: PairingServiceProtocol? = nil
+        pairingService: PairingServiceProtocol? = nil,
+        clientFactory: (@MainActor (PairedMachine, String) -> SuperHarnessClientProtocol)? = nil
     ) {
         self.keychain = keychain
         self.defaults = defaults
         self.reconnectIntervalNs = reconnectIntervalNs
+        self.clientFactory = clientFactory
         let mockPairing = environment["SH_MOCK_PAIRING"] != nil
         self.usesMockPairing = mockPairing
         self.pairingService = pairingService ?? (mockPairing ? MockPairingService() : HTTPPairingService())
@@ -668,6 +735,20 @@ public final class AppStore {
             self.hasInjectedClient = true
             self.client = injected
             self.connectionHealth = resolvedMode == .demo ? .demo : .connected
+        } else if let factory = clientFactory, resolvedMode == .live,
+                  let active = loadedMachines.first(where: { $0.id == loadedActiveId }) {
+            let activeToken = keychain.loadToken(for: active.tokenAccount) ?? savedToken
+            if !activeToken.isEmpty {
+                if savedHost.isEmpty { self.hostURLString = active.urlString }
+                if savedToken.isEmpty { self.bearerToken = activeToken }
+                self.hasInjectedClient = true
+                self.didInitialTransportNegotiation = true
+                self.client = factory(active, activeToken)
+                self.connectionHealth = .connecting
+            } else {
+                self.client = MockSuperHarnessClient()
+                self.connectionHealth = .offline("Not paired")
+            }
         } else if resolvedMode == .live, !savedHost.isEmpty, !savedToken.isEmpty,
                   let url = try? LiveSuperHarnessClient.normalizeBaseURL(savedHost) {
             self.client = LiveSuperHarnessClient(baseURL: url, token: savedToken)
@@ -683,43 +764,17 @@ public final class AppStore {
             self.connectionHealth = .demo
         }
 
-        self.snapshotFileURL = snapshotFileURL ?? (client == nil ? MobileSnapshotDiskStore.defaultFileURL : nil)
+        self.snapshotFileURL = snapshotFileURL ?? (client == nil && clientFactory == nil ? MobileSnapshotDiskStore.defaultFileURL : nil)
 
         // Hydrate synchronously from on-disk Caches snapshot for instant zero-skeleton cold launch.
         // Always scrub stale running/isWorking flags from cached disk data so reopening after idle
         // never shows a ghost spinner before live bootstrap confirms what is actively working now.
-        if self.connectionMode == .live,
-           let snap = MobileSnapshotDiskStore.load(from: self.snapshotFileURL),
-           snap.hostURL == self.hostURLString,
-           !snap.sessions.isEmpty {
-            self.harnesses = snap.harnesses
-            self.sessions = snap.sessions.map { item in
-                var copy = item
-                if copy.status == .running { copy.status = .idle }
-                return copy
-            }
-            self.folders = snap.state.folders
-            self.settings = snap.state.settings
-            self.usage = snap.usage
-            self.catalog = snap.catalog
-            self.recentTranscriptOrder = snap.recentTranscriptOrder
-            var scrubbed: [String: SessionTranscriptResult] = [:]
-            for (sid, tr) in snap.recentTranscripts {
-                var copy = tr
-                if var la = copy.liveActivity, la.isWorking || !(la.runningTasks?.isEmpty ?? true) {
-                    la.isWorking = false
-                    la.focus = nil
-                    la.runningTasks = nil
-                    copy.liveActivity = la
-                }
-                scrubbed[sid] = copy
-            }
-            self.transcriptsBySessionId = scrubbed
-            self.hasBootstrapped = true
+        if self.connectionMode == .live {
+            _ = self.hydrateFromDiskSnapshot(for: self.activeMachineId, hostURL: self.hostURLString)
         }
 
         // Only start NWPathMonitor in real app runtime (keep unit tests deterministic when client is injected)
-        if client == nil {
+        if client == nil && clientFactory == nil {
             enableDraftPersistence()
             self.pathWatcher = NetworkPathWatcher { [weak self] in
                 Task { @MainActor [weak self] in
@@ -729,8 +784,11 @@ public final class AppStore {
         }
     }
 
-    public func persistSnapshotNow() {
-        guard connectionMode == .live, let url = snapshotFileURL, !sessions.isEmpty else { return }
+    func snapshotURL(for machineId: String) -> URL? {
+        MobileSnapshotDiskStore.fileURL(forMachineId: machineId, baseURL: snapshotFileURL)
+    }
+
+    private func buildCurrentSnapshot(machineId: String, hostURL: String) -> CachedMobileSnapshot {
         let keepIds = Array(recentTranscriptOrder.suffix(10))
         var trimmedTranscripts: [String: SessionTranscriptResult] = [:]
         for sid in keepIds {
@@ -738,8 +796,9 @@ public final class AppStore {
                 trimmedTranscripts[sid] = tr
             }
         }
-        let snap = CachedMobileSnapshot(
-            hostURL: hostURLString,
+        return CachedMobileSnapshot(
+            machineId: machineId.isEmpty ? nil : machineId,
+            hostURL: hostURL,
             savedAt: Date().timeIntervalSince1970 * 1000.0,
             harnesses: harnesses,
             sessions: sessions,
@@ -749,33 +808,207 @@ public final class AppStore {
             recentTranscriptOrder: keepIds,
             recentTranscripts: trimmedTranscripts
         )
+    }
+
+    private static func scrubStaleSessions(_ items: [UnifiedSession]) -> [UnifiedSession] {
+        items.map { item in
+            var copy = item
+            if copy.status == .running { copy.status = .idle }
+            return copy
+        }
+    }
+
+    private static func scrubStaleTranscripts(_ items: [String: SessionTranscriptResult]) -> [String: SessionTranscriptResult] {
+        var scrubbed: [String: SessionTranscriptResult] = [:]
+        scrubbed.reserveCapacity(items.count)
+        for (sid, tr) in items {
+            var copy = tr
+            if var la = copy.liveActivity, la.isWorking || !(la.runningTasks?.isEmpty ?? true) {
+                la.isWorking = false
+                la.focus = nil
+                la.runningTasks = nil
+                copy.liveActivity = la
+            }
+            scrubbed[sid] = copy
+        }
+        return scrubbed
+    }
+
+    @discardableResult
+    private func hydrateFromDiskSnapshot(for machineId: String, hostURL: String) -> Bool {
+        let primaryURL = snapshotURL(for: machineId)
+        var loaded: CachedMobileSnapshot? = nil
+
+        if let primaryURL, let snap = MobileSnapshotDiskStore.load(from: primaryURL), !snap.sessions.isEmpty {
+            let isPerMachineFile = !machineId.isEmpty && primaryURL != snapshotFileURL
+            let matchesMachine = isPerMachineFile
+                ? (snap.machineId == nil || snap.machineId == machineId)
+                : ((snap.machineId != nil && snap.machineId == machineId) || snap.hostURL == hostURL)
+            if matchesMachine {
+                loaded = snap
+            }
+        }
+
+        // Seamless upgrade fallback: if a paired machine doesn't have its per-machine snapshot yet,
+        // read the legacy single-host snapshot file when its hostURL matches.
+        if loaded == nil, !machineId.isEmpty,
+           let legacyURL = snapshotFileURL, legacyURL != primaryURL,
+           let snap = MobileSnapshotDiskStore.load(from: legacyURL),
+           !snap.sessions.isEmpty,
+           ((snap.machineId != nil && snap.machineId == machineId) || snap.hostURL == hostURL) {
+            loaded = snap
+        }
+
+        guard let snap = loaded else { return false }
+
+        self.harnesses = snap.harnesses
+        self.sessions = Self.scrubStaleSessions(snap.sessions)
+        self.folders = snap.state.folders
+        self.settings = snap.state.settings
+        adoptHostHarnessOrder(snap.state.settings)
+        adoptHostPinnedOrder(snap.state.settings)
+        self.usage = snap.usage
+        self.catalog = snap.catalog
+        self.dictationStatus = nil
+        self.harnessUpdateJobs = [:]
+        self.recentTranscriptOrder = snap.recentTranscriptOrder
+        self.transcriptsBySessionId = Self.scrubStaleTranscripts(snap.recentTranscripts)
+        self.transcriptLimitsBySessionId = [:]
+        self.mediaCache = [:]
+        self.hasBootstrapped = true
+        return true
+    }
+
+    /// Snapshots the active machine's domain state and loaded caches into memory (and optionally disk)
+    /// so switching back later renders instantaneously with zero skeleton flash or redundant fetches.
+    private func stashCurrentMachineCache(for machineId: String, persistToDisk: Bool) {
+        guard !machineId.isEmpty else { return }
+        guard hasBootstrapped || !sessions.isEmpty || !transcriptsBySessionId.isEmpty else { return }
+
+        // Keep up to `maxCachedTranscriptsPerMachine` transcripts, prioritizing recently visited ones.
+        var keptTranscripts: [String: SessionTranscriptResult] = [:]
+        var keptLimits: [String: Int] = [:]
+        var keptOrder: [String] = []
+        for sid in recentTranscriptOrder.suffix(Self.maxCachedTranscriptsPerMachine) {
+            if let tr = transcriptsBySessionId[sid] {
+                keptTranscripts[sid] = tr
+                if let limit = transcriptLimitsBySessionId[sid] {
+                    keptLimits[sid] = limit
+                }
+                keptOrder.append(sid)
+            }
+        }
+        if keptTranscripts.count < Self.maxCachedTranscriptsPerMachine {
+            for (sid, tr) in transcriptsBySessionId where keptTranscripts[sid] == nil {
+                keptTranscripts[sid] = tr
+                if let limit = transcriptLimitsBySessionId[sid] {
+                    keptLimits[sid] = limit
+                }
+                if keptTranscripts.count >= Self.maxCachedTranscriptsPerMachine { break }
+            }
+        }
+
+        // Bound stashed media cache per machine so multi-machine switching stays lean in RAM.
+        var keptMedia: [String: Data] = [:]
+        var totalMediaBytes = 0
+        for (key, data) in mediaCache {
+            guard keptMedia.count < Self.maxCachedMediaEntriesPerMachine else { break }
+            guard totalMediaBytes + data.count <= Self.maxCachedMediaBytesPerMachine else { continue }
+            keptMedia[key] = data
+            totalMediaBytes += data.count
+        }
+
+        machineCacheById[machineId] = MachineRuntimeCache(
+            harnesses: harnesses,
+            sessions: sessions,
+            folders: folders,
+            settings: settings,
+            usage: usage,
+            catalog: catalog,
+            dictationStatus: dictationStatus,
+            harnessUpdateJobs: harnessUpdateJobs,
+            transcriptsBySessionId: keptTranscripts,
+            transcriptLimitsBySessionId: keptLimits,
+            recentTranscriptOrder: keptOrder,
+            mediaCache: keptMedia,
+            pinnedOrder: pinnedOrder,
+            harnessOrder: harnessOrder,
+            groupBy: groupBy,
+            protocolVersion: protocolVersion,
+            lastBootstrapSeq: lastBootstrapSeq,
+            hasBootstrapped: hasBootstrapped,
+            savedAt: Date()
+        )
+
+        if persistToDisk, connectionMode == .live, !usesMockMachines, !usesMockPairing,
+           let url = snapshotURL(for: machineId), !sessions.isEmpty {
+            let snap = buildCurrentSnapshot(machineId: machineId, hostURL: hostURLString)
+            MobileSnapshotDiskStore.save(snap, to: url, synchronous: false)
+        }
+    }
+
+    private func hydrateMachineCache(for machineId: String, hostURL: String, allowDisk: Bool) -> MachineCacheHydration {
+        if !machineId.isEmpty, let cached = machineCacheById[machineId] {
+            let scrubStale = Date().timeIntervalSince(cached.savedAt) > Self.inMemoryWorkingScrubThresholdSeconds
+            harnesses = cached.harnesses
+            sessions = scrubStale ? Self.scrubStaleSessions(cached.sessions) : cached.sessions
+            folders = cached.folders
+            settings = cached.settings
+            usage = cached.usage
+            catalog = cached.catalog
+            dictationStatus = cached.dictationStatus
+            harnessUpdateJobs = cached.harnessUpdateJobs
+            transcriptsBySessionId = scrubStale
+                ? Self.scrubStaleTranscripts(cached.transcriptsBySessionId)
+                : cached.transcriptsBySessionId
+            transcriptLimitsBySessionId = cached.transcriptLimitsBySessionId
+            recentTranscriptOrder = cached.recentTranscriptOrder
+            mediaCache = cached.mediaCache
+            pinnedOrder = cached.pinnedOrder
+            defaults.set(cached.pinnedOrder, forKey: StorageKey.pinnedOrder)
+            harnessOrder = cached.harnessOrder
+            defaults.set(cached.harnessOrder.map(\.rawValue), forKey: StorageKey.harnessOrder)
+            if groupBy != cached.groupBy {
+                groupBy = cached.groupBy
+            }
+            protocolVersion = cached.protocolVersion
+            lastBootstrapSeq = cached.lastBootstrapSeq
+            hasBootstrapped = cached.hasBootstrapped
+            return .memory
+        }
+        if allowDisk, hydrateFromDiskSnapshot(for: machineId, hostURL: hostURL) {
+            return .disk
+        }
+        return .none
+    }
+
+    private func purgeMachineCache(for machineId: String) {
+        guard !machineId.isEmpty else { return }
+        machineCacheById.removeValue(forKey: machineId)
+        MobileSnapshotDiskStore.remove(at: snapshotURL(for: machineId))
+    }
+
+    public func persistSnapshotNow() {
+        guard connectionMode == .live, !usesMockMachines, !usesMockPairing,
+              let url = snapshotURL(for: activeMachineId), !sessions.isEmpty else { return }
+        let snap = buildCurrentSnapshot(machineId: activeMachineId, hostURL: hostURLString)
         MobileSnapshotDiskStore.save(snap, to: url, synchronous: true)
     }
 
     private func scheduleSnapshotPersist() {
-        guard connectionMode == .live, let url = snapshotFileURL, !sessions.isEmpty else { return }
+        guard connectionMode == .live, !usesMockMachines, !usesMockPairing,
+              let url = snapshotURL(for: activeMachineId), !sessions.isEmpty else { return }
+        let targetMachineId = activeMachineId
+        let targetGeneration = machineSwitchGeneration
         saveSnapshotTask?.cancel()
         saveSnapshotTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(750))
-            guard !Task.isCancelled, let self else { return }
-            let keepIds = Array(self.recentTranscriptOrder.suffix(10))
-            var trimmedTranscripts: [String: SessionTranscriptResult] = [:]
-            for sid in keepIds {
-                if let tr = self.transcriptsBySessionId[sid] {
-                    trimmedTranscripts[sid] = tr
-                }
-            }
-            let snap = CachedMobileSnapshot(
-                hostURL: self.hostURLString,
-                savedAt: Date().timeIntervalSince1970 * 1000.0,
-                harnesses: self.harnesses,
-                sessions: self.sessions,
-                state: SuperHarnessState(settings: self.settings, folders: self.folders),
-                usage: self.usage,
-                catalog: self.catalog,
-                recentTranscriptOrder: keepIds,
-                recentTranscripts: trimmedTranscripts
-            )
+            guard !Task.isCancelled, let self,
+                  self.machineSwitchGeneration == targetGeneration,
+                  self.activeMachineId == targetMachineId,
+                  self.connectionMode == .live,
+                  !self.sessions.isEmpty else { return }
+            let snap = self.buildCurrentSnapshot(machineId: targetMachineId, hostURL: self.hostURLString)
             MobileSnapshotDiskStore.save(snap, to: url)
         }
     }
@@ -822,8 +1055,9 @@ public final class AppStore {
 
     // MARK: - Lifecycle
 
-    public func bootstrap(quiet: Bool = false) async {
+    public func bootstrap(quiet: Bool = false, preferLite: Bool = false) async {
         guard !needsPairing else { return }
+        let generation = machineSwitchGeneration
         #if DEBUG
         if !quiet { debugStartListPublishLog() }
         #endif
@@ -856,13 +1090,16 @@ public final class AppStore {
            let machine = activeMachine, !bearerToken.isEmpty {
             didInitialTransportNegotiation = true
             isReconnectingTransport = true
-            await configureLiveTransport(for: machine, token: bearerToken)
+            await configureLiveTransport(for: machine, token: bearerToken, generation: generation)
+            guard machineSwitchGeneration == generation else { return }
             isReconnectingTransport = false
         }
 
         do {
+            let useLite = preferLite && catalog != nil && usage != nil
             let fetchStart = Date()
-            let payload = try await client.fetchBootstrap()
+            let payload = try await client.fetchBootstrap(lite: useLite)
+            guard machineSwitchGeneration == generation else { return }
             lastHostRoundTripSeconds = Date().timeIntervalSince(fetchStart)
             consecutiveNetworkTimeouts = 0
             lastOfflineErrorWasTimeout = false
@@ -883,15 +1120,21 @@ public final class AppStore {
                 startEventStream()
             }
             if let sid = selectedSessionId {
-                sessionNotices.removeValue(forKey: sid)
-                await client.watchSession(sessionId: sid, limit: transcriptLimit(for: sid))
-                await loadTranscript(for: sid)
+                let shouldReloadSelected = !quiet || detailRoute == .session(sid) || transcriptsBySessionId[sid] == nil
+                if shouldReloadSelected {
+                    sessionNotices.removeValue(forKey: sid)
+                    await client.watchSession(sessionId: sid, limit: transcriptLimit(for: sid))
+                    guard machineSwitchGeneration == generation else { return }
+                    await loadTranscript(for: sid)
+                    guard machineSwitchGeneration == generation else { return }
+                }
             }
             startBackgroundPrefetch()
             Task { [weak self] in
                 await self?.refreshDictationStatus()
             }
         } catch {
+            guard machineSwitchGeneration == generation else { return }
             if handleAuthFailure(error) {
                 isBootstrapping = false
                 return
@@ -914,16 +1157,20 @@ public final class AppStore {
                 startAutoReconnectLoop()
             }
         }
-        isBootstrapping = false
+        if machineSwitchGeneration == generation {
+            isBootstrapping = false
+        }
     }
 
     public func refresh() async {
         guard !needsPairing else { return }
+        let generation = machineSwitchGeneration
         isRefreshing = true
         lastError = nil
         do {
             let fetchStart = Date()
             let payload = try await client.fetchBootstrap()
+            guard machineSwitchGeneration == generation else { return }
             lastHostRoundTripSeconds = Date().timeIntervalSince(fetchStart)
             consecutiveNetworkTimeouts = 0
             lastOfflineErrorWasTimeout = false
@@ -932,7 +1179,9 @@ public final class AppStore {
             lastError = nil
             if let sid = selectedSessionId {
                 await client.watchSession(sessionId: sid, limit: transcriptLimit(for: sid))
+                guard machineSwitchGeneration == generation else { return }
                 await loadTranscript(for: sid)
+                guard machineSwitchGeneration == generation else { return }
             }
             lastHostFetchOkAt = Date()
             if connectionMode == .live {
@@ -944,6 +1193,7 @@ public final class AppStore {
                 }
             }
         } catch {
+            guard machineSwitchGeneration == generation else { return }
             if handleAuthFailure(error) {
                 isRefreshing = false
                 return
@@ -963,7 +1213,9 @@ public final class AppStore {
                 startAutoReconnectLoop()
             }
         }
-        isRefreshing = false
+        if machineSwitchGeneration == generation {
+            isRefreshing = false
+        }
     }
 
     /// Lightweight bidirectional resync triggered by SSE `resync_required`, reconnect, or returning to foreground.
@@ -972,13 +1224,19 @@ public final class AppStore {
             clientLog("resync skipped (resyncing=\(isResyncing) bootstrapping=\(isBootstrapping))")
             return
         }
+        let generation = machineSwitchGeneration
         isResyncing = true
-        defer { isResyncing = false }
+        defer {
+            if machineSwitchGeneration == generation {
+                isResyncing = false
+            }
+        }
 
         do {
             let useLite = catalog != nil && usage != nil
             let fetchStart = Date()
             let payload = try await client.fetchBootstrap(lite: useLite)
+            guard machineSwitchGeneration == generation else { return }
             lastHostRoundTripSeconds = Date().timeIntervalSince(fetchStart)
             consecutiveNetworkTimeouts = 0
             lastOfflineErrorWasTimeout = false
@@ -995,9 +1253,11 @@ public final class AppStore {
             if isSceneActive { thawList() }
             if let sid = selectedSessionId {
                 await client.watchSession(sessionId: sid, limit: transcriptLimit(for: sid))
+                guard machineSwitchGeneration == generation else { return }
                 await loadTranscript(for: sid)
             }
         } catch {
+            guard machineSwitchGeneration == generation else { return }
             if handleAuthFailure(error) { return }
             if isSceneActive { thawList() }
             if connectionMode == .live, !hostAnsweredBadly(error, during: "resync") {
@@ -1038,6 +1298,11 @@ public final class AppStore {
         case .background:
             wasInBackground = true
             flushDrafts()
+            if saveSnapshotTask != nil {
+                saveSnapshotTask?.cancel()
+                saveSnapshotTask = nil
+                persistSnapshotNow()
+            }
             stopAutoReconnectLoop()
             freezeList()
         case .inactive:
@@ -1083,15 +1348,22 @@ public final class AppStore {
     }
 
     public func refreshUsage(force: Bool = true) async {
+        let generation = machineSwitchGeneration
         isLoadingUsage = true
-        defer { isLoadingUsage = false }
+        defer {
+            if machineSwitchGeneration == generation {
+                isLoadingUsage = false
+            }
+        }
         do {
             if let snapshot = try await client.fetchUsage(force: force) {
+                guard machineSwitchGeneration == generation else { return }
                 if usage != snapshot {
                     usage = snapshot
                 }
             }
         } catch {
+            guard machineSwitchGeneration == generation else { return }
             reportError(error)
         }
     }
@@ -1270,8 +1542,10 @@ public final class AppStore {
         prefetchTask?.cancel()
         let slowLink = isSlowLink
         let candidates = prefetchCandidateSessionIds(limit: slowLink ? 3 : 8)
+            .filter { transcriptsBySessionId[$0] == nil }
         guard !candidates.isEmpty else { return }
         let activeClient = client
+        let generation = machineSwitchGeneration
         let maxConcurrency = slowLink ? 1 : 3
         prefetchTask = Task(priority: .utility) { [weak self] in
             if slowLink {
@@ -1282,23 +1556,31 @@ public final class AppStore {
             }
             // Prefetch top threads (3 concurrently on fast links, 1 on slow links) so threads
             // are already cached before the user taps them without congesting slow networks.
-            await withTaskGroup(of: Void.self) { group in
+            var storedAny = false
+            await withTaskGroup(of: Bool.self) { group in
                 var nextIdx = 0
                 let concurrency = min(maxConcurrency, candidates.count)
                 for _ in 0..<concurrency {
                     let sid = candidates[nextIdx]
                     nextIdx += 1
                     group.addTask { [weak self] in
-                        await Self.prefetchOne(sid: sid, client: activeClient, store: self)
+                        await Self.prefetchOne(sid: sid, client: activeClient, generation: generation, store: self)
                     }
                 }
-                while await group.next() != nil {
+                while let didStore = await group.next() {
+                    if didStore { storedAny = true }
                     guard !Task.isCancelled, nextIdx < candidates.count else { continue }
                     let sid = candidates[nextIdx]
                     nextIdx += 1
                     group.addTask { [weak self] in
-                        await Self.prefetchOne(sid: sid, client: activeClient, store: self)
+                        await Self.prefetchOne(sid: sid, client: activeClient, generation: generation, store: self)
                     }
+                }
+            }
+            if storedAny, !Task.isCancelled {
+                await MainActor.run {
+                    guard let self, self.machineSwitchGeneration == generation else { return }
+                    self.scheduleSnapshotPersist()
                 }
             }
         }
@@ -1307,11 +1589,15 @@ public final class AppStore {
     private nonisolated static func prefetchOne(
         sid: String,
         client: any SuperHarnessClientProtocol,
+        generation: UInt64,
         store: AppStore?
-    ) async {
-        guard !Task.isCancelled else { return }
-        let alreadyLoaded = await MainActor.run { store?.transcriptsBySessionId[sid] != nil }
-        if alreadyLoaded { return }
+    ) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        let shouldSkip = await MainActor.run {
+            guard let store, store.machineSwitchGeneration == generation else { return true }
+            return store.transcriptsBySessionId[sid] != nil
+        }
+        if shouldSkip { return false }
         if let result = try? await client.fetchTranscript(sessionId: sid, limit: AppStore.initialTranscriptLimit) {
             // Parse markdown AST off the main thread before delivering to the UI.
             var parsedTexts: [(String, [SHMarkdownBlock])] = []
@@ -1322,17 +1608,26 @@ public final class AppStore {
                     }
                 }
             }
-            await MainActor.run {
+            return await MainActor.run {
                 for (text, blocks) in parsedTexts {
                     SHMarkdownCache.storeBlocks(blocks, for: text)
                 }
-                guard let store, store.transcriptsBySessionId[sid] == nil else { return }
+                guard let store,
+                      store.machineSwitchGeneration == generation,
+                      store.transcriptsBySessionId[sid] == nil else { return false }
                 store.transcriptsBySessionId[sid] = result
                 if store.transcriptLimitsBySessionId[sid] == nil {
                     store.transcriptLimitsBySessionId[sid] = AppStore.initialTranscriptLimit
                 }
+                // Keep prefetched threads eligible for the per-machine disk snapshot while
+                // letting user-opened threads (appended at the tail) retain priority.
+                if !store.recentTranscriptOrder.contains(sid), store.recentTranscriptOrder.count < 10 {
+                    store.recentTranscriptOrder.insert(sid, at: 0)
+                }
+                return true
             }
         }
+        return false
     }
 
     public func prefetchCandidateSessionIds(limit: Int = 8) -> [String] {
@@ -1414,11 +1709,12 @@ public final class AppStore {
         sseTask?.cancel()
         let activeClient = client
         let mode = connectionMode
+        let generation = machineSwitchGeneration
         sseTask = Task { [weak self] in
             let stream = activeClient.eventStream()
             for await event in stream {
-                guard !Task.isCancelled else { break }
-                self?.handleServerEvent(event, mode: mode)
+                guard !Task.isCancelled, let self, self.machineSwitchGeneration == generation else { break }
+                self.handleServerEvent(event, mode: mode)
             }
         }
     }
@@ -2577,12 +2873,16 @@ public final class AppStore {
         // After a failed or unusable response, the next attempt goes to the host and skips the
         // HTTP cache. Only bytes that can be shown are kept, so a bad first answer is never
         // replayed for the rest of the app's life.
+        let generation = machineSwitchGeneration
         let retrying = mediaFailedKeys.contains(cacheKey)
         guard let data = try? await client.fetchMedia(path: path, maxWidth: maxWidth, ignoreLocalCache: retrying),
               MediaDataValidator.isUsable(data, forPath: path) else {
-            mediaFailedKeys.insert(cacheKey)
+            if machineSwitchGeneration == generation {
+                mediaFailedKeys.insert(cacheKey)
+            }
             return nil
         }
+        guard machineSwitchGeneration == generation else { return nil }
         mediaFailedKeys.remove(cacheKey)
         mediaCache[cacheKey] = data
         return data
@@ -2810,19 +3110,23 @@ public final class AppStore {
             return
         }
         let activeClient = client
+        let generation = machineSwitchGeneration
         let fetchTask = Task { @MainActor in
             self.loadingTranscriptSessionIds.insert(sessionId)
             defer {
-                if self.inFlightTranscriptTasks[sessionId]?.limit == resolvedLimit {
+                if self.machineSwitchGeneration == generation,
+                   self.inFlightTranscriptTasks[sessionId]?.limit == resolvedLimit {
                     self.inFlightTranscriptTasks.removeValue(forKey: sessionId)
                     self.loadingTranscriptSessionIds.remove(sessionId)
                 }
             }
             do {
                 let result = try await activeClient.fetchTranscript(sessionId: sessionId, limit: resolvedLimit)
+                guard !Task.isCancelled, self.machineSwitchGeneration == generation else { return }
                 _ = self.applyTranscriptUpdate(result)
                 self.sessionNotices.removeValue(forKey: sessionId)
             } catch {
+                guard !Task.isCancelled, self.machineSwitchGeneration == generation else { return }
                 if self.handleAuthFailure(error) { return }
                 // Suppress transient socket errors while initial Tailcat startup or foreground
                 // reconnect is in flight; bootstrap/resync reloads this transcript once ready.
@@ -4261,16 +4565,24 @@ public final class AppStore {
     // MARK: - YapYap Voice Dictation
 
     public func refreshDictationStatus() async {
+        let generation = machineSwitchGeneration
         isCheckingDictation = true
-        defer { isCheckingDictation = false }
-        dictationStatus = await client.fetchDictationStatus()
+        defer {
+            if machineSwitchGeneration == generation {
+                isCheckingDictation = false
+            }
+        }
+        let status = await client.fetchDictationStatus()
+        guard machineSwitchGeneration == generation else { return }
+        dictationStatus = status
     }
 
     /// Called when the mic is tapped. One cheap status request opens the phone → host connection
     /// (and the host → dictation server one) during recording, so the audio upload after "stop"
     /// does not also pay for connection setup.
     public func prewarmDictation() async {
-        if let status = await client.fetchDictationStatus() {
+        let generation = machineSwitchGeneration
+        if let status = await client.fetchDictationStatus(), machineSwitchGeneration == generation {
             dictationStatus = status
         }
     }
@@ -4535,15 +4847,32 @@ public final class AppStore {
             candidateURLs: grant.candidateURLs.isEmpty ? nil : grant.candidateURLs,
             transport: grant.transport
         )
-        let isChangingMachine = !activeMachineId.isEmpty && activeMachineId != machine.id
+        let previousMachineId = activeMachineId
+        let isChangingMachine = !previousMachineId.isEmpty && previousMachineId != machine.id
+        if isChangingMachine {
+            stashCurrentMachineCache(
+                for: previousMachineId,
+                persistToDisk: connectionMode == .live && !usesMockMachines && !usesMockPairing
+            )
+        }
         machines = PairedMachines.upserting(machine, into: machines)
         try? keychain.saveToken(grant.token, for: machine.tokenAccount)
         activeMachineId = machine.id
         activeTransport = machine.effectiveTransport
         persistMachines()
         isAddMachineSheetPresented = false
+        var hydration: MachineCacheHydration = .none
         if isChangingMachine {
-            resetHostState()
+            machineSwitchGeneration &+= 1
+            clearTransientHostState()
+            hydration = hydrateMachineCache(
+                for: machine.id,
+                hostURL: storedURL,
+                allowDisk: !usesMockMachines && !usesMockPairing
+            )
+            if hydration == .none {
+                clearMachineDomainState()
+            }
             showMachineNotice(machine.displayName)
         }
         if let activeProxy, let liveProxyURL = await activeProxy.proxyURL {
@@ -4555,7 +4884,9 @@ public final class AppStore {
                 urlString: liveProxyURL.absoluteString,
                 token: grant.token,
                 transport: .tailcat,
-                preserveTailcatProxy: true
+                preserveTailcatProxy: true,
+                preserveHydratedState: hydration != .none,
+                preferLiteBootstrap: hydration == .memory
             )
         } else {
             didInitialTransportNegotiation = true
@@ -4563,10 +4894,11 @@ public final class AppStore {
                 mode: usesMockPairing ? .demo : .live,
                 urlString: storedURL,
                 token: grant.token,
-                transport: grant.transport
+                transport: grant.transport,
+                preserveHydratedState: hydration != .none,
+                preferLiteBootstrap: hydration == .memory
             )
         }
-        Task { [weak self] in await self?.refreshDictationStatus() }
         // The push relay key is derived from the token this phone uses, which just changed.
         PushNotificationCoordinator.shared.syncCurrentTokenIfAvailable()
     }
@@ -4575,7 +4907,11 @@ public final class AppStore {
     ///   1. If a Tailscale address reaches this desktop (same tailnet) -> use Tailscale.
     ///   2. Otherwise, if a Tailcat address is available -> use Tailcat by default.
     ///   3. Otherwise -> fall back to the saved direct URL (LAN).
-    private func configureLiveTransport(for machine: PairedMachine, token: String) async {
+    private func configureLiveTransport(
+        for machine: PairedMachine,
+        token: String,
+        generation: UInt64
+    ) async {
         let allCandidates: [URL] = {
             var raw = machine.candidateURLs ?? []
             if !machine.urlString.isEmpty { raw.append(machine.urlString) }
@@ -4596,14 +4932,17 @@ public final class AppStore {
                 expectedHostId: expectedId,
                 service: fastProbe
             ) {
+                guard machineSwitchGeneration == generation else { return }
                 if let old = tailcatProxy {
                     tailcatProxy = nil
                     await old.stop()
+                    guard machineSwitchGeneration == generation else { return }
                 }
                 updateActiveMachineTransport(.tailscale, canonicalURL: hit.url.absoluteString)
                 client = LiveSuperHarnessClient(baseURL: hit.url, token: token, transport: .tailscale)
                 return
             }
+            guard machineSwitchGeneration == generation else { return }
         }
 
         // 2. Not on Tailscale (or Tailscale unreachable): use Tailcat by default when available.
@@ -4616,15 +4955,22 @@ public final class AppStore {
                 if let old = tailcatProxy {
                     tailcatProxy = nil
                     await old.stop()
+                    guard machineSwitchGeneration == generation else { return }
                 }
                 proxy = TailcatLoopbackProxy(tailcatAddress: tcAddr, remotePort: port)
                 tailcatProxy = proxy
             }
             if let proxyURL = try? await proxy.start() {
+                guard machineSwitchGeneration == generation else {
+                    if tailcatProxy === proxy { tailcatProxy = nil }
+                    await proxy.stop()
+                    return
+                }
                 updateActiveMachineTransport(.tailcat, canonicalURL: nil)
                 client = LiveSuperHarnessClient(baseURL: proxyURL, token: token, transport: .tailcat)
                 return
             }
+            guard machineSwitchGeneration == generation else { return }
         }
 
         // 3. Fallback: direct URL (LAN or legacy setup without Tailcat).
@@ -4772,8 +5118,10 @@ public final class AppStore {
         if !force, now.timeIntervalSince(lastHarnessUpdateJobsFetchAt) < 60 {
             return
         }
+        let generation = machineSwitchGeneration
         lastHarnessUpdateJobsFetchAt = now
-        guard let jobs = try? await client.fetchHarnessUpdateJobs() else { return }
+        guard let jobs = try? await client.fetchHarnessUpdateJobs(),
+              machineSwitchGeneration == generation else { return }
         for job in jobs {
             harnessUpdateJobs[job.harness] = job
         }
@@ -4801,66 +5149,138 @@ public final class AppStore {
         }
     }
 
-    /// Clears everything that belongs to the machine being left, so its chats are not shown
-    /// under the next machine's name while that one loads.
-    private func resetHostState() {
+    /// Clears ephemeral connection, streaming, and in-flight task state when switching hosts
+    /// without destroying cached per-machine sessions, transcripts, or media.
+    private func clearTransientHostState() {
         stopEventStream()
+        saveSnapshotTask?.cancel()
+        saveSnapshotTask = nil
+        offlineConfirmTask?.cancel()
+        offlineConfirmTask = nil
+        offlineSince = nil
+        isOfflineConfirmed = false
+        isBootstrapping = false
+        isRefreshing = false
+        isResyncing = false
+        isLoadingUsage = false
+        isCheckingDictation = false
+        isReconnectingTransport = false
         lastHostRoundTripSeconds = 0
         consecutiveNetworkTimeouts = 0
         lastOfflineErrorWasTimeout = false
+        quickStreamDrops = 0
+        streamConnectedAt = nil
+        lastHostFetchOkAt = nil
         lastHarnessUpdateJobsFetchAt = .distantPast
-        sessions = []
-        harnesses = []
-        usage = nil
-        catalog = nil
-        dictationStatus = nil
-        harnessUpdateJobs = [:]
-        transcriptsBySessionId.removeAll()
-        transcriptLimitsBySessionId.removeAll()
+        for entry in inFlightTranscriptTasks.values { entry.task.cancel() }
+        inFlightTranscriptTasks.removeAll()
+        loadingTranscriptSessionIds.removeAll()
         streamingMessagesBySessionId.removeAll()
+        streamBaselineBySessionId.removeAll()
+        streamingBlocksBySessionId.removeAll()
+        streamingTextBySessionId.removeAll()
+        streamingItemIdBySessionId.removeAll()
         pendingOutgoingBySessionId.removeAll()
         optimisticQueuedBySessionId.removeAll()
+        sendingSessionIds.removeAll()
         pendingModelOverrides.removeAll()
         pendingArchivedSessionIds.removeAll()
         for task in pendingModelSyncTasks.values { task.cancel() }
         pendingModelSyncTasks.removeAll()
         hostWorkingSessionIds.removeAll()
         transcriptRevisionBySessionId.removeAll()
-        mediaCache.removeAll()
+        lastWorkingTranscriptAt.removeAll()
+        sessionNotices.removeAll()
+        mediaFailedKeys.removeAll()
         selectedSessionId = nil
         detailRoute = nil
-        hasBootstrapped = false
         lastError = nil
         isUsageSheetPresented = false
-        MobileSnapshotDiskStore.remove(at: snapshotFileURL)
     }
 
-    /// Shows another paired machine: its chats, harnesses and usage replace the current ones.
+    /// Empties the visible domain state for a machine that has no memory or disk cache yet.
+    /// Does not remove any disk snapshots belonging to other paired machines.
+    private func clearMachineDomainState() {
+        sessions = []
+        harnesses = []
+        folders = []
+        settings = SuperHarnessSettings()
+        usage = nil
+        catalog = nil
+        dictationStatus = nil
+        harnessUpdateJobs = [:]
+        transcriptsBySessionId.removeAll()
+        transcriptLimitsBySessionId.removeAll()
+        recentTranscriptOrder.removeAll()
+        mediaCache.removeAll()
+        protocolVersion = nil
+        lastBootstrapSeq = nil
+        hasBootstrapped = false
+    }
+
+    /// Clears everything that belongs to the active machine (used on unpair / reset).
+    private func resetHostState(removeDiskSnapshot: Bool = true) {
+        clearTransientHostState()
+        clearMachineDomainState()
+        if removeDiskSnapshot {
+            if !activeMachineId.isEmpty {
+                MobileSnapshotDiskStore.remove(at: snapshotURL(for: activeMachineId))
+            }
+            MobileSnapshotDiskStore.remove(at: snapshotFileURL)
+        }
+    }
+
+    /// Shows another paired machine: its cached chats, harnesses, usage, transcripts, and media
+    /// hydrate instantaneously while live updates reconcile silently in the background.
     public func switchMachine(to id: String, notice: String? = nil) async {
+        await performSwitchMachine(to: id, notice: notice, stashCurrent: true)
+    }
+
+    private func performSwitchMachine(to id: String, notice: String?, stashCurrent: Bool) async {
         guard id != activeMachineId, let machine = machines.first(where: { $0.id == id }) else { return }
         let token = usesMockMachines ? "" : (keychain.loadToken(for: machine.tokenAccount) ?? "")
         guard usesMockMachines || !token.isEmpty else {
             // Its token is gone, so it cannot be used: drop the entry.
             machines.removeAll { $0.id == id }
             persistMachines()
+            purgeMachineCache(for: id)
             return
         }
+        let previousMachineId = activeMachineId
+        let usesSampleData = usesMockMachines || usesMockPairing
+        if stashCurrent, !previousMachineId.isEmpty {
+            stashCurrentMachineCache(for: previousMachineId, persistToDisk: !usesSampleData)
+        }
+
         activeMachineId = id
         persistMachines()
         pairedHostName = machine.name
         pairedHostId = machine.id.hasPrefix("legacy-") ? "" : machine.id
         defaults.set(pairedHostName, forKey: StorageKey.pairedHostName)
         defaults.set(pairedHostId, forKey: StorageKey.pairedHostId)
-        hasInjectedClient = false
-        resetHostState()
+        hasInjectedClient = (clientFactory != nil)
+        machineSwitchGeneration &+= 1
+        clearTransientHostState()
+
+        let hydration = hydrateMachineCache(
+            for: id,
+            hostURL: machine.urlString,
+            allowDisk: !usesSampleData
+        )
+        if hydration == .none {
+            clearMachineDomainState()
+        }
+
         showMachineNotice(notice ?? machine.displayName)
         // Stand-in machines and stand-in pairing (debug, tests) load sample data, not a host.
-        let usesSampleData = usesMockMachines || usesMockPairing
         didInitialTransportNegotiation = false
-        await applyConnectionSettings(mode: usesSampleData ? .demo : .live, urlString: machine.urlString, token: token)
-        if !usesSampleData {
-            Task { [weak self] in await self?.refreshDictationStatus() }
-        }
+        await applyConnectionSettings(
+            mode: usesSampleData ? .demo : .live,
+            urlString: machine.urlString,
+            token: token,
+            preserveHydratedState: hydration != .none,
+            preferLiteBootstrap: hydration == .memory
+        )
     }
 
     /// Switches to the next (`offset` 1) or previous (`offset` -1) machine, wrapping around.
@@ -4884,6 +5304,7 @@ public final class AppStore {
             keychain.deleteToken(for: machine.tokenAccount)
             machines.removeAll { $0.id == id }
             persistMachines()
+            purgeMachineCache(for: id)
         }
     }
 
@@ -4892,17 +5313,25 @@ public final class AppStore {
     /// which shows `reason`.
     public func unpair(reason: String? = nil) {
         if let active = activeMachine {
+            let removedId = active.id
             keychain.deleteToken(for: active.tokenAccount)
-            machines.removeAll { $0.id == active.id }
+            machines.removeAll { $0.id == removedId }
             persistMachines()
+            purgeMachineCache(for: removedId)
             if let next = machines.first {
                 let notice = reason == nil ? nil : "\(active.displayName) unpaired this phone"
-                Task { [weak self] in await self?.switchMachine(to: next.id, notice: notice) }
+                Task { [weak self] in
+                    await self?.performSwitchMachine(to: next.id, notice: notice, stashCurrent: false)
+                }
                 return
             }
         }
+        machineSwitchGeneration &+= 1
+        let previousActiveId = activeMachineId
         activeMachineId = ""
         persistMachines()
+        purgeMachineCache(for: previousActiveId)
+        machineCacheById.removeAll()
         stopEventStream()
         if let oldProxy = tailcatProxy {
             tailcatProxy = nil
@@ -4922,7 +5351,7 @@ public final class AppStore {
         connectionMode = .live
         connectionHealth = .offline("Not paired")
         client = MockSuperHarnessClient()
-        resetHostState()
+        resetHostState(removeDiskSnapshot: true)
         isHostSettingsSheetPresented = false
         isAddMachineSheetPresented = false
         pairingNotice = reason
@@ -4932,21 +5361,36 @@ public final class AppStore {
     /// desktop, or to the pairing screen when there is none.
     public func setDemoMode(_ enabled: Bool) async {
         if enabled {
+            if connectionMode == .live, !activeMachineId.isEmpty {
+                stashCurrentMachineCache(for: activeMachineId, persistToDisk: !usesMockMachines && !usesMockPairing)
+            }
             await applyConnectionSettings(mode: .demo, urlString: hostURLString, token: bearerToken)
         } else if isPaired {
-            await applyConnectionSettings(mode: .live, urlString: hostURLString, token: bearerToken)
+            clearTransientHostState()
+            let hydration = hydrateMachineCache(
+                for: activeMachineId,
+                hostURL: hostURLString,
+                allowDisk: !usesMockMachines && !usesMockPairing
+            )
+            if hydration == .none {
+                clearMachineDomainState()
+            }
+            await applyConnectionSettings(
+                mode: .live,
+                urlString: hostURLString,
+                token: bearerToken,
+                preserveHydratedState: hydration != .none,
+                preferLiteBootstrap: hydration == .memory
+            )
         } else {
+            machineSwitchGeneration &+= 1
             stopEventStream()
             connectionMode = .live
             defaults.set(ConnectionMode.live.rawValue, forKey: StorageKey.connectionMode)
             connectionHealth = .offline("Not paired")
-            sessions = []
-            harnesses = []
-            usage = nil
-            catalog = nil
+            clearMachineDomainState()
             selectedSessionId = nil
             detailRoute = nil
-            hasBootstrapped = false
             isHostSettingsSheetPresented = false
         }
     }
@@ -4979,12 +5423,17 @@ public final class AppStore {
         urlString: String,
         token: String,
         transport: MobileTransport? = nil,
-        preserveTailcatProxy: Bool = false
+        preserveTailcatProxy: Bool = false,
+        preserveHydratedState: Bool = false,
+        preferLiteBootstrap: Bool = false
     ) async {
+        machineSwitchGeneration &+= 1
+        let generation = machineSwitchGeneration
         stopEventStream()
         if !preserveTailcatProxy, let old = tailcatProxy {
             tailcatProxy = nil
             await old.stop()
+            guard machineSwitchGeneration == generation else { return }
         }
         connectionMode = mode
         hostURLString = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4998,18 +5447,31 @@ public final class AppStore {
             try? keychain.saveToken(token, for: StorageKey.tokenAccount)
         }
 
-        transcriptsBySessionId.removeAll()
-        transcriptLimitsBySessionId.removeAll()
+        if !preserveHydratedState {
+            transcriptsBySessionId.removeAll()
+            transcriptLimitsBySessionId.removeAll()
+            recentTranscriptOrder.removeAll()
+            mediaCache.removeAll()
+        }
+        for entry in inFlightTranscriptTasks.values { entry.task.cancel() }
+        inFlightTranscriptTasks.removeAll()
+        loadingTranscriptSessionIds.removeAll()
         streamingMessagesBySessionId.removeAll()
+        streamBaselineBySessionId.removeAll()
+        streamingBlocksBySessionId.removeAll()
+        streamingTextBySessionId.removeAll()
+        streamingItemIdBySessionId.removeAll()
         pendingOutgoingBySessionId.removeAll()
         optimisticQueuedBySessionId.removeAll()
+        sendingSessionIds.removeAll()
         pendingModelOverrides.removeAll()
         pendingArchivedSessionIds.removeAll()
         for task in pendingModelSyncTasks.values { task.cancel() }
         pendingModelSyncTasks.removeAll()
         hostWorkingSessionIds.removeAll()
         transcriptRevisionBySessionId.removeAll()
-        mediaCache.removeAll()
+        lastWorkingTranscriptAt.removeAll()
+        mediaFailedKeys.removeAll()
         selectedSessionId = nil
 
         switch mode {
@@ -5017,10 +5479,16 @@ public final class AppStore {
             client = MockSuperHarnessClient()
             connectionHealth = .demo
         case .live:
-            if !preserveTailcatProxy, let machine = activeMachine, !didInitialTransportNegotiation {
+            if let factory = clientFactory, let machine = activeMachine {
+                hasInjectedClient = true
+                didInitialTransportNegotiation = true
+                client = factory(machine, token)
+                connectionHealth = .connecting
+            } else if !preserveTailcatProxy, let machine = activeMachine, !didInitialTransportNegotiation {
                 didInitialTransportNegotiation = true
                 connectionHealth = .connecting
-                await configureLiveTransport(for: machine, token: token)
+                await configureLiveTransport(for: machine, token: token, generation: generation)
+                guard machineSwitchGeneration == generation else { return }
             } else {
                 do {
                     let url = try LiveSuperHarnessClient.normalizeBaseURL(hostURLString)
@@ -5036,7 +5504,10 @@ public final class AppStore {
             }
         }
 
-        await bootstrap()
+        await bootstrap(
+            quiet: preserveHydratedState && hasBootstrapped,
+            preferLite: preferLiteBootstrap
+        )
     }
 
     public func openDraftChat(for harness: HarnessGroup? = nil, projectPath: String? = nil) {

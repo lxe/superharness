@@ -2367,4 +2367,360 @@ final class AppStoreTests: XCTestCase {
         XCTAssertEqual(m4.fromOffsets, IndexSet(integer: 0))
         XCTAssertEqual(m4.toOffset, 3)
     }
+
+    func testSwitchMachinePreservesPerMachineMemoryAndDiskCaches() async throws {
+        let suite = "sh.test.machinecache.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sh-machine-cache-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let baseSnapURL = tempDir.appendingPathComponent("snapshot.json")
+
+        let machineA = PairedMachine(id: "host-a", name: "Archlinux", urlString: "http://100.64.0.10:47890")
+        let machineB = PairedMachine(id: "host-b", name: "MacBook", urlString: "http://100.64.0.11:47890")
+        let keychain = InMemoryKeychainStore()
+        try keychain.saveToken("tok-a", for: machineA.tokenAccount)
+        try keychain.saveToken("tok-b", for: machineB.tokenAccount)
+        try keychain.saveToken("tok-a", for: "desktop-control-server")
+
+        defaults.set(true, forKey: "sh.didLaunch")
+        defaults.set(ConnectionMode.live.rawValue, forKey: "sh.connectionMode")
+        defaults.set(machineA.urlString, forKey: "sh.hostURL")
+        defaults.set(machineA.name, forKey: "sh.pairedHostName")
+        defaults.set(machineA.id, forKey: "sh.pairedHostId")
+        defaults.set(PairedMachines.encode([machineA, machineB]), forKey: "sh.machines")
+        defaults.set(machineA.id, forKey: "sh.activeMachineId")
+
+        let pngA = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")!
+        let pngB = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mP8z8AAAAMBAQAY3Y2wAAAAAElFTkSuQmCC")!
+
+        let sessionA = UnifiedSession(
+            id: "codex:a-1",
+            nativeId: "a-1",
+            harness: .codex,
+            title: "Arch Kernel Build",
+            status: .idle,
+            updatedAt: 5000
+        )
+        let sessionB = UnifiedSession(
+            id: "claude:b-1",
+            nativeId: "b-1",
+            harness: .claudeTmux,
+            title: "Mac SwiftUI Polish",
+            status: .idle,
+            updatedAt: 6000
+        )
+        let transcriptA = SessionTranscriptResult(
+            sessionId: sessionA.id,
+            messages: [UnifiedMessage(id: "ma-1", role: .assistant, timestamp: 5000, blocks: [.text(text: "Linux ready")])],
+            hasMore: false
+        )
+        let transcriptB = SessionTranscriptResult(
+            sessionId: sessionB.id,
+            messages: [UnifiedMessage(id: "mb-1", role: .assistant, timestamp: 6000, blocks: [.text(text: "macOS ready")])],
+            hasMore: false
+        )
+
+        let clientA = MachineCacheSpyClient(
+            sessions: [sessionA],
+            harnesses: [HarnessDetection(id: .codex, name: "Codex", installed: true, activeSessionCount: 1)],
+            folders: [SessionFolder(id: "fa", name: "Linux Ops", color: "#22C55E", order: 0)],
+            transcripts: [sessionA.id: transcriptA],
+            mediaByPath: ["/shared/preview.png": pngA],
+            dictation: DictationStatusResponse(ok: true, configured: true, healthy: true)
+        )
+        let clientB = MachineCacheSpyClient(
+            sessions: [sessionB],
+            harnesses: [HarnessDetection(id: .claude, name: "Claude", installed: true, activeSessionCount: 1)],
+            folders: [SessionFolder(id: "fb", name: "Apple Apps", color: "#60A5FA", order: 0)],
+            transcripts: [sessionB.id: transcriptB],
+            mediaByPath: ["/shared/preview.png": pngB],
+            dictation: DictationStatusResponse(ok: true, configured: false, healthy: false)
+        )
+
+        let factory: @MainActor (PairedMachine, String) -> SuperHarnessClientProtocol = { machine, _ in
+            machine.id == "host-a" ? clientA : clientB
+        }
+
+        let store = AppStore(
+            keychain: keychain,
+            defaults: defaults,
+            environment: [:],
+            snapshotFileURL: baseSnapURL,
+            pairingService: MockPairingService(),
+            clientFactory: factory
+        )
+        defer { store.stopEventStream() }
+
+        // 1. Bootstrap Machine A, load its transcript and media.
+        await store.bootstrap()
+        await store.loadTranscript(for: sessionA.id)
+        let loadedA = await store.loadMediaData(path: "/shared/preview.png")
+        XCTAssertEqual(loadedA, pngA)
+        XCTAssertEqual(store.sessions.map(\.id), [sessionA.id])
+        XCTAssertEqual(store.folders.map(\.name), ["Linux Ops"])
+        let initialMediaCountA = await clientA.mediaFetchCount
+        let initialTranscriptFetchesA = await clientA.transcriptFetchCount[sessionA.id] ?? 0
+
+        // 2. Switch A -> B: B loads fresh without leaking A, and A's snapshot stays on disk.
+        await store.switchMachine(to: machineB.id)
+        await store.loadTranscript(for: sessionB.id)
+        let loadedB = await store.loadMediaData(path: "/shared/preview.png")
+        XCTAssertEqual(loadedB, pngB, "Identical media path must stay isolated per machine")
+        XCTAssertEqual(store.sessions.map(\.id), [sessionB.id])
+        XCTAssertEqual(store.folders.map(\.name), ["Apple Apps"])
+
+        // 3. Switch B -> A while A's network bootstrap is paused:
+        //    A must hydrate instantaneously from memory with zero skeleton flash.
+        await clientA.pauseNextBootstrap()
+        let switchBackTask = Task { await store.switchMachine(to: machineA.id) }
+        await clientA.waitUntilBootstrapPaused()
+
+        XCTAssertEqual(store.activeMachineId, machineA.id)
+        XCTAssertTrue(store.hasCompletedBootstrap, "Memory-cached machine must stay bootstrapped during switch")
+        XCTAssertFalse(store.isBootstrapping, "Switching to a cached machine must not flash skeleton loader")
+        XCTAssertEqual(store.sessions.map(\.id), [sessionA.id])
+        XCTAssertEqual(store.folders.map(\.name), ["Linux Ops"])
+        XCTAssertEqual(store.transcriptsBySessionId[sessionA.id]?.messages.first?.id, "ma-1")
+        XCTAssertEqual(store.dictationStatus?.configured, true)
+        let cachedMediaA = await store.loadMediaData(path: "/shared/preview.png")
+        XCTAssertEqual(cachedMediaA, pngA)
+        let mediaCountAfterSwitch = await clientA.mediaFetchCount
+        XCTAssertEqual(mediaCountAfterSwitch, initialMediaCountA, "Media cache must survive machine round-trip without re-downloading")
+
+        await clientA.resumeBootstrap()
+        await switchBackTask.value
+
+        let liteFlagsA = await clientA.recordedLiteFlags
+        XCTAssertEqual(liteFlagsA.last, true, "Returning to a memory-cached machine should use lite bootstrap")
+        // Allow any background prefetch task a moment to settle, then verify A's cached transcript was not re-fetched.
+        try? await Task.sleep(for: .milliseconds(50))
+        let transcriptFetchesA = await clientA.transcriptFetchCount[sessionA.id] ?? 0
+        XCTAssertEqual(transcriptFetchesA, initialTranscriptFetchesA, "Switching back to a cached machine must not re-fetch already cached transcripts")
+
+        // 4. Cold launch: a brand-new AppStore with empty memory hydrates A synchronously from disk,
+        //    then switching to B hydrates B synchronously from its own per-machine disk snapshot!
+        store.persistSnapshotNow()
+        let snapAURL = try XCTUnwrap(store.snapshotURL(for: machineA.id))
+        let snapBURL = try XCTUnwrap(store.snapshotURL(for: machineB.id))
+        XCTAssertNotEqual(snapAURL, snapBURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: snapAURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: snapBURL.path))
+
+        let coldStore = AppStore(
+            keychain: keychain,
+            defaults: defaults,
+            environment: [:],
+            snapshotFileURL: baseSnapURL,
+            pairingService: MockPairingService(),
+            clientFactory: factory
+        )
+        defer { coldStore.stopEventStream() }
+        XCTAssertTrue(coldStore.hasCompletedBootstrap)
+        XCTAssertEqual(coldStore.sessions.map(\.id), [sessionA.id])
+        XCTAssertEqual(coldStore.transcriptsBySessionId[sessionA.id]?.messages.first?.id, "ma-1")
+
+        await clientB.pauseNextBootstrap()
+        let coldSwitchToB = Task { await coldStore.switchMachine(to: machineB.id) }
+        await clientB.waitUntilBootstrapPaused()
+
+        XCTAssertEqual(coldStore.activeMachineId, machineB.id)
+        XCTAssertTrue(coldStore.hasCompletedBootstrap, "Cold-launched switch to B must hydrate from B's disk snapshot")
+        XCTAssertFalse(coldStore.isBootstrapping)
+        XCTAssertEqual(coldStore.sessions.map(\.id), [sessionB.id])
+        XCTAssertEqual(coldStore.transcriptsBySessionId[sessionB.id]?.messages.first?.id, "mb-1")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: snapAURL.path), "Switching to B must never delete A's disk snapshot")
+
+        await clientB.resumeBootstrap()
+        await coldSwitchToB.value
+
+        // 5. Unpairing A removes A's disk snapshot while preserving B's snapshot.
+        await coldStore.unpairMachine(machineA.id)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: snapAURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: snapBURL.path))
+    }
+
+    func testRapidMachineSwitchDropsStaleInFlightBootstrapResponse() async throws {
+        let suite = "sh.test.machinerace.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let machineA = PairedMachine(id: "host-a", name: "Archlinux", urlString: "http://100.64.0.10:47890")
+        let machineB = PairedMachine(id: "host-b", name: "MacBook", urlString: "http://100.64.0.11:47890")
+        let keychain = InMemoryKeychainStore()
+        try keychain.saveToken("tok-a", for: machineA.tokenAccount)
+        try keychain.saveToken("tok-b", for: machineB.tokenAccount)
+        try keychain.saveToken("tok-a", for: "desktop-control-server")
+
+        defaults.set(true, forKey: "sh.didLaunch")
+        defaults.set(ConnectionMode.live.rawValue, forKey: "sh.connectionMode")
+        defaults.set(machineA.urlString, forKey: "sh.hostURL")
+        defaults.set(PairedMachines.encode([machineA, machineB]), forKey: "sh.machines")
+        defaults.set(machineA.id, forKey: "sh.activeMachineId")
+
+        let sessionA = UnifiedSession(id: "codex:a-only", nativeId: "a-only", harness: .codex, title: "A Thread", status: .idle, updatedAt: 1000)
+        let sessionB = UnifiedSession(id: "claude:b-only", nativeId: "b-only", harness: .claudeTmux, title: "B Thread", status: .idle, updatedAt: 2000)
+
+        let clientA = MachineCacheSpyClient(sessions: [sessionA], harnesses: [], folders: [], transcripts: [:], mediaByPath: [:], dictation: nil)
+        let clientB = MachineCacheSpyClient(sessions: [sessionB], harnesses: [], folders: [], transcripts: [:], mediaByPath: [:], dictation: nil)
+
+        let store = AppStore(
+            keychain: keychain,
+            defaults: defaults,
+            environment: [:],
+            pairingService: MockPairingService(),
+            clientFactory: { machine, _ in machine.id == "host-a" ? clientA : clientB }
+        )
+        defer { store.stopEventStream() }
+
+        await store.bootstrap()
+        XCTAssertEqual(store.sessions.map(\.id), [sessionA.id])
+
+        // Start switching to slow Machine B, then immediately switch back to Machine A.
+        await clientB.pauseNextBootstrap()
+        let switchToB = Task { await store.switchMachine(to: machineB.id) }
+        await clientB.waitUntilBootstrapPaused()
+
+        await store.switchMachine(to: machineA.id)
+        XCTAssertEqual(store.activeMachineId, machineA.id)
+        XCTAssertEqual(store.sessions.map(\.id), [sessionA.id])
+
+        // Now release Machine B's stale bootstrap response; it must be ignored.
+        await clientB.resumeBootstrap()
+        await switchToB.value
+
+        XCTAssertEqual(store.activeMachineId, machineA.id)
+        XCTAssertEqual(store.sessions.map(\.id), [sessionA.id], "Stale bootstrap from previous machine must never overwrite the active machine")
+    }
+}
+
+private actor MachineCacheSpyClient: SuperHarnessClientProtocol {
+    private let base = MockSuperHarnessClient()
+    private let sessions: [UnifiedSession]
+    private let harnesses: [HarnessDetection]
+    private let folders: [SessionFolder]
+    private let transcripts: [String: SessionTranscriptResult]
+    private let mediaByPath: [String: Data]
+    private let dictation: DictationStatusResponse?
+
+    private(set) var recordedLiteFlags: [Bool] = []
+    private(set) var transcriptFetchCount: [String: Int] = [:]
+    private(set) var mediaFetchCount: Int = 0
+
+    private var shouldPauseBootstrap = false
+    private var pausedBootstrapContinuation: CheckedContinuation<Void, Never>?
+    private var pauseWaiterContinuation: CheckedContinuation<Void, Never>?
+
+    init(
+        sessions: [UnifiedSession],
+        harnesses: [HarnessDetection],
+        folders: [SessionFolder],
+        transcripts: [String: SessionTranscriptResult],
+        mediaByPath: [String: Data],
+        dictation: DictationStatusResponse?
+    ) {
+        self.sessions = sessions
+        self.harnesses = harnesses
+        self.folders = folders
+        self.transcripts = transcripts
+        self.mediaByPath = mediaByPath
+        self.dictation = dictation
+    }
+
+    func pauseNextBootstrap() {
+        shouldPauseBootstrap = true
+    }
+
+    func waitUntilBootstrapPaused() async {
+        if pausedBootstrapContinuation != nil { return }
+        await withCheckedContinuation { cont in
+            pauseWaiterContinuation = cont
+        }
+    }
+
+    func resumeBootstrap() {
+        shouldPauseBootstrap = false
+        let cont = pausedBootstrapContinuation
+        pausedBootstrapContinuation = nil
+        cont?.resume()
+    }
+
+    func fetchBootstrap() async throws -> BootstrapPayload {
+        try await fetchBootstrap(lite: false)
+    }
+
+    func fetchBootstrap(lite: Bool) async throws -> BootstrapPayload {
+        recordedLiteFlags.append(lite)
+        if shouldPauseBootstrap {
+            shouldPauseBootstrap = false
+            await withCheckedContinuation { cont in
+                pausedBootstrapContinuation = cont
+                let waiter = pauseWaiterContinuation
+                pauseWaiterContinuation = nil
+                waiter?.resume()
+            }
+        }
+        let usage: UsageSnapshot? = lite ? nil : (try? await base.fetchUsage(force: false))
+        let catalog: HarnessCatalog? = lite ? nil : HarnessCatalog(models: [:], projects: [])
+        return BootstrapPayload(
+            protocolVersion: 1,
+            seq: 1,
+            harnesses: harnesses,
+            sessions: sessions,
+            activeWorkingSessionIds: [],
+            state: SuperHarnessState(settings: SuperHarnessSettings(), folders: folders),
+            usage: usage,
+            catalog: catalog
+        )
+    }
+
+    func fetchSessions(query: String?, harness: HarnessGroup?, liveOnly: Bool) async throws -> [UnifiedSession] {
+        sessions
+    }
+    func fetchHarnesses() async throws -> [HarnessDetection] { harnesses }
+    func fetchTranscript(sessionId: String, limit: Int) async throws -> SessionTranscriptResult {
+        transcriptFetchCount[sessionId, default: 0] += 1
+        return transcripts[sessionId] ?? SessionTranscriptResult(sessionId: sessionId, messages: [], hasMore: false)
+    }
+    func fetchUsage(force: Bool) async throws -> UsageSnapshot? { nil }
+    func fetchCatalog(force: Bool) async throws -> HarnessCatalog? { nil }
+    func watchSession(sessionId: String?, limit: Int) async {}
+    func fetchMedia(path: String) async throws -> Data {
+        mediaFetchCount += 1
+        return mediaByPath[path] ?? Data()
+    }
+    func fetchDictationStatus() async -> DictationStatusResponse? { dictation }
+    func transcribeAudio(wavData: Data) async throws -> String { "" }
+    func sendMessage(sessionId: String, message: String, attachments: [ImageAttachment]) async throws -> SendMessageResult {
+        try await base.sendMessage(sessionId: sessionId, message: message, attachments: attachments)
+    }
+    func abortRun(sessionId: String) async throws -> Bool { false }
+    func startSession(_ request: StartSessionRequest) async throws -> StartSessionResponse {
+        try await base.startSession(request)
+    }
+    func organize(actions: [OrganizeAction]) async throws -> OrganizeResponse {
+        try await base.organize(actions: actions)
+    }
+    func archiveSession(sessionId: String, killTmux: Bool) async throws -> ArchiveResponse {
+        try await base.archiveSession(sessionId: sessionId, killTmux: killTmux)
+    }
+    func forkSession(sessionId: String) async throws -> ForkSessionResult {
+        try await base.forkSession(sessionId: sessionId)
+    }
+    func setSessionUnread(sessionId: String, unread: Bool) async throws {}
+    func controlHarness(harness: HarnessGroup, action: HarnessControlAction) async throws -> ControlHarnessResponse {
+        try await base.controlHarness(harness: harness, action: action)
+    }
+    func uploadAttachment(dataUrl: String, filename: String?) async throws -> ImageAttachment {
+        try await base.uploadAttachment(dataUrl: dataUrl, filename: filename)
+    }
+    func testConnection() async throws -> ConnectionTestResult {
+        ConnectionTestResult(ok: true, latencyMs: 5, harnessCount: harnesses.count, message: "ok")
+    }
+    nonisolated func eventStream() -> AsyncStream<SuperHarnessServerEvent> {
+        AsyncStream { _ in }
+    }
 }
