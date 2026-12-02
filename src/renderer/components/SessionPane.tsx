@@ -30,6 +30,8 @@ import { workingToneColor } from '../ui/WorkingOrb';
 import { isBusyDispatchError } from '../utils/queueStorage';
 import {
   captureStreamTurnBaseline,
+  appendStreamDelta,
+  endingStreamParagraph,
   DEFAULT_TRANSCRIPT_LIMIT,
   isTranscriptEquivalent,
   rendererTranscriptCache,
@@ -214,6 +216,7 @@ export const SessionPane: React.FC<Props> = ({
   const messagesRef = useRef<UnifiedMessage[]>([]);
   messagesRef.current = messages;
   const streamBaselineRef = useRef<StreamTurnBaseline | null>(null);
+  const streamingItemIdRef = useRef<string | null>(null);
   const pendingOptimisticRef = useRef<{
     sessionId: string;
     msg: UnifiedMessage;
@@ -360,6 +363,7 @@ export const SessionPane: React.FC<Props> = ({
     setStreamingBlocks([]);
     setIsStreaming(false);
     streamBaselineRef.current = null;
+    streamingItemIdRef.current = null;
     setTasksExpanded(false);
     setLightbox(null);
     stickyBottomRef.current = true;
@@ -504,6 +508,7 @@ export const SessionPane: React.FC<Props> = ({
       if (ev.sessionId !== sessionId) return;
       if (ev.kind === 'start') {
         streamBaselineRef.current = captureStreamTurnBaseline(messagesRef.current);
+        streamingItemIdRef.current = null;
         setIsStreaming(true);
         setStreamError(null);
         setStreamingText('');
@@ -513,13 +518,21 @@ export const SessionPane: React.FC<Props> = ({
           streamBaselineRef.current = captureStreamTurnBaseline(messagesRef.current);
         }
         setIsStreaming(true);
-        setStreamingText((prev) => prev + ev.text);
+        const previousItemId = streamingItemIdRef.current;
+        if (ev.itemId) streamingItemIdRef.current = ev.itemId;
+        setStreamingText((prev) => appendStreamDelta(prev, ev.text!, previousItemId, ev.itemId));
       } else if (ev.kind === 'block' && ev.block) {
         if (!streamBaselineRef.current) {
           streamBaselineRef.current = captureStreamTurnBaseline(messagesRef.current);
         }
         setIsStreaming(true);
-        setStreamingBlocks((prev) => [...prev, ev.block!]);
+        if (ev.block.type === 'text') {
+          const text = ev.block.text;
+          setStreamingText((prev) => endingStreamParagraph(prev) + text);
+        } else {
+          setStreamingBlocks((prev) => [...prev, ev.block!]);
+          setStreamingText(endingStreamParagraph);
+        }
       } else if (ev.kind === 'error' && ev.error) {
         // Attach the error directly to the user message so it stays in the transcript with a `!` indicator
         const attached = markPendingFailed(sessionId, ev.error);
@@ -528,6 +541,7 @@ export const SessionPane: React.FC<Props> = ({
         }
       } else if (ev.kind === 'done') {
         streamBaselineRef.current = null;
+        streamingItemIdRef.current = null;
         setIsStreaming(false);
         setStreamingText('');
         setStreamingBlocks([]);

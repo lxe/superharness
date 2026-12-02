@@ -10,6 +10,7 @@ import {
   getStartableHarnessGroups,
   isHarnessAvailableToStart,
   isHarnessNeedsLogin,
+  preferredClaudeStartHarness,
   resolveMasterHarness,
 } from '../src/shared/harnessAvailability';
 import { MasterEngine } from '../src/main/services/masterEngine';
@@ -44,6 +45,15 @@ function makeDetection(
 }
 
 describe('harnessAvailability helpers', () => {
+  it('chooses headless Claude on hosts without tmux while preserving the attachable mode elsewhere', () => {
+    const claude = makeDetection('claude', {
+      capabilities: { canStartNew: true, canResume: true, canTmuxMirror: false, canControlDaemon: true },
+    });
+    expect(preferredClaudeStartHarness(claude)).toBe('claude-cli');
+    expect(preferredClaudeStartHarness({ ...claude, capabilities: { ...claude.capabilities, canTmuxMirror: true } })).toBe('claude-tmux');
+    expect(isHarnessAvailableToStart(claude)).toBe(true);
+  });
+
   it('renders missing harnesses off without disabling their automatic discovery preference', () => {
     const missing = makeDetection('antigravity', { installed: false, binaryPath: null });
     expect(getHarnessEnableSwitchState(missing)).toEqual({ enabled: true, checked: false, disabled: true });

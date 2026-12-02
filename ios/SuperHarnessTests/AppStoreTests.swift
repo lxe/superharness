@@ -1047,6 +1047,26 @@ final class AppStoreTests: XCTestCase {
         XCTAssertEqual(AppStore.endingStreamParagraph(""), "")
     }
 
+    /// A persisted steer can split a single live turn into multiple assistant messages.
+    func testSteeredTurnDoesNotReplayEarlierAssistantParagraphs() async {
+        let store = AppStore(client: MockSuperHarnessClient(), keychain: InMemoryKeychainStore(), defaults: UserDefaults(suiteName: "sh.tests.stream.\(UUID().uuidString)")!, environment: [:])
+        defer { store.stopEventStream() }
+        let sid = "codex:steered-turn"
+        let user = UnifiedMessage(id: "u1", role: .user, timestamp: 1000, blocks: [.text(text: "go")])
+        store.applyTranscriptUpdate(SessionTranscriptResult(sessionId: sid, messages: [user], totalCount: 1, hasMore: false, liveActivity: LiveActivityState(isWorking: true)))
+        store.applyStreamEvent(StreamEvent(sessionId: sid, runId: "r", kind: .start))
+        store.applyStreamEvent(StreamEvent(sessionId: sid, runId: "r", kind: .delta, text: "First commentary.", itemId: "i1"))
+        let first = UnifiedMessage(id: "a1", role: .assistant, timestamp: 1001, blocks: [.text(text: "First commentary.")])
+        let steer = UnifiedMessage(id: "u2", role: .user, timestamp: 1002, blocks: [.text(text: "change direction")])
+        store.applyTranscriptUpdate(SessionTranscriptResult(sessionId: sid, messages: [user, first, steer], totalCount: 3, hasMore: false, liveActivity: LiveActivityState(isWorking: true)))
+        XCTAssertEqual(store.messages(for: sid).map(\.id), ["u1", "a1", "u2"])
+        store.applyStreamEvent(StreamEvent(sessionId: sid, runId: "r", kind: .delta, text: "Second commentary.", itemId: "i2"))
+        XCTAssertEqual(store.messages(for: sid).last?.blocks, [.text(text: "Second commentary.")])
+        let second = UnifiedMessage(id: "a2", role: .assistant, timestamp: 1003, blocks: [.text(text: "Second commentary.")])
+        store.applyTranscriptUpdate(SessionTranscriptResult(sessionId: sid, messages: [user, first, steer, second], totalCount: 4, hasMore: false, liveActivity: LiveActivityState(isWorking: true)))
+        XCTAssertEqual(store.messages(for: sid).map(\.id), ["u1", "a1", "u2", "a2"])
+    }
+
     /// Two text items with no step between them: only the delta's item id tells them apart.
     func testADeltaFromANewTextItemStartsANewParagraph() async {
         let store = AppStore(client: MockSuperHarnessClient(), keychain: InMemoryKeychainStore(), defaults: UserDefaults(suiteName: "sh.tests.stream.\(UUID().uuidString)")!, environment: [:])

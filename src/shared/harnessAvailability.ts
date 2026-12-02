@@ -25,6 +25,11 @@ export function getHarnessEnableSwitchState(
   };
 }
 
+/** Prefer the attachable Claude terminal when available; otherwise use the CLI directly. */
+export function preferredClaudeStartHarness(detection?: HarnessDetection): 'claude-tmux' | 'claude-cli' {
+  return detection?.capabilities.canTmuxMirror === false ? 'claude-cli' : 'claude-tmux';
+}
+
 /**
  * True when a harness is enabled, installed, capable of starting new threads,
  * and not flagged as logged out.

@@ -150,6 +150,16 @@ export function captureStreamTurnBaseline(messages: UnifiedMessage[]): StreamTur
   return { lastAssistantId, lastAssistantBlockCount };
 }
 
+/** A Codex item boundary (or a tool step) must end the streaming paragraph. */
+export function endingStreamParagraph(text: string): string {
+  return !text || text.endsWith('\n\n') ? text : `${text}\n\n`;
+}
+
+export function appendStreamDelta(text: string, delta: string, previousItemId: string | null, itemId?: string): string {
+  const startsNewItem = Boolean(itemId && previousItemId && itemId !== previousItemId);
+  return (startsNewItem ? endingStreamParagraph(text) : text) + delta;
+}
+
 /**
  * Prevents live IPC stream previews from doubling up with persisted transcript
  * messages that LiveSyncService has already pushed for the active turn.
@@ -160,20 +170,27 @@ export function resolveVisibleStreamingOverlay(
   streamingBlocks: UnifiedBlock[],
   streamingText: string
 ): { showBlocks: UnifiedBlock[]; showText: string } {
-  const lastMsg = messages.length > 0 ? messages[messages.length - 1] : null;
-  const persistedActiveAssistant =
-    lastMsg?.role === 'assistant' &&
-    (!baseline ||
-      lastMsg.id !== baseline.lastAssistantId ||
-      lastMsg.blocks.length > baseline.lastAssistantBlockCount);
+  // Steering adds a user message without ending the native turn. That splits the persisted
+  // assistant into multiple messages, but the live buffer still belongs to the entire turn.
+  // Reconcile against every block written since the start, not just the last assistant.
+  const baselineIndex = baseline?.lastAssistantId
+    ? messages.findIndex((m) => m.id === baseline.lastAssistantId)
+    : -1;
+  const activeBlocks = baseline
+    ? messages.slice(Math.max(0, baselineIndex)).flatMap((m, i) =>
+        m.role !== 'assistant' ? [] : baselineIndex >= 0 && i === 0
+          ? m.blocks.slice(baseline.lastAssistantBlockCount)
+          : m.blocks
+      )
+    : messages.at(-1)?.role === 'assistant' ? messages.at(-1)!.blocks : [];
 
-  if (!persistedActiveAssistant || !lastMsg) {
+  if (!activeBlocks.length) {
     return { showBlocks: streamingBlocks, showText: streamingText.trim() };
   }
 
   const normalizeWs = (s: string) => s.replace(/\s+/g, ' ').trim();
   const persistedNorm = normalizeWs(
-    lastMsg.blocks
+    activeBlocks
       .filter((b): b is Extract<UnifiedBlock, { type: 'text' }> => b.type === 'text')
       .map((b) => b.text)
       .join('\n\n')
@@ -184,13 +201,20 @@ export function resolveVisibleStreamingOverlay(
     return { showBlocks: [], showText: '' };
   }
 
+  let matchedThrough = 0;
   const remainingChunks = trimmedStream
     .split(/\n{2,}/)
     .map((c) => c.trim())
     .filter((chunk) => {
       if (!chunk) return false;
       const norm = normalizeWs(chunk);
-      return norm.length > 0 && !persistedNorm.includes(norm);
+      if (!norm) return false;
+      // Consume matches in order: identical text in a genuinely new item should not be
+      // hidden just because an earlier item contained the same words.
+      const match = persistedNorm.indexOf(norm, matchedThrough);
+      if (match < 0) return true;
+      matchedThrough = match + norm.length;
+      return false;
     });
 
   return {

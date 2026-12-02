@@ -14,7 +14,7 @@ import type {
   UsageSnapshot,
 } from '../shared/types';
 import { DraftSessionPane, type DraftConversation } from './components/DraftSessionPane';
-import { getStartableHarnessGroups } from '../shared/harnessAvailability';
+import { getStartableHarnessGroups, preferredClaudeStartHarness } from '../shared/harnessAvailability';
 import { FilePreviewDrawer, type PreviewTarget } from './components/FilePreviewDrawer';
 import { SessionPane } from './components/SessionPane';
 import { EMPTY_DRAFT, getComposerDraft, setComposerDraft } from './utils/composerDraftStore';
@@ -54,9 +54,7 @@ function loadStoredDraftConversations(): DraftConversation[] {
       .filter(
         (d): d is DraftConversation =>
           Boolean(d && typeof d === 'object' && typeof d.id === 'string' && typeof d.prompt === 'string')
-      )
-      // New Claude sessions always run in tmux; upgrade drafts saved with the old headless CLI mode.
-      .map((d) => (d.harness === 'claude-cli' ? { ...d, harness: 'claude-tmux' as const } : d));
+      );
   } catch {
     return [];
   }
@@ -393,7 +391,7 @@ export const App: React.FC = () => {
       );
       const startableSet = new Set(startableGroups);
       const groupToStartHarness = (g: HarnessGroup): StartSessionRequest['harness'] =>
-        g === 'claude' ? 'claude-tmux' : g;
+        g === 'claude' ? preferredClaudeStartHarness(harnesses.find((h) => h.id === 'claude')) : g;
       const requestedGroup: HarnessGroup | null =
         f === 'antigravity'
           ? 'antigravity'

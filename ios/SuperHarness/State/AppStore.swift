@@ -2558,14 +2558,22 @@ public final class AppStore {
         streamingBlocks: [UnifiedBlock],
         streamingText: String
     ) -> VisibleStreamingOverlay {
-        let lastMsg = messages.last
-        let persistedActiveAssistant: Bool = {
-            guard let lastMsg, lastMsg.role == .assistant else { return false }
-            guard let baseline else { return true }
-            return lastMsg.id != baseline.lastAssistantId || lastMsg.blocks.count > baseline.lastAssistantBlockCount
+        // A steer can insert a user message midway through a native turn. The stream still
+        // contains the earlier assistant content, so reconcile all assistant blocks since the
+        // stream baseline, including those before the steer.
+        let activeBlocks: [UnifiedBlock] = {
+            guard let baseline else {
+                return messages.last?.role == .assistant ? messages.last?.blocks ?? [] : []
+            }
+            let baselineIndex = baseline.lastAssistantId.flatMap { id in messages.firstIndex { $0.id == id } }
+            return messages.enumerated().flatMap { index, message -> [UnifiedBlock] in
+                guard message.role == .assistant, index >= (baselineIndex ?? 0) else { return [] }
+                if index == baselineIndex { return Array(message.blocks.dropFirst(baseline.lastAssistantBlockCount)) }
+                return message.blocks
+            }
         }()
 
-        if !persistedActiveAssistant || lastMsg == nil {
+        if activeBlocks.isEmpty {
             return VisibleStreamingOverlay(
                 showBlocks: streamingBlocks,
                 showText: streamingText.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -2579,7 +2587,7 @@ public final class AppStore {
                 .joined(separator: " ")
         }
 
-        let persistedText = lastMsg!.blocks.compactMap { block -> String? in
+        let persistedText = activeBlocks.compactMap { block -> String? in
             if case .text(let t) = block { return t }
             return nil
         }.joined(separator: "\n\n")
@@ -2593,12 +2601,16 @@ public final class AppStore {
         // Split on paragraph breaks (2+ newlines) and drop any chunk already persisted.
         let rawChunks = trimmedStream.replacingOccurrences(of: "\r\n", with: "\n")
             .components(separatedBy: "\n\n")
+        var matchedThrough = persistedNorm.startIndex
         let remainingChunks = rawChunks
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { chunk in
                 guard !chunk.isEmpty else { return false }
                 let norm = normalizeWs(chunk)
-                return !norm.isEmpty && !persistedNorm.contains(norm)
+                guard !norm.isEmpty else { return false }
+                guard let match = persistedNorm.range(of: norm, range: matchedThrough..<persistedNorm.endIndex) else { return true }
+                matchedThrough = match.upperBound
+                return false
             }
 
         return VisibleStreamingOverlay(

@@ -987,6 +987,7 @@ export async function detectClaude(
   showArchived: boolean
 ): Promise<{ detection: HarnessDetection; sessions: UnifiedSession[] }> {
   const binPath = await whichBinary('claude');
+  const tmuxBin = await whichBinary('tmux');
   cachedClaudeVersion = await getBinaryVersionCached(binPath);
 
   const claudeProcs = processes.filter(
@@ -1384,7 +1385,7 @@ export async function detectClaude(
     capabilities: {
       canStartNew: Boolean(binPath),
       canResume: Boolean(binPath),
-      canTmuxMirror: true,
+      canTmuxMirror: Boolean(tmuxBin),
       canControlDaemon: Boolean(binPath),
     },
     notes: `${liveTmuxSessions.filter((s) => s.harness === 'claude-tmux').length} live tmux sessions (${remoteActiveCount} remote-control), ${desktopSessions.length} Desktop sessions`,

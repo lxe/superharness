@@ -25,6 +25,7 @@ import type {
 import {
   getNeedsLoginHarnesses,
   getStartableHarnessGroups,
+  preferredClaudeStartHarness,
 } from '../../shared/harnessAvailability';
 import { Badge, Button, IconButton, MenuDivider, MenuFilter, MenuList, PopoverSurface, WorkingOrb } from '../ui';
 import { mediaUrlForPath } from '../utils/format';
@@ -204,8 +205,13 @@ export const DraftSessionPane: React.FC<Props> = ({
 
   const visibleHarnessOptions = useMemo(() => {
     if (!startableHarnessSet) return DRAFT_HARNESS_OPTIONS;
-    return DRAFT_HARNESS_OPTIONS.filter((opt) => startableHarnessSet.has(opt.group));
-  }, [startableHarnessSet]);
+    const claudeHarness = preferredClaudeStartHarness(harnesses?.find((h) => h.id === 'claude'));
+    return DRAFT_HARNESS_OPTIONS.filter((opt) => startableHarnessSet.has(opt.group)).map((opt) =>
+      opt.group === 'claude' && claudeHarness === 'claude-cli'
+        ? { ...opt, startHarness: claudeHarness, caption: 'Claude Code · CLI' }
+        : opt
+    );
+  }, [startableHarnessSet, harnesses]);
 
   const visibleAcpAgents = useMemo(() => {
     if (acpAgents.length === 0) return [];
@@ -233,7 +239,12 @@ export const DraftSessionPane: React.FC<Props> = ({
       }
       return;
     }
-    if (!visibleHarnessOptions.some((opt) => opt.group === selectedGroup)) {
+    const selectedOption = visibleHarnessOptions.find((opt) => opt.group === selectedGroup);
+    if (selectedGroup === 'claude' && selectedOption && draft.harness !== selectedOption.startHarness) {
+      onUpdateDraft({ harness: selectedOption.startHarness });
+      return;
+    }
+    if (!selectedOption) {
       if (visibleHarnessOptions[0]) {
         onUpdateDraft({ harness: visibleHarnessOptions[0].startHarness, agent: undefined, model: '', reasoningEffort: '' });
       } else if (visibleAcpAgents[0]) {
@@ -242,7 +253,7 @@ export const DraftSessionPane: React.FC<Props> = ({
         onUpdateDraft({ harness: null, agent: undefined, model: '', reasoningEffort: '' });
       }
     }
-  }, [harnesses, selectedGroup, draft.agent, visibleHarnessOptions, visibleAcpAgents, onUpdateDraft]);
+  }, [harnesses, selectedGroup, draft.harness, draft.agent, visibleHarnessOptions, visibleAcpAgents, onUpdateDraft]);
 
   const handleOpenLogin = async (group: HarnessGroup) => {
     setOpeningLoginFor(group);
