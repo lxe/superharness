@@ -126,6 +126,11 @@ public struct SessionDetailView: View {
             minMessages: Self.minRenderedMessages
         )
         let hasBufferedEarlier = visibleMessages.count < messages.count
+        let showLoadEarlier = Self.shouldShowLoadEarlier(
+            loadedMessageCount: messages.count,
+            visibleMessageCount: visibleMessages.count,
+            transcriptHasMore: transcript?.hasMore == true
+        )
         let isLoadingInitialTranscript = (transcript == nil && messages.isEmpty)
         let liveActivity = transcript?.liveActivity
         let isBusy = store.isSessionBusy(session.id)
@@ -181,7 +186,7 @@ public struct SessionDetailView: View {
                         VStack(alignment: .leading, spacing: store.chatMetrics.messageGap) {
                             Color.clear.frame(height: 8)
 
-                            if hasBufferedEarlier || transcript?.hasMore == true {
+                            if showLoadEarlier {
                                 loadEarlierButton(
                                     hasBufferedEarlier: hasBufferedEarlier,
                                     topAnchorId: visibleMessages.first?.id
@@ -1055,6 +1060,18 @@ public struct SessionDetailView: View {
         }
         if keepCount >= messages.count { return messages }
         return Array(messages.suffix(keepCount))
+    }
+
+    /// The history affordance only makes sense once the thread has at least one message.
+    /// In particular, an empty thread must never show it even if a transcript snapshot
+    /// reports `hasMore` while the initial watch/load is settling.
+    nonisolated static func shouldShowLoadEarlier(
+        loadedMessageCount: Int,
+        visibleMessageCount: Int,
+        transcriptHasMore: Bool
+    ) -> Bool {
+        guard loadedMessageCount > 0 else { return false }
+        return visibleMessageCount < loadedMessageCount || transcriptHasMore
     }
 
     private func loadEarlierButton(hasBufferedEarlier: Bool, topAnchorId: String?) -> some View {

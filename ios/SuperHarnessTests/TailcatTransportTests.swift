@@ -478,6 +478,39 @@ final class TailcatTransportTests: XCTestCase {
         #endif
     }
 
+    func testLoadEarlierButtonRequiresAtLeastOneMessage() {
+        // A new thread can receive a transcript snapshot with hasMore set while its initial
+        // watch/load settles. There is no history to reveal until a message actually exists.
+        XCTAssertFalse(SessionDetailView.shouldShowLoadEarlier(
+            loadedMessageCount: 0,
+            visibleMessageCount: 0,
+            transcriptHasMore: false
+        ))
+        XCTAssertFalse(SessionDetailView.shouldShowLoadEarlier(
+            loadedMessageCount: 0,
+            visibleMessageCount: 0,
+            transcriptHasMore: true
+        ))
+
+        // Once messages exist, keep both history paths: revealing the buffered tail window and
+        // fetching older pages from the host.
+        XCTAssertTrue(SessionDetailView.shouldShowLoadEarlier(
+            loadedMessageCount: 15,
+            visibleMessageCount: 6,
+            transcriptHasMore: false
+        ))
+        XCTAssertTrue(SessionDetailView.shouldShowLoadEarlier(
+            loadedMessageCount: 15,
+            visibleMessageCount: 15,
+            transcriptHasMore: true
+        ))
+        XCTAssertFalse(SessionDetailView.shouldShowLoadEarlier(
+            loadedMessageCount: 15,
+            visibleMessageCount: 15,
+            transcriptHasMore: false
+        ))
+    }
+
     func testPreservedOffsetYAfterPrependKeepsExistingMessagesInPlace() {
         // Normal scrollable thread: sitting near top (offsetY=12), content grows from 2000 -> 5200 (+3200)
         let kept = SessionDetailView.preservedOffsetYAfterPrepend(
