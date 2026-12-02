@@ -291,6 +291,9 @@ export const SettingsModal: React.FC<Props> = ({
           : `Error: ${res.error || 'failed'}`
       );
       onRefresh();
+    } catch (err) {
+      setActionMsg(`Error: ${err instanceof Error ? err.message : String(err)}`);
+      onRefresh();
     } finally {
       setBusyHarness(null);
     }
@@ -1026,6 +1029,12 @@ export const SettingsModal: React.FC<Props> = ({
                                   label={`Remote control for ${displayName}`}
                                   onChange={(next) => void handleControl(h.id, next ? 'start_remote' : 'stop_remote')}
                                 />
+                                {busyHarness === `${h.id}:start_remote` || busyHarness === `${h.id}:stop_remote`
+                                  ? <span>Updating…</span>
+                                  : h.remoteControlStatus === 'connecting' ? <span>Connecting…</span>
+                                  : h.remoteControlStatus === 'errored' ? <span className="text-status-danger">Connection error</span>
+                                  : h.remoteControlStatus === 'connected' ? <span className="text-emerald-400">Connected</span>
+                                  : null}
                               </label>
                             )
                           )}

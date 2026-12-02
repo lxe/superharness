@@ -372,7 +372,7 @@ export class CodexAppServerClient {
 
   private request(
     method: string,
-    params: Record<string, unknown>,
+    params: Record<string, unknown> | undefined,
     timeoutMs = 20_000
   ): Promise<Record<string, unknown>> {
     return new Promise((resolve, reject) => {
@@ -391,6 +391,15 @@ export class CodexAppServerClient {
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
+  }
+
+  async readRemoteControlStatus(): Promise<'disabled' | 'connecting' | 'connected' | 'errored' | undefined> {
+    await this.ensureConnected();
+    const { status } = await this.request('remoteControl/status/read', undefined, 3000);
+    if (status === 'disabled' || status === 'connecting' || status === 'connected' || status === 'errored') {
+      return status;
+    }
+    return undefined;
   }
 
   async ensureConnected(): Promise<void> {
@@ -878,6 +887,64 @@ export class CodexAppServerClient {
     return data
       .map((raw) => mapCodexQueuedSubmission(raw))
       .filter((q): q is QueuedMessageItem => q !== null);
+  }
+
+  async queueDelete(nativeThreadId: string, queuedSubmissionId: string): Promise<boolean> {
+    await this.ensureConnected();
+    const res = await this.request('thread/queue/delete', { threadId: nativeThreadId, queuedSubmissionId });
+    return res.deleted === true;
+  }
+
+  /** Submit the existing queue entry by ID, preserving its native input and metadata. */
+  async queueStart(nativeThreadId: string, queuedSubmissionId: string): Promise<void> {
+    await this.ensureConnected();
+    await this.request('thread/queue/start', { threadId: nativeThreadId, queuedSubmissionId });
+  }
+
+  /** Prefer the daemon's native queue submission operation; older servers may reject it mid-turn. */
+  async queueSendNow(nativeThreadId: string, queuedSubmissionId: string): Promise<void> {
+    try {
+      await this.queueStart(nativeThreadId, queuedSubmissionId);
+      return;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      // An ambiguous timeout/disconnect must not cause a second delivery attempt.
+      if (!/active turn|turn (?:is )?(?:already )?(?:running|in progress)|core declined to start queued user message/i.test(message)) throw err;
+    }
+
+    const expectedTurnId = await this.findActiveTurnId(nativeThreadId);
+    if (!expectedTurnId) {
+      await this.queueStart(nativeThreadId, queuedSubmissionId);
+      return;
+    }
+    // Take the original input from app-server, not the lossy display text. Claim it by
+    // deleting that exact queue id before steering, so a concurrent dequeue can't duplicate it.
+    let cursor: string | undefined;
+    let submission: Record<string, unknown> | undefined;
+    do {
+      const page = await this.request('thread/queue/list', { threadId: nativeThreadId, ...(cursor ? { cursor } : {}) });
+      const data = Array.isArray(page.data) ? page.data : [];
+      submission = data.find((item) => item && typeof item === 'object' && item.id === queuedSubmissionId);
+      cursor = typeof page.nextCursor === 'string' && page.nextCursor !== cursor ? page.nextCursor : undefined;
+    } while (!submission && cursor);
+    if (!submission || !Array.isArray(submission.input) || typeof submission.clientUserMessageId !== 'string') {
+      throw new Error('This message is no longer in the Codex queue.');
+    }
+    const input = submission.input;
+    const clientUserMessageId = submission.clientUserMessageId;
+    const metadata = submission.responsesapiClientMetadata;
+    if (!(await this.queueDelete(nativeThreadId, queuedSubmissionId))) throw new Error('This message is no longer in the Codex queue.');
+    try {
+      await this.request('turn/steer', { threadId: nativeThreadId, expectedTurnId, input, clientUserMessageId, ...(metadata ? { responsesapiClientMetadata: metadata } : {}) });
+    } catch (err) {
+      // Preserve the original payload if the turn ended or the steer was rejected.
+      try {
+        await this.request('thread/queue/add', { threadId: nativeThreadId, input, clientUserMessageId, ...(metadata ? { responsesapiClientMetadata: metadata } : {}) });
+      } catch (restoreErr) {
+        throw new Error(`Could not steer or restore the queued message: ${String(restoreErr)}`);
+      }
+      throw new Error(`Could not steer this turn; the message was restored to the queue. ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   /** Active turn discovery: own run, observed foreign turn, turns/list, then thread/read. */

@@ -13,6 +13,20 @@ function session(status: UnifiedSession['status']): UnifiedSession {
 }
 
 describe('a steer never stops a running turn', () => {
+  it('can remove a dispatcher-held message without dispatching it', async () => {
+    const state = { s: session('running') };
+    const driver = { sendMessage: vi.fn(async () => ({ ok: false, holdUntilIdle: true })) };
+    const d = new HarnessDispatcher({ getSession: () => state.s, getDriver: () => driver } as never, {} as never, () => {}, () => {});
+    const queued = await d.sendToSession('muse:a', 'held prompt', undefined, { force: true });
+    expect(d.getHeldMessages('muse:a')).toHaveLength(1);
+    expect(await d.manageQueuedMessage('muse:a', queued.runId!, 'remove')).toEqual({ ok: true });
+    expect(d.getHeldMessages('muse:a')).toEqual([]);
+    state.s = session('idle');
+    await d.flushHeld();
+    await d.flushHeld();
+    expect(driver.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
   it('holds a message the harness cannot take mid-turn and sends it once the turn ends', async () => {
     const state = { s: session('running') };
     const calls: Array<{ force?: boolean }> = [];

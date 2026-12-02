@@ -188,7 +188,7 @@ describe('Persistent Superharness queue storage', () => {
     );
 
     expect(paneSrc).toContain(
-      'void dispatchMessageNow(item.text, item.attachments ?? [], { force: true });'
+      'await dispatchMessageNow(item.text, item.attachments ?? [], { force: true });'
     );
     expect(paneSrc).toContain('if (!opts?.force && isBusyDispatchError(errText))');
     expect(acpSrc).toContain('if (isExternalAntigravityTurnActive(transcriptPath))');

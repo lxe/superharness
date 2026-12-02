@@ -1495,6 +1495,16 @@ function registerIpcHandlers(): void {
     }
   );
 
+  handle('sh:manage-queued-message', async (_ev, sessionId: string, id: string, action: 'send' | 'remove') => {
+    if (action !== 'send' && action !== 'remove') return { ok: false, error: 'Invalid queue action.' };
+    const res = await dispatcher.manageQueuedMessage(sessionId, id, action);
+    registry.noteActivity(sessionId);
+    registry.invalidateTranscriptCache(sessionId);
+    liveSyncRef?.notifyExternalActivity(sessionId);
+    if (res.ok && action === 'send' && !res.queued) markSessionDispatched(sessionId);
+    return res;
+  });
+
   handle('sh:abort', async (_ev, sessionId: string) => {
     console.log(`[abort] session=${sessionId} from=desktop-window`);
     if (sessionId === 'master:root') {

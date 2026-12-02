@@ -24,6 +24,24 @@ const MAX_PREVIEW_BYTES = 512 * 1024;
 
 let cachedApps: DetectedSystemApps | null = null;
 
+const ITERM_BUNDLE_ID = 'com.googlecode.iterm2';
+const MAC_TERMINAL_BUNDLE_ID = 'com.apple.Terminal';
+const macTerminalTemplate = (bundle: string) => `open -b ${bundle} {cwd}`;
+
+export function findITermApp(home = os.homedir(), exists = fs.existsSync): string | undefined {
+  return ['/Applications', path.join(home, 'Applications')]
+    .flatMap((dir) => ['iTerm.app', 'iTerm2.app'].map((name) => path.join(dir, name)))
+    .find((candidate) => exists(candidate));
+}
+
+export function resolveMacTerminalBundle(configured: string | undefined, itermInstalled: boolean): string | null {
+  const template = configured?.trim();
+  if (template === macTerminalTemplate(ITERM_BUNDLE_ID)) return ITERM_BUNDLE_ID;
+  if (template === macTerminalTemplate(MAC_TERMINAL_BUNDLE_ID)) return MAC_TERMINAL_BUNDLE_ID;
+  if (template) return null; // Explicitly configured third-party command.
+  return itermInstalled ? ITERM_BUNDLE_ID : MAC_TERMINAL_BUNDLE_ID;
+}
+
 export async function detectSystemApps(): Promise<DetectedSystemApps> {
   if (cachedApps) return cachedApps;
 
@@ -77,6 +95,12 @@ export async function detectSystemApps(): Promise<DetectedSystemApps> {
     resolveList(fmCandidates),
     resolveList(termCandidates),
   ]);
+
+  if (process.platform === 'darwin') {
+    terminals.unshift({ id: 'terminal-app', label: 'Terminal.app', command: macTerminalTemplate(MAC_TERMINAL_BUNDLE_ID), binaryPath: '/System/Applications/Utilities/Terminal.app' });
+    const iterm = findITermApp();
+    if (iterm) terminals.unshift({ id: 'iterm2', label: 'iTerm2', command: macTerminalTemplate(ITERM_BUNDLE_ID), binaryPath: iterm });
+  }
 
   cachedApps = { editors, fileManagers, terminals };
   return cachedApps;
@@ -288,13 +312,8 @@ export async function openPathWithApp(
       // If user chose a terminal editor (nvim/hx/vim), launch inside their default terminal!
       const firstBin = tpl.trim().split(/\s+/)[0];
       if (['nvim', 'vim', 'hx', 'helix', 'nano'].includes(firstBin)) {
-        const termTpl =
-          apps.terminalCommand?.trim() ||
-          detected.terminals[0]?.command ||
-          'kitty --directory {cwd}';
-        const termArgv = splitCommandArgs(termTpl, { cwd: dirForTarget, path: dirForTarget });
         const edArgv = splitCommandArgs(tpl, { path: targetPath, line: lineStr, cwd: dirForTarget });
-        spawnDetached([...termArgv, '-e', ...edArgv], dirForTarget);
+        await launchTerminalWithCommand(edArgv, dirForTarget, apps);
       } else {
         const argv = splitCommandArgs(tpl, {
           path: targetPath,
@@ -320,15 +339,7 @@ export async function openPathWithApp(
     }
 
     if (effectiveMode === 'terminal') {
-      const tpl =
-        apps.terminalCommand?.trim() ||
-        detected.terminals[0]?.command ||
-        'kitty --directory {cwd}';
-      const argv = splitCommandArgs(tpl, { cwd: dirForTarget, path: dirForTarget });
-      if (opts?.tmuxSession) {
-        argv.push('-e', 'tmux', 'attach-session', '-t', opts.tmuxSession);
-      }
-      spawnDetached(argv, dirForTarget);
+      await launchTerminalWithCommand(opts?.tmuxSession ? ['tmux', 'attach-session', '-t', opts.tmuxSession] : [], dirForTarget, apps);
       return { ok: true, action: 'launched' };
     }
 
@@ -343,6 +354,19 @@ export async function openPathWithApp(
 
 function shSingleQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+/** Run inside the user's interactive login shell so login/session commands see their real environment. */
+export function interactiveTerminalArgv(shell: string, cwd: string, cmdArgv: string[]): string[] {
+  if (!cmdArgv.length) return [shell, '-il'];
+  // Keep the terminal useful after the harness exits, rather than leaving a completed .command tab.
+  const command = `cd ${shSingleQuote(cwd)} && ${cmdArgv.map(shSingleQuote).join(' ')}; exec ${shSingleQuote(shell)} -i`;
+  return [shell, '-ilc', command];
+}
+
+function localInteractiveShell(): string {
+  const configuredShell = process.env.SHELL || os.userInfo().shell;
+  return configuredShell && fs.existsSync(configuredShell) ? configuredShell : process.platform === 'darwin' ? '/bin/zsh' : '/bin/sh';
 }
 
 function findDesktopExecBinary(desktopNames: string[]): string | null {
@@ -466,15 +490,15 @@ async function launchTerminalWithCommand(
   const safeCwd = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
   const configured = apps.terminalCommand?.trim();
 
-  // macOS: unless the user configured a custom terminal command, open a temporary `.command`
-  // script via `open` so macOS launches their default terminal (Terminal.app, iTerm2, Ghostty,
-  // Warp, etc.) with zero TCC Automation permission prompts.
-  if (process.platform === 'darwin' && !configured) {
+  // macOS: explicitly target iTerm2 when present. Opening a .command file with the
+  // selected app avoids AppleScript/TCC prompts and does not rely on file associations.
+  const macBundle = process.platform === 'darwin' ? resolveMacTerminalBundle(configured, Boolean(findITermApp())) : null;
+  if (macBundle) {
     const scriptPath = path.join(
       os.tmpdir(),
       `super-harness-term-${crypto.randomBytes(6).toString('hex')}.command`
     );
-    const quotedCmd = cmdArgv.map(shSingleQuote).join(' ');
+    const quotedCmd = interactiveTerminalArgv(localInteractiveShell(), safeCwd, cmdArgv).map(shSingleQuote).join(' ');
     const script = [
       '#!/bin/sh',
       'export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"',
@@ -484,8 +508,13 @@ async function launchTerminalWithCommand(
       '',
     ].join('\n');
     fs.writeFileSync(scriptPath, script, { mode: 0o700 });
-    spawnDetached(['open', scriptPath], safeCwd);
-    return 'Default Terminal';
+    try {
+      await execFileAsync('open', ['-b', macBundle, scriptPath], { cwd: safeCwd, timeout: 5000 });
+    } catch (err) {
+      try { fs.unlinkSync(scriptPath); } catch {}
+      throw err;
+    }
+    return macBundle === ITERM_BUNDLE_ID ? 'iTerm2' : 'Terminal.app';
   }
 
   // Windows: prefer Windows Terminal (`wt.exe`) if available, otherwise fall back to `cmd.exe`.
@@ -509,20 +538,22 @@ async function launchTerminalWithCommand(
     'kitty --directory {cwd}';
   const argv = splitCommandArgs(tpl, { cwd: safeCwd, path: safeCwd });
   const firstBin = path.basename(argv[0] || '');
-  if (firstBin === 'kitty') {
-    argv.push(...cmdArgv);
-  } else if (firstBin === 'wezterm' || firstBin === 'gnome-terminal') {
-    argv.push('--', ...cmdArgv);
-  } else {
-    argv.push('-e', ...cmdArgv);
+  if (cmdArgv.length > 0) {
+    const interactiveArgs = process.platform === 'win32' ? cmdArgv : interactiveTerminalArgv(localInteractiveShell(), safeCwd, cmdArgv);
+    if (firstBin === 'kitty') {
+      argv.push(...interactiveArgs);
+    } else if (firstBin === 'wezterm' || firstBin === 'gnome-terminal') {
+      argv.push('--', ...interactiveArgs);
+    } else {
+      argv.push('-e', ...interactiveArgs);
+    }
   }
   spawnDetached(argv, safeCwd);
   return firstBin || 'terminal';
 }
 
 /**
- * Opens the user's default terminal and runs the given harness CLI directly so they can
- * complete interactive sign-in / OAuth onboarding in one click.
+ * Opens the preferred terminal and runs the harness inside the interactive login shell.
  */
 export async function openHarnessLoginTerminal(
   harness: HarnessGroup,

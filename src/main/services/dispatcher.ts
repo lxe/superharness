@@ -245,14 +245,18 @@ export class HarnessDispatcher {
       idleChecks: 0,
     };
     this.held.push(item);
+    this.ensureHoldTimer();
+    this.onHeldChanged?.(sessionId);
+    return item;
+  }
+
+  private ensureHoldTimer(): void {
     if (!this.holdTimer) {
       this.holdTimer = setInterval(() => {
         this.flushHeld().catch((err) => console.error('[dispatcher] flushHeld failed:', err));
       }, HarnessDispatcher.holdPollMs);
       this.holdTimer.unref?.();
     }
-    this.onHeldChanged?.(sessionId);
-    return item;
   }
 
   /** Sends held messages whose session has been idle for two checks in a row, oldest first. */
@@ -388,6 +392,37 @@ export class HarnessDispatcher {
       return { ...res, queued: true };
     }
     return res;
+  }
+
+  async manageQueuedMessage(sessionId: string, id: string, action: 'send' | 'remove'): Promise<SendMessageResult> {
+    const session = this.registry.getSession(sessionId);
+    if (!session || session.harnessGroup === 'master') return { ok: false, error: 'Session is unavailable.' };
+
+    // Dispatcher-managed messages are not held in the renderer's persistent queue.
+    if (id.startsWith('sh-held-')) {
+      const index = this.held.findIndex((item) => item.sessionId === sessionId && item.id === id);
+      if (index === -1) return { ok: false, error: 'This message is no longer queued.' };
+      const [item] = this.held.splice(index, 1);
+      this.onHeldChanged?.(sessionId);
+      if (action === 'remove') return { ok: true };
+      try {
+        const result = await this.sendToSession(sessionId, item.prompt, item.attachments, { force: true });
+        if (result.ok) return result;
+        this.held.push(item);
+        this.ensureHoldTimer();
+        this.onHeldChanged?.(sessionId);
+        return result;
+      } catch (err) {
+        this.held.push(item);
+        this.ensureHoldTimer();
+        this.onHeldChanged?.(sessionId);
+        return { ok: false, error: String(err) };
+      }
+    }
+
+    const driver = this.registry.getDriver(session.harnessGroup);
+    if (!driver?.manageQueuedMessage) return { ok: false, error: 'This harness does not support native queue actions.' };
+    return driver.manageQueuedMessage(session, id, action, this.createContext());
   }
 
   async startNewSession(req: StartSessionRequest): Promise<{

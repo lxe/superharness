@@ -119,6 +119,17 @@ async function startFakeCodexDaemon(
 }
 
 describe('inspectCodexRolloutActivity (no 48KB cliff or tool-output false terminals)', () => {
+  it('does not mark an empty thread with a recent settings update as running', () => {
+    const rollout = path.join(makeTempDir(), 'metadata-only.jsonl');
+    fs.writeFileSync(rollout, [
+      JSON.stringify({ type: 'session_meta', payload: { originator: 'super-harness' } }),
+      JSON.stringify({ type: 'event_msg', payload: { type: 'thread_settings_applied' } }),
+    ].join('\n') + '\n');
+    const activity = inspectCodexRolloutActivity(rollout, true, fs.statSync(rollout).mtimeMs + 100);
+    expect(activity.working).toBe(false);
+    expect(activity.activeTurnId).toBeUndefined();
+  });
+
   it('keeps working=true when task_started is >150KB behind EOF during a long tool-heavy turn', () => {
     const dir = makeTempDir();
     const rollout = path.join(dir, 'rollout.jsonl');

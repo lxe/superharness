@@ -201,7 +201,7 @@ export const FilePreviewDrawer: React.FC<Props> = ({
             <FolderOpen className="w-3.5 h-3.5" />
           </IconButton>
           <IconButton
-            label="Open in Default Terminal"
+            label="Open in Terminal"
             onClick={() =>
               onLaunchExternal(data?.isDirectory ? target.path : parentDir, 'terminal')
             }

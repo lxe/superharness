@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   buildCodexServerRequestResponse,
   CodexAppServerClient,
@@ -6,6 +6,17 @@ import {
   mapCodexQueuedSubmission,
   WsFrameDecoder,
 } from '../src/main/services/codexAppServerClient';
+
+it('reads live remote-control status instead of relying on enrollment metadata', async () => {
+  const client = new CodexAppServerClient('/tmp/nonexistent.sock');
+  vi.spyOn(client, 'ensureConnected').mockResolvedValue(undefined);
+  const rpc = vi.spyOn(client as unknown as { request: () => Promise<unknown> }, 'request');
+  for (const status of ['disabled', 'connecting', 'connected', 'errored']) {
+    rpc.mockResolvedValue({ status });
+    expect(await client.readRemoteControlStatus()).toBe(status);
+  }
+  expect(rpc).toHaveBeenCalledWith('remoteControl/status/read', undefined, 3000);
+});
 
 describe('WsFrameDecoder', () => {
   it('decodes fragmented and coalesced frames', () => {

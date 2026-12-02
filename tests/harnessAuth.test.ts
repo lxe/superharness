@@ -145,12 +145,12 @@ describe('detectHarnessAuth', () => {
         hasKeychainEntry: () => false,
       });
 
-      // All logged out initially
+      // Harnesses with a login prerequisite are logged out initially; Pi has no such prerequisite.
       expect(detectHarnessAuth('antigravity', mk('agy'))?.loggedIn).toBe(false);
       expect(detectHarnessAuth('antigravity', mk('agy'))?.loginCommand).toBe('agy');
       expect(detectHarnessAuth('muse', mk('muse'))?.loggedIn).toBe(false);
       expect(detectHarnessAuth('grok', mk('grok'))?.loggedIn).toBe(false);
-      expect(detectHarnessAuth('pi', mk('pi'))?.loggedIn).toBe(false);
+      expect(detectHarnessAuth('pi', mk('pi'))).toBeUndefined();
       expect(detectHarnessAuth('opencode', mk('opencode'))?.loggedIn).toBe(false);
 
       // Antigravity onboarding pbtxt
@@ -174,14 +174,14 @@ describe('detectHarnessAuth', () => {
       );
       expect(detectHarnessAuth('grok', mk('grok'))?.loggedIn).toBe(true);
 
-      // Pi: empty auth.json alone is still logged out, custom models.json providers counts as logged in
+      // Pi's provider configuration is not a harness-level login gate.
       writeFile(path.join(home, '.pi', 'agent', 'auth.json'), '{}');
-      expect(detectHarnessAuth('pi', mk('pi'))?.loggedIn).toBe(false);
+      expect(detectHarnessAuth('pi', mk('pi'))).toBeUndefined();
       writeFile(
         path.join(home, '.pi', 'agent', 'models.json'),
         JSON.stringify({ providers: { localVllm: { baseUrl: 'http://localhost:8000' } } })
       );
-      expect(detectHarnessAuth('pi', mk('pi'))?.loggedIn).toBe(true);
+      expect(detectHarnessAuth('pi', mk('pi'))).toBeUndefined();
 
       // OpenCode custom provider config
       writeFile(

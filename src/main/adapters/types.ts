@@ -104,6 +104,14 @@ export interface HarnessDriver {
     ctx: DispatchContext
   ): Promise<SendMessageResult | null>;
 
+  /** Act on an existing native queue entry without synthesizing a second message. */
+  manageQueuedMessage?(
+    session: UnifiedSession,
+    id: string,
+    action: 'send' | 'remove',
+    ctx: DispatchContext
+  ): Promise<SendMessageResult>;
+
   /** Launch a brand-new session for this harness. */
   startSession(
     req: StartSessionRequest,

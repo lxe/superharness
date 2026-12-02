@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { Check, ChevronDown, Search, Terminal, X } from 'lucide-react';
+import { Check, ChevronDown, Terminal } from 'lucide-react';
 import type { HarnessCatalog, HarnessDetection, HarnessGroup, MasterEngineConfig } from '../../shared/types';
 import {
   getAvailableMasterHarnesses,
@@ -7,7 +7,7 @@ import {
   MASTER_ENGINE_HARNESSES,
   resolveMasterHarness,
 } from '../../shared/harnessAvailability';
-import { Badge, IconButton, MenuDivider, MenuItem, MenuSectionLabel, PopoverSurface } from '../ui';
+import { Badge, MenuDivider, MenuFilter, MenuItem, MenuList, MenuSectionLabel, PopoverSurface } from '../ui';
 import { HARNESS_TITLES } from '../utils/harnessMeta';
 import { resolveSessionModelControls } from '../utils/modelOptions';
 import { HarnessLogo } from './HarnessLogo';
@@ -146,6 +146,7 @@ export const MasterEngineMenu: React.FC<MasterEngineMenuProps> = ({
       {open && (
         <PopoverSurface
           width="md"
+          compact
           onClose={close}
           ignoreRef={triggerRef}
           // The shared popover shadow reads heavy on this tall menu over the composer; use the
@@ -215,30 +216,20 @@ export const MasterEngineMenu: React.FC<MasterEngineMenuProps> = ({
               <MenuDivider />
 
               {controls.models.length > 6 && (
-                <div className="mx-0.5 mt-0.5 mb-2 flex items-center gap-2 px-3 h-8 rounded-[20px] bg-surface-code shadow-[inset_0_1px_2px_rgba(0,0,0,0.34)] focus-within:bg-surface-rail transition-colors">
-                  <Search className="w-3.5 h-3.5 text-ink-faint shrink-0" strokeWidth={1.75} />
-                  <input
-                    type="text"
-                    value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && filtered.length > 0) {
-                        e.preventDefault();
-                        selectModel(filtered[0].id);
-                      }
-                    }}
-                    placeholder="Filter models…"
-                    className="flex-1 min-w-0 bg-transparent text-caption text-ink-primary placeholder:text-ink-faint focus:outline-none focus-visible:shadow-none"
-                  />
-                  {search && (
-                    <IconButton size="xs" label="Clear filter" onClick={() => setSearch('')}>
-                      <X className="w-3 h-3" />
-                    </IconButton>
-                  )}
-                </div>
+                <MenuFilter
+                  value={search}
+                  onChange={setSearch}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && filtered.length > 0) {
+                      e.preventDefault();
+                      selectModel(filtered[0].id);
+                    }
+                  }}
+                  placeholder="Filter models…"
+                />
               )}
 
-              <div className="max-h-64 overflow-y-auto sh-scroll-hover space-y-0.5">
+              <MenuList>
                 {!search.trim() && (
                   <MenuItem
                     active={!activeModel}
@@ -279,7 +270,7 @@ export const MasterEngineMenu: React.FC<MasterEngineMenuProps> = ({
                     );
                   })
                 )}
-              </div>
+              </MenuList>
             </>
           )}
         </PopoverSurface>

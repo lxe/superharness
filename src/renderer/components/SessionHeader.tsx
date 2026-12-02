@@ -365,8 +365,8 @@ export const SessionHeader: React.FC<SessionHeaderProps> = React.memo(
                   }}
                 >
                   {session.tmuxSessionName
-                    ? 'Attach in Default Terminal'
-                    : 'Open in Default Terminal'}
+                    ? 'Attach in Terminal'
+                    : 'Open in Terminal'}
                 </MenuItem>
                 <MenuItem
                   icon={<Folder className="w-3.5 h-3.5" />}

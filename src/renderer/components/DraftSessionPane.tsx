@@ -11,7 +11,6 @@ import {
   Plus,
   Radio,
   Search,
-  Sparkles,
   Terminal,
   X,
 } from 'lucide-react';
@@ -27,7 +26,7 @@ import {
   getNeedsLoginHarnesses,
   getStartableHarnessGroups,
 } from '../../shared/harnessAvailability';
-import { Badge, Button, IconButton, MenuDivider, PopoverSurface, WorkingOrb } from '../ui';
+import { Badge, Button, IconButton, MenuDivider, MenuFilter, MenuList, PopoverSurface, WorkingOrb } from '../ui';
 import { mediaUrlForPath } from '../utils/format';
 import {
   resolveEffortSelectionChange,
@@ -88,13 +87,13 @@ interface DraftHarnessCardOption {
 }
 
 const DRAFT_HARNESS_OPTIONS: DraftHarnessCardOption[] = [
-  { group: 'antigravity', startHarness: 'antigravity', label: 'Antigravity', caption: 'Direct ACP conversation' },
-  { group: 'codex', startHarness: 'codex', label: 'Codex', caption: 'OpenAI Codex thread' },
-  { group: 'muse', startHarness: 'muse', label: 'Muse', caption: 'Headless exec, resumable' },
-  { group: 'pi', startHarness: 'pi', label: 'Pi', caption: 'Pi RPC session, steerable' },
-  { group: 'opencode', startHarness: 'opencode', label: 'OpenCode', caption: 'OpenCode server session, steerable' },
-  { group: 'grok', startHarness: 'grok', label: 'Grok', caption: 'Grok ACP session, steerable' },
-  { group: 'claude', startHarness: 'claude-tmux', label: 'Claude', caption: 'tmux + remote control' },
+  { group: 'antigravity', startHarness: 'antigravity', label: 'Antigravity', caption: 'Direct ACP' },
+  { group: 'codex', startHarness: 'codex', label: 'Codex', caption: 'OpenAI agent' },
+  { group: 'muse', startHarness: 'muse', label: 'Muse', caption: 'Headless sessions' },
+  { group: 'pi', startHarness: 'pi', label: 'Pi', caption: 'RPC coding agent' },
+  { group: 'opencode', startHarness: 'opencode', label: 'OpenCode', caption: 'Server sessions' },
+  { group: 'grok', startHarness: 'grok', label: 'Grok', caption: 'ACP coding agent' },
+  { group: 'claude', startHarness: 'claude-tmux', label: 'Claude', caption: 'Claude Code · tmux' },
 ];
 
 function groupForDraftHarness(h: StartSessionRequest['harness'] | null): HarnessGroup | null {
@@ -196,7 +195,7 @@ export const DraftSessionPane: React.FC<Props> = ({
     [catalog, selectedGroup, selectedAcpAgent]
   );
 
-  // Only show harnesses that are installed, enabled, can start new threads, and signed in.
+  // Only show harnesses that are installed, enabled, and can start new threads.
   // When `harnesses` is omitted (e.g. Storybook), preserve all options.
   const startableHarnessSet = useMemo(
     () => (harnesses === undefined ? null : new Set(getStartableHarnessGroups(harnesses, enabledHarnesses))),
@@ -255,9 +254,7 @@ export const DraftSessionPane: React.FC<Props> = ({
         ((id: HarnessGroup) => window.superHarness.controlHarness(id, 'open_login_terminal'));
       const res = await fn(group);
       if (res.ok) {
-        setLoginLaunchStatus(
-          res.output || `Opened terminal to sign in to ${group}. Superharness will detect it automatically once signed in.`
-        );
+        setLoginLaunchStatus('Terminal opened. Complete sign-in there; available harnesses will update automatically.');
       } else {
         setError(res.error || `Could not open terminal for ${group}`);
       }
@@ -456,6 +453,8 @@ export const DraftSessionPane: React.FC<Props> = ({
   };
 
   const handleLaunch = async () => {
+    const launchPrompt = getComposerDraft(draft.id).text.trim();
+    if (busy || (!launchPrompt && attachments.length === 0)) return;
     if (!draft.harness) {
       setHighlightPicker(true);
       setError('Pick a harness above to start this conversation.');
@@ -474,7 +473,7 @@ export const DraftSessionPane: React.FC<Props> = ({
         cwd: draft.cwd,
         model: draft.model.trim() || undefined,
         reasoningEffort: draft.reasoningEffort?.trim() || undefined,
-        prompt: getComposerDraft(draft.id).text.trim() || undefined,
+        prompt: launchPrompt || undefined,
         attachments: attachments.length > 0 ? attachments : undefined,
         remoteControl: draft.remoteControl,
         agent: draft.harness === 'acp' ? draft.agent : undefined,
@@ -528,127 +527,105 @@ export const DraftSessionPane: React.FC<Props> = ({
       </header>
 
       {/* Center Canvas */}
-      <div className="flex-1 overflow-y-auto px-6 py-8 flex flex-col items-center justify-center">
-        <div className="w-full max-w-[720px] space-y-6">
-          <div className="text-center space-y-2">
-            <div className="inline-flex items-center justify-center w-12 h-12 rounded-2xl bg-surface-popover shadow-[0_6px_18px_-6px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.06)] mb-1">
-              {selectedGroup ? (
-                <HarnessLogo harness={selectedGroup} size={22} />
-              ) : (
-                <Sparkles className="w-5 h-5 text-ink-muted" />
-              )}
-            </div>
-            <h2 className="text-[18px] font-semibold text-ink-primary tracking-tight">
-              {headerTitle
-                ? `Start a new ${headerTitle} thread`
-                : 'Choose a harness for this conversation'}
+      <div className="flex-1 min-h-0 overflow-y-auto px-5 py-8 flex flex-col items-center">
+        <div className="w-full max-w-[640px] my-auto space-y-5">
+          <div className="space-y-1">
+            <h2 className="text-[22px] leading-tight font-semibold tracking-tight text-ink-primary">
+              Choose a harness
             </h2>
-            <p className="text-body text-ink-muted">
-              {headerTitle
-                ? 'Choose a project & model below, then send your first message.'
-                : hasAnyStartableOption
-                  ? 'Pick an available harness below. You can switch anytime before sending.'
-                  : needsLoginHarnesses.length > 0
-                    ? 'Sign in to an installed harness in your terminal to start a new thread.'
-                    : 'No available harnesses are enabled. Install or enable one in Settings → Harnesses.'}
+            <p className="text-caption text-ink-muted">
+              {hasAnyStartableOption
+                ? 'You can switch anytime before sending your first message.'
+                : needsLoginHarnesses.length > 0
+                  ? 'Sign in to a harness below to start a conversation.'
+                  : 'Install or enable a harness in Settings → Harnesses.'}
             </p>
           </div>
 
-          {/* Harness selector cards (available, enabled & signed-in harnesses only) */}
-          {hasAnyStartableOption && (
+          {/* One compact picker; unavailable harnesses are secondary actions, not a warning card. */}
+          {(hasAnyStartableOption || needsLoginHarnesses.length > 0) && (
             <div
-              className={`grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2.5 p-1 rounded-2xl transition-all ${
-                highlightPicker ? 'ring-2 ring-amber-400/60 bg-amber-400/[0.04]' : ''
-              }`}
+              className={`rounded-xl bg-surface-rail p-1.5 ring-1 ring-inset transition-colors ${highlightPicker ? 'ring-status-warning' : 'ring-line-subtle'}`}
+              role="group"
+              aria-label="Harnesses"
             >
-              {visibleHarnessOptions.map((opt) => (
-                <button
-                  key={opt.group}
-                  type="button"
-                  onClick={() => handleSelectHarness(opt.startHarness)}
-                  className={`text-left p-3.5 rounded-2xl transition-all cursor-pointer ${
-                    selectedGroup === opt.group
-                      ? 'bg-surface-raised text-ink-primary shadow-[0_6px_18px_-6px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.09)]'
-                      : 'bg-surface-subtle text-ink-muted hover:text-ink-primary hover:bg-surface-popover shadow-[0_2px_10px_-4px_rgba(0,0,0,0.32),inset_0_1px_0_rgba(255,255,255,0.04)]'
-                  }`}
-                >
-                  <div className="flex items-center gap-2 text-label font-semibold">
-                    <HarnessLogo harness={opt.group} size={16} />
-                    <span className="truncate">{opt.label}</span>
-                  </div>
-                  <div className="text-caption text-ink-faint mt-1 leading-snug">
-                    {opt.caption}
-                  </div>
-                </button>
-              ))}
-
-              {/* One card per configured ACP agent from acp-agents.json */}
-              {visibleAcpAgents.map((agent) => {
-                const selected = draft.harness === 'acp' && draft.agent === agent.id;
-                return (
-                  <button
-                    key={`acp:${agent.id}`}
-                    type="button"
-                    onClick={() => handleSelectHarness('acp', agent.id)}
-                    className={`text-left p-3.5 rounded-2xl transition-all cursor-pointer ${
-                      selected
-                        ? 'bg-surface-raised text-ink-primary shadow-[0_6px_18px_-6px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.09)]'
-                        : 'bg-surface-subtle text-ink-muted hover:text-ink-primary hover:bg-surface-popover shadow-[0_2px_10px_-4px_rgba(0,0,0,0.32),inset_0_1px_0_rgba(255,255,255,0.04)]'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2 text-label font-semibold">
-                      <HarnessLogo harness="acp" size={16} />
-                      <span className="truncate">{agent.name}</span>
-                    </div>
-                    <div className="text-caption text-ink-faint mt-1 leading-snug">ACP agent</div>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-
-          {/* Sign-in callout for installed & enabled harnesses that are currently logged out */}
-          {needsLoginHarnesses.length > 0 && (
-            <div className="rounded-2xl border border-amber-400/20 bg-amber-400/[0.05] px-4 py-3 space-y-2.5">
-              <div className="flex items-center gap-2 text-caption font-semibold text-amber-200">
-                <Terminal className="w-3.5 h-3.5 shrink-0" />
-                <span>Sign in required to use installed harnesses</span>
-              </div>
-              <div className="space-y-2">
-                {needsLoginHarnesses.map((h) => {
-                  const cmd = h.auth?.loginCommand || h.id;
-                  const launching = openingLoginFor === h.id;
-                  return (
-                    <div
-                      key={h.id}
-                      className="flex items-center justify-between gap-3 rounded-xl bg-black/20 px-3 py-2"
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <HarnessLogo harness={h.id} size={16} />
-                        <div className="min-w-0">
-                          <div className="text-label font-medium text-ink-primary truncate">
-                            {h.name}
-                          </div>
-                          <div className="text-caption text-ink-muted truncate">
-                            Open terminal and run <code className="font-mono text-ink-secondary">{cmd}</code> to sign in
-                          </div>
-                        </div>
-                      </div>
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        disabled={launching}
-                        iconLeft={<Terminal className="w-3.5 h-3.5" />}
-                        onClick={() => void handleOpenLogin(h.id)}
+              {hasAnyStartableOption && (
+                <div className="flex flex-wrap gap-1">
+                  {visibleHarnessOptions.map((opt) => {
+                    const active = selectedGroup === opt.group;
+                    return (
+                      <button
+                        key={opt.group}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => handleSelectHarness(opt.startHarness)}
+                        className={`flex-[1_1_160px] min-w-0 flex items-center gap-2.5 text-left rounded-lg px-3 py-2.5 ring-1 ring-inset transition-colors cursor-pointer ${active
+                          ? 'bg-surface-raised ring-line-strong'
+                          : 'bg-surface-subtle ring-line-hairline hover:bg-surface-popover hover:ring-line-subtle'
+                        }`}
                       >
-                        {launching ? 'Opening…' : 'Open Terminal'}
-                      </Button>
-                    </div>
-                  );
-                })}
-              </div>
-              {loginLaunchStatus && (
-                <p className="text-caption text-emerald-300/90">{loginLaunchStatus}</p>
+                        <HarnessLogo harness={opt.group} size={19} />
+                        <div className="flex-1 min-w-0">
+                          <div className="text-label font-medium text-ink-primary truncate">{opt.label}</div>
+                          <div className="mt-0.5 text-micro text-ink-muted truncate">{opt.caption}</div>
+                        </div>
+                        <Check aria-hidden="true" className={`w-3.5 h-3.5 shrink-0 text-ink-primary ${active ? '' : 'invisible'}`} strokeWidth={2} />
+                      </button>
+                    );
+                  })}
+                  {visibleAcpAgents.map((agent) => {
+                    const active = draft.harness === 'acp' && draft.agent === agent.id;
+                    return (
+                      <button
+                        key={`acp:${agent.id}`}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => handleSelectHarness('acp', agent.id)}
+                        className={`flex-[1_1_160px] min-w-0 flex items-center gap-2.5 text-left rounded-lg px-3 py-2.5 ring-1 ring-inset transition-colors cursor-pointer ${active
+                          ? 'bg-surface-raised ring-line-strong'
+                          : 'bg-surface-subtle ring-line-hairline hover:bg-surface-popover hover:ring-line-subtle'
+                        }`}
+                      >
+                        <HarnessLogo harness="acp" size={19} />
+                        <div className="flex-1 min-w-0">
+                          <div className="text-label font-medium text-ink-primary truncate">{agent.name}</div>
+                          <div className="mt-0.5 text-micro text-ink-muted truncate">ACP agent</div>
+                        </div>
+                        <Check aria-hidden="true" className={`w-3.5 h-3.5 shrink-0 text-ink-primary ${active ? '' : 'invisible'}`} strokeWidth={2} />
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {needsLoginHarnesses.length > 0 && (
+                <>
+                  {hasAnyStartableOption && <MenuDivider />}
+                  <div className="px-3 pt-1 pb-0.5 text-micro font-medium text-ink-muted">Needs sign-in</div>
+                  {needsLoginHarnesses.map((h) => {
+                    const cmd = h.auth?.loginCommand || h.id;
+                    const launching = openingLoginFor === h.id;
+                    return (
+                      <div key={h.id} className="min-w-0 flex items-center gap-2.5 px-3 py-1.5">
+                        <HarnessLogo harness={h.id} size={19} />
+                        <div className="min-w-0 flex-1">
+                          <div className="text-caption font-medium text-ink-secondary truncate">{h.name}</div>
+                          <div className="text-micro text-ink-muted truncate">Sign in via <code className="font-mono">{cmd}</code></div>
+                        </div>
+                        <Button
+                          size="xs"
+                          variant="subtle"
+                          disabled={launching}
+                          iconLeft={<Terminal className="w-3.5 h-3.5" />}
+                          onClick={() => void handleOpenLogin(h.id)}
+                        >
+                          {launching ? 'Opening…' : 'Sign in'}
+                        </Button>
+                      </div>
+                    );
+                  })}
+                  {loginLaunchStatus && <p role="status" className="px-3 py-1.5 text-micro text-ink-muted">{loginLaunchStatus}</p>}
+                </>
               )}
             </div>
           )}
@@ -673,7 +650,7 @@ export const DraftSessionPane: React.FC<Props> = ({
                 void ingestFiles(e.dataTransfer.files);
               }
             }}
-            className={`rounded-2xl transition-all ${
+            className={`rounded-xl transition-all ${
               dragOver
                 ? 'bg-surface-raised ring-1 ring-inset ring-white/15 shadow-[0_1px_3px_rgba(0,0,0,0.26),0_6px_14px_rgba(0,0,0,0.18)]'
                 : 'bg-surface-popover sh-shadow-card focus-within:bg-surface-raised/80 focus-within:sh-shadow-card-focus'
@@ -743,13 +720,13 @@ export const DraftSessionPane: React.FC<Props> = ({
               }}
               placeholder={
                 headerTitle
-                  ? `Message ${headerTitle}, paste screenshots (Ctrl+V), or drop files…`
-                  : 'Select a harness above, then type or paste screenshots (Ctrl+V)…'
+                  ? `Message ${headerTitle}…`
+                  : 'Write your first message…'
               }
-              className="w-full resize-none bg-transparent px-4 pt-3.5 pb-2 text-body text-ink-primary placeholder:text-ink-faint focus:outline-none focus-visible:shadow-none max-h-60 overflow-y-auto leading-relaxed"
+              className="w-full resize-none bg-transparent px-3.5 pt-3 pb-2 text-body text-ink-primary placeholder:text-ink-faint focus:outline-none focus-visible:shadow-none max-h-60 overflow-y-auto leading-relaxed"
             />
 
-            <div className="px-3 pb-2.5 pt-0.5 flex items-center justify-between gap-2 flex-wrap">
+            <div className="px-2 pb-2 pt-0.5 flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-1 flex-wrap min-w-0">
                 <IconButton
                   shape="circle"
@@ -927,22 +904,19 @@ export const DraftSessionPane: React.FC<Props> = ({
                   {modelMenuOpen && selectedGroup && (
                     <PopoverSurface
                       width="auto"
+                      compact
                       onClose={() => setModelMenuOpen(false)}
                       ignoreRef={modelTriggerRef}
-                      className="absolute left-0 bottom-[calc(100%+8px)] z-40 w-80 p-2 space-y-2"
+                      className="absolute left-0 bottom-[calc(100%+8px)] z-40 w-80"
                     >
-                      <div className="flex items-center gap-2 px-2.5 h-8 rounded-lg bg-surface-rail shadow-[inset_0_1px_2px_rgba(0,0,0,0.32)] focus-within:ring-1 focus-within:ring-white/15">
-                        <Search className="w-3.5 h-3.5 text-ink-faint shrink-0" />
-                        <input
-                          autoFocus
-                          value={modelSearch}
-                          onChange={(e) => setModelSearch(e.target.value)}
-                          placeholder={`Filter ${headerTitle || ''} models…`}
-                          className="flex-1 min-w-0 bg-transparent text-caption text-ink-primary placeholder:text-ink-faint focus:outline-none focus-visible:shadow-none"
-                        />
-                      </div>
+                      <MenuFilter
+                        autoFocus
+                        value={modelSearch}
+                        onChange={setModelSearch}
+                        placeholder={`Filter ${headerTitle || ''} models…`}
+                      />
 
-                      <div className="max-h-64 overflow-y-auto space-y-0.5 pr-0.5">
+                      <MenuList>
                         {!modelSearch.trim() && (
                           <button
                             type="button"
@@ -1020,7 +994,7 @@ export const DraftSessionPane: React.FC<Props> = ({
                               </span>
                             </button>
                           )}
-                      </div>
+                      </MenuList>
                     </PopoverSurface>
                   )}
                 </div>
@@ -1151,9 +1125,10 @@ export const DraftSessionPane: React.FC<Props> = ({
                 />
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={busy || !selectedGroup || (!prompt.trim() && attachments.length === 0)}
                   onClick={() => void handleLaunch()}
-                  title="Start conversation (Enter)"
+                  title={selectedGroup ? 'Start conversation (Enter)' : 'Choose a harness first'}
+                  aria-label="Start conversation"
                   className="w-7 h-7 rounded-full bg-ink-primary text-surface-rail flex items-center justify-center hover:bg-white disabled:opacity-25 disabled:cursor-not-allowed transition-all cursor-pointer"
                 >
                   {busy ? (

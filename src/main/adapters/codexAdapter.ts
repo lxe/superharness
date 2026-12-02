@@ -154,9 +154,11 @@ export function inspectCodexRolloutActivity(
       let sawBoundaryEvent = false;
       let sawTerminalEvent = false;
       let pendingCalls = 0;
+      let scannedEntireRollout = false;
 
       for (const windowBytes of ROLLOUT_SCAN_WINDOWS) {
         const readLen = Math.min(st.size, windowBytes);
+        scannedEntireRollout = readLen >= st.size;
         const buf = Buffer.allocUnsafe(readLen);
         const bytesRead = fs.readSync(fd, buf, 0, readLen, st.size - readLen);
         const tail = buf.subarray(0, bytesRead).toString('utf8');
@@ -240,7 +242,10 @@ export function inspectCodexRolloutActivity(
       const working = sawTerminalEvent
         ? false
         : ((started || pendingCalls > 0) && ageMs < maxActiveAge) ||
-          (!sawBoundaryEvent && codexAlive && ageMs < 90_000);
+          // A fresh file is not itself a turn. A metadata-only rollout (e.g. thread/start
+          // or thread_settings_applied) is idle. Only use the recency fallback if the turn
+          // boundary could plausibly have been outside our bounded tail window.
+          (!sawBoundaryEvent && !scannedEntireRollout && codexAlive && ageMs < 90_000);
 
       return { working, mtimeMs: st.mtimeMs, activeTurnId, sawTerminalEvent };
     } finally {
@@ -290,10 +295,34 @@ export interface StartedCodexEffort {
 
 const STARTED_EFFORT_GRACE_MS = 5_000;
 
+function codexThreadVisibility(columns: { name: string }[], showArchived: boolean, keepEmptyIds: readonly string[]) {
+  const clauses: string[] = [];
+  if (!showArchived) clauses.push('COALESCE(archived, 0) = 0');
+  // A modern Codex state DB explicitly records whether any user event occurred. Don't let
+  // unused thread/start records consume real conversation slots. Keep named/pinned/child
+  // threads, attachment-only interactions, archived history, and explicitly launched drafts.
+  if (columns.some((c) => c.name === 'has_user_event')) {
+    const visible = [
+      'COALESCE(has_user_event, 0) <> 0',
+      ...['name', 'title', 'preview', 'first_user_message'].map((c) => `TRIM(COALESCE(${c}, '')) <> ''`),
+      'COALESCE(is_pinned, 0) <> 0',
+      "source LIKE '%subagent%'",
+    ];
+    if (showArchived) visible.push('COALESCE(archived, 0) <> 0');
+    if (keepEmptyIds.length) visible.push(`id IN (${keepEmptyIds.map(() => '?').join(',')})`);
+    clauses.push(`(${visible.join(' OR ')})`);
+  }
+  return {
+    where: clauses.length ? `WHERE ${clauses.join(' AND ')}` : '',
+    params: columns.some((c) => c.name === 'has_user_event') ? [...keepEmptyIds] : [],
+  };
+}
+
 export async function queryCodexThreadRows(
   stateDb: string,
   maxSessions: number,
-  showArchived: boolean
+  showArchived: boolean,
+  keepEmptyIds: readonly string[] = []
 ): Promise<CodexThreadRow[]> {
   const cols = await querySqliteReadOnly<{ name: string }>(
     stateDb,
@@ -301,17 +330,17 @@ export async function queryCodexThreadRows(
   );
   const hasReasoningEffort = cols.some((c) => c.name === 'reasoning_effort');
   const effortCol = hasReasoningEffort ? 'reasoning_effort' : 'NULL AS reasoning_effort';
-  const whereClause = showArchived ? '' : 'WHERE COALESCE(archived, 0) = 0';
+  const visibility = codexThreadVisibility(cols, showArchived, keepEmptyIds);
   return querySqliteReadOnly<CodexThreadRow>(
     stateDb,
     `SELECT id, rollout_path, created_at, updated_at, created_at_ms, updated_at_ms,
             source, originator, cwd, title, name, preview, first_user_message,
             model, ${effortCol}, git_branch, archived, is_pinned, tokens_used, project_id, thread_section_id
      FROM threads
-     ${whereClause}
+     ${visibility.where}
      ORDER BY COALESCE(updated_at_ms, updated_at * 1000, created_at * 1000) DESC
      LIMIT ?`,
-    [maxSessions]
+    [...visibility.params, maxSessions]
   );
 }
 
@@ -340,7 +369,8 @@ export async function detectCodex(
   processes: ProcessRow[],
   maxSessions: number,
   showArchived: boolean,
-  startedEfforts?: Map<string, StartedCodexEffort>
+  startedEfforts?: Map<string, StartedCodexEffort>,
+  explicitlyStartedThreads?: ReadonlySet<string>
 ): Promise<{ detection: HarnessDetection; sessions: UnifiedSession[] }> {
   const binPath = await resolveCodexBinary();
   cachedCodexVersion = await getBinaryVersionCached(binPath);
@@ -456,13 +486,18 @@ export async function detectCodex(
     }
   }
 
+  const queuedThreadRows = await querySqliteReadOnly<{ thread_id: string }>(QUEUE_DB, 'SELECT DISTINCT thread_id FROM queued_items');
+  const keepEmptyIds = [...new Set([...(explicitlyStartedThreads ?? []), ...childToParent.keys(), ...queuedThreadRows.map((row) => row.thread_id)])];
+  const cols = await querySqliteReadOnly<{ name: string }>(STATE_DB, 'PRAGMA table_info(threads)');
+  const visibility = codexThreadVisibility(cols, false, keepEmptyIds);
   const countRows = await querySqliteReadOnly<{ cnt: number }>(
     STATE_DB,
-    'SELECT count(*) as cnt FROM threads WHERE COALESCE(archived, 0) = 0'
+    `SELECT count(*) as cnt FROM threads ${visibility.where}`,
+    visibility.params
   );
   const totalCount = Number(countRows[0]?.cnt ?? 0);
 
-  const rows = await queryCodexThreadRows(STATE_DB, maxSessions, showArchived);
+  const rows = await queryCodexThreadRows(STATE_DB, maxSessions, showArchived, keepEmptyIds);
 
   const sessions: UnifiedSession[] = rows.map((row) => {
     const cwd = row.cwd || os.homedir();
@@ -1313,6 +1348,9 @@ export function isCodexActiveWriterError(text: string): boolean {
 export function createCodexDriver(): HarnessDriver {
   let activitySink: ((sessionId: string) => void) | null = null;
   const startedEfforts = new Map<string, StartedCodexEffort>();
+  // Intentional empty starts (e.g. a mobile client about to send an attachment) must remain
+  // addressable until their first user message is recorded, even though orphan rows are hidden.
+  const explicitlyStartedThreads = new Set<string>();
   const appServer = new CodexAppServerClient(
     undefined,
     (itemType, raw) => parseCodexItemToBlocks(itemType, raw),
@@ -1377,7 +1415,17 @@ export function createCodexDriver(): HarnessDriver {
     displayName: 'OpenAI Codex',
 
     async detect(processes, maxSessions, showArchived) {
-      const local = await detectCodex(processes, maxSessions, showArchived, startedEfforts);
+      const local = await detectCodex(processes, maxSessions, showArchived, startedEfforts, explicitlyStartedThreads);
+      // Current managed daemons report live status over RPC. The enrollment SQLite
+      // flag can be NULL even with remote control enabled in daemon settings.
+      if (appServer.isSocketAvailable()) {
+        const status = await appServer.readRemoteControlStatus().catch(() => undefined);
+        if (status) {
+          local.detection.remoteControlStatus = status;
+          local.detection.remoteControlEnabled = status !== 'disabled';
+          for (const session of local.sessions) session.isRemote = status === 'connected';
+        }
+      }
       // Codex threads on this account's other remote-control machines that Superharness can
       // reach over SSH (see services/remoteCodex). Local threads win on an id clash.
       const localIds = new Set(local.sessions.map((s) => s.id));
@@ -1651,6 +1699,30 @@ export function createCodexDriver(): HarnessDriver {
       }
     },
 
+    async manageQueuedMessage(session, id, action, ctx) {
+      if (!id.startsWith('codex-q-') || id === 'codex-q-unknown' || id === 'codex-q-') {
+        return { ok: false, error: 'Invalid Codex queue entry.' };
+      }
+      const cx = session.hostAddress ? remote.clientFor(session.hostAddress) : appServer;
+      if (!cx || (!session.hostAddress && !(await ensureDaemon()))) {
+        return { ok: false, error: 'Could not reach the Codex app-server. Try again when it is connected.' };
+      }
+      try {
+        const submissionId = id.slice('codex-q-'.length);
+        if (action === 'remove') {
+          if (!(await cx.queueDelete(session.nativeId, submissionId))) {
+            return { ok: false, error: 'This message is no longer in the Codex queue.' };
+          }
+        } else {
+          await cx.queueSendNow(session.nativeId, submissionId);
+        }
+        ctx.triggerRefresh(150);
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: (err instanceof Error ? err.message : String(err)).slice(0, 1000) };
+      }
+    },
+
     async startSession(
       req: StartSessionRequest,
       ctx: DispatchContext
@@ -1680,14 +1752,15 @@ export function createCodexDriver(): HarnessDriver {
           }
         }
         const shId = `codex:${threadId}`;
-        const prompt = req.prompt?.trim();
-        if (prompt) {
+        const prompt = req.prompt?.trim() ?? '';
+        if (prompt || req.attachments?.length) {
           const runId = crypto.randomBytes(6).toString('hex');
           await appServer.sendTurn({
             shSessionId: shId,
             nativeThreadId: threadId,
             cwd,
             prompt,
+            attachments: req.attachments,
             model: req.model,
             reasoningEffort: requestedEffort,
             runId,
@@ -1697,6 +1770,11 @@ export function createCodexDriver(): HarnessDriver {
               ctx.triggerRefresh(1600);
             },
           });
+        }
+        explicitlyStartedThreads.add(threadId);
+        if (explicitlyStartedThreads.size > 256) {
+          const oldest = explicitlyStartedThreads.values().next().value;
+          if (oldest) explicitlyStartedThreads.delete(oldest);
         }
         ctx.triggerRefresh(400);
         ctx.triggerRefresh(1800);
@@ -1766,14 +1844,17 @@ export function createCodexDriver(): HarnessDriver {
       const bin = await resolveCodexBinary();
       if (!bin) return { ok: false, error: 'codex CLI not found' };
       if (action === 'start_remote' || action === 'stop_remote') {
-        const sub = action === 'start_remote' ? 'start' : 'stop';
-        const { stdout, stderr } = await execFileAsync(bin, ['remote-control', sub], {
-          timeout: 10000,
+        const enable = action === 'start_remote';
+        const sub = enable ? 'enable-remote-control' : 'disable-remote-control';
+        // Unlike `remote-control stop`, this does not stop the shared app-server
+        // daemon and interrupt other clients' active threads.
+        const { stdout, stderr } = await execFileAsync(bin, ['app-server', 'daemon', sub], {
+          timeout: 15000,
         });
         ctx.triggerRefresh(1000);
         return {
           ok: true,
-          output: (stdout || stderr).trim() || `Codex remote-control ${sub}ed`,
+          output: (stdout || stderr).trim() || `Codex remote control ${enable ? 'enabled' : 'disabled'}`,
         };
       }
       return { ok: false, error: `Action '${action}' not supported for codex` };

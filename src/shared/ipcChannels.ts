@@ -30,6 +30,7 @@ export const INVOKE_CHANNELS: { readonly [K in InvokeMethod]: { channel: string;
   pickAttachmentFiles: { channel: 'sh:pick-attachment-files', web: false },
   sendMessage: { channel: 'sh:send', web: true },
   queueMessage: { channel: 'sh:queue-message', web: true },
+  manageQueuedMessage: { channel: 'sh:manage-queued-message', web: true },
   abortRun: { channel: 'sh:abort', web: true },
   startSession: { channel: 'sh:start-session', web: true },
   controlHarness: { channel: 'sh:control-harness', web: true },

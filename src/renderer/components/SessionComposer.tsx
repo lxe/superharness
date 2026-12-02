@@ -5,7 +5,6 @@ import {
   Check,
   ChevronDown,
   Plus,
-  Search,
   X,
 } from 'lucide-react';
 import type {
@@ -20,6 +19,8 @@ import {
   Badge,
   IconButton,
   MenuDivider,
+  MenuFilter,
+  MenuList,
   MenuItem,
   MenuSectionLabel,
   PopoverSurface,
@@ -350,6 +351,7 @@ export const SessionComposer: React.FC<SessionComposerProps> = React.memo(
                   {modelMenuOpen && (
                     <PopoverSurface
                       width="md"
+                      compact
                       onClose={() => {
                         setModelMenuOpen(false);
                         setModelSearch('');
@@ -358,31 +360,21 @@ export const SessionComposer: React.FC<SessionComposerProps> = React.memo(
                       className="absolute left-0 bottom-full mb-2 z-50 w-64"
                     >
                       {modelControls.models.length > 6 && (
-                        <div className="mx-0.5 mt-0.5 mb-2 flex items-center gap-2 px-3 h-8 rounded-[20px] bg-surface-code shadow-[inset_0_1px_2px_rgba(0,0,0,0.34)] focus-within:bg-surface-rail transition-colors">
-                          <Search className="w-3.5 h-3.5 text-ink-faint shrink-0" strokeWidth={1.75} />
-                          <input
-                            autoFocus
-                            type="text"
-                            value={modelSearch}
-                            onChange={(e) => setModelSearch(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' && filteredModels.length > 0) {
-                                e.preventDefault();
-                                handleSelectModel(filteredModels[0].id);
-                              }
-                            }}
-                            placeholder="Filter models…"
-                            className="flex-1 min-w-0 bg-transparent text-caption text-ink-primary placeholder:text-ink-faint focus:outline-none focus-visible:shadow-none"
-                          />
-                          {modelSearch && (
-                            <IconButton size="xs" label="Clear filter" onClick={() => setModelSearch('')}>
-                              <X className="w-3 h-3" />
-                            </IconButton>
-                          )}
-                        </div>
+                        <MenuFilter
+                          autoFocus
+                          value={modelSearch}
+                          onChange={setModelSearch}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && filteredModels.length > 0) {
+                              e.preventDefault();
+                              handleSelectModel(filteredModels[0].id);
+                            }
+                          }}
+                          placeholder="Filter models…"
+                        />
                       )}
 
-                      <div className="max-h-64 overflow-y-auto sh-scroll-hover space-y-0.5">
+                      <MenuList>
                         {filteredModels.length === 0 ? (
                           <div className="px-2.5 py-4 text-center text-caption text-ink-muted">
                             No matching models
@@ -419,7 +411,7 @@ export const SessionComposer: React.FC<SessionComposerProps> = React.memo(
                             </div>
                           ))
                         )}
-                      </div>
+                      </MenuList>
                     </PopoverSurface>
                   )}
                 </div>

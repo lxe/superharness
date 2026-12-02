@@ -1,4 +1,6 @@
 import React, { useEffect, useRef } from 'react';
+import { Search, X } from 'lucide-react';
+import { IconButton } from './Button';
 import { cn } from './cn';
 
 /**
@@ -19,6 +21,8 @@ export function shouldDismissPopover(
 
 export interface PopoverSurfaceProps extends React.HTMLAttributes<HTMLDivElement> {
   width?: 'sm' | 'md' | 'lg' | 'auto';
+  /** Compact menus use the 20px outer radius, 6px inset and 14px row radius. */
+  compact?: boolean;
   /** When provided, clicking outside the popover or pressing Escape automatically calls `onClose`. */
   onClose?: () => void;
   /** Optional ref to the trigger element that toggles this popover so clicking it doesn't double-toggle. */
@@ -33,7 +37,7 @@ const WIDTH_CLASSES = {
 };
 
 export const PopoverSurface = React.forwardRef<HTMLDivElement, PopoverSurfaceProps>(
-  ({ width = 'md', onClose, ignoreRef, className, children, ...rest }, ref) => {
+  ({ width = 'md', compact = false, onClose, ignoreRef, className, children, ...rest }, ref) => {
     const localRef = useRef<HTMLDivElement | null>(null);
     const onCloseRef = useRef(onClose);
     onCloseRef.current = onClose;
@@ -75,7 +79,8 @@ export const PopoverSurface = React.forwardRef<HTMLDivElement, PopoverSurfacePro
       <div
         ref={setRefs}
         className={cn(
-          'sh-no-drag rounded-2xl bg-surface-popover/98 backdrop-blur-md p-1.5 text-caption select-none',
+          'sh-no-drag bg-surface-popover/98 backdrop-blur-md p-1.5 text-caption select-none',
+          compact ? 'rounded-xl' : 'rounded-2xl',
           'shadow-[0_2px_6px_rgba(0,0,0,0.32),0_6px_14px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.06)]',
           WIDTH_CLASSES[width],
           className
@@ -88,6 +93,42 @@ export const PopoverSurface = React.forwardRef<HTMLDivElement, PopoverSurfacePro
   }
 );
 PopoverSurface.displayName = 'PopoverSurface';
+
+export interface MenuFilterProps extends Omit<React.InputHTMLAttributes<HTMLInputElement>, 'value' | 'onChange' | 'type'> {
+  value: string;
+  onChange: (value: string) => void;
+}
+
+/** A recessed filter with the same radius, inset and leading edge as MenuItem. */
+export const MenuFilter = React.forwardRef<HTMLInputElement, MenuFilterProps>(
+  ({ value, onChange, placeholder = 'Filter…', className, disabled, ...rest }, ref) => (
+    <div className="mb-1 flex h-8 items-center gap-2 rounded-lg bg-surface-rail pl-2.5 pr-1 shadow-[inset_0_1px_2px_rgba(0,0,0,0.32)] transition-colors focus-within:bg-surface-subtle focus-within:ring-1 focus-within:ring-white/15">
+      <Search aria-hidden="true" className="w-3.5 h-3.5 text-ink-faint shrink-0" strokeWidth={1.75} />
+      <input
+        ref={ref}
+        type="text"
+        aria-label={placeholder}
+        placeholder={placeholder}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        disabled={disabled}
+        className={cn('flex-1 min-w-0 h-full bg-transparent text-caption text-ink-primary placeholder:text-ink-faint focus:outline-none focus-visible:shadow-none', className)}
+        {...rest}
+      />
+      {value && (
+        <IconButton size="xs" label="Clear filter" disabled={disabled} onClick={() => onChange('')}>
+          <X aria-hidden="true" className="w-3 h-3" />
+        </IconButton>
+      )}
+    </div>
+  )
+);
+MenuFilter.displayName = 'MenuFilter';
+
+/** Keep the scroll gutter in the popover inset, not in the width of its rows. */
+export const MenuList: React.FC<React.HTMLAttributes<HTMLDivElement>> = ({ className, ...rest }) => (
+  <div className={cn('max-h-64 overflow-y-auto sh-scroll-hover space-y-0.5 -mr-1 [scrollbar-gutter:stable]', className)} {...rest} />
+);
 
 export interface MenuHeaderProps {
   icon?: React.ReactNode;

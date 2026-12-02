@@ -24,7 +24,7 @@ export const InteractiveQueue: StoryObj = {
         source: 'super-harness',
       },
       {
-        id: 'q-3',
+        id: 'codex-q-3',
         text: 'Verify Codex queue_1.sqlite sync after rollout completes.',
         createdAt: Date.now(),
         source: 'native',
@@ -35,6 +35,7 @@ export const InteractiveQueue: StoryObj = {
       <div className="w-[680px] p-4 bg-surface-canvas rounded-2xl border border-line-hairline">
         <QueuedMessagesTray
           items={items}
+          canManageNative
           onSendNow={(id) => setItems((prev) => prev.filter((x) => x.id !== id))}
           onEdit={(id) => setItems((prev) => prev.filter((x) => x.id !== id))}
           onRemove={(id) => setItems((prev) => prev.filter((x) => x.id !== id))}

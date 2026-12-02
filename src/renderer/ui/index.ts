@@ -11,9 +11,11 @@ export {
   MenuSectionLabel,
   MenuDivider,
   MenuItem,
+  MenuFilter,
+  MenuList,
   shouldDismissPopover,
 } from './Menu';
-export type { PopoverSurfaceProps, MenuHeaderProps, MenuItemProps } from './Menu';
+export type { PopoverSurfaceProps, MenuHeaderProps, MenuItemProps, MenuFilterProps } from './Menu';
 export { Modal, Drawer } from './Modal';
 export type { ModalProps, DrawerProps } from './Modal';
 export { CollapsibleCard, DisclosureRow } from './CollapsibleCard';

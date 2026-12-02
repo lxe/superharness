@@ -43,6 +43,15 @@ function makeDetection(
 }
 
 describe('harnessAvailability helpers', () => {
+  it('allows Pi without a harness-wide authentication status', () => {
+    const pi = makeDetection('pi', { auth: undefined });
+    expect(isHarnessAvailableToStart(pi)).toBe(true);
+    expect(isHarnessNeedsLogin(pi)).toBe(false);
+    expect(getStartableHarnessGroups([pi])).toEqual(['pi']);
+    expect(getNeedsLoginHarnesses([pi])).toEqual([]);
+    expect(isHarnessAvailableToStart(pi, { pi: false })).toBe(false);
+  });
+
   it('excludes uninstalled, disabled, non-startable, and logged-out harnesses from new threads', () => {
     const harnesses: HarnessDetection[] = [
       makeDetection('claude', { installed: true, auth: { loggedIn: false, loginCommand: 'claude' } }),

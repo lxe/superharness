@@ -327,29 +327,6 @@ function checkGrokAuth(home: string, env: NodeJS.ProcessEnv): HarnessAuthStatus 
   return notLoggedIn('Grok', 'grok');
 }
 
-function checkPiAuth(home: string, env: NodeJS.ProcessEnv): HarnessAuthStatus {
-  if (hasNonEmptyEnv(env, GENERIC_LLM_ENV_KEYS)) {
-    return { loggedIn: true };
-  }
-
-  const agentDir = env.PI_CODING_AGENT_DIR?.trim() || path.join(home, '.pi', 'agent');
-  const auth = readJsonFile(path.join(agentDir, 'auth.json'));
-  if (auth && Object.keys(auth).length > 0) {
-    return { loggedIn: true };
-  }
-
-  const models = readJsonFile(path.join(agentDir, 'models.json'));
-  const providers =
-    models?.providers && typeof models.providers === 'object' && !Array.isArray(models.providers)
-      ? (models.providers as Record<string, unknown>)
-      : null;
-  if (providers && Object.keys(providers).length > 0) {
-    return { loggedIn: true };
-  }
-
-  return notLoggedIn('Pi', 'pi');
-}
-
 function checkOpencodeAuth(
   home: string,
   env: NodeJS.ProcessEnv,
@@ -397,7 +374,7 @@ function checkOpencodeAuth(
 /**
  * Inspects local credential/config files (and macOS Keychain metadata when applicable)
  * to determine whether an installed harness is signed in. Returns `undefined` when the
- * harness is not installed or has no launchable CLI binary.
+ * harness is not installed, has no launchable CLI binary, or has no universal sign-in requirement.
  */
 export function detectHarnessAuth(
   id: HarnessGroup,
@@ -423,7 +400,9 @@ export function detectHarnessAuth(
     case 'grok':
       return checkGrokAuth(home, env);
     case 'pi':
-      return checkPiAuth(home, env);
+      // Pi uses model-specific providers, including local models and extensions.
+      // There is no harness-wide login prerequisite; let Pi resolve provider auth at runtime.
+      return undefined;
     case 'opencode':
       return checkOpencodeAuth(home, env, platform);
     default:

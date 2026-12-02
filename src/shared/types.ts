@@ -36,6 +36,7 @@ export interface HarnessDetection {
   desktopAppRunning: boolean;
   daemonRunning: boolean;
   remoteControlEnabled: boolean;
+  remoteControlStatus?: 'disabled' | 'connecting' | 'connected' | 'errored';
   activeSessionCount: number;
   totalSessionCount: number;
   capabilities: {
@@ -55,6 +56,7 @@ export interface HarnessDetection {
   /**
    * Authentication / sign-in status for an installed harness. When `loggedIn` is false,
    * Superharness prompts the user to open their terminal and sign in with one click.
+   * Absent when sign-in is not a harness-wide prerequisite (e.g. Pi).
    */
   auth?: HarnessAuthStatus;
 }
@@ -1046,6 +1048,7 @@ export interface SuperHarnessApi {
     prompt: string,
     attachments?: ImageAttachment[]
   ) => Promise<SendMessageResult>;
+  manageQueuedMessage: (sessionId: string, id: string, action: 'send' | 'remove') => Promise<SendMessageResult>;
   abortRun: (sessionId: string) => Promise<AbortRunResult>;
   startSession: (req: StartSessionRequest) => Promise<{
     ok: boolean;

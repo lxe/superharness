@@ -889,38 +889,58 @@ export const SessionPane: React.FC<Props> = ({
   // Auto-dequeue is coordinated globally in App.tsx so queued messages drain across
   // all sessions (active, split, and background tabs) and persist across restarts.
 
+  const manageHostQueue = useCallback(async (id: string, action: 'send' | 'remove') => {
+    if (!session) return false;
+    const reqId = session.id;
+    setDispatchNote(null);
+    try {
+      const result = await window.superHarness.manageQueuedMessage(reqId, id, action);
+      if (currentSessionRef.current !== reqId) return result.ok;
+      if (!result.ok) setDispatchNote(result.error || 'Could not update the queued message.');
+      else setLiveActivity((prev) => prev && ({ ...prev, queuedMessages: prev.queuedMessages?.filter((q) => q.id !== id) }));
+      void loadTranscript(true);
+      return result.ok;
+    } catch (err) {
+      if (currentSessionRef.current === reqId) setDispatchNote(err instanceof Error ? err.message : String(err));
+      return false;
+    }
+  }, [session, loadTranscript]);
+
   const handleQueueSendNow = useCallback(
-    (id: string) => {
+    async (id: string) => {
       if (!session) return;
       const item = queuedMessages.find((q) => q.id === id);
-      if (!item) return;
+      if (!item) { await manageHostQueue(id, 'send'); return; }
       onQueueChange(session.id, (prev) => prev.filter((q) => q.id !== id));
-      void dispatchMessageNow(item.text, item.attachments ?? [], { force: true });
+      await dispatchMessageNow(item.text, item.attachments ?? [], { force: true });
     },
-    [session, queuedMessages, onQueueChange, dispatchMessageNow]
+    [session, queuedMessages, onQueueChange, dispatchMessageNow, manageHostQueue]
   );
 
   const handleQueueEdit = useCallback(
-    (id: string) => {
+    async (id: string) => {
       if (!session) return;
-      const item = queuedMessages.find((q) => q.id === id);
+      const local = queuedMessages.find((q) => q.id === id);
+      const item = local ?? liveActivity?.queuedMessages?.find((q) => q.id === id && q.source === 'super-harness');
       if (!item) return;
-      onQueueChange(session.id, (prev) => prev.filter((q) => q.id !== id));
+      if (local) onQueueChange(session.id, (prev) => prev.filter((q) => q.id !== id));
+      else if (!(await manageHostQueue(id, 'remove'))) return;
       onDraftChange(session.id, (prev) => ({
         text: prev.text ? `${item.text}\n${prev.text}` : item.text,
         attachments: [...(item.attachments ?? []), ...prev.attachments],
       }));
       setTimeout(() => textareaRef.current?.focus(), 20);
     },
-    [session, queuedMessages, onQueueChange, onDraftChange]
+    [session, queuedMessages, liveActivity?.queuedMessages, onQueueChange, onDraftChange, manageHostQueue]
   );
 
   const handleQueueRemove = useCallback(
-    (id: string) => {
+    async (id: string) => {
       if (!session) return;
-      onQueueChange(session.id, (prev) => prev.filter((q) => q.id !== id));
+      if (queuedMessages.some((q) => q.id === id)) onQueueChange(session.id, (prev) => prev.filter((q) => q.id !== id));
+      else await manageHostQueue(id, 'remove');
     },
-    [session, onQueueChange]
+    [session, queuedMessages, onQueueChange, manageHostQueue]
   );
 
   const combinedQueue = useMemo<QueuedMessageItem[]>(() => {
@@ -1341,6 +1361,7 @@ export const SessionPane: React.FC<Props> = ({
 
           <QueuedMessagesTray
             items={combinedQueue}
+            canManageNative={session.harnessGroup === 'codex'}
             isAgentBusy={isAgentBusy}
             harnessLabel={session.harnessGroup === 'master' ? undefined : HARNESS_TITLES[session.harnessGroup]}
             onSendNow={handleQueueSendNow}

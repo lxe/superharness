@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { ArrowRight, ChevronDown, ChevronUp, Pencil, Trash2 } from 'lucide-react';
 import type { QueuedMessageItem } from '../../shared/types';
 import { Badge, IconButton } from '../ui';
@@ -11,9 +11,10 @@ interface Props {
   items: QueuedMessageItem[];
   isAgentBusy?: boolean;
   harnessLabel?: string;
-  onSendNow: (id: string) => void;
-  onEdit: (id: string) => void;
-  onRemove: (id: string) => void;
+  canManageNative?: boolean;
+  onSendNow: (id: string) => void | Promise<void>;
+  onEdit: (id: string) => void | Promise<void>;
+  onRemove: (id: string) => void | Promise<void>;
   onPreviewImage?: (images: PreviewImageItem[], index: number) => void;
 }
 
@@ -21,12 +22,27 @@ export const QueuedMessagesTray: React.FC<Props> = ({
   items,
   isAgentBusy = true,
   harnessLabel,
+  canManageNative = false,
   onSendNow,
   onEdit,
   onRemove,
   onPreviewImage,
 }) => {
   const [collapsed, setCollapsed] = useState(false);
+  const pendingRef = useRef(new Set<string>());
+  const [pending, setPending] = useState<Set<string>>(new Set());
+
+  const runAction = async (id: string, action: (id: string) => void | Promise<void>) => {
+    if (pendingRef.current.has(id)) return;
+    pendingRef.current.add(id);
+    setPending(new Set(pendingRef.current));
+    try {
+      await action(id);
+    } finally {
+      pendingRef.current.delete(id);
+      setPending(new Set(pendingRef.current));
+    }
+  };
 
   if (items.length === 0) return null;
 
@@ -69,6 +85,9 @@ export const QueuedMessagesTray: React.FC<Props> = ({
       {!collapsed && (
         <div className="border-t border-white/[0.04] divide-y divide-white/[0.04] max-h-48 overflow-y-auto">
           {items.map((item) => {
+            const editable = item.source === 'super-harness';
+            const actionable = editable || (canManageNative && item.id.startsWith('codex-q-') && item.id !== 'codex-q-unknown');
+            const busy = pending.has(item.id);
             const imageAtts = (item.attachments ?? []).filter(isImageAttachment);
             const itemImages: PreviewImageItem[] = imageAtts.map((att) => ({
               src: att.previewDataUrl || mediaUrlForPath(att.path),
@@ -115,27 +134,30 @@ export const QueuedMessagesTray: React.FC<Props> = ({
                   </p>
                 </div>
 
-                {item.source === 'super-harness' && (
+                {actionable && (
                   <div className="flex items-center gap-0.5 shrink-0">
                     <IconButton
                       size="xs"
-                      label="Send now"
-                      onClick={() => onSendNow(item.id)}
+                      label={isAgentBusy ? 'Steer now' : 'Send now'}
+                      disabled={busy}
+                      onClick={() => void runAction(item.id, onSendNow)}
                     >
                       <ArrowRight className="w-3.5 h-3.5" />
                     </IconButton>
-                    <IconButton
+                    {editable && <IconButton
                       size="xs"
                       label="Edit queued message"
-                      onClick={() => onEdit(item.id)}
+                      disabled={busy}
+                      onClick={() => void runAction(item.id, onEdit)}
                     >
                       <Pencil className="w-3.5 h-3.5" />
-                    </IconButton>
+                    </IconButton>}
                     <IconButton
                       size="xs"
                       tone="danger"
                       label="Delete queued message"
-                      onClick={() => onRemove(item.id)}
+                      disabled={busy}
+                      onClick={() => void runAction(item.id, onRemove)}
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </IconButton>

@@ -1,6 +1,6 @@
 import type { Meta, StoryObj } from '@storybook/react';
 import React, { useState } from 'react';
-import type { HarnessCatalog } from '../../shared/types';
+import type { HarnessCatalog, HarnessDetection, HarnessGroup } from '../../shared/types';
 import { DraftSessionPane, type DraftConversation } from './DraftSessionPane';
 
 const MOCK_CATALOG: HarnessCatalog = {
@@ -152,6 +152,38 @@ export const UndecidedHarness: StoryObj = {
           draft={draft}
           catalog={MOCK_CATALOG}
           onUpdateDraft={(p) => setDraft((prev) => ({ ...prev, ...p }))}
+          onDiscard={() => {}}
+          onLaunched={() => {}}
+        />
+      </div>
+    );
+  },
+};
+
+function detection(id: HarnessGroup, name: string, needsLogin = false): HarnessDetection {
+  return {
+    id, name, installed: true, binaryPath: `/usr/local/bin/${id}`, version: null,
+    runningProcesses: 0, desktopAppRunning: false, daemonRunning: false,
+    remoteControlEnabled: false, activeSessionCount: 0, totalSessionCount: 0,
+    capabilities: { canStartNew: true, canResume: true, canTmuxMirror: false, canControlDaemon: false },
+    auth: needsLogin ? { loggedIn: false, loginCommand: id } : id === 'pi' ? undefined : { loggedIn: true },
+  };
+}
+
+export const InstalledHarnesses: StoryObj = {
+  render: () => {
+    const [draft, setDraft] = useState<DraftConversation>({
+      id: 'draft:installed', harness: null, cwd: '~/projects/super-harness', model: '',
+      reasoningEffort: '', remoteControl: true, prompt: '', createdAt: Date.now(),
+    });
+    return (
+      <div className="h-[580px] flex">
+        <DraftSessionPane
+          draft={draft}
+          catalog={MOCK_CATALOG}
+          harnesses={[detection('codex', 'Codex'), detection('claude', 'Claude'), detection('pi', 'Pi'), detection('grok', 'Grok', true)]}
+          onUpdateDraft={(p) => setDraft((prev) => ({ ...prev, ...p }))}
+          onOpenLoginTerminal={async () => ({ ok: true })}
           onDiscard={() => {}}
           onLaunched={() => {}}
         />

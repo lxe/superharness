@@ -7,7 +7,7 @@ import { cleanCodexDirectivesForPreview } from '../../shared/codexDirectives';
 
 const execFileAsync = promisify(execFile);
 
-const binCache = new Map<string, string | null>();
+const binCache = new Map<string, string>();
 
 /**
  * macOS/Linux GUI-launched packaged apps often inherit a minimal PATH
@@ -46,15 +46,23 @@ export function ensureRichPath(): void {
 }
 
 export async function whichBinary(name: string): Promise<string | null> {
-  if (binCache.has(name)) return binCache.get(name)!;
+  ensureRichPath();
+  const cached = binCache.get(name);
+  if (cached) {
+    try {
+      fs.accessSync(cached, fs.constants.X_OK);
+      return cached;
+    } catch {
+      binCache.delete(name);
+    }
+  }
   try {
     const cmd = process.platform === 'win32' ? 'where' : 'which';
     const { stdout } = await execFileAsync(cmd, [name], { timeout: 2000 });
     const p = stdout.trim().split(/\r?\n/)[0]?.trim() || null;
-    binCache.set(name, p);
+    if (p) binCache.set(name, p);
     return p;
   } catch {
-    binCache.set(name, null);
     return null;
   }
 }

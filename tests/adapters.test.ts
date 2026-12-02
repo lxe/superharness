@@ -484,6 +484,34 @@ describe('Antigravity transcript parsing & tail parity', () => {
 });
 
 describe('Codex SQLite paginated loading & fingerprinting', () => {
+  it('filters orphan metadata-only threads before applying the discovery limit', async () => {
+    const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
+    const dbPath = path.join(tmpDir, 'codex-visibility.sqlite');
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY, rollout_path TEXT, created_at INTEGER, updated_at INTEGER,
+        created_at_ms INTEGER, updated_at_ms INTEGER, source TEXT, originator TEXT,
+        cwd TEXT, title TEXT, name TEXT, preview TEXT, first_user_message TEXT,
+        model TEXT, reasoning_effort TEXT, git_branch TEXT, archived INTEGER DEFAULT 0,
+        is_pinned INTEGER DEFAULT 0, tokens_used INTEGER DEFAULT 0,
+        project_id TEXT, thread_section_id TEXT, has_user_event INTEGER DEFAULT 0
+      );
+      INSERT INTO threads (id, updated_at_ms, originator, has_user_event, title, is_pinned, source, archived)
+      VALUES ('orphan', 8000, 'super-harness', 0, '', 0, 'vscode', 0),
+             ('image-only', 7000, 'super-harness', 1, '', 0, 'vscode', 0),
+             ('named', 6000, 'super-harness', 0, 'Named conversation', 0, 'vscode', 0),
+             ('pinned', 5000, 'super-harness', 0, '', 1, 'vscode', 0),
+             ('child', 4000, 'super-harness', 0, '', 0, 'subagent', 0),
+             ('archive', 3000, 'super-harness', 0, '', 0, 'vscode', 1);
+    `);
+    db.close();
+    expect((await queryCodexThreadRows(dbPath, 2, false)).map((row) => row.id)).toEqual(['image-only', 'named']);
+    expect((await queryCodexThreadRows(dbPath, 10, false)).map((row) => row.id)).toEqual(['image-only', 'named', 'pinned', 'child']);
+    expect((await queryCodexThreadRows(dbPath, 10, false, ['orphan'])).map((row) => row.id)).toContain('orphan');
+    expect((await queryCodexThreadRows(dbPath, 10, true)).map((row) => row.id)).toContain('archive');
+  });
+
   it('queries indexed tail rows in DESC order, reverses to ASC, reads native queue, and updates fingerprint', async () => {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { DatabaseSync } = require('node:sqlite') as {
