@@ -697,46 +697,52 @@ public struct ComposerView: View {
             }
 
         case .recording:
+            let liveLevel = dictation.levelHistory.last ?? dictation.normalizedLevel
             Button {
                 triggerHaptic(.medium)
                 Task { await handleDictationTap() }
             } label: {
-                HStack(spacing: 6) {
-                    // Level bars and a stop mark; the elapsed time is not shown.
-                    SHAudioLevelBars(levels: dictation.levelHistory, tint: SHColor.statusDanger)
-                    Image(systemName: "stop.fill")
-                        .font(.system(size: 10.5, weight: .bold))
-                        .foregroundStyle(SHColor.statusDanger)
-                }
-                .padding(.horizontal, 13)
-                .frame(height: ComposerView.controlSize)
-                .shRaisedControl(SHColor.statusDanger.opacity(0.16), in: Capsule())
+                SHDictationCircularGauge(
+                    fill: SHCircularGaugeMetrics.audioFillFraction(for: liveLevel),
+                    tint: SHColor.statusDanger,
+                    trackTint: SHColor.statusDanger.opacity(0.20),
+                    centerSystemImage: "stop.fill",
+                    centerSymbolSize: 10,
+                    centerTint: SHColor.statusDanger,
+                    surfaceFill: SHColor.surfaceBubble,
+                    surfaceWash: SHColor.statusDanger.opacity(0.08),
+                    isBreathing: false,
+                    fillAnimation: .linear(duration: 0.07)
+                )
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Stop recording and transcribe")
+            .accessibilityValue("\(Int((max(0, min(1, Double(liveLevel))) * 100).rounded())) percent input level")
             .accessibilityIdentifier("composer.mic")
 
         case .transcribing:
+            let uploadFill = DictationController.barFillFraction(for: dictation.uploadProgress)
+            let isAwaitingTranscript = dictation.uploadProgress >= 0.999
             Button {
                 triggerHaptic(.light)
                 pendingSendMode = nil
                 dictation.cancel()
             } label: {
-                HStack(spacing: 7) {
-                    SHDictationUploadBar(
-                        progress: dictation.uploadProgress,
-                        tint: SHColor.accentInfo
-                    )
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(SHColor.inkMuted)
-                }
-                .padding(.horizontal, 12)
-                .frame(height: ComposerView.controlSize)
-                .shRaisedControl(SHColor.surfaceBubble, in: Capsule())
+                SHDictationCircularGauge(
+                    fill: uploadFill,
+                    tint: SHColor.accentInfo,
+                    trackTint: SHColor.accentInfo.opacity(0.20),
+                    centerSystemImage: "xmark",
+                    centerSymbolSize: 10.5,
+                    centerTint: SHColor.inkMuted,
+                    surfaceFill: SHColor.surfaceBubble,
+                    surfaceWash: nil,
+                    isBreathing: isAwaitingTranscript,
+                    fillAnimation: .easeOut(duration: 0.16)
+                )
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(dictation.uploadProgress < 0.999 ? "Uploading voice audio, tap to cancel" : "Transcribing voice audio, tap to cancel")
+            .accessibilityLabel(isAwaitingTranscript ? "Transcribing voice audio, tap to cancel" : "Uploading voice audio, tap to cancel")
             .accessibilityValue("\(Int((dictation.uploadProgress * 100).rounded())) percent")
             .accessibilityIdentifier("composer.mic")
         }
@@ -1510,9 +1516,177 @@ enum ComposerDictation {
     }
 }
 
-/// Live mic level bars shown while dictation records: thin rounded bars, newest level on the
-/// right, each growing from a short resting height. Same proportions as the YapYap keyboard's
-/// waveform (2pt bars, 2.5pt gaps, 3pt minimum height).
+/// Pure geometry & level-mapping constants for the circular tapered dictation gauges.
+enum SHCircularGaugeMetrics {
+    /// Bottom-left start angle (~7:30 on a clock face in SwiftUI's y-down coordinates).
+    static let startAngleDegrees: Double = 135
+    /// 270° symmetric clockwise sweep over 12 o'clock to bottom-right (~4:30), leaving a 90° open base.
+    static let sweepAngleDegrees: Double = 270
+    /// Starting thickness at 0% (quiet / upload start).
+    static let minThickness: CGFloat = 1.6
+    /// Peak thickness at 100% (loud speech / upload complete), thickening inward from the constant outer radius.
+    static let maxThickness: CGFloat = 4.0
+    /// Concentric inset from the circular button's outer radius.
+    static let outerInset: CGFloat = 2.25
+
+    /// Smoothly increasing radial thickness along the gauge (`0...1`).
+    static func thickness(at normalizedPosition: Double) -> CGFloat {
+        let u = max(0, min(1, normalizedPosition))
+        return minThickness + (maxThickness - minThickness) * CGFloat(pow(u, 0.85))
+    }
+
+    /// Maps normalized audio level (`0...1`, already dB-curved & smoothed by `DictationController`)
+    /// to gauge sweep fraction (`0.10...1.0`) so silence retains a crisp living indicator stub.
+    static func audioFillFraction(for level: CGFloat) -> Double {
+        let clamped = max(0, min(1, Double(level)))
+        return 0.10 + clamped * 0.90
+    }
+}
+
+/// Open-bottom 270° circular gauge arc whose radial thickness tapers smoothly from thin (`minThickness`)
+/// at the start to bold (`maxThickness`) at peak fill, anchored concentrically to the outer rim with
+/// true semicircular rounded caps at both ends.
+struct SHCircularTaperedGaugeArc: Shape {
+    var fill: Double
+    var startAngleDegrees: Double = SHCircularGaugeMetrics.startAngleDegrees
+    var sweepAngleDegrees: Double = SHCircularGaugeMetrics.sweepAngleDegrees
+    var minThickness: CGFloat = SHCircularGaugeMetrics.minThickness
+    var maxThickness: CGFloat = SHCircularGaugeMetrics.maxThickness
+    var outerInset: CGFloat = SHCircularGaugeMetrics.outerInset
+
+    var animatableData: Double {
+        get { fill }
+        set { fill = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let clampedFill = max(0, min(1, fill))
+        guard clampedFill > 0.0001 else { return Path() }
+
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let outerR = max(2, min(rect.width, rect.height) / 2 - outerInset)
+        let startRad = startAngleDegrees * .pi / 180.0
+        let sweepRad = sweepAngleDegrees * .pi / 180.0
+
+        func thicknessAt(_ u: Double) -> CGFloat {
+            let clamped = max(0, min(1, u))
+            let raw = minThickness + (maxThickness - minThickness) * CGFloat(pow(clamped, 0.85))
+            return min(outerR * 0.45, raw)
+        }
+
+        let arcSteps = max(14, Int(ceil(clampedFill * 64)))
+        let capSteps = 10
+        var path = Path()
+
+        // 1. Outer constant-radius arc (clockwise in SwiftUI's y-down space).
+        for i in 0...arcSteps {
+            let u = clampedFill * Double(i) / Double(arcSteps)
+            let theta = startRad + u * sweepRad
+            let pt = CGPoint(
+                x: center.x + outerR * CGFloat(cos(theta)),
+                y: center.y + outerR * CGFloat(sin(theta))
+            )
+            if i == 0 {
+                path.move(to: pt)
+            } else {
+                path.addLine(to: pt)
+            }
+        }
+
+        // 2. Rounded semicircular leading cap at `u = clampedFill`.
+        let endTheta = startRad + clampedFill * sweepRad
+        let endCapR = thicknessAt(clampedFill) / 2
+        let endMidR = outerR - endCapR
+        let endCapCenter = CGPoint(
+            x: center.x + endMidR * CGFloat(cos(endTheta)),
+            y: center.y + endMidR * CGFloat(sin(endTheta))
+        )
+        for k in 1...capSteps {
+            let a = endTheta + (Double(k) / Double(capSteps)) * .pi
+            path.addLine(to: CGPoint(
+                x: endCapCenter.x + endCapR * CGFloat(cos(a)),
+                y: endCapCenter.y + endCapR * CGFloat(sin(a))
+            ))
+        }
+
+        // 3. Inner variable-radius spiral returning from `u = clampedFill` back to `u = 0`.
+        for i in stride(from: arcSteps - 1, through: 0, by: -1) {
+            let u = clampedFill * Double(i) / Double(arcSteps)
+            let theta = startRad + u * sweepRad
+            let innerR = outerR - thicknessAt(u)
+            path.addLine(to: CGPoint(
+                x: center.x + innerR * CGFloat(cos(theta)),
+                y: center.y + innerR * CGFloat(sin(theta))
+            ))
+        }
+
+        // 4. Rounded semicircular trailing cap at `u = 0`.
+        let startCapR = thicknessAt(0) / 2
+        let startMidR = outerR - startCapR
+        let startCapCenter = CGPoint(
+            x: center.x + startMidR * CGFloat(cos(startRad)),
+            y: center.y + startMidR * CGFloat(sin(startRad))
+        )
+        for k in 1...capSteps {
+            let a = startRad + .pi + (Double(k) / Double(capSteps)) * .pi
+            path.addLine(to: CGPoint(
+                x: startCapCenter.x + startCapR * CGFloat(cos(a)),
+                y: startCapCenter.y + startCapR * CGFloat(sin(a))
+            ))
+        }
+
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// Circular dictation control keeping the exact `ComposerView.controlSize` (`38×38`) circle geometry
+/// across recording and upload/transcribing states: a tapered 270° perimeter gauge surrounds the
+/// centered action glyph (`stop.fill` while recording, `xmark` while uploading/transcribing).
+struct SHDictationCircularGauge: View {
+    let fill: Double
+    let tint: Color
+    let trackTint: Color
+    let centerSystemImage: String
+    let centerSymbolSize: CGFloat
+    let centerTint: Color
+    let surfaceFill: Color
+    var surfaceWash: Color? = nil
+    var isBreathing: Bool = false
+    var fillAnimation: Animation = .easeOut(duration: 0.14)
+    var size: CGFloat = ComposerView.controlSize
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: reduceMotion || !isBreathing)) { context in
+            let pulseOpacity: Double = {
+                guard isBreathing, !reduceMotion else { return 1.0 }
+                let wave = (sin(context.date.timeIntervalSinceReferenceDate * 4.5) + 1) / 2
+                return 0.56 + 0.44 * wave
+            }()
+            ZStack {
+                if let surfaceWash {
+                    Circle().fill(surfaceWash)
+                }
+                SHCircularTaperedGaugeArc(fill: 1.0)
+                    .fill(trackTint)
+                SHCircularTaperedGaugeArc(fill: fill)
+                    .fill(tint)
+                    .opacity(pulseOpacity)
+                    .animation(fillAnimation, value: fill)
+                Image(systemName: centerSystemImage)
+                    .font(.system(size: centerSymbolSize, weight: .bold))
+                    .foregroundStyle(centerTint)
+            }
+            .frame(width: size, height: size)
+            .shRaisedControl(surfaceFill, in: Circle())
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+/// Live mic level bars shown while dictation records (retained for DesignSystem previews if referenced).
 struct SHAudioLevelBars: View {
     let levels: [CGFloat]
     let tint: Color

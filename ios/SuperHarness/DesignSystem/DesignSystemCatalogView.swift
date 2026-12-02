@@ -375,9 +375,29 @@ public struct DesignSystemCatalogView: View {
                 }
             }
             pattern("Dictation: listening, then transcribing") {
-                HStack(spacing: 24) {
-                    SHAudioLevelBars(levels: audioLevels, tint: SHColor.statusDanger)
-                    SHDotSpinner(tint: SHColor.inkSecondary)
+                HStack(spacing: 16) {
+                    SHDictationCircularGauge(
+                        fill: SHCircularGaugeMetrics.audioFillFraction(for: audioLevels.last ?? 0.5),
+                        tint: SHColor.statusDanger,
+                        trackTint: SHColor.statusDanger.opacity(0.20),
+                        centerSystemImage: "stop.fill",
+                        centerSymbolSize: 10,
+                        centerTint: SHColor.statusDanger,
+                        surfaceFill: SHColor.surfaceBubble,
+                        surfaceWash: SHColor.statusDanger.opacity(0.08),
+                        isBreathing: false,
+                        fillAnimation: .linear(duration: 0.12)
+                    )
+                    SHDictationCircularGauge(
+                        fill: 0.65,
+                        tint: SHColor.accentInfo,
+                        trackTint: SHColor.accentInfo.opacity(0.20),
+                        centerSystemImage: "xmark",
+                        centerSymbolSize: 10.5,
+                        centerTint: SHColor.inkMuted,
+                        surfaceFill: SHColor.surfaceBubble,
+                        isBreathing: false
+                    )
                     Spacer(minLength: 0)
                 }
                 .task {

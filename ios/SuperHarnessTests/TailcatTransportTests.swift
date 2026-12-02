@@ -1,4 +1,5 @@
 import AVFoundation
+import SwiftUI
 import XCTest
 @testable import SuperHarness
 
@@ -271,6 +272,37 @@ final class TailcatTransportTests: XCTestCase {
         XCTAssertEqual(controller.state, .idle)
         XCTAssertEqual(controller.uploadProgress, 0)
         XCTAssertNil(controller.errorMessage)
+    }
+
+    @MainActor
+    func testCircularDictationGaugeGeometryAndLevels() {
+        // 1. Audio fill floor + monotonic mapping matching DictationController levels
+        XCTAssertEqual(SHCircularGaugeMetrics.audioFillFraction(for: 0.0), 0.10, accuracy: 0.001)
+        XCTAssertEqual(SHCircularGaugeMetrics.audioFillFraction(for: 0.5), 0.55, accuracy: 0.001)
+        XCTAssertEqual(SHCircularGaugeMetrics.audioFillFraction(for: 1.0), 1.0, accuracy: 0.001)
+        XCTAssertEqual(SHCircularGaugeMetrics.audioFillFraction(for: -0.3), 0.10, accuracy: 0.001)
+        XCTAssertEqual(SHCircularGaugeMetrics.audioFillFraction(for: 1.4), 1.0, accuracy: 0.001)
+
+        // 2. Taper thickness grows monotonically from minThickness at 0% to maxThickness at 100%
+        let t0 = SHCircularGaugeMetrics.thickness(at: 0.0)
+        let tMid = SHCircularGaugeMetrics.thickness(at: 0.5)
+        let t1 = SHCircularGaugeMetrics.thickness(at: 1.0)
+        XCTAssertEqual(t0, SHCircularGaugeMetrics.minThickness, accuracy: 0.001)
+        XCTAssertEqual(t1, SHCircularGaugeMetrics.maxThickness, accuracy: 0.001)
+        XCTAssertGreaterThan(tMid, t0)
+        XCTAssertLessThan(tMid, t1)
+
+        // 3. Shape produces non-empty closed path bounded inside the 38x38 circular button
+        let bounds = CGRect(x: 0, y: 0, width: ComposerView.controlSize, height: ComposerView.controlSize)
+        XCTAssertTrue(SHCircularTaperedGaugeArc(fill: 0).path(in: bounds).isEmpty)
+        let partialPath = SHCircularTaperedGaugeArc(fill: 0.55).path(in: bounds)
+        XCTAssertFalse(partialPath.isEmpty)
+        let fullPath = SHCircularTaperedGaugeArc(fill: 1.0).path(in: bounds)
+        XCTAssertFalse(fullPath.isEmpty)
+        XCTAssertGreaterThanOrEqual(fullPath.boundingRect.minX, 0)
+        XCTAssertGreaterThanOrEqual(fullPath.boundingRect.minY, 0)
+        XCTAssertLessThanOrEqual(fullPath.boundingRect.maxX, bounds.width + 0.5)
+        XCTAssertLessThanOrEqual(fullPath.boundingRect.maxY, bounds.height + 0.5)
     }
 
     func testPreservedOffsetYAfterPrependKeepsExistingMessagesInPlace() {
