@@ -260,6 +260,158 @@ export function domCodeToEvdevKey(code: string): number | null {
   return typeof n === 'number' ? n : null;
 }
 
+const MODIFIER_KEY_CODES = new Set([
+  'ControlLeft',
+  'ControlRight',
+  'AltLeft',
+  'AltRight',
+  'ShiftLeft',
+  'ShiftRight',
+  'MetaLeft',
+  'MetaRight',
+  'OSLeft',
+  'OSRight',
+]);
+
+export function isModifierKeyCode(code: string): boolean {
+  return MODIFIER_KEY_CODES.has(code);
+}
+
+/**
+ * Resolves the effective push-to-talk key for a platform.
+ * On macOS (`darwin`), Caps Lock is hardware-latched and AppKit/Chromium never emits a keyUp
+ * event when the user lifts their finger, so we fall back to Right Option (`AltRight`).
+ */
+export function resolvePushToTalkKeyForPlatform(
+  raw: string | undefined,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const trimmed = raw?.trim();
+  if (platform === 'darwin') {
+    if (!trimmed || trimmed === 'CapsLock') return 'AltRight';
+    return trimmed;
+  }
+  return trimmed || 'CapsLock';
+}
+
+export interface BeforeInputLike {
+  type?: string;
+  code?: string;
+  key?: string;
+  isAutoRepeat?: boolean;
+  control?: boolean;
+  alt?: boolean;
+  shift?: boolean;
+  meta?: boolean;
+}
+
+export interface BeforeInputPttOptions {
+  enabled: boolean;
+  ready: boolean;
+  shortcutRecording: boolean;
+  pttKey: string;
+  nativeActive: boolean;
+  platform?: NodeJS.Platform;
+}
+
+function hasCompetingModifierForPttKey(input: BeforeInputLike, pttKey: string): boolean {
+  if (pttKey.startsWith('Alt')) return Boolean(input.control || input.meta);
+  if (pttKey.startsWith('Control')) return Boolean(input.alt || input.meta);
+  if (pttKey.startsWith('Meta') || pttKey.startsWith('OS')) return Boolean(input.control || input.alt);
+  if (pttKey.startsWith('Shift')) return Boolean(input.control || input.alt || input.meta);
+  return false;
+}
+
+/**
+ * Stateful, cross-platform handler for Electron `webContents.on('before-input-event')` push-to-talk.
+ *
+ * Key invariants:
+ * - Never intercepts or suppresses ANY key when dictation is disabled/not ready or while recording
+ *   shortcuts in Settings.
+ * - Never calls `event.preventDefault()` on modifier keys (`Alt*`, `Control*`, `Shift*`, `Meta*`)
+ *   so Chromium/OS modifier state can never desync and stick.
+ * - Tracks `heldCode` so window blur/hide/disable/Escape always emits a matching `up` event and
+ *   never leaves push-to-talk stuck active.
+ */
+export class BeforeInputPushToTalkTracker {
+  private heldCode: string | null = null;
+
+  getHeldCode(): string | null {
+    return this.heldCode;
+  }
+
+  releaseIfHeld(): PushToTalkKeyEvent | null {
+    if (!this.heldCode) return null;
+    const code = this.heldCode;
+    this.heldCode = null;
+    return { kind: 'up', code, source: 'before-input' };
+  }
+
+  handleInput(
+    input: BeforeInputLike,
+    opts: BeforeInputPttOptions
+  ): { preventDefault: boolean; emit?: PushToTalkKeyEvent } {
+    const platform = opts.platform ?? process.platform;
+    if (opts.shortcutRecording || !opts.enabled || !opts.ready) {
+      const release = this.releaseIfHeld();
+      return { preventDefault: false, ...(release ? { emit: release } : {}) };
+    }
+
+    const pttKey = opts.pttKey;
+    if (!pttKey) return { preventDefault: false };
+    // Never treat macOS Caps Lock as a hold key — macOS does not emit keyUp on finger release.
+    if (platform === 'darwin' && pttKey === 'CapsLock') {
+      const release = this.releaseIfHeld();
+      return { preventDefault: false, ...(release ? { emit: release } : {}) };
+    }
+
+    if (!matchesPushToTalkBeforeInput(input, pttKey)) {
+      // Pressing Escape cancels an active hold without blocking Escape from reaching the renderer.
+      if (input.type === 'keyDown' && (input.key === 'Escape' || input.code === 'Escape') && this.heldCode) {
+        this.heldCode = null;
+      }
+      return { preventDefault: false };
+    }
+
+    const isModifier = isModifierKeyCode(pttKey);
+
+    if (opts.nativeActive) {
+      // On Linux with evdev active, evdev emits physical press/release; only suppress non-modifier
+      // keys (such as CapsLock -> Compose) in Chromium so they never insert dead-key characters.
+      return { preventDefault: !isModifier };
+    }
+
+    if (input.type === 'keyDown') {
+      if (isModifier && hasCompetingModifierForPttKey(input, pttKey)) {
+        return { preventDefault: false };
+      }
+      if (!input.isAutoRepeat && this.heldCode !== pttKey) {
+        this.heldCode = pttKey;
+        return {
+          preventDefault: !isModifier,
+          emit: { kind: 'down', code: pttKey, source: 'before-input' },
+        };
+      }
+      return { preventDefault: !isModifier };
+    }
+
+    if (input.type === 'keyUp') {
+      const wasHeld = this.heldCode === pttKey;
+      if (wasHeld) {
+        this.heldCode = null;
+        return {
+          preventDefault: !isModifier,
+          emit: { kind: 'up', code: pttKey, source: 'before-input' },
+        };
+      }
+      // Never swallow an unmatched keyUp event.
+      return { preventDefault: false };
+    }
+
+    return { preventDefault: false };
+  }
+}
+
 /**
  * Matches an Electron `before-input-event` payload against the configured push-to-talk key.
  * Also matches XKB `Compose` (`Multi_key`) when Caps Lock is configured, since Linux setups

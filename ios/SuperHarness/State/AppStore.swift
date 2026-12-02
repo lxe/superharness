@@ -427,7 +427,12 @@ public final class AppStore {
     /// to the server configured on the desktop; the phone has no dictation settings of its own.
     public var dictationUnavailableReason: String? {
         guard let status = dictationStatus else { return nil }
-        return status.configured ? nil : Self.dictationSetupMessage
+        if !status.configured { return Self.dictationSetupMessage }
+        if !status.healthy {
+            let detail = status.error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return detail.isEmpty ? "Dictation isn't ready on your desktop. Check Settings → Dictation." : detail
+        }
+        return nil
     }
     nonisolated public static let dictationSetupMessage = "Set up dictation in Superharness on your desktop"
     public var isCheckingDictation: Bool = false

@@ -135,6 +135,8 @@ export interface ControlServerHooks {
     saved: DictationSettings | undefined,
     opts?: { waitForReady?: boolean }
   ) => DictationSettings | undefined | Promise<DictationSettings | undefined>;
+  /** Optional cached local dictation state for rich status messages (warming/downloading/not downloaded). */
+  getLocalDictationState?: () => import('../../shared/types').LocalDictationState | null;
   /** Told about every batch of organize actions a client posts (after they are stored). */
   onOrganize?: (actions: OrganizeAction[]) => void;
   getCatalog?: (force: boolean) => Promise<HarnessCatalog>;
@@ -807,7 +809,9 @@ export class ControlServer {
           const effective = this.hooks.resolveDictationSettings
             ? await this.hooks.resolveDictationSettings(saved, { waitForReady: false })
             : saved;
-          sendJson(await checkDictationServer(effective, 3000));
+          sendJson(
+            await checkDictationServer(effective, 3000, this.hooks.getLocalDictationState?.() ?? null)
+          );
           return;
         }
 

@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { DictationResult, DictationSettings, DictationStatus } from '../../shared/types';
+import type { DictationResult, DictationSettings, DictationStatus, LocalDictationState } from '../../shared/types';
+import { getDictationReadiness } from '../../shared/dictationReadiness';
 
 /**
  * One dictation server per desktop (settings.dictation). Both the phone route
@@ -86,16 +87,20 @@ function describeFetchError(err: unknown): string {
  */
 export async function checkDictationServer(
   cfg: DictationSettings | undefined,
-  timeoutMs = 4000
+  timeoutMs = 4000,
+  localState?: LocalDictationState | null
 ): Promise<DictationStatus> {
   const isLocal = cfg?.mode === 'local';
   if (!isDictationConfigured(cfg)) {
     if (isLocal) {
+      const readiness = localState ? getDictationReadiness(cfg, localState) : null;
       return {
         ok: true,
         configured: true,
         healthy: false,
-        error: 'Built-in dictation server is stopped. Start it in Settings → Dictation.',
+        error:
+          readiness?.reason ||
+          'Built-in dictation server is stopped. Start it in Settings → Dictation.',
       };
     }
     return { ok: true, configured: false, healthy: false };

@@ -22,14 +22,16 @@ import type {
 } from '../shared/types';
 import { HarnessRegistry } from './adapters/registry';
 import { resolveMasterHarness } from '../shared/harnessAvailability';
+import { getDictationReadiness } from '../shared/dictationReadiness';
 import { createProjectDirectory, HarnessCatalogService } from './services/catalogService';
 import { ControlServer } from './services/controlServer';
 import { LiveModelApplier } from './services/liveModelApplier';
 import { checkDictationServer, transcribeAudio } from './services/dictation';
 import { LocalDictationService } from './services/localDictation';
 import {
-  matchesPushToTalkBeforeInput,
+  BeforeInputPushToTalkTracker,
   PushToTalkMonitor,
+  resolvePushToTalkKeyForPlatform,
 } from './services/pushToTalkMonitor';
 import { PairingService } from './services/pairing';
 import { BonjourAdvertiser } from './services/bonjourAdvertiser';
@@ -412,15 +414,30 @@ void defaultDesktopName().then((name) => {
 });
 const bonjourAdvertiser = new BonjourAdvertiser();
 let shortcutRecordingActive = false;
+const beforeInputPttTracker = new BeforeInputPushToTalkTracker();
 const pushToTalkMonitor = new PushToTalkMonitor({
   isWindowFocused: () => Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()),
   onEvent: (ev) => broadcastToRenderer('sh:ptt-event', ev),
 });
+function releaseBeforeInputPttIfHeld(): void {
+  const release = beforeInputPttTracker.releaseIfHeld();
+  if (release) broadcastToRenderer('sh:ptt-event', release);
+}
+function isDictationReadyForShortcuts(): boolean {
+  const d = store.getState().settings.dictation;
+  return getDictationReadiness(d, localDictation.getCachedState()).ready;
+}
 function syncPushToTalk(): void {
   const d = store.getState().settings.dictation;
+  const ready = isDictationReadyForShortcuts();
+  const enabled = Boolean(d?.pushToTalk) && ready;
+  const keyCode = resolvePushToTalkKeyForPlatform(d?.pushToTalkKey);
+  if (!enabled || (beforeInputPttTracker.getHeldCode() && beforeInputPttTracker.getHeldCode() !== keyCode)) {
+    releaseBeforeInputPttIfHeld();
+  }
   pushToTalkMonitor.sync({
-    enabled: Boolean(d?.pushToTalk),
-    keyCode: d?.pushToTalkKey || 'CapsLock',
+    enabled,
+    keyCode,
   });
 }
 const tailcatService = new TailcatService({
@@ -861,6 +878,7 @@ registry.setLivePickPendingLookup((id) => liveModelApplier.hasPending(id));
 const localDictation = new LocalDictationService();
 localDictation.subscribe((state) => {
   broadcastToRenderer('sh:local-dictation-state', state);
+  syncPushToTalk();
 });
 
 const controlServer = new ControlServer(
@@ -874,6 +892,7 @@ const controlServer = new ControlServer(
     getUsage: async (force) => usageService.getUsage(force),
     resolveDictationSettings: (saved, opts) =>
       localDictation.resolveEffectiveSettingsAsync(saved, opts?.waitForReady ? 15_000 : 0),
+    getLocalDictationState: () => localDictation.getCachedState(),
     onOrganize: (actions) => liveModelApplier.note(actions),
     getCatalog: async (force) => {
       let { sessions } = registry.getCached();
@@ -1121,20 +1140,23 @@ function createWindow(): void {
     void refreshAndBroadcast();
   });
 
-  // Suppress the configured push-to-talk key in Chromium so it never types characters or
-  // triggers Compose/IME mutations in any input/textarea, and emit cross-platform fallback
-  // down/up events when Linux evdev is not active.
+  mainWindow.on('blur', releaseBeforeInputPttIfHeld);
+  mainWindow.on('hide', releaseBeforeInputPttIfHeld);
+  mainWindow.on('minimize', releaseBeforeInputPttIfHeld);
+
+  // Suppress non-modifier push-to-talk keys (such as Linux CapsLock -> Compose) in Chromium
+  // only while dictation is enabled, downloaded, warmed, and ready. Never preventDefault on
+  // modifier keys (Alt/Ctrl/Shift/Meta) so OS/Chromium modifier state can never stick.
   mainWindow.webContents.on('before-input-event', (event, input) => {
-    if (shortcutRecordingActive || !pushToTalkMonitor.isEnabled()) return;
-    const pttKey = pushToTalkMonitor.getActiveKeyCode();
-    if (!matchesPushToTalkBeforeInput(input, pttKey)) return;
-    event.preventDefault();
-    if (pushToTalkMonitor.isNativeActive()) return;
-    if (input.type === 'keyDown' && !input.isAutoRepeat) {
-      broadcastToRenderer('sh:ptt-event', { kind: 'down', code: pttKey, source: 'before-input' });
-    } else if (input.type === 'keyUp') {
-      broadcastToRenderer('sh:ptt-event', { kind: 'up', code: pttKey, source: 'before-input' });
-    }
+    const outcome = beforeInputPttTracker.handleInput(input, {
+      enabled: pushToTalkMonitor.isEnabled(),
+      ready: isDictationReadyForShortcuts(),
+      shortcutRecording: shortcutRecordingActive,
+      pttKey: pushToTalkMonitor.getActiveKeyCode(),
+      nativeActive: pushToTalkMonitor.isNativeActive(),
+    });
+    if (outcome.preventDefault) event.preventDefault();
+    if (outcome.emit) broadcastToRenderer('sh:ptt-event', outcome.emit);
   });
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith('http://') || url.startsWith('https://')) {
@@ -1194,6 +1216,7 @@ function createWindow(): void {
 function registerIpcHandlers(): void {
   ipcMain.on('sh:set-shortcut-recording', (_ev, active: boolean) => {
     shortcutRecordingActive = Boolean(active);
+    if (shortcutRecordingActive) releaseBeforeInputPttIfHeld();
   });
 
   ipcMain.handle('sh:bootstrap', async () => {
@@ -1436,7 +1459,11 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('sh:dictation-status', async (_ev, draft?: DictationSettings) => {
     const raw = draft ?? store.getState().settings.dictation;
-    return checkDictationServer(localDictation.resolveEffectiveSettings(raw));
+    return checkDictationServer(
+      localDictation.resolveEffectiveSettings(raw),
+      4000,
+      localDictation.getCachedState()
+    );
   });
 
   ipcMain.handle(
@@ -1697,8 +1724,13 @@ app.whenReady().then(async () => {
   liveSync.start();
   harnessUpdates.start();
   void localDictation
-    .autoStartIfConfigured(store.getState().settings.dictation)
-    .catch((err) => console.error('[LocalDictation] auto-start failed:', err));
+    .getState()
+    .then((st) => {
+      broadcastToRenderer('sh:local-dictation-state', st);
+      syncPushToTalk();
+      return localDictation.autoStartIfConfigured(store.getState().settings.dictation);
+    })
+    .catch((err) => console.error('[LocalDictation] startup check/auto-start failed:', err));
   schedulePolling(store.getState().settings.pollIntervalMs);
   // Claude tmux sessions that died with the last boot come back in tmux sessions of the same name.
   void claudeTmuxRecords

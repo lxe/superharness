@@ -425,6 +425,11 @@ export class LocalDictationService {
     };
   }
 
+  getCachedState(): LocalDictationState | null {
+    if (!this.hardware) return null;
+    return this.buildState(this.hardware);
+  }
+
   async getState(refreshHardware = false): Promise<LocalDictationState> {
     if (!this.hardware || refreshHardware) {
       this.hardware = await detectLocalDictationHardware();

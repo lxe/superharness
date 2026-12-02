@@ -3,12 +3,15 @@ import fs from 'node:fs/promises';
 import { PassThrough } from 'node:stream';
 import { describe, expect, it } from 'vitest';
 import {
+  BeforeInputPushToTalkTracker,
   domCodeToEvdevKey,
   EVDEV_EVENT_SIZE,
   findReadableEvdevKeyboards,
+  isModifierKeyCode,
   matchesPushToTalkBeforeInput,
   parseEvdevKeyFrames,
   PushToTalkMonitor,
+  resolvePushToTalkKeyForPlatform,
   sysfsBitmaskHasBit,
   type EvdevHelperHandle,
 } from '../src/main/services/pushToTalkMonitor';
@@ -17,7 +20,13 @@ import {
   isTextEditable,
   restoreEditableSnapshot,
 } from '../src/renderer/utils/shortcutGuard';
-import { DEFAULT_PUSH_TO_TALK_KEY, pushToTalkKeyLabel } from '../src/renderer/utils/shortcut';
+import {
+  DEFAULT_MAC_PUSH_TO_TALK_KEY,
+  DEFAULT_PUSH_TO_TALK_KEY,
+  defaultPushToTalkKey,
+  pushToTalkKeyLabel,
+  resolveEffectivePushToTalkKey,
+} from '../src/renderer/utils/shortcut';
 import type { PushToTalkKeyEvent } from '../src/shared/types';
 
 function makeEvdevFrame(type: number, code: number, value: number, size = EVDEV_EVENT_SIZE): Buffer {
@@ -223,9 +232,165 @@ describe('push-to-talk key', () => {
 });
 
 describe('push-to-talk key choice', () => {
-  it('only keys nobody types with', async () => {
+  it('only keys nobody types with, and rejects CapsLock on macOS', async () => {
     const { isHoldableKey } = await import('../src/renderer/components/ShortcutRecorder');
-    for (const k of ['CapsLock', 'AltRight', 'ControlLeft', 'F13', 'ScrollLock', 'ContextMenu']) expect(isHoldableKey(k)).toBe(true);
-    for (const k of ['KeyA', 'Space', 'Enter', 'Backspace', 'Digit1', 'Backquote']) expect(isHoldableKey(k)).toBe(false);
+    for (const k of ['CapsLock', 'AltRight', 'ControlLeft', 'F13', 'ScrollLock', 'ContextMenu']) {
+      expect(isHoldableKey(k, false)).toBe(true);
+    }
+    for (const k of ['KeyA', 'Space', 'Enter', 'Backspace', 'Digit1', 'Backquote']) {
+      expect(isHoldableKey(k, false)).toBe(false);
+    }
+    // macOS latches CapsLock and does not emit keyUp on release
+    expect(isHoldableKey('CapsLock', true)).toBe(false);
+    expect(isHoldableKey('AltRight', true)).toBe(true);
+    expect(isHoldableKey('F13', true)).toBe(true);
+
+    expect(defaultPushToTalkKey(false)).toBe('CapsLock');
+    expect(defaultPushToTalkKey(true)).toBe(DEFAULT_MAC_PUSH_TO_TALK_KEY);
+    expect(resolveEffectivePushToTalkKey(undefined, true)).toBe('AltRight');
+    expect(resolveEffectivePushToTalkKey('CapsLock', true)).toBe('AltRight');
+    expect(resolveEffectivePushToTalkKey('F13', true)).toBe('F13');
+    expect(resolveEffectivePushToTalkKey(undefined, false)).toBe('CapsLock');
+    expect(resolvePushToTalkKeyForPlatform('CapsLock', 'darwin')).toBe('AltRight');
+    expect(resolvePushToTalkKeyForPlatform('CapsLock', 'linux')).toBe('CapsLock');
+    expect(resolvePushToTalkKeyForPlatform('CapsLock', 'win32')).toBe('CapsLock');
+
+    expect(pushToTalkKeyLabel('AltRight', true)).toBe('Right Option');
+    expect(pushToTalkKeyLabel('MetaLeft', true)).toBe('Left Command');
+    expect(isModifierKeyCode('AltRight')).toBe(true);
+    expect(isModifierKeyCode('CapsLock')).toBe(false);
+  });
+});
+
+describe('BeforeInputPushToTalkTracker cross-platform safety', () => {
+  it('never intercepts keys or emits events when dictation is disabled or not ready', () => {
+    const tracker = new BeforeInputPushToTalkTracker();
+
+    // Disabled / not ready on macOS, Linux, and Windows
+    for (const platform of ['darwin', 'linux', 'win32'] as const) {
+      expect(
+        tracker.handleInput(
+          { type: 'keyDown', code: 'AltRight', key: 'Alt', isAutoRepeat: false },
+          { enabled: true, ready: false, shortcutRecording: false, pttKey: 'AltRight', nativeActive: false, platform }
+        )
+      ).toEqual({ preventDefault: false });
+      expect(
+        tracker.handleInput(
+          { type: 'keyDown', code: 'CapsLock', key: 'CapsLock', isAutoRepeat: false },
+          { enabled: false, ready: true, shortcutRecording: false, pttKey: 'CapsLock', nativeActive: false, platform }
+        )
+      ).toEqual({ preventDefault: false });
+    }
+    expect(tracker.getHeldCode()).toBeNull();
+  });
+
+  it('never calls preventDefault on modifier PTT keys and ignores modifier chords', () => {
+    const tracker = new BeforeInputPushToTalkTracker();
+    const baseOpts = {
+      enabled: true,
+      ready: true,
+      shortcutRecording: false,
+      pttKey: 'AltRight',
+      nativeActive: false,
+      platform: 'darwin' as const,
+    };
+
+    // Modifier chord (Cmd+Option) must not trigger PTT
+    expect(
+      tracker.handleInput(
+        { type: 'keyDown', code: 'AltRight', key: 'Alt', meta: true, isAutoRepeat: false },
+        baseOpts
+      )
+    ).toEqual({ preventDefault: false });
+    expect(tracker.getHeldCode()).toBeNull();
+
+    // Solo Right Option press/release emits down/up with preventDefault=false so modifier state cannot stick
+    expect(
+      tracker.handleInput(
+        { type: 'keyDown', code: 'AltRight', key: 'Alt', alt: true, isAutoRepeat: false },
+        baseOpts
+      )
+    ).toEqual({
+      preventDefault: false,
+      emit: { kind: 'down', code: 'AltRight', source: 'before-input' },
+    });
+    expect(tracker.getHeldCode()).toBe('AltRight');
+
+    // Auto-repeat does not double-emit
+    expect(
+      tracker.handleInput(
+        { type: 'keyDown', code: 'AltRight', key: 'Alt', alt: true, isAutoRepeat: true },
+        baseOpts
+      )
+    ).toEqual({ preventDefault: false });
+
+    // Release emits up cleanly with preventDefault=false
+    expect(
+      tracker.handleInput({ type: 'keyUp', code: 'AltRight', key: 'Alt' }, baseOpts)
+    ).toEqual({
+      preventDefault: false,
+      emit: { kind: 'up', code: 'AltRight', source: 'before-input' },
+    });
+    expect(tracker.getHeldCode()).toBeNull();
+  });
+
+  it('releases active holds on blur, Escape, or readiness drop, and never swallows CapsLock on macOS', () => {
+    const tracker = new BeforeInputPushToTalkTracker();
+
+    // macOS must refuse CapsLock even if passed directly
+    expect(
+      tracker.handleInput(
+        { type: 'keyDown', code: 'CapsLock', key: 'CapsLock', isAutoRepeat: false },
+        { enabled: true, ready: true, shortcutRecording: false, pttKey: 'CapsLock', nativeActive: false, platform: 'darwin' }
+      )
+    ).toEqual({ preventDefault: false });
+
+    // Linux/Windows CapsLock suppresses keyDown/matched keyUp, but NOT unmatched keyUp
+    const linuxOpts = {
+      enabled: true,
+      ready: true,
+      shortcutRecording: false,
+      pttKey: 'CapsLock',
+      nativeActive: false,
+      platform: 'linux' as const,
+    };
+    expect(
+      tracker.handleInput({ type: 'keyUp', code: 'CapsLock', key: 'CapsLock' }, linuxOpts)
+    ).toEqual({ preventDefault: false });
+
+    expect(
+      tracker.handleInput({ type: 'keyDown', code: 'CapsLock', key: 'CapsLock', isAutoRepeat: false }, linuxOpts)
+    ).toEqual({
+      preventDefault: true,
+      emit: { kind: 'down', code: 'CapsLock', source: 'before-input' },
+    });
+
+    // Window blur releases held key cleanly
+    expect(tracker.releaseIfHeld()).toEqual({
+      kind: 'up',
+      code: 'CapsLock',
+      source: 'before-input',
+    });
+    expect(tracker.getHeldCode()).toBeNull();
+
+    // Mid-hold readiness drop immediately releases held key
+    tracker.handleInput({ type: 'keyDown', code: 'CapsLock', key: 'CapsLock', isAutoRepeat: false }, linuxOpts);
+    expect(
+      tracker.handleInput(
+        { type: 'keyDown', code: 'KeyA', key: 'a', isAutoRepeat: false },
+        { ...linuxOpts, ready: false }
+      )
+    ).toEqual({
+      preventDefault: false,
+      emit: { kind: 'up', code: 'CapsLock', source: 'before-input' },
+    });
+    expect(tracker.getHeldCode()).toBeNull();
+
+    // Escape clears held state without preventing Escape
+    tracker.handleInput({ type: 'keyDown', code: 'CapsLock', key: 'CapsLock', isAutoRepeat: false }, linuxOpts);
+    expect(
+      tracker.handleInput({ type: 'keyDown', code: 'Escape', key: 'Escape', isAutoRepeat: false }, linuxOpts)
+    ).toEqual({ preventDefault: false });
+    expect(tracker.getHeldCode()).toBeNull();
   });
 });

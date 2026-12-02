@@ -7,11 +7,63 @@
 export const DEFAULT_DICTATION_SHORTCUT = 'Ctrl+Shift+Space';
 /** Push-to-talk key (a KeyboardEvent.code): hold to record, release to transcribe. */
 export const DEFAULT_PUSH_TO_TALK_KEY = 'CapsLock';
+/**
+ * Default push-to-talk key on macOS. macOS latches Caps Lock in hardware and does not fire a
+ * keyUp event when the user lifts their finger, so Right Option (`AltRight`) is used instead.
+ */
+export const DEFAULT_MAC_PUSH_TO_TALK_KEY = 'AltRight';
+
+export function isMacPlatform(): boolean {
+  if (typeof navigator !== 'undefined') {
+    const plat = (navigator as { userAgentData?: { platform?: string } }).userAgentData?.platform
+      || navigator.platform
+      || navigator.userAgent
+      || '';
+    return /mac/i.test(plat);
+  }
+  const proc = (globalThis as { process?: { platform?: string } }).process;
+  if (typeof proc?.platform === 'string') {
+    return proc.platform === 'darwin';
+  }
+  return false;
+}
+
+export function defaultPushToTalkKey(isMac = false): string {
+  return isMac ? DEFAULT_MAC_PUSH_TO_TALK_KEY : DEFAULT_PUSH_TO_TALK_KEY;
+}
+
+/**
+ * Resolves the active push-to-talk key code for the current platform.
+ * On macOS, falls back from `CapsLock` to `AltRight` because macOS does not report physical
+ * key-release for Caps Lock in Chromium, which leaves push-to-talk stuck held.
+ */
+export function resolveEffectivePushToTalkKey(raw: string | undefined, isMac = false): string {
+  const trimmed = raw?.trim();
+  if (isMac) {
+    if (!trimmed || trimmed === 'CapsLock') return DEFAULT_MAC_PUSH_TO_TALK_KEY;
+    return trimmed;
+  }
+  return trimmed || DEFAULT_PUSH_TO_TALK_KEY;
+}
 
 /** A readable name for a push-to-talk key code ("CapsLock" -> "Caps Lock", "AltRight" -> "Right Alt"). */
-export function pushToTalkKeyLabel(code: string): string {
+export function pushToTalkKeyLabel(code: string, isMac = false): string {
   const side = code.match(/^(Alt|Control|Shift|Meta)(Left|Right)$/);
-  if (side) return `${side[2]} ${side[1] === 'Control' ? 'Ctrl' : side[1] === 'Meta' ? 'Super' : side[1]}`;
+  if (side) {
+    const mod =
+      side[1] === 'Control'
+        ? 'Ctrl'
+        : side[1] === 'Alt'
+          ? isMac
+            ? 'Option'
+            : 'Alt'
+          : side[1] === 'Meta'
+            ? isMac
+              ? 'Command'
+              : 'Super'
+            : side[1];
+    return `${side[2]} ${mod}`;
+  }
   if (code === 'CapsLock') return 'Caps Lock';
   if (code === 'ScrollLock') return 'Scroll Lock';
   if (code.startsWith('Key')) return code.slice(3);
@@ -31,6 +83,10 @@ const MODIFIER_CODES = new Set([
   'OSLeft',
   'OSRight',
 ]);
+
+export function isModifierKeyCode(code: string): boolean {
+  return MODIFIER_CODES.has(code);
+}
 
 export interface ShortcutEventLike {
   code: string;

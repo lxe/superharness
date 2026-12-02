@@ -53,7 +53,13 @@ import {
 import { DictationSettingsPane } from './DictationSettingsPane';
 import { ShortcutRecorder, SingleKeyRecorder } from './ShortcutRecorder';
 import { MobileSettingsPane } from './MobileSettingsPane';
-import { DEFAULT_DICTATION_SHORTCUT, DEFAULT_PUSH_TO_TALK_KEY, pushToTalkKeyLabel } from '../utils/shortcut';
+import {
+  DEFAULT_DICTATION_SHORTCUT,
+  defaultPushToTalkKey,
+  isMacPlatform,
+  pushToTalkKeyLabel,
+  resolveEffectivePushToTalkKey,
+} from '../utils/shortcut';
 import { HarnessLogo } from './HarnessLogo';
 import { SuperHarnessMark } from './SuperHarnessMark';
 import { HarnessUpdateAction, HarnessUpdateDetails, HarnessUpdateStatus } from './HarnessUpdateControls';
@@ -1302,29 +1308,34 @@ export const SettingsModal: React.FC<Props> = ({
                       />
                     }
                   />
-                  {settings.dictation?.pushToTalk && (
-                    <SettingsRow
-                      label="Push-to-talk key"
-                      description={
-                        (settings.dictation?.pushToTalkKey || DEFAULT_PUSH_TO_TALK_KEY) === 'CapsLock'
-                          ? 'Caps Lock still turns capitals on and off with each press'
-                          : 'Click, then press the key to use'
-                      }
-                      control={
-                        <SingleKeyRecorder
-                          value={settings.dictation?.pushToTalkKey || DEFAULT_PUSH_TO_TALK_KEY}
-                          defaultValue={DEFAULT_PUSH_TO_TALK_KEY}
-                          formatValue={pushToTalkKeyLabel}
-                          ariaLabel="Record push-to-talk key"
-                          onChange={(pushToTalkKey) =>
-                            onUpdateSettings({
-                              dictation: { ...(settings.dictation ?? { baseUrl: '' }), pushToTalkKey },
-                            })
-                          }
-                        />
-                      }
-                    />
-                  )}
+                  {settings.dictation?.pushToTalk && (() => {
+                    const isMac = isMacPlatform();
+                    const defaultPttKey = defaultPushToTalkKey(isMac);
+                    const effectivePttKey = resolveEffectivePushToTalkKey(settings.dictation?.pushToTalkKey, isMac);
+                    return (
+                      <SettingsRow
+                        label="Push-to-talk key"
+                        description={
+                          effectivePttKey === 'CapsLock'
+                            ? 'Caps Lock still turns capitals on and off with each press'
+                            : 'Click, then press a modifier or function key to use'
+                        }
+                        control={
+                          <SingleKeyRecorder
+                            value={effectivePttKey}
+                            defaultValue={defaultPttKey}
+                            formatValue={(code) => pushToTalkKeyLabel(code, isMac)}
+                            ariaLabel="Record push-to-talk key"
+                            onChange={(pushToTalkKey) =>
+                              onUpdateSettings({
+                                dictation: { ...(settings.dictation ?? { baseUrl: '' }), pushToTalkKey },
+                              })
+                            }
+                          />
+                        }
+                      />
+                    );
+                  })()}
                   </>
                 }
               />
