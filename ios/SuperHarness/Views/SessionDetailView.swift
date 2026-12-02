@@ -129,6 +129,7 @@ public struct SessionDetailView: View {
         let showLoadEarlier = Self.shouldShowLoadEarlier(
             loadedMessageCount: messages.count,
             visibleMessageCount: visibleMessages.count,
+            totalMessageCount: transcript?.totalCount ?? messages.count,
             transcriptHasMore: transcript?.hasMore == true
         )
         let isLoadingInitialTranscript = (transcript == nil && messages.isEmpty)
@@ -1062,16 +1063,18 @@ public struct SessionDetailView: View {
         return Array(messages.suffix(keepCount))
     }
 
-    /// The history affordance only makes sense once the thread has at least one message.
-    /// In particular, an empty thread must never show it even if a transcript snapshot
-    /// reports `hasMore` while the initial watch/load is settling.
+    /// The history affordance only makes sense when at least one message is loaded and older
+    /// messages exist beyond the loaded tail. `hasMore` alone is not enough: some harnesses
+    /// report it while `totalCount` shows the loaded tail already contains the whole thread.
     nonisolated static func shouldShowLoadEarlier(
         loadedMessageCount: Int,
         visibleMessageCount: Int,
+        totalMessageCount: Int,
         transcriptHasMore: Bool
     ) -> Bool {
         guard loadedMessageCount > 0 else { return false }
-        return visibleMessageCount < loadedMessageCount || transcriptHasMore
+        if visibleMessageCount < loadedMessageCount { return true }
+        return transcriptHasMore && totalMessageCount > loadedMessageCount
     }
 
     private func loadEarlierButton(hasBufferedEarlier: Bool, topAnchorId: String?) -> some View {

@@ -478,35 +478,49 @@ final class TailcatTransportTests: XCTestCase {
         #endif
     }
 
-    func testLoadEarlierButtonRequiresAtLeastOneMessage() {
+    func testLoadEarlierButtonRequiresUnloadedHistory() {
         // A new thread can receive a transcript snapshot with hasMore set while its initial
         // watch/load settles. There is no history to reveal until a message actually exists.
         XCTAssertFalse(SessionDetailView.shouldShowLoadEarlier(
             loadedMessageCount: 0,
             visibleMessageCount: 0,
+            totalMessageCount: 0,
             transcriptHasMore: false
         ))
         XCTAssertFalse(SessionDetailView.shouldShowLoadEarlier(
             loadedMessageCount: 0,
             visibleMessageCount: 0,
+            totalMessageCount: 0,
             transcriptHasMore: true
         ))
 
-        // Once messages exist, keep both history paths: revealing the buffered tail window and
-        // fetching older pages from the host.
+        // Some harnesses keep hasMore set even when the loaded tail is the whole thread.
+        // Match the desktop rule: totalCount must show messages older than the loaded tail.
+        XCTAssertFalse(SessionDetailView.shouldShowLoadEarlier(
+            loadedMessageCount: 5,
+            visibleMessageCount: 5,
+            totalMessageCount: 5,
+            transcriptHasMore: true
+        ))
+
+        // Keep both real history paths: revealing the buffered tail window immediately and
+        // fetching older pages from the host when the total count says more exist.
         XCTAssertTrue(SessionDetailView.shouldShowLoadEarlier(
             loadedMessageCount: 15,
             visibleMessageCount: 6,
+            totalMessageCount: 15,
             transcriptHasMore: false
         ))
         XCTAssertTrue(SessionDetailView.shouldShowLoadEarlier(
             loadedMessageCount: 15,
             visibleMessageCount: 15,
+            totalMessageCount: 40,
             transcriptHasMore: true
         ))
         XCTAssertFalse(SessionDetailView.shouldShowLoadEarlier(
             loadedMessageCount: 15,
             visibleMessageCount: 15,
+            totalMessageCount: 15,
             transcriptHasMore: false
         ))
     }
