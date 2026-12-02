@@ -94,6 +94,8 @@ export interface UpdateStep {
   env?: Record<string, string>;
   /** How the step reads to people (`codex update`). */
   display: string;
+  /** Optional guard evaluated after refreshing local state before this step runs. */
+  skipReason?: (local: LocalState) => string | null;
 }
 
 export interface CodexDaemonStatus {
@@ -160,13 +162,22 @@ export const HARNESS_UPDATE_SPECS: Record<BuiltinHarnessGroup, HarnessSpec> = {
     },
     steps(local) {
       const steps: UpdateStep[] = [{ bin: 'codex', args: ['update'], display: 'codex update' }];
-      // The app-server daemon is its own install (`~/.codex/packages/app-server-daemon`); this
-      // updates it and restarts the managed daemon.
+      // The app-server daemon is its own install (`~/.codex/packages/app-server-daemon`);
+      // `daemon update` requires `--from-cli` to copy and pin the updated CLI package and
+      // restart the managed daemon.
       if (local.codexDaemon?.managedCodexPath) {
         steps.push({
           bin: 'codex',
-          args: ['app-server', 'daemon', 'update', '--yes'],
-          display: 'codex app-server daemon update --yes',
+          args: ['app-server', 'daemon', 'update', '--from-cli', '--yes'],
+          display: 'codex app-server daemon update --from-cli --yes',
+          skipReason: (latestLocal) => {
+            const cli = latestLocal.codexDaemon?.cliVersion;
+            const running = latestLocal.codexDaemon?.appServerVersion;
+            if (cli && running && compareVersions(cli, running) < 0) {
+              return `Skipped daemon update: running daemon (${running}) is newer than codex CLI (${cli}).`;
+            }
+            return null;
+          },
         });
       }
       return steps;
@@ -353,6 +364,32 @@ export function cleanOutputLine(line: string): string {
     .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '')
     .trimEnd()
     .slice(0, MAX_LINE);
+}
+
+const CLI_BOILERPLATE_LINE = /^(?:for more information,\s*try\b|usage:|run\s+['"`]?.*--help)/i;
+
+/**
+ * Picks the most informative failure line from a failed step's log output, preferring explicit
+ * `error:` lines (joining an immediately following indented detail line like a missing flag)
+ * over trailing clap/CLI usage boilerplate like `For more information, try '--help'.`.
+ */
+export function summarizeStepFailure(lines: string[]): string {
+  const trimmed = lines.map((l) => l.trim()).filter(Boolean);
+  if (trimmed.length === 0) return '';
+  for (let i = trimmed.length - 1; i >= 0; i--) {
+    const line = trimmed[i]!;
+    if (/^error(?::|\s)/i.test(line)) {
+      if (line.endsWith(':') && i + 1 < trimmed.length) {
+        const next = trimmed[i + 1]!;
+        if (!CLI_BOILERPLATE_LINE.test(next)) {
+          return `${line} ${next}`;
+        }
+      }
+      return line;
+    }
+  }
+  const meaningful = [...trimmed].reverse().find((l) => !CLI_BOILERPLATE_LINE.test(l));
+  return meaningful ?? trimmed[trimmed.length - 1] ?? '';
 }
 
 export type StepRunner = (step: UpdateStep, onLine: (line: string) => void) => Promise<number>;
@@ -632,7 +669,7 @@ export class HarnessUpdateService {
       const daemon = this.local.codexDaemon;
       const running = daemon?.appServerVersion;
       const cli = daemon?.cliVersion;
-      if (daemon?.status === 'running' && running && cli && running !== cli) {
+      if (daemon?.status === 'running' && running && cli && compareVersions(running, cli) < 0) {
         info.staleDaemon = {
           name: 'Codex app-server daemon',
           version: running,
@@ -730,13 +767,27 @@ export class HarnessUpdateService {
 
     // 2. The harness's own updater.
     await this.checkLocal(false);
-    for (const step of spec.steps(this.local)) {
+    const steps = spec.steps(this.local);
+    for (let idx = 0; idx < steps.length; idx++) {
+      const step = steps[idx]!;
+      if (step.skipReason) {
+        if (idx > 0) await this.checkLocal(false);
+        const reason = step.skipReason(this.local);
+        if (reason) {
+          job.log.push(reason);
+          if (job.log.length > LOG_LINES) job.log.splice(0, job.log.length - LOG_LINES);
+          this.emit(job);
+          continue;
+        }
+      }
       job.step = step.display;
       job.log.push(`$ ${step.display}`);
       this.emit(job);
+      const stepLines: string[] = [];
       const code = await this.runStep(step, (raw) => {
         const line = cleanOutputLine(raw);
         if (!line) return;
+        stepLines.push(line);
         job.log.push(line);
         if (job.log.length > LOG_LINES) job.log.splice(0, job.log.length - LOG_LINES);
         emitSoon();
@@ -746,10 +797,10 @@ export class HarnessUpdateService {
         pendingEmit = null;
       }
       if (code !== 0) {
-        const last = [...job.log].reverse().find((l) => !l.startsWith('$ ')) ?? '';
+        const summary = summarizeStepFailure(stepLines);
         job.phase = 'failed';
         job.finishedAt = this.io.now();
-        job.message = `${step.display} failed (exit ${code})${last ? `: ${last}` : '.'}`;
+        job.message = `${step.display} failed (exit ${code})${summary ? `: ${summary}` : '.'}`;
         this.emit(job);
         await this.afterUpdate(job.harness);
         return;

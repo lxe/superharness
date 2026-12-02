@@ -11,6 +11,7 @@ import {
   countStaleProcesses,
   isNewer,
   parseVersion,
+  summarizeStepFailure,
   type HarnessUpdateServiceOptions,
   type UpdaterIO,
 } from '../src/main/services/harnessUpdates';
@@ -79,6 +80,21 @@ describe('versions', () => {
   it('cleans updater output (ANSI, carriage-return progress)', () => {
     expect(cleanOutputLine('\x1b[32mDone\x1b[0m')).toBe('Done');
     expect(cleanOutputLine('10%\r50%\r100%')).toBe('100%');
+  });
+
+  it('summarizes failed step output without losing clap errors to --help boilerplate', () => {
+    expect(
+      summarizeStepFailure([
+        'error: the following required arguments were not provided:',
+        '  --from-cli',
+        'Usage: codex app-server daemon update --from-cli --yes',
+        "For more information, try '--help'.",
+      ])
+    ).toBe('error: the following required arguments were not provided: --from-cli');
+    expect(summarizeStepFailure(['Error: EACCES: permission denied'])).toBe('Error: EACCES: permission denied');
+    expect(summarizeStepFailure(['unexpected argument --bogus', "For more information, try '--help'."])).toBe(
+      'unexpected argument --bogus'
+    );
   });
 });
 
@@ -178,7 +194,7 @@ describe('HarnessUpdateService', () => {
     expect(svc.infoFor(dets[0]!)).toMatchObject({ current: '1.5.18', latest: '1.5.18', updateAvailable: false, command: 'agy update' });
   });
 
-  it('flags a Codex daemon that runs a different version than the CLI', async () => {
+  it('flags a Codex daemon that runs an older version than the CLI and uses --from-cli', async () => {
     const dets = [detection('codex', 'codex-cli 0.171.0')];
     const { svc } = makeService({
       dets,
@@ -196,7 +212,71 @@ describe('HarnessUpdateService', () => {
     const info = svc.infoFor(dets[0]!)!;
     expect(info.current).toBe('0.172.0');
     expect(info.staleDaemon).toMatchObject({ version: '0.171.0', expected: '0.172.0' });
-    expect(info.command).toBe('codex update && codex app-server daemon update --yes');
+    expect(info.command).toBe('codex update && codex app-server daemon update --from-cli --yes');
+  });
+
+  it('does not flag or downgrade a Codex daemon that is already newer than the CLI', async () => {
+    const dets = [detection('codex', 'codex-cli 0.173.0')];
+    const ran: string[] = [];
+    const { svc, jobs } = makeService({
+      dets,
+      io: {
+        exec: async () =>
+          JSON.stringify({
+            status: 'running',
+            managedCodexPath: '/x/codex',
+            cliVersion: '0.172.0',
+            appServerVersion: '0.173.0',
+          }),
+      },
+      runStep: async (step) => {
+        ran.push(step.display);
+        return 0;
+      },
+    });
+    await svc.checkAll(true);
+    expect(svc.infoFor(dets[0]!)?.staleDaemon).toBeUndefined();
+    svc.startUpdate('codex');
+    await until(() => jobs.some((j) => j.phase === 'done'));
+    expect(ran).toEqual(['codex update']);
+    expect(jobs.find((j) => j.phase === 'done')?.log).toContain(
+      'Skipped daemon update: running daemon (0.173.0) is newer than codex CLI (0.172.0).'
+    );
+  });
+
+  it('runs codex app-server daemon update --from-cli --yes after codex update updates the CLI', async () => {
+    const dets = [detection('codex', 'codex-cli 0.172.0')];
+    let cliVersion = '0.172.0';
+    let appServerVersion = '0.172.0';
+    const ran: Array<{ args: string[]; display: string }> = [];
+    const { svc, jobs } = makeService({
+      dets,
+      io: {
+        exec: async () =>
+          JSON.stringify({
+            status: 'running',
+            managedCodexPath: '/x/codex',
+            cliVersion,
+            appServerVersion,
+          }),
+      },
+      runStep: async (step) => {
+        ran.push({ args: step.args, display: step.display });
+        if (step.args[0] === 'update') cliVersion = '0.173.0';
+        if (step.args.includes('daemon')) appServerVersion = '0.173.0';
+        return 0;
+      },
+    });
+    await svc.checkAll(true);
+    svc.startUpdate('codex');
+    await until(() => jobs.some((j) => j.phase === 'done'));
+    expect(ran).toEqual([
+      { args: ['update'], display: 'codex update' },
+      {
+        args: ['app-server', 'daemon', 'update', '--from-cli', '--yes'],
+        display: 'codex app-server daemon update --from-cli --yes',
+      },
+    ]);
   });
 
   it('waits for working turns, runs the updater, restarts hosts and reports the new version', async () => {

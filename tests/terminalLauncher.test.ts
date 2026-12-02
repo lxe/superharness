@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { execFileSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -24,13 +24,38 @@ describe('macOS preferred terminal', () => {
     expect(argv[2]).toContain(`exec '/bin/zsh' -i`);
   });
 
-  it.skipIf(!fs.existsSync('/bin/zsh'))('actually loads an interactive zsh rc before invoking the CLI', () => {
+  it.skipIf(!fs.existsSync('/bin/zsh'))('actually loads an interactive zsh rc before invoking the CLI', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-terminal-test-'));
     try {
       fs.writeFileSync(path.join(dir, '.zshrc'), 'export SH_TEST_INTERACTIVE=loaded\n');
       const output = path.join(dir, 'received.txt');
       const [bin, ...args] = interactiveTerminalArgv('/bin/zsh', dir, ['/bin/sh', '-c', 'printf "%s" "$SH_TEST_INTERACTIVE" > "$1"', 'test', output]);
-      execFileSync(bin, args, { env: { ...process.env, ZDOTDIR: dir }, stdio: ['ignore', 'ignore', 'ignore'], timeout: 5000 });
+      // Run detached (setsid) so the trailing `exec zsh -i` has no controlling /dev/tty and exits
+      // immediately on EOF instead of attaching to a test runner's PTY and ignoring SIGTERM.
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn(bin, args, {
+          env: { ...process.env, ZDOTDIR: dir },
+          stdio: 'ignore',
+          detached: true,
+        });
+        const timer = setTimeout(() => {
+          try {
+            if (child.pid) process.kill(-child.pid, 'SIGKILL');
+          } catch {
+            // already exited
+          }
+          reject(new Error('interactive zsh test timed out'));
+        }, 5000);
+        child.on('error', (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+        child.on('close', (code) => {
+          clearTimeout(timer);
+          if (code === 0) resolve();
+          else reject(new Error(`zsh exited with code ${code}`));
+        });
+      });
       expect(fs.readFileSync(output, 'utf8')).toBe('loaded');
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
