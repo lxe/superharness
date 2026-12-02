@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { HarnessDetection, HarnessGroup, SuperHarnessSettings } from '../src/shared/types';
 import {
   getAvailableMasterHarnesses,
+  getHarnessEnableSwitchState,
   getNeedsLoginHarnesses,
   getStartableHarnessGroups,
   isHarnessAvailableToStart,
@@ -43,6 +44,19 @@ function makeDetection(
 }
 
 describe('harnessAvailability helpers', () => {
+  it('renders missing harnesses off without disabling their automatic discovery preference', () => {
+    const missing = makeDetection('antigravity', { installed: false, binaryPath: null });
+    expect(getHarnessEnableSwitchState(missing)).toEqual({ enabled: true, checked: false, disabled: true });
+    expect(getHarnessEnableSwitchState({ ...missing, installed: true })).toEqual({ enabled: true, checked: true, disabled: false });
+  });
+
+  it('keeps explicitly disabled harness switches available to turn back on', () => {
+    const disabled = makeDetection('codex', { installed: false, binaryPath: null });
+    expect(getHarnessEnableSwitchState(disabled, { codex: false })).toEqual({ enabled: false, checked: false, disabled: false });
+    const loggedOut = makeDetection('claude', { auth: { loggedIn: false } });
+    expect(getHarnessEnableSwitchState(loggedOut)).toEqual({ enabled: true, checked: true, disabled: false });
+  });
+
   it('allows Pi without a harness-wide authentication status', () => {
     const pi = makeDetection('pi', { auth: undefined });
     expect(isHarnessAvailableToStart(pi)).toBe(true);

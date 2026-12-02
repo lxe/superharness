@@ -11,6 +11,20 @@ export function isHarnessEnabled(
   return enabledHarnesses?.[id] !== false;
 }
 
+/** An unavailable harness is off in the UI, without changing its discovery preference.
+ * Explicitly disabled harnesses are not scanned, so their off switch stays clickable. */
+export function getHarnessEnableSwitchState(
+  detection: HarnessDetection,
+  enabledHarnesses?: Partial<Record<HarnessGroup, boolean>>
+): { enabled: boolean; checked: boolean; disabled: boolean } {
+  const enabled = isHarnessEnabled(detection.id, enabledHarnesses);
+  return {
+    enabled,
+    checked: enabled && detection.installed,
+    disabled: enabled && !detection.installed,
+  };
+}
+
 /**
  * True when a harness is enabled, installed, capable of starting new threads,
  * and not flagged as logged out.

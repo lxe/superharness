@@ -545,12 +545,12 @@ export const DraftSessionPane: React.FC<Props> = ({
           {/* One compact picker; unavailable harnesses are secondary actions, not a warning card. */}
           {(hasAnyStartableOption || needsLoginHarnesses.length > 0) && (
             <div
-              className={`rounded-xl bg-surface-rail p-1.5 ring-1 ring-inset transition-colors ${highlightPicker ? 'ring-status-warning' : 'ring-line-subtle'}`}
+              className="space-y-2"
               role="group"
               aria-label="Harnesses"
             >
               {hasAnyStartableOption && (
-                <div className="flex flex-wrap gap-1">
+                <div className="flex flex-wrap gap-2">
                   {visibleHarnessOptions.map((opt) => {
                     const active = selectedGroup === opt.group;
                     return (
@@ -561,7 +561,9 @@ export const DraftSessionPane: React.FC<Props> = ({
                         onClick={() => handleSelectHarness(opt.startHarness)}
                         className={`flex-[1_1_160px] min-w-0 flex items-center gap-2.5 text-left rounded-lg px-3 py-2.5 ring-1 ring-inset transition-colors cursor-pointer ${active
                           ? 'bg-surface-raised ring-line-strong'
-                          : 'bg-surface-subtle ring-line-hairline hover:bg-surface-popover hover:ring-line-subtle'
+                          : highlightPicker
+                            ? 'bg-surface-subtle ring-status-warning hover:bg-surface-popover'
+                            : 'bg-surface-subtle ring-line-hairline hover:bg-surface-popover hover:ring-line-subtle'
                         }`}
                       >
                         <HarnessLogo harness={opt.group} size={19} />
@@ -583,7 +585,9 @@ export const DraftSessionPane: React.FC<Props> = ({
                         onClick={() => handleSelectHarness('acp', agent.id)}
                         className={`flex-[1_1_160px] min-w-0 flex items-center gap-2.5 text-left rounded-lg px-3 py-2.5 ring-1 ring-inset transition-colors cursor-pointer ${active
                           ? 'bg-surface-raised ring-line-strong'
-                          : 'bg-surface-subtle ring-line-hairline hover:bg-surface-popover hover:ring-line-subtle'
+                          : highlightPicker
+                            ? 'bg-surface-subtle ring-status-warning hover:bg-surface-popover'
+                            : 'bg-surface-subtle ring-line-hairline hover:bg-surface-popover hover:ring-line-subtle'
                         }`}
                       >
                         <HarnessLogo harness="acp" size={19} />

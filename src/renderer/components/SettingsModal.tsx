@@ -33,6 +33,7 @@ import type {
 } from '../../shared/types';
 import {
   getAvailableMasterHarnesses,
+  getHarnessEnableSwitchState,
   getNeedsLoginHarnesses,
   MASTER_ENGINE_HARNESSES,
   resolveMasterHarness,
@@ -902,7 +903,7 @@ export const SettingsModal: React.FC<Props> = ({
             {tab === 'harnesses' && (
               <div className="divide-y divide-line-hairline border-t border-line-hairline">
                 {harnesses.map((h) => {
-                  const enabled = settings.enabledHarnesses[h.id];
+                  const { enabled, checked: switchChecked, disabled: switchDisabled } = getHarnessEnableSwitchState(h, settings.enabledHarnesses);
                   const isExpanded = Boolean(expandedHarness[h.id]);
                   const shortVer = formatHarnessVersion(h.version);
                   const displayName = HARNESS_DISPLAY_NAMES[h.id] || h.name;
@@ -978,8 +979,8 @@ export const SettingsModal: React.FC<Props> = ({
                             </button>
                             <div className="shrink-0 self-start pt-0.5">
                               <Switch
-                                checked={enabled}
-                                disabled={enabled && !h.installed}
+                                checked={switchChecked}
+                                disabled={switchDisabled}
                                 label={`Enable ${displayName}`}
                                 onChange={(next) =>
                                   onUpdateSettings({
