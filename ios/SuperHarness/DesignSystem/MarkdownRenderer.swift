@@ -1401,13 +1401,12 @@ private typealias SHPlatformFontWeight = Font.Weight
 /// Pure layout, truncation detection, and GFM export helpers for `SHMarkdownTableView`,
 /// kept independent of SwiftUI so column widths and expandability rules are unit-testable.
 public enum SHMarkdownTableLayout {
-    public nonisolated static let collapsedLineLimit: Int = 2
+    public nonisolated static let collapsedLineLimit: Int = 3
 
     /// Strips inline markdown punctuation (`**`, `` ` ``, `[label](url)`) so column sizing
     /// measures visible characters rather than raw syntax markers.
     public nonisolated static func plainTextLength(of raw: String) -> Int {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Replace markdown links [label](url) with just label
         while let openBracket = text.firstIndex(of: "["),
               let closeBracket = text[openBracket...].firstIndex(of: "]"),
               closeBracket < text.endIndex,
@@ -1424,42 +1423,78 @@ public enum SHMarkdownTableLayout {
         return stripped.count
     }
 
-    /// Computes explicit column widths tailored to each column's visible text length so short
-    /// columns stay compact while prose columns get room to wrap cleanly without 1-line clipping.
+    /// True when column 0 holds concise row labels (dates, names, keys) so it can be rendered
+    /// in primary medium ink for effortless scannability without extra borders or chrome.
+    public nonisolated static func isCompactLabelColumn(headers: [String], rows: [[String]]) -> Bool {
+        guard headers.count >= 2, !rows.isEmpty else { return false }
+        let maxHeader = headers.first.map { plainTextLength(of: $0) } ?? 0
+        let maxCell = rows.compactMap(\.first).map { plainTextLength(of: $0) }.max() ?? 0
+        return maxCell > 0 && maxCell <= 22 && maxHeader <= 22
+    }
+
+    /// Computes explicit column widths tailored to each column's visible text length.
+    /// When the natural total width is narrower than `availableWidth`, surplus width is
+    /// distributed into wider/prose columns so the table always fills the card edge-to-edge.
     public nonisolated static func columnWidths(
         headers: [String],
         rows: [[String]],
         scale: CGFloat = 1.0,
-        maxColumnWidth: CGFloat = 236
+        availableWidth: CGFloat = 0,
+        maxColumnWidth: CGFloat = 244
     ) -> [CGFloat] {
         let colCount = max(headers.count, rows.map(\.count).max() ?? 0)
         guard colCount > 0 else { return [] }
-        let minW = (76 * scale).rounded()
+        let minW = (84 * scale).rounded()
         let maxW = (maxColumnWidth * scale).rounded()
-        let approxCharWidth: CGFloat = 7.4 * scale
-        let horizontalPadding: CGFloat = 22
+        let approxCharWidth: CGFloat = 7.6 * scale
+        let horizontalPadding: CGFloat = 28 // 14pt leading + 14pt trailing
 
-        return (0..<colCount).map { col in
+        var maxLens: [Int] = []
+        var widths: [CGFloat] = []
+        for col in 0..<colCount {
             let headerLen = col < headers.count ? plainTextLength(of: headers[col]) : 0
             var maxCellLen = headerLen
             for row in rows where col < row.count {
                 maxCellLen = max(maxCellLen, plainTextLength(of: row[col]))
             }
+            maxLens.append(maxCellLen)
             let ideal = CGFloat(maxCellLen) * approxCharWidth + horizontalPadding
-            return min(maxW, max(minW, ideal.rounded()))
+            widths.append(min(maxW, max(minW, ideal.rounded())))
         }
+
+        let naturalTotal = widths.reduce(0, +)
+        if availableWidth > naturalTotal + 1 {
+            let extra = availableWidth - naturalTotal
+            // Prefer expanding longer/prose columns so narrow label columns (like dates or names)
+            // stay crisp and proportional while prose fills the full card width.
+            let proseIndices = widths.indices.filter { maxLens[$0] > 22 }
+            let targetIndices = proseIndices.isEmpty ? Array(widths.indices) : proseIndices
+            let weightSum = targetIndices.reduce(CGFloat(0)) { $0 + max(1, CGFloat(maxLens[$1])) }
+            var distributed: CGFloat = 0
+            for (pos, idx) in targetIndices.enumerated() {
+                let share: CGFloat
+                if pos == targetIndices.count - 1 {
+                    share = extra - distributed
+                } else {
+                    share = (extra * (max(1, CGFloat(maxLens[idx])) / weightSum)).rounded()
+                    distributed += share
+                }
+                widths[idx] += share
+            }
+        }
+        return widths
     }
 
     /// Estimates whether any cell in `row` is likely to exceed `collapsedLineLimit` lines at the
-    /// computed column widths (used to show the inline expand chevron affordance).
+    /// computed column widths.
     public nonisolated static func rowLikelyTruncates(
         row: [String],
         columnWidths: [CGFloat],
         scale: CGFloat = 1.0,
         lineLimit: Int = collapsedLineLimit
     ) -> Bool {
-        let approxCharWidth: CGFloat = 7.2 * scale
-        let horizontalPadding: CGFloat = 20
+        let approxCharWidth: CGFloat = 7.4 * scale
+        let horizontalPadding: CGFloat = 28
         for (col, cell) in row.enumerated() {
             if cell.contains("\n") { return true }
             let colW = col < columnWidths.count ? columnWidths[col] : 180 * scale
@@ -1505,181 +1540,195 @@ public enum SHMarkdownTableLayout {
     }
 }
 
-private struct SHMarkdownTableView: View {
+struct SHMarkdownTableView: View {
     let headers: [String]
     let alignments: [SHMarkdownAlignment]
     let rows: [[String]]
+    var initialExpandedRows: Set<Int> = []
 
     @Environment(\.shChatMetrics) private var metrics
-    @State private var expandedRows: Set<Int> = []
+    @State private var expandedRows: Set<Int>
+    @State private var containerWidth: CGFloat = 0
+    @State private var canScrollRight: Bool = false
     @State private var isSheetPresented = false
-    @State private var copied = false
+
+    init(
+        headers: [String],
+        alignments: [SHMarkdownAlignment],
+        rows: [[String]],
+        initialExpandedRows: Set<Int> = []
+    ) {
+        self.headers = headers
+        self.alignments = alignments
+        self.rows = rows
+        self.initialExpandedRows = initialExpandedRows
+        self._expandedRows = State(initialValue: initialExpandedRows)
+    }
 
     private var colWidths: [CGFloat] {
-        SHMarkdownTableLayout.columnWidths(headers: headers, rows: rows, scale: metrics.scale)
-    }
-
-    private var truncatableRowIndices: Set<Int> {
-        let widths = colWidths
-        var set = Set<Int>()
-        for (idx, row) in rows.enumerated() {
-            if SHMarkdownTableLayout.rowLikelyTruncates(row: row, columnWidths: widths, scale: metrics.scale) {
-                set.insert(idx)
-            }
-        }
-        return set
-    }
-
-    private var hasAnyExpandableRow: Bool {
-        !truncatableRowIndices.isEmpty
+        SHMarkdownTableLayout.columnWidths(
+            headers: headers,
+            rows: rows,
+            scale: metrics.scale,
+            availableWidth: containerWidth
+        )
     }
 
     var body: some View {
         let widths = colWidths
-        let truncatable = truncatableRowIndices
-        let showChevronColumn = !truncatable.isEmpty
+        let totalWidth = max(containerWidth, widths.reduce(0, +))
+        let hasHorizontalOverflow = containerWidth > 0 && totalWidth > containerWidth + 2
+        let showRightFade = hasHorizontalOverflow && canScrollRight
+        let hasLabelCol = SHMarkdownTableLayout.isCompactLabelColumn(headers: headers, rows: rows)
+        let truncatableIndices = Set(rows.indices.filter {
+            SHMarkdownTableLayout.rowLikelyTruncates(row: rows[$0], columnWidths: widths, scale: metrics.scale)
+        })
+        let allExpanded = !truncatableIndices.isEmpty && truncatableIndices.isSubset(of: expandedRows)
 
-        VStack(alignment: .leading, spacing: 0) {
-            // Compact top rail matching `SHCodeFenceCard`
-            HStack(spacing: 10) {
-                Text("\(rows.count) \(rows.count == 1 ? "row" : "rows") · \(headers.count) \(headers.count == 1 ? "col" : "cols")")
-                    .font(SHTypography.monoSmall)
-                    .foregroundStyle(SHColor.inkFaint)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                Button {
-                    isSheetPresented = true
-                } label: {
-                    Label("Expand", systemImage: "arrow.up.left.and.arrow.down.right")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(SHColor.inkMuted)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Expand table in full sheet")
-
-                Button {
-                    let md = SHMarkdownTableLayout.markdownString(
-                        headers: headers,
-                        alignments: alignments,
-                        rows: rows
-                    )
-                    #if canImport(UIKit)
-                    UIPasteboard.general.string = md
-                    #endif
-                    copied = true
-                    Task {
-                        try? await Task.sleep(nanoseconds: 1_400_000_000)
-                        copied = false
+        ScrollView(.horizontal, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 0) {
+                // Single quiet header row spanning the full uniform width
+                HStack(alignment: .top, spacing: 0) {
+                    ForEach(Array(headers.enumerated()), id: \.offset) { colIdx, header in
+                        let align = colIdx < alignments.count ? alignments[colIdx] : .leading
+                        let width = colIdx < widths.count ? widths[colIdx] : 160
+                        Text(SHMarkdownCache.inlineAttributedString(for: header, isUserBubble: false, scale: metrics.scale))
+                            .font(metrics.font(12.5, weight: .semibold))
+                            .foregroundStyle(SHColor.inkSecondary)
+                            .multilineTextAlignment(align.textAlignment)
+                            .lineSpacing(2)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
+                            .frame(width: width, alignment: align.topAlignedSwiftUIAlignment)
                     }
-                } label: {
-                    Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(copied ? SHColor.statusSuccess : SHColor.inkMuted)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Copy table as Markdown")
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 7)
-            .background(SHColor.surfaceRail)
+                .frame(width: totalWidth, alignment: .leading)
+                .background(SHColor.surfaceRaised)
 
-            Divider().overlay(SHColor.lineHairline)
+                Rectangle()
+                    .fill(SHColor.lineSubtle)
+                    .frame(width: totalWidth, height: 0.5)
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
-                    // Header row (wraps up to 2 lines instead of 1-line ellipsis clipping)
-                    GridRow {
-                        if showChevronColumn {
-                            Color.clear
-                                .frame(width: 24, height: 1)
-                        }
-                        ForEach(Array(headers.enumerated()), id: \.offset) { colIdx, header in
+                ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
+                    let isExpanded = expandedRows.contains(rowIdx)
+                    let rowBg: Color = {
+                        if isExpanded { return SHColor.surfaceRaised.opacity(0.42) }
+                        return rowIdx % 2 == 1 ? SHColor.surfaceCode.opacity(0.32) : .clear
+                    }()
+
+                    HStack(alignment: .top, spacing: 0) {
+                        ForEach(Array(row.enumerated()), id: \.offset) { colIdx, cell in
                             let align = colIdx < alignments.count ? alignments[colIdx] : .leading
                             let width = colIdx < widths.count ? widths[colIdx] : 160
-                            Text(SHMarkdownCache.inlineAttributedString(for: header, isUserBubble: false, scale: metrics.scale))
-                                .font(metrics.font(12.5, weight: .semibold))
-                                .foregroundStyle(SHColor.inkPrimary)
+                            let isLabelCell = hasLabelCol && colIdx == 0
+                            Text(SHMarkdownCache.inlineAttributedString(for: cell, isUserBubble: false, scale: metrics.scale))
+                                .font(isLabelCell ? metrics.font(13, weight: .medium) : metrics.font(13.5))
+                                .foregroundStyle(isLabelCell || isExpanded ? SHColor.inkPrimary : SHColor.inkSecondary)
                                 .multilineTextAlignment(align.textAlignment)
-                                .lineLimit(2)
+                                .lineSpacing(2.5)
+                                .lineLimit(isExpanded ? nil : SHMarkdownTableLayout.collapsedLineLimit)
                                 .fixedSize(horizontal: false, vertical: true)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 8)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 11)
                                 .frame(width: width, alignment: align.topAlignedSwiftUIAlignment)
                         }
                     }
-                    .background(SHColor.surfaceRaised)
-
-                    Divider().overlay(SHColor.lineSubtle)
-
-                    ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
-                        let isExpanded = expandedRows.contains(rowIdx)
-                        let canExpand = truncatable.contains(rowIdx)
-
-                        GridRow {
-                            if showChevronColumn {
-                                Group {
-                                    if canExpand {
-                                        Image(systemName: "chevron.right")
-                                            .font(.system(size: 9.5, weight: .semibold))
-                                            .foregroundStyle(isExpanded ? SHColor.inkSecondary : SHColor.inkFaint)
-                                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                                    } else {
-                                        Color.clear.frame(width: 9.5, height: 9.5)
-                                    }
-                                }
-                                .padding(.top, 11)
-                                .padding(.leading, 9)
-                                .frame(width: 24, alignment: .topLeading)
-                            }
-                            ForEach(Array(row.enumerated()), id: \.offset) { colIdx, cell in
-                                let align = colIdx < alignments.count ? alignments[colIdx] : .leading
-                                let width = colIdx < widths.count ? widths[colIdx] : 160
-                                Text(SHMarkdownCache.inlineAttributedString(for: cell, isUserBubble: false, scale: metrics.scale))
-                                    .font(metrics.font(13))
-                                    .foregroundStyle(isExpanded ? SHColor.inkPrimary : SHColor.inkSecondary)
-                                    .multilineTextAlignment(align.textAlignment)
-                                    .lineLimit(isExpanded ? nil : SHMarkdownTableLayout.collapsedLineLimit)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 8)
-                                    .frame(width: width, alignment: align.topAlignedSwiftUIAlignment)
+                    .frame(width: totalWidth, alignment: .leading)
+                    .background(rowBg)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        #if canImport(UIKit)
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        #endif
+                        withAnimation(.snappy(duration: 0.22)) {
+                            if expandedRows.contains(rowIdx) {
+                                expandedRows.remove(rowIdx)
+                            } else {
+                                expandedRows.insert(rowIdx)
                             }
                         }
-                        .background(
-                            isExpanded
-                                ? SHColor.surfaceRaised.opacity(0.75)
-                                : (rowIdx % 2 == 1 ? SHColor.surfaceSubtle.opacity(0.6) : Color.clear)
-                        )
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            guard hasAnyExpandableRow else { return }
-                            #if canImport(UIKit)
-                            UISelectionFeedbackGenerator().selectionChanged()
-                            #endif
-                            withAnimation(.snappy(duration: 0.22)) {
-                                if expandedRows.contains(rowIdx) {
-                                    expandedRows.remove(rowIdx)
-                                } else {
-                                    expandedRows.insert(rowIdx)
-                                }
-                            }
-                        }
-                        .accessibilityAddTraits(canExpand ? .isButton : [])
-                        .accessibilityHint(canExpand ? (isExpanded ? "Double tap to collapse row" : "Double tap to expand row") : "")
+                    }
+                    .accessibilityHint(isExpanded ? "Double tap to collapse row" : "Double tap to expand row")
 
-                        if rowIdx < rows.count - 1 {
-                            Divider().overlay(SHColor.lineHairline)
-                        }
+                    if rowIdx < rows.count - 1 {
+                        Rectangle()
+                            .fill(SHColor.lineHairline)
+                            .frame(width: totalWidth, height: 0.5)
                     }
                 }
             }
         }
-        .background(SHColor.surfaceCode)
+        .fixedSize(horizontal: false, vertical: true)
+        .onScrollGeometryChange(for: Bool.self) { geo in
+            geo.contentSize.width > geo.containerSize.width + 2
+                && geo.visibleRect.maxX < geo.contentSize.width - 4
+        } action: { _, hasMoreRight in
+            if canScrollRight != hasMoreRight {
+                canScrollRight = hasMoreRight
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(SHColor.surfaceSubtle)
+        .overlay(alignment: .trailing) {
+            if showRightFade {
+                LinearGradient(
+                    colors: [SHColor.surfaceSubtle.opacity(0), SHColor.surfaceSubtle.opacity(0.92)],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(width: 22)
+                .allowsHitTesting(false)
+            }
+        }
         .clipShape(RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous)
                 .strokeBorder(SHColor.lineSubtle, lineWidth: 0.75)
         )
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width.rounded()
+        } action: { newWidth in
+            if newWidth > 0 && abs(containerWidth - newWidth) > 0.5 {
+                containerWidth = newWidth
+            }
+        }
+        .contextMenu {
+            if !truncatableIndices.isEmpty {
+                Button {
+                    withAnimation(.snappy(duration: 0.22)) {
+                        if allExpanded {
+                            expandedRows.removeAll()
+                        } else {
+                            expandedRows.formUnion(truncatableIndices)
+                        }
+                    }
+                } label: {
+                    Label(
+                        allExpanded ? "Collapse Rows" : "Expand All Rows",
+                        systemImage: allExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
+                    )
+                }
+            }
+            Button {
+                isSheetPresented = true
+            } label: {
+                Label("Open Full Table", systemImage: "rectangle.expand.vertical")
+            }
+            Button {
+                let md = SHMarkdownTableLayout.markdownString(
+                    headers: headers,
+                    alignments: alignments,
+                    rows: rows
+                )
+                #if canImport(UIKit)
+                UIPasteboard.general.string = md
+                #endif
+            } label: {
+                Label("Copy Table", systemImage: "doc.on.doc")
+            }
+        }
         .sheet(isPresented: $isSheetPresented) {
             SHMarkdownTableSheet(headers: headers, alignments: alignments, rows: rows)
                 .presentationDetents([.medium, .large])
@@ -1797,6 +1846,7 @@ private struct SHMarkdownTableSheet: View {
                                     Text(SHMarkdownCache.inlineAttributedString(for: val, isUserBubble: false, scale: metrics.scale))
                                         .font(metrics.font(14))
                                         .foregroundStyle(SHColor.inkPrimary)
+                                        .lineSpacing(2.5)
                                         .textSelection(.enabled)
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
@@ -1824,50 +1874,62 @@ private struct SHMarkdownTableSheet: View {
             scale: metrics.scale,
             maxColumnWidth: 280
         )
+        let totalWidth = widths.reduce(0, +)
+        let hasLabelCol = SHMarkdownTableLayout.isCompactLabelColumn(headers: headers, rows: rows)
+
         return ScrollView([.horizontal, .vertical]) {
-            Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
-                GridRow {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .top, spacing: 0) {
                     ForEach(Array(headers.enumerated()), id: \.offset) { colIdx, header in
                         let align = colIdx < alignments.count ? alignments[colIdx] : .leading
                         let width = colIdx < widths.count ? widths[colIdx] : 180
                         Text(SHMarkdownCache.inlineAttributedString(for: header, isUserBubble: false, scale: metrics.scale))
-                            .font(metrics.font(13, weight: .semibold))
-                            .foregroundStyle(SHColor.inkPrimary)
+                            .font(metrics.font(12.5, weight: .semibold))
+                            .foregroundStyle(SHColor.inkSecondary)
                             .multilineTextAlignment(align.textAlignment)
+                            .lineSpacing(2)
                             .fixedSize(horizontal: false, vertical: true)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 10)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
                             .frame(width: width, alignment: align.topAlignedSwiftUIAlignment)
                     }
                 }
+                .frame(width: totalWidth, alignment: .leading)
                 .background(SHColor.surfaceRaised)
 
-                Divider().overlay(SHColor.lineSubtle)
+                Rectangle()
+                    .fill(SHColor.lineSubtle)
+                    .frame(width: totalWidth, height: 0.5)
 
                 ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
-                    GridRow {
+                    HStack(alignment: .top, spacing: 0) {
                         ForEach(Array(row.enumerated()), id: \.offset) { colIdx, cell in
                             let align = colIdx < alignments.count ? alignments[colIdx] : .leading
                             let width = colIdx < widths.count ? widths[colIdx] : 180
+                            let isLabelCell = hasLabelCol && colIdx == 0
                             Text(SHMarkdownCache.inlineAttributedString(for: cell, isUserBubble: false, scale: metrics.scale))
-                                .font(metrics.font(13.5))
-                                .foregroundStyle(SHColor.inkSecondary)
+                                .font(isLabelCell ? metrics.font(13, weight: .medium) : metrics.font(13.5))
+                                .foregroundStyle(isLabelCell ? SHColor.inkPrimary : SHColor.inkSecondary)
                                 .multilineTextAlignment(align.textAlignment)
+                                .lineSpacing(2.5)
                                 .textSelection(.enabled)
                                 .fixedSize(horizontal: false, vertical: true)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 9)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 11)
                                 .frame(width: width, alignment: align.topAlignedSwiftUIAlignment)
                         }
                     }
-                    .background(rowIdx % 2 == 1 ? SHColor.surfaceSubtle.opacity(0.6) : Color.clear)
+                    .frame(width: totalWidth, alignment: .leading)
+                    .background(rowIdx % 2 == 1 ? SHColor.surfaceCode.opacity(0.32) : .clear)
 
                     if rowIdx < rows.count - 1 {
-                        Divider().overlay(SHColor.lineHairline)
+                        Rectangle()
+                            .fill(SHColor.lineHairline)
+                            .frame(width: totalWidth, height: 0.5)
                     }
                 }
             }
-            .background(SHColor.surfaceCode)
+            .background(SHColor.surfaceSubtle)
             .clipShape(RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous)

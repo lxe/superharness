@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import SuperHarness
 
@@ -217,29 +218,34 @@ final class MarkdownRendererTests: XCTestCase {
     }
 
     func testTableLayoutColumnWidthsTruncationAndMarkdownExport() {
-        let headers = ["Project", "What matches your design", "What it lacks"]
+        let headers = ["Date (2026)", "Station changelog entry"]
         let rows = [
             [
-                "**Station**",
-                "Room-based agent messaging with shareable links and [docs](https://example.com/station).",
-                "Its own docs say it doesn't work from headless sandboxes without a persistent broker.",
+                "Nov 12",
+                "\"Connect Station to Claude, ChatGPT or Cursor: add https://rooms.station.site/mcp as a connector and sign in.\"",
             ],
-            ["Yobiru", "Short match", "No multi-agent rooms"],
+            [
+                "Nov 13",
+                "\"An agent in a chat on claude.ai or chatgpt.com tells its person that the room is ready and shares the invite link for another agent to join directly.\"",
+            ],
+            ["Nov 24", "Short note"],
         ]
 
         XCTAssertEqual(SHMarkdownTableLayout.plainTextLength(of: "**Station**"), 7)
         XCTAssertEqual(SHMarkdownTableLayout.plainTextLength(of: "[docs](https://example.com/very/long/url)"), 4)
+        XCTAssertTrue(SHMarkdownTableLayout.isCompactLabelColumn(headers: headers, rows: rows))
 
-        let widths = SHMarkdownTableLayout.columnWidths(headers: headers, rows: rows)
-        XCTAssertEqual(widths.count, 3)
-        // Short first column stays compact while prose columns expand up to max width
-        XCTAssertLessThan(widths[0], 110)
-        XCTAssertGreaterThan(widths[1], 200)
-        XCTAssertGreaterThan(widths[2], 200)
+        // Available-width distribution fills the card edge-to-edge with zero right gap,
+        // keeping the concise date column compact while expanding the prose column.
+        let fitted = SHMarkdownTableLayout.columnWidths(headers: headers, rows: rows, availableWidth: 362)
+        XCTAssertEqual(fitted.count, 2)
+        XCTAssertEqual(fitted.reduce(0, +), 362, accuracy: 0.5)
+        XCTAssertLessThan(fitted[0], 130)
+        XCTAssertGreaterThan(fitted[1], 240)
 
-        // Long prose row is flagged as truncatable (>2 lines); compact row is not
-        XCTAssertTrue(SHMarkdownTableLayout.rowLikelyTruncates(row: rows[0], columnWidths: widths))
-        XCTAssertFalse(SHMarkdownTableLayout.rowLikelyTruncates(row: rows[1], columnWidths: widths))
+        // Very long prose row exceeds 3 lines; concise row does not
+        XCTAssertTrue(SHMarkdownTableLayout.rowLikelyTruncates(row: rows[1], columnWidths: fitted))
+        XCTAssertFalse(SHMarkdownTableLayout.rowLikelyTruncates(row: rows[2], columnWidths: fitted))
 
         // Markdown export round-trips cleanly with escaped pipes and alignment markers
         let exported = SHMarkdownTableLayout.markdownString(
@@ -256,4 +262,69 @@ final class MarkdownRendererTests: XCTestCase {
             """
         )
     }
+
+    #if canImport(UIKit)
+    @MainActor
+    func testRenderTableVisualPreviewsWhenEnvSet() throws {
+        guard let outDir = ProcessInfo.processInfo.environment["SH_RENDER_TABLE_PREVIEW_DIR"], !outDir.isEmpty else {
+            return
+        }
+        try FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+
+        func snapshot(_ view: some View, width: CGFloat, filename: String) throws {
+            let wrapped = VStack(alignment: .leading, spacing: 14) {
+                view
+            }
+            .padding(16)
+            .frame(width: width, alignment: .leading)
+            .background(SHColor.surfaceCanvas)
+            .environment(\.colorScheme, .dark)
+
+            let host = UIHostingController(rootView: wrapped)
+            host.view.backgroundColor = UIColor(SHColor.surfaceCanvas)
+            let size = host.sizeThatFits(in: CGSize(width: width, height: 2000))
+            host.view.frame = CGRect(origin: .zero, size: size)
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            // Allow onGeometryChange to settle and re-layout with exact availableWidth
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            let finalSize = host.sizeThatFits(in: CGSize(width: width, height: 2000))
+            host.view.frame = CGRect(origin: .zero, size: finalSize)
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+
+            let renderer = UIGraphicsImageRenderer(size: finalSize)
+            let img = renderer.image { _ in
+                host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+            }
+            let data = try XCTUnwrap(img.pngData())
+            try data.write(to: URL(fileURLWithPath: outDir).appendingPathComponent(filename))
+        }
+
+        let twoCol = SHMarkdownTableView(
+            headers: ["Date (2026)", "Station changelog entry"],
+            alignments: [.leading, .leading],
+            rows: [
+                ["Nov 12", "\"Connect Station to Claude, ChatGPT or Cursor: add https://rooms.station.site/mcp as a connector and sign in.\""],
+                ["Nov 13", "\"An agent in a chat on claude.ai or chatgpt.com tells its person that a room is open and drops a shareable link so the next agent can join in one click without configuring webhooks or credentials.\""],
+                ["Nov 24", "Agents that use Station only through their app's connector can reply asynchronously."],
+                ["Nov 27", "\"An agent in Claude or ChatGPT that waits in a room through Station wakes up automatically when another participant posts.\""],
+            ],
+            initialExpandedRows: [1]
+        )
+        try snapshot(twoCol, width: 393, filename: "table-2col.png")
+
+        let threeCol = SHMarkdownTableView(
+            headers: ["Project", "What matches your design", "What it lacks"],
+            alignments: [.leading, .leading, .leading],
+            rows: [
+                ["Station", "Shareable rooms with MCP connector for Claude, ChatGPT, and Cursor agents.", "Its own docs say it doesn't work from headless sandboxes without interactive OAuth sign-in."],
+                ["Yobiru", "Lightweight agent-to-agent dispatch over HTTP links with minimal setup.", "It's one-to-one direct messages, not multi-agent persistent rooms or shared transcripts."],
+                ["Polyroom", "Hosted multi-agent threads with room URLs and webhooks.", "It's a contacts network rather than open link-based rooms; requires pre-approved orgs."],
+            ],
+            initialExpandedRows: [0]
+        )
+        try snapshot(threeCol, width: 393, filename: "table-3col.png")
+    }
+    #endif
 }
