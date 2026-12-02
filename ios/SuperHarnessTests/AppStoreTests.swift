@@ -1957,70 +1957,80 @@ final class AppStoreTests: XCTestCase {
             )
         )
 
-        // 2. LiveStepsBarView title, badge, and expandability for multi-task background work.
-        let fourAgents = LiveActivityState(
-            isWorking: true,
-            runningTasks: [
-                RunningTaskItem(id: "a1", summary: "Design system review"),
-                RunningTaskItem(id: "a2", summary: "Mobile/desktop parity review"),
-                RunningTaskItem(id: "a3", summary: "Harness abstraction review"),
-                RunningTaskItem(id: "a4", summary: "Client performance review"),
-            ]
-        )
-        XCTAssertEqual(LiveStepsBarView.resolvedTitle(for: fourAgents), "4 tasks running")
-        XCTAssertNil(LiveStepsBarView.resolvedBadge(for: fourAgents))
-        XCTAssertTrue(LiveStepsBarView.canExpand(for: fourAgents))
+        // 2. LiveStepsBarView separates foreground turn working state from background running tasks
+        //    so entering a turn while a background task is active ALWAYS shows a working indicator.
+        let bgTasks = [
+            RunningTaskItem(id: "a1", summary: "Design system review"),
+            RunningTaskItem(id: "a2", summary: "Mobile/desktop parity review"),
+            RunningTaskItem(id: "a3", summary: "Harness abstraction review"),
+            RunningTaskItem(id: "a4", summary: "Client performance review"),
+        ]
+        let workingWithFourBg = LiveActivityState(isWorking: true, runningTasks: bgTasks)
+        XCTAssertTrue(LiveStepsBarView.showsForegroundRow(for: workingWithFourBg))
+        XCTAssertEqual(LiveStepsBarView.resolvedForegroundTitle(for: workingWithFourBg), "Working")
+        XCTAssertNil(LiveStepsBarView.resolvedStepsBadge(for: workingWithFourBg))
+        XCTAssertEqual(LiveStepsBarView.resolvedTasksTitle(for: bgTasks), "4 tasks running")
+        XCTAssertTrue(LiveStepsBarView.canExpandTasks(for: bgTasks))
 
-        // Single background agent with no extra command shows its name directly without a redundant chevron.
-        let oneAgent = LiveActivityState(
-            isWorking: true,
-            runningTasks: [RunningTaskItem(id: "a3", summary: "Harness abstraction review")]
-        )
-        XCTAssertEqual(LiveStepsBarView.resolvedTitle(for: oneAgent), "Harness abstraction review")
-        XCTAssertNil(LiveStepsBarView.resolvedBadge(for: oneAgent))
-        XCTAssertFalse(LiveStepsBarView.canExpand(for: oneAgent))
+        // Entering a turn while 1 background listener runs: foreground "Working" row MUST appear alongside it.
+        let oneBgListener = [
+            RunningTaskItem(
+                id: "b2",
+                summary: "Listen in chat room until a message arrives",
+                command: "until cli wait --timeout 600; do sleep 1; done"
+            )
+        ]
+        let activeTurnWithBgListener = LiveActivityState(isWorking: true, runningTasks: oneBgListener)
+        XCTAssertTrue(LiveStepsBarView.showsForegroundRow(for: activeTurnWithBgListener))
+        XCTAssertEqual(LiveStepsBarView.resolvedForegroundTitle(for: activeTurnWithBgListener), "Working")
+        XCTAssertEqual(LiveStepsBarView.resolvedTasksTitle(for: oneBgListener), "Listen in chat room until a message arrives")
+        XCTAssertTrue(LiveStepsBarView.canExpandTasks(for: oneBgListener))
 
-        // Single background task whose command duplicates summary must not expand to show the same text twice.
-        let oneTaskDuplicateCmd = LiveActivityState(
-            isWorking: false,
-            runningTasks: [
-                RunningTaskItem(
-                    id: "b1",
-                    summary: "Wait in background until site serves",
-                    command: "Wait in background until site serves"
-                )
-            ]
-        )
-        XCTAssertEqual(LiveStepsBarView.resolvedTitle(for: oneTaskDuplicateCmd), "Wait in background until site serves")
-        XCTAssertFalse(LiveStepsBarView.canExpand(for: oneTaskDuplicateCmd))
+        // Idle with only a background task hides the foreground working row and shows only the task row.
+        let idleWithBgListener = LiveActivityState(isWorking: false, runningTasks: oneBgListener)
+        XCTAssertFalse(LiveStepsBarView.showsForegroundRow(for: idleWithBgListener))
 
-        // Single background task with distinct shell command stays expandable to reveal the command.
-        let oneTaskDistinctCmd = LiveActivityState(
-            isWorking: false,
-            runningTasks: [
-                RunningTaskItem(
-                    id: "b2",
-                    summary: "Wait in background until site serves",
-                    command: "until curl -sf https://example.com; do sleep 5; done"
-                )
-            ]
-        )
-        XCTAssertTrue(LiveStepsBarView.canExpand(for: oneTaskDistinctCmd))
+        // Single background task with no extra command (or duplicate command) does not show a redundant chevron.
+        let oneAgentOnly = [RunningTaskItem(id: "a3", summary: "Harness abstraction review")]
+        XCTAssertEqual(LiveStepsBarView.resolvedTasksTitle(for: oneAgentOnly), "Harness abstraction review")
+        XCTAssertFalse(LiveStepsBarView.canExpandTasks(for: oneAgentOnly))
 
-        // Foreground focus plus background tasks shows focus + task count badge and stays expandable.
+        let oneTaskDuplicateCmd = [
+            RunningTaskItem(
+                id: "b1",
+                summary: "Wait in background until site serves",
+                command: "Wait in background until site serves"
+            )
+        ]
+        XCTAssertEqual(LiveStepsBarView.resolvedTasksTitle(for: oneTaskDuplicateCmd), "Wait in background until site serves")
+        XCTAssertFalse(LiveStepsBarView.canExpandTasks(for: oneTaskDuplicateCmd))
+
+        // Foreground focus + background tasks shows focus on the foreground row while tasks keep their own row.
         let focusPlusTasks = LiveActivityState(
             isWorking: true,
             focus: "Running Bash",
-            runningTasks: fourAgents.runningTasks
+            runningTasks: bgTasks
         )
-        XCTAssertEqual(LiveStepsBarView.resolvedTitle(for: focusPlusTasks), "Running Bash")
-        XCTAssertEqual(LiveStepsBarView.resolvedBadge(for: focusPlusTasks), "4 tasks")
-        XCTAssertTrue(LiveStepsBarView.canExpand(for: focusPlusTasks))
+        XCTAssertTrue(LiveStepsBarView.showsForegroundRow(for: focusPlusTasks))
+        XCTAssertEqual(LiveStepsBarView.resolvedForegroundTitle(for: focusPlusTasks), "Running Bash")
+        XCTAssertEqual(LiveStepsBarView.resolvedTasksTitle(for: bgTasks), "4 tasks running")
 
-        // Plain busy state with no details shows "Running" without an empty chevron.
+        // Plain busy state with no details shows "Working" without a tasks row.
         let plainBusy = LiveActivityState(isWorking: true)
-        XCTAssertEqual(LiveStepsBarView.resolvedTitle(for: plainBusy), "Running")
-        XCTAssertFalse(LiveStepsBarView.canExpand(for: plainBusy))
+        XCTAssertTrue(LiveStepsBarView.showsForegroundRow(for: plainBusy))
+        XCTAssertEqual(LiveStepsBarView.resolvedForegroundTitle(for: plainBusy), "Working")
+        XCTAssertNil(LiveStepsBarView.resolvedStepsBadge(for: plainBusy))
+
+        // Tracked steps show active step title and progress badge on the foreground row.
+        let withSteps = LiveActivityState(
+            isWorking: true,
+            steps: [
+                LiveStepItem(title: "Inspect logs", status: .done),
+                LiveStepItem(title: "Apply fix", status: .inProgress),
+            ]
+        )
+        XCTAssertEqual(LiveStepsBarView.resolvedForegroundTitle(for: withSteps), "Apply fix")
+        XCTAssertEqual(LiveStepsBarView.resolvedStepsBadge(for: withSteps), "1/2")
     }
 
     @MainActor
