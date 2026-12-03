@@ -263,16 +263,7 @@ export class HarnessRegistry {
         const lastUserText = raw.lastUserText ?? readLastUserText(raw.transcriptPath, raw.harnessGroup);
         const summaryEntry = this.summaryEntryLookup(raw.id);
         const summary = summaryEntry?.text ?? this.summaryLookup(raw.id);
-        const resolvedStatus = resolvePlainTextWaitingStatus({
-          rawStatus: raw.status,
-          updatedAt: raw.updatedAt,
-          summaryEntry,
-          heuristic: this.plainTextWaiting.get(raw.id),
-        });
-        const withText =
-          lastUserText || summary || resolvedStatus !== raw.status
-            ? { ...raw, status: resolvedStatus, lastUserText, summary }
-            : raw;
+        const withText = lastUserText || summary ? { ...raw, lastUserText, summary } : raw;
         // Claude sessions log bare model names; report the picker row's ID so clients match it.
         const canonModel =
           withText.harnessGroup === 'claude' ? canonicalClaudeModelId(withText.model) : withText.model;
@@ -328,6 +319,14 @@ export class HarnessRegistry {
     );
     for (const s of [masterSession, ...decorated] as UnifiedSession[]) {
       s.unread = s.status !== 'running' && !reading.has(s.id) && s.updatedAt > this.store.getReadMark(s.id) + 1000;
+      if (s.id !== 'master:root' && s.status === 'idle') {
+        s.status = resolvePlainTextWaitingStatus({
+          rawStatus: s.status,
+          updatedAt: s.updatedAt,
+          unread: s.unread,
+          heuristic: this.plainTextWaiting.get(s.id),
+        });
+      }
     }
 
     const sessions = [masterSession, ...decorated];

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { UnifiedMessage } from '../src/shared/types';
 import {
   detectPlainTextNeedsReply,
+  PLAIN_TEXT_WAITING_READ_GRACE_MS,
   PLAIN_TEXT_WAITING_RECENCY_MS,
   resolvePlainTextWaitingStatus,
   stripNonProseForQuestionCheck,
@@ -227,9 +228,41 @@ describe('resolvePlainTextWaitingStatus', () => {
         rawStatus: 'idle',
         updatedAt: old,
         now,
-        summaryEntry: { text: 'Waiting: approval', updatedAt: old },
+        unread: true,
+        heuristic: { updatedAt: old, waiting: true },
       })
     ).toBe('idle');
+
+    // Read threads older than the grace window drop inferred waiting_input (user saw it and moved on),
+    // while unread threads within 24h or freshly-read threads within the grace window keep it.
+    const twoHoursAgo = now - PLAIN_TEXT_WAITING_READ_GRACE_MS - 90 * 60_000;
+    expect(
+      resolvePlainTextWaitingStatus({
+        rawStatus: 'idle',
+        updatedAt: twoHoursAgo,
+        now,
+        unread: false,
+        heuristic: { updatedAt: twoHoursAgo, waiting: true },
+      })
+    ).toBe('idle');
+    expect(
+      resolvePlainTextWaitingStatus({
+        rawStatus: 'idle',
+        updatedAt: twoHoursAgo,
+        now,
+        unread: true,
+        heuristic: { updatedAt: twoHoursAgo, waiting: true },
+      })
+    ).toBe('waiting_input');
+    expect(
+      resolvePlainTextWaitingStatus({
+        rawStatus: 'idle',
+        updatedAt: recent,
+        now,
+        unread: false,
+        heuristic: { updatedAt: recent, waiting: true },
+      })
+    ).toBe('waiting_input');
 
     expect(
       resolvePlainTextWaitingStatus({

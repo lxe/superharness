@@ -17,10 +17,16 @@ export interface SummaryStatusHint {
 }
 
 /**
- * Maximum age for inferring `waiting_input` from a finished plain-text turn or summary
- * so abandoned threads from days ago do not accumulate stale attention badges.
+ * Maximum age for inferring `waiting_input` on an unread finished plain-text turn.
  */
 export const PLAIN_TEXT_WAITING_RECENCY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Once a user has already read a finished plain-text turn without replying, keep the
+ * inferred `waiting_input` indicator only briefly so ignored questions from hours ago
+ * do not leave stale `?` badges in the session list.
+ */
+export const PLAIN_TEXT_WAITING_READ_GRACE_MS = 30 * 60 * 1000;
 
 const GENERIC_CLOSER_PATTERNS: RegExp[] = [
   /^(?:is there )?anything else\b/i,
@@ -185,13 +191,18 @@ export function resolvePlainTextWaitingStatus(opts: {
   updatedAt: number;
   now?: number;
   recencyWindowMs?: number;
+  readGraceMs?: number;
+  unread?: boolean;
   summaryEntry?: SummaryStatusHint;
   heuristic?: PlainTextWaitingRecord;
 }): SessionStatus {
   if (opts.rawStatus !== 'idle') return opts.rawStatus;
   const now = opts.now ?? Date.now();
   const windowMs = opts.recencyWindowMs ?? PLAIN_TEXT_WAITING_RECENCY_MS;
-  if (!opts.updatedAt || now - opts.updatedAt > windowMs) return 'idle';
+  const ageMs = now - opts.updatedAt;
+  if (!opts.updatedAt || ageMs > windowMs) return 'idle';
+  const readGraceMs = opts.readGraceMs ?? PLAIN_TEXT_WAITING_READ_GRACE_MS;
+  if (opts.unread === false && ageMs > readGraceMs) return 'idle';
 
   const heuristicFresh =
     opts.heuristic !== undefined && opts.heuristic.updatedAt >= opts.updatedAt - 2000;
