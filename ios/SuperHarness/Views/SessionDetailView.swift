@@ -252,11 +252,6 @@ public struct SessionDetailView: View {
                                 SessionNoticeRow(notice: notice) { store.dismissSessionNotice(for: session.id) }
                             }
 
-                            // Manually queued tray inside transcript (never native steering echoes).
-                            if !filteredQueued.isEmpty {
-                                QueuedMessagesTrayView(items: filteredQueued)
-                            }
-
                             // Active interactive question pinned as the very last item in the scroll
                             // area so prose stays scrollable above and selecting/submitting is effortless.
                             if let active = activeQuestion, !submittedQuestionKeys.contains(active.key) {
@@ -424,9 +419,42 @@ public struct SessionDetailView: View {
                     .animation(.easeInOut(duration: 0.16), value: showLatestButton)
             }
 
-            // Grounded Composer — ALWAYS anchored flush at bottom (above keyboard when open),
-            // never floating with transcript bleeding underneath.
-            ComposerView(
+            // Grounded bottom dock: queued tray (matching Desktop SessionPane placement) + Composer,
+            // anchored flush at bottom (above keyboard when open) so transcript clearance tracks both.
+            VStack(spacing: SHSpacing.xs) {
+                if !filteredQueued.isEmpty {
+                    QueuedMessagesTrayView(
+                        items: filteredQueued,
+                        isAgentBusy: isBusy,
+                        harnessLabel: currentSession.harnessGroup == .master
+                            ? nil
+                            : HarnessVisual.forKind(currentSession.harness).label,
+                        canManageNative: currentSession.harnessGroup == .codex,
+                        onSendNow: { id in
+                            if await store.sendQueuedMessageNow(for: session.id, id: id) {
+                                sendTrigger += 1
+                            }
+                        },
+                        onEdit: { id in
+                            _ = await store.editQueuedMessage(for: session.id, id: id)
+                        },
+                        onRemove: { id in
+                            _ = await store.removeQueuedMessage(for: session.id, id: id)
+                        },
+                        onTapAttachment: { att in
+                            store.lightboxPayload = LightboxPayload(
+                                title: att.name,
+                                dataUrl: att.previewDataUrl,
+                                path: att.path
+                            )
+                        },
+                        onLoadMedia: { path in
+                            await store.loadMediaData(path: path, maxWidth: 160)
+                        }
+                    )
+                }
+
+                ComposerView(
                 session: currentSession,
                 text: Binding(
                     get: { store.draftInputs[session.id] ?? "" },
@@ -530,6 +558,7 @@ public struct SessionDetailView: View {
                     Task { await store.abortRun(for: session.id) }
                 }
             )
+            }
             .padding(.horizontal, SHSpacing.md)
             .padding(.top, SHSpacing.xs)
             .padding(.bottom, SHSpacing.sm)

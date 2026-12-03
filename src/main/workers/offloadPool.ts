@@ -37,6 +37,11 @@ export class OffloadPool {
     if (!fs.existsSync(this.workerPath)) this.disabled = true;
   }
 
+  /** True when tasks execute on real worker_threads rather than the inline fallback. */
+  get usesWorkers(): boolean {
+    return !this.disabled;
+  }
+
   run<K extends OffloadTaskName>(task: K, ...args: Parameters<TaskFn<K>>): ReturnType<TaskFn<K>> {
     const inline = () => (offloadTasks[task] as (...a: unknown[]) => unknown)(...args) as Promise<unknown>;
     const slot = this.disabled ? null : this.pickSlot();

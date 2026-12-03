@@ -964,6 +964,38 @@ public actor MockSuperHarnessClient: SuperHarnessClientProtocol {
         broadcast(event)
     }
 
+    public func manageQueuedMessage(sessionId: String, id: String, action: String) async throws -> SendMessageResult {
+        var transcript = try await fetchTranscript(sessionId: sessionId, limit: 80)
+        var list = transcript.liveActivity?.queuedMessages ?? []
+        guard let idx = list.firstIndex(where: { $0.id == id }) else {
+            return SendMessageResult(ok: false, error: "This message is no longer queued.")
+        }
+        let item = list.remove(at: idx)
+        var activity = transcript.liveActivity ?? LiveActivityState(isWorking: true)
+        activity.queuedMessages = list.isEmpty ? nil : list
+        transcript.liveActivity = activity
+        transcript.sourceMtimeMs = Date().timeIntervalSince1970 * 1000.0
+        transcripts[sessionId] = transcript
+        broadcast(.transcript(transcript))
+
+        if action == "send" {
+            let now = Date().timeIntervalSince1970 * 1000.0
+            var userBlocks: [UnifiedBlock] = []
+            if !item.text.isEmpty { userBlocks.append(.text(text: item.text)) }
+            for att in item.attachments ?? [] {
+                userBlocks.append(.image(path: att.path, name: att.name, dataUrl: att.previewDataUrl))
+            }
+            var updated = transcripts[sessionId] ?? transcript
+            updated.messages.append(UnifiedMessage(role: .user, timestamp: now, blocks: userBlocks))
+            updated.totalCount = updated.messages.count
+            updated.sourceMtimeMs = now
+            transcripts[sessionId] = updated
+            broadcast(.transcript(updated))
+            return SendMessageResult(ok: true, dispatchedVia: "demo-steer", runId: item.id)
+        }
+        return SendMessageResult(ok: true)
+    }
+
     public func sendMessage(sessionId: String, message: String, attachments: [ImageAttachment]) async throws -> SendMessageResult {
         // UI checks set `SH_MOCK_SEND_ERROR` to make every send fail with that message.
         if let err = simulateSendError ?? ProcessInfo.processInfo.environment["SH_MOCK_SEND_ERROR"] {

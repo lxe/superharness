@@ -7,6 +7,7 @@ public enum SuperHarnessServerEvent: Sendable {
     case resyncRequired
     case stream(StreamEvent)
     case transcript(SessionTranscriptResult)
+    case transcriptDelta(TranscriptDeltaEnvelope)
     case sessions(harnesses: [HarnessDetection]?, sessions: [UnifiedSession], workingSessionIds: [String]? = nil)
     case sessionsDelta(SessionsDeltaEnvelope)
     case activity([String])
@@ -83,6 +84,8 @@ public protocol SuperHarnessClientProtocol: Sendable {
     ) -> (any DictationUploadStream)?
     func sendMessage(sessionId: String, message: String, attachments: [ImageAttachment]) async throws -> SendMessageResult
     func sendMessage(sessionId: String, message: String, attachments: [ImageAttachment], mode: SendMode) async throws -> SendMessageResult
+    /// Sends/steers immediately (`"send"`) or deletes (`"remove"`) a host-queued message.
+    func manageQueuedMessage(sessionId: String, id: String, action: String) async throws -> SendMessageResult
     func abortRun(sessionId: String) async throws -> Bool
     func startSession(_ request: StartSessionRequest) async throws -> StartSessionResponse
     func organize(actions: [OrganizeAction]) async throws -> OrganizeResponse
@@ -112,6 +115,8 @@ public protocol SuperHarnessClientProtocol: Sendable {
     func mediaStreamRequest(path: String) -> (url: URL, headers: [String: String])?
     /// Sends one line of the phone's connection diagnostics to the host's log. Fire and forget.
     func postClientLog(_ line: String) async
+    /// Sends a periodic compact sync perf rollup to `POST /api/metrics/client`. Fire and forget.
+    func postSyncMetrics(_ payload: ClientSyncMetricsPayload) async
     /// Reads a host file or directory preview (`GET /api/files/preview`).
     func fetchFilePreview(path: String, startLine: Int?, endLine: Int?) async throws -> FilePreviewData
 }
@@ -132,6 +137,10 @@ public extension SuperHarnessClientProtocol {
     ) -> (any DictationUploadStream)? { nil }
     func mediaStreamRequest(path: String) -> (url: URL, headers: [String: String])? { nil }
     func postClientLog(_ line: String) async {}
+    func postSyncMetrics(_ payload: ClientSyncMetricsPayload) async {}
+    func manageQueuedMessage(sessionId: String, id: String, action: String) async throws -> SendMessageResult {
+        SendMessageResult(ok: false, error: "Queue actions are not supported on this host.")
+    }
     func fetchFilePreview(path: String, startLine: Int?, endLine: Int?) async throws -> FilePreviewData {
         FilePreviewData(
             path: path,
@@ -226,7 +235,9 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
         self.transport = resolvedTransport
         self.token = token
         self.session = session ?? Self.makeDedicatedSession(transport: resolvedTransport)
-        self.sseClient = SSEClient()
+        self.sseClient = SSEClient(
+            additionalHeaders: ["X-SuperHarness-Transport": resolvedTransport.rawValue]
+        )
         self.decoder = JSONDecoder()
         self.encoder = JSONEncoder()
         if let clientId, !clientId.isEmpty {
@@ -611,6 +622,48 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
         return try await request(path: "/api/send", method: "POST", body: body)
     }
 
+    public func manageQueuedMessage(sessionId: String, id: String, action: String) async throws -> SendMessageResult {
+        struct ManageQueueBody: Encodable {
+            let sessionId: String
+            let id: String
+            let action: String
+        }
+        return try await request(
+            path: "/api/queue/manage",
+            method: "POST",
+            body: ManageQueueBody(sessionId: sessionId, id: id, action: action)
+        )
+    }
+
+    public func postSyncMetrics(_ payload: ClientSyncMetricsPayload) async {
+        struct Ack: Decodable { let ok: Bool }
+        do {
+            let _: Ack = try await performRequest(
+                path: "/api/metrics/client",
+                method: "POST",
+                queryItems: [],
+                bodyData: try encoder.encode(payload),
+                timeout: 10,
+                retryOnTransientError: false,
+                recordMetrics: false
+            )
+        } catch {
+            // Silently ignore (e.g. 404 on older desktops or transient offline state)
+        }
+    }
+
+    private func scheduleMetricsFlushIfDue() {
+        guard let snap = SyncMetricsRecorder.shared.claimSnapshotIfDue(
+            clientId: clientId,
+            transport: transport.rawValue
+        ) else {
+            return
+        }
+        Task.detached(priority: .utility) { [weak self] in
+            await self?.postSyncMetrics(snap)
+        }
+    }
+
     public func abortRun(sessionId: String) async throws -> Bool {
         struct AbortBody: Encodable { let sessionId: String }
         struct AbortResp: Decodable { let ok: Bool }
@@ -862,11 +915,15 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
     public func eventStream() -> AsyncStream<SuperHarnessServerEvent> {
         guard let url = makeURL(
             path: "/api/events",
-            queryItems: [URLQueryItem(name: "clientId", value: clientId)]
+            queryItems: [
+                URLQueryItem(name: "clientId", value: clientId),
+                URLQueryItem(name: "delta", value: "1"),
+            ]
         ) else {
             return AsyncStream { $0.finish() }
         }
         let idBox = lastEventIdBox
+        let metrics = SyncMetricsRecorder.shared
         return AsyncStream { continuation in
             let frames = sseClient.stream(
                 url: url,
@@ -877,11 +934,15 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
                     if connected {
                         continuation.yield(.connected)
                     } else {
+                        metrics.recordSseReconnect()
                         continuation.yield(.disconnected(reason))
                     }
                 },
                 onEventIdUpdate: { newId in
                     idBox.set(newId)
+                },
+                onChunk: { bytes, frameCount in
+                    metrics.recordSseChunk(bytes: bytes, frames: frameCount)
                 }
             )
 
@@ -896,6 +957,7 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
                         continue
                     }
                     guard let data = frame.data.data(using: .utf8) else { continue }
+                    let decodeStart = CFAbsoluteTimeGetCurrent()
                     switch frame.event {
                     case "connected":
                         continuation.yield(.connected)
@@ -905,14 +967,22 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
                         }
                     case "transcript":
                         if let tr = try? jsonDecoder.decode(SessionTranscriptResult.self, from: data) {
+                            metrics.recordDecode(decodeMs: (CFAbsoluteTimeGetCurrent() - decodeStart) * 1000.0)
                             continuation.yield(.transcript(tr))
+                        }
+                    case "transcript_delta":
+                        if let delta = try? jsonDecoder.decode(TranscriptDeltaEnvelope.self, from: data) {
+                            metrics.recordDecode(decodeMs: (CFAbsoluteTimeGetCurrent() - decodeStart) * 1000.0)
+                            continuation.yield(.transcriptDelta(delta))
                         }
                     case "sessions":
                         if let env = try? jsonDecoder.decode(SessionsEnvelope.self, from: data) {
+                            metrics.recordDecode(decodeMs: (CFAbsoluteTimeGetCurrent() - decodeStart) * 1000.0)
                             continuation.yield(.sessions(harnesses: env.harnesses, sessions: env.sessions, workingSessionIds: env.activeWorkingSessionIds))
                         }
                     case "sessions_delta":
                         if let delta = try? jsonDecoder.decode(SessionsDeltaEnvelope.self, from: data) {
+                            metrics.recordDecode(decodeMs: (CFAbsoluteTimeGetCurrent() - decodeStart) * 1000.0)
                             continuation.yield(.sessionsDelta(delta))
                         }
                     case "activity":
@@ -934,6 +1004,7 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
                     default:
                         break
                     }
+                    self.scheduleMetricsFlushIfDue()
                 }
                 continuation.finish()
             }
@@ -1011,7 +1082,8 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
         queryItems: [URLQueryItem],
         bodyData: Data?,
         timeout: TimeInterval? = nil,
-        retryOnTransientError: Bool? = nil
+        retryOnTransientError: Bool? = nil,
+        recordMetrics: Bool = true
     ) async throws -> Response {
         guard let url = makeURL(path: path, queryItems: queryItems) else {
             throw SuperHarnessAPIError.invalidURL(path)
@@ -1030,15 +1102,24 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
 
+        let reqStart = CFAbsoluteTimeGetCurrent()
         let shouldRetry = retryOnTransientError ?? (method == "GET")
         let (data, response) = try await fetchDataWithTransientRetry(for: req, retryAllowed: shouldRetry)
+        let rttMs = (CFAbsoluteTimeGetCurrent() - reqStart) * 1000.0
         guard let http = response as? HTTPURLResponse else {
             throw SuperHarnessAPIError.httpError(0, "Invalid HTTP response")
         }
         switch http.statusCode {
         case 200..<300:
             do {
-                return try decoder.decode(Response.self, from: data)
+                let decStart = CFAbsoluteTimeGetCurrent()
+                let decoded = try decoder.decode(Response.self, from: data)
+                if recordMetrics {
+                    let decMs = (CFAbsoluteTimeGetCurrent() - decStart) * 1000.0
+                    SyncMetricsRecorder.shared.recordRest(rttMs: rttMs, decodeMs: decMs)
+                    scheduleMetricsFlushIfDue()
+                }
+                return decoded
             } catch {
                 let first = Self.describeDecodeFailure(error, path: path, status: http.statusCode, data: data)
                 guard method == "GET" else { throw SuperHarnessAPIError.decodingError(first) }

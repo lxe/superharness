@@ -1224,9 +1224,60 @@ public struct SessionTranscriptResult: Codable, Sendable, Equatable {
     public func isEquivalentUpdate(to other: SessionTranscriptResult) -> Bool {
         sourceMtimeMs == other.sourceMtimeMs
             && messages.count == other.messages.count
-            && messages.last?.id == other.messages.last?.id
+            && messages.last == other.messages.last
             && liveActivity == other.liveActivity
             && stats == other.stats
+    }
+}
+
+/// Incremental tail update emitted over SSE (`event: transcript_delta`) when `?delta=1` is negotiated.
+/// The client verifies `baseTailId` and `keepCount` against its local transcript before stitching,
+/// falling back to a full `/api/transcript` fetch on any mismatch.
+public struct TranscriptDeltaEnvelope: Codable, Sendable, Equatable {
+    public var sessionId: String
+    public var keepCount: Int
+    public var baseTailId: String
+    public var appendMessages: [UnifiedMessage]
+    public var totalCount: Int
+    public var hasMore: Bool
+    public var sourceMtimeMs: Double
+    public var liveActivity: LiveActivityState?
+    public var stats: SessionStats?
+
+    public init(
+        sessionId: String,
+        keepCount: Int,
+        baseTailId: String,
+        appendMessages: [UnifiedMessage],
+        totalCount: Int? = nil,
+        hasMore: Bool = false,
+        sourceMtimeMs: Double = Date().timeIntervalSince1970 * 1000.0,
+        liveActivity: LiveActivityState? = nil,
+        stats: SessionStats? = nil
+    ) {
+        self.sessionId = sessionId
+        self.keepCount = keepCount
+        self.baseTailId = baseTailId
+        self.appendMessages = appendMessages
+        self.totalCount = totalCount ?? (keepCount + appendMessages.count)
+        self.hasMore = hasMore
+        self.sourceMtimeMs = sourceMtimeMs
+        self.liveActivity = liveActivity
+        self.stats = stats
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId) ?? ""
+        keepCount = try c.decodeIfPresent(Int.self, forKey: .keepCount) ?? 0
+        baseTailId = try c.decodeIfPresent(String.self, forKey: .baseTailId) ?? ""
+        let msgs: [UnifiedMessage] = decodeLossyArray(from: c, forKey: .appendMessages)
+        appendMessages = msgs
+        totalCount = try c.decodeIfPresent(Int.self, forKey: .totalCount) ?? (keepCount + msgs.count)
+        hasMore = try c.decodeIfPresent(Bool.self, forKey: .hasMore) ?? false
+        sourceMtimeMs = try c.decodeIfPresent(Double.self, forKey: .sourceMtimeMs) ?? 0
+        liveActivity = try? c.decodeIfPresent(LiveActivityState.self, forKey: .liveActivity)
+        stats = try? c.decodeIfPresent(SessionStats.self, forKey: .stats)
     }
 }
 

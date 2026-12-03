@@ -19,13 +19,103 @@ const COMPACT_CMD_MAX = 260;
 const COMPACT_OUT_MAX = 320;
 const COMPACT_THINKING_MAX = 600;
 const COMPACT_DIFF_MAX = 1200;
+const COMPACT_RECENT_DIFF_MAX = 8000;
 const SSE_BACKPRESSURE_BYTES = 16 * 1024;
+
+export interface TranscriptSyncState {
+  ids: string[];
+  sigs: string[];
+}
+
+export interface TranscriptDeltaPayload {
+  sessionId: string;
+  keepCount: number;
+  baseTailId: string;
+  appendMessages: unknown[];
+  totalCount: number;
+  hasMore: boolean;
+  sourceMtimeMs: number;
+  liveActivity?: unknown;
+  stats?: unknown;
+}
+
+function hashMessageSignature(msg: unknown): string {
+  const raw = JSON.stringify(msg);
+  return `${raw.length}:${crypto.createHash('sha1').update(raw).digest('base64url')}`;
+}
+
+export function buildTranscriptSyncState(tr: unknown): TranscriptSyncState | null {
+  if (!tr || typeof tr !== 'object') return null;
+  const msgs = (tr as { messages?: unknown[] }).messages;
+  if (!Array.isArray(msgs)) return null;
+  const ids: string[] = [];
+  const sigs: string[] = [];
+  for (const m of msgs) {
+    const id =
+      m && typeof m === 'object' && typeof (m as { id?: unknown }).id === 'string'
+        ? (m as { id: string }).id
+        : '';
+    if (!id) return null;
+    ids.push(id);
+    sigs.push(hashMessageSignature(m));
+  }
+  return { ids, sigs };
+}
+
+/**
+ * Computes an incremental tail update (`transcript_delta`) from `prev` to `nextTr`
+ * when a stable leading prefix (`keepCount >= 3` and `> 50%` of messages) is
+ * byte-identical. Returns `null` when a full `transcript` snapshot should be sent
+ * instead (first frame, sliding window shift, or major rewrite), keeping the
+ * sync protocol stateless on reconnect and self-healing on mismatch.
+ */
+export function computeTranscriptDelta(
+  prev: TranscriptSyncState | undefined,
+  nextTr: unknown,
+  nextState: TranscriptSyncState | null
+): TranscriptDeltaPayload | null {
+  if (!prev || !nextState || !nextTr || typeof nextTr !== 'object') return null;
+  const tr = nextTr as {
+    sessionId?: string;
+    messages?: unknown[];
+    totalCount?: number;
+    hasMore?: boolean;
+    sourceMtimeMs?: number;
+    liveActivity?: unknown;
+    stats?: unknown;
+  };
+  if (typeof tr.sessionId !== 'string' || !Array.isArray(tr.messages)) return null;
+  const minLen = Math.min(prev.ids.length, nextState.ids.length);
+  let keepCount = 0;
+  while (
+    keepCount < minLen &&
+    prev.ids[keepCount] === nextState.ids[keepCount] &&
+    prev.sigs[keepCount] === nextState.sigs[keepCount]
+  ) {
+    keepCount += 1;
+  }
+  if (keepCount < 3 || keepCount <= tr.messages.length / 2) return null;
+  const baseTailId = nextState.ids[keepCount - 1];
+  if (!baseTailId) return null;
+  return {
+    sessionId: tr.sessionId,
+    keepCount,
+    baseTailId,
+    appendMessages: tr.messages.slice(keepCount),
+    totalCount: typeof tr.totalCount === 'number' ? tr.totalCount : tr.messages.length,
+    hasMore: Boolean(tr.hasMore),
+    sourceMtimeMs: typeof tr.sourceMtimeMs === 'number' ? tr.sourceMtimeMs : 0,
+    ...(tr.liveActivity !== undefined ? { liveActivity: tr.liveActivity } : {}),
+    ...(tr.stats !== undefined ? { stats: tr.stats } : {}),
+  };
+}
 
 /**
  * Compacts collapsed historical command/tool/thinking/diff blocks for mobile delivery
  * (`?compact=1` and SSE pushes) so long coding threads transfer far less data over slow links
- * while keeping all conversation prose, images, the 3 most recent messages' thinking/diffs,
- * and actively running blocks intact. Opt-in on GET /api/transcript so MCP tools always get full output.
+ * while keeping all conversation prose, images, the 3 most recent messages' thinking/diffs
+ * (capping pathological multi-KB diffs), and actively running blocks intact. Opt-in on
+ * GET /api/transcript so MCP tools always get full output.
  */
 export function compactTranscriptForMobile<T>(tr: T): T {
   if (!tr || typeof tr !== 'object') return tr;
@@ -80,14 +170,35 @@ export function compactTranscriptForMobile<T>(tr: T): T {
           text: `${text.slice(0, COMPACT_THINKING_MAX)}…`,
         };
       }
-      if (isHistorical && b.type === 'file_change') {
-        const diff = typeof b.diff === 'string' ? b.diff : '';
-        if (diff.length <= COMPACT_DIFF_MAX) return rawBlock;
-        msgChanged = true;
-        return {
-          ...b,
-          diff: `${diff.slice(0, COMPACT_DIFF_MAX)}\n…`,
-        };
+      if (b.type === 'file_change') {
+        const maxDiff = isHistorical ? COMPACT_DIFF_MAX : COMPACT_RECENT_DIFF_MAX;
+        let blockChanged = false;
+        let nextBlock: Record<string, unknown> = b;
+        if (typeof b.diff === 'string' && b.diff.length > maxDiff) {
+          blockChanged = true;
+          nextBlock = { ...nextBlock, diff: `${b.diff.slice(0, maxDiff)}\n…` };
+        }
+        if (Array.isArray(b.changes)) {
+          let changesChanged = false;
+          const nextChanges = b.changes.map((rawCh) => {
+            if (!rawCh || typeof rawCh !== 'object') return rawCh;
+            const ch = rawCh as Record<string, unknown>;
+            if (typeof ch.diff === 'string' && ch.diff.length > maxDiff) {
+              changesChanged = true;
+              return { ...ch, diff: `${ch.diff.slice(0, maxDiff)}\n…` };
+            }
+            return rawCh;
+          });
+          if (changesChanged) {
+            blockChanged = true;
+            nextBlock = { ...nextBlock, changes: nextChanges };
+          }
+        }
+        if (blockChanged) {
+          msgChanged = true;
+          return nextBlock;
+        }
+        return rawBlock;
       }
       return rawBlock;
     });
@@ -122,6 +233,11 @@ import type {
   UsageSnapshot,
 } from '../../shared/types';
 import { classifyRequestTransport } from './mobileAccess';
+import {
+  SyncMetricsCollector,
+  normalizeMetricRoute,
+  type CatalogMetricsSnapshot,
+} from './syncMetrics';
 import type { HarnessRegistry } from '../adapters/registry';
 import type { ConfigStore } from '../store/configStore';
 import type { HarnessDispatcher } from './dispatcher';
@@ -158,6 +274,11 @@ export interface ControlServerHooks {
     sessionId: string,
     prompt: string,
     attachments?: ImageAttachment[]
+  ) => Promise<SendMessageResult>;
+  manageQueuedMessage?: (
+    sessionId: string,
+    id: string,
+    action: 'send' | 'remove'
   ) => Promise<SendMessageResult>;
   registerPushDevice?: (opts: {
     rid?: string;
@@ -208,6 +329,7 @@ export interface ControlServerHooks {
   rotateWebToken?: () => { ok: boolean; url?: string; error?: string };
   refreshSummaries?: (opts: { force?: boolean; sessionIds?: string[] }) => Promise<unknown>;
   getSummaries?: () => Record<string, { text: string; updatedAt: number; at: number }>;
+  getCatalogStats?: () => CatalogMetricsSnapshot;
 }
 
 interface BufferedEvent {
@@ -216,6 +338,8 @@ interface BufferedEvent {
   frame: string;
   /** Set for per-session events (transcripts) so they only reach clients watching that session. */
   sessionId?: string;
+  /** Message ID + content signatures for the buffered full `transcript` frame (for SSE delta seeding). */
+  transcriptSyncState?: TranscriptSyncState;
 }
 
 const SESSION_SCOPED_EVENTS = new Set(['transcript', 'transcript_updated']);
@@ -302,12 +426,15 @@ export class ControlServer {
   private sseClients = new Set<http.ServerResponse>();
   private sseGzipByRes = new Map<http.ServerResponse, zlib.Gzip>();
   private sseClientIdByRes = new Map<http.ServerResponse, string>();
-  private ssePendingByRes = new Map<http.ServerResponse, Map<string, string>>();
+  private sseDeltaClients = new Set<http.ServerResponse>();
+  private sseTranscriptSyncByRes = new Map<http.ServerResponse, Map<string, TranscriptSyncState>>();
+  private ssePendingByRes = new Map<http.ServerResponse, Map<string, { event: string; frame: string }>>();
   private sseDrainArmed = new Set<http.ServerResponse>();
   private sseDrainTimerByRes = new Map<http.ServerResponse, NodeJS.Timeout>();
   private watchedSessionByClient = new Map<string, string | null>();
   private watchedLimitByClient = new Map<string, number>();
   private lastTranscriptJsonBySession = new Map<string, string>();
+  private readonly syncMetrics = new SyncMetricsCollector();
   private webpInFlight = new Map<string, Promise<string | null>>();
   /** Open sockets per paired device, so revoking a device cuts its SSE stream and keep-alives. */
   private socketsByDevice = new Map<string, Set<net.Socket>>();
@@ -359,13 +486,37 @@ export class ControlServer {
     return (res.socket?.writableLength ?? 0) + res.writableLength + (gz?.writableLength ?? 0);
   }
 
-  private writeSseFrame(res: http.ServerResponse, frame: string): void {
+  private writeSseFrame(res: http.ServerResponse, frame: string, metricEvent?: string): void {
     const gz = this.sseGzipByRes.get(res);
+    if (metricEvent) {
+      this.syncMetrics.recordSseFrame(metricEvent, Buffer.byteLength(frame, 'utf8'), Boolean(gz));
+    }
     if (gz) {
       gz.write(frame);
       gz.flush(zlib.constants.Z_SYNC_FLUSH);
     } else {
       res.write(frame);
+    }
+  }
+
+  private setClientTranscriptSyncState(
+    res: http.ServerResponse,
+    sessionId: string,
+    state: TranscriptSyncState
+  ): void {
+    let bySession = this.sseTranscriptSyncByRes.get(res);
+    if (!bySession) {
+      bySession = new Map();
+      this.sseTranscriptSyncByRes.set(res, bySession);
+    }
+    bySession.set(sessionId, state);
+  }
+
+  private clearClientTranscriptSyncStateForClientId(clientId: string, sessionId: string): void {
+    for (const [res, cid] of this.sseClientIdByRes.entries()) {
+      if (cid === clientId) {
+        this.sseTranscriptSyncByRes.get(res)?.delete(sessionId);
+      }
     }
   }
 
@@ -383,10 +534,14 @@ export class ControlServer {
       this.armSseDrain(res);
       return;
     }
-    const frames = Array.from(pending.values());
+    const items = Array.from(pending.values());
     pending.clear();
+    const isGzip = this.sseGzipByRes.has(res);
+    for (const item of items) {
+      this.syncMetrics.recordSseFrame(item.event, Buffer.byteLength(item.frame, 'utf8'), isGzip);
+    }
     try {
-      this.writeSseFrame(res, frames.join(''));
+      this.writeSseFrame(res, items.map((i) => i.frame).join(''));
     } catch {
       this.removeSseClient(res);
     }
@@ -405,7 +560,12 @@ export class ControlServer {
     this.sseDrainTimerByRes.set(res, timer);
   }
 
-  private deliverSseFrame(res: http.ServerResponse, frame: string, coalesceKey: string | null): void {
+  private deliverSseFrame(
+    res: http.ServerResponse,
+    event: string,
+    frame: string,
+    coalesceKey: string | null
+  ): boolean {
     if (coalesceKey && this.clientQueuedBytes(res) > SSE_BACKPRESSURE_BYTES) {
       // Backpressure active on this slow connection: keep only the latest snapshot per key
       // instead of piling megabytes of obsolete snapshots into the TCP Send-Q.
@@ -414,20 +574,27 @@ export class ControlServer {
         pending = new Map();
         this.ssePendingByRes.set(res, pending);
       }
-      pending.set(coalesceKey, frame);
+      pending.set(coalesceKey, { event, frame });
+      this.syncMetrics.recordSseBackpressureCoalesced();
       this.armSseDrain(res);
-      return;
+      return true;
     }
     if (coalesceKey) {
       // Clear any older superseded snapshot waiting to drain for this key.
       this.ssePendingByRes.get(res)?.delete(coalesceKey);
     }
-    this.writeSseFrame(res, frame);
+    this.writeSseFrame(res, frame, event);
+    return false;
   }
 
   private removeSseClient(res: http.ServerResponse): void {
-    this.sseClients.delete(res);
+    const existed = this.sseClients.delete(res);
+    if (existed) {
+      this.syncMetrics.recordSseDisconnect();
+    }
     this.sseClientIdByRes.delete(res);
+    this.sseDeltaClients.delete(res);
+    this.sseTranscriptSyncByRes.delete(res);
     this.ssePendingByRes.delete(res);
     this.sseDrainArmed.delete(res);
     const timer = this.sseDrainTimerByRes.get(res);
@@ -592,11 +759,14 @@ export class ControlServer {
     const coalesceKey = sseCoalesceKey(event, sessionId);
     const seq = ++this.eventSeq;
     const frame = `id: ${seq}\nevent: ${event}\ndata: ${serializedPayload}\n\n`;
+    const transcriptSyncState =
+      event === 'transcript' && sessionId ? buildTranscriptSyncState(payload) : null;
     const item: BufferedEvent = {
       seq,
       event,
       frame,
       sessionId,
+      ...(transcriptSyncState ? { transcriptSyncState } : {}),
     };
     this.eventBuffer.push(item);
     if (this.eventBuffer.length > this.maxBufferedEvents) {
@@ -606,7 +776,40 @@ export class ControlServer {
     for (const client of this.sseClients) {
       if (!this.shouldDeliver(client, item)) continue;
       try {
-        this.deliverSseFrame(client, frame, coalesceKey);
+        if (event === 'transcript' && sessionId && transcriptSyncState && this.sseDeltaClients.has(client)) {
+          const prevSync = this.sseTranscriptSyncByRes.get(client)?.get(sessionId);
+          const underBackpressure =
+            Boolean(coalesceKey) && this.clientQueuedBytes(client) > SSE_BACKPRESSURE_BYTES;
+          // Under TCP backpressure, coalesce the FULL `transcript` snapshot rather than a
+          // delta so draining can never apply a delta on top of a skipped intermediate frame.
+          const delta = underBackpressure
+            ? null
+            : computeTranscriptDelta(prevSync, payload, transcriptSyncState);
+          if (delta) {
+            const deltaJson = JSON.stringify(delta);
+            if (deltaJson.length < serializedPayload.length) {
+              const deltaFrame = `id: ${seq}\nevent: transcript_delta\ndata: ${deltaJson}\n\n`;
+              if (coalesceKey) {
+                this.ssePendingByRes.get(client)?.delete(coalesceKey);
+              }
+              this.writeSseFrame(client, deltaFrame, 'transcript_delta');
+              this.setClientTranscriptSyncState(client, sessionId, transcriptSyncState);
+              this.syncMetrics.recordSseTranscriptDelivery(
+                'delta',
+                serializedPayload.length - deltaJson.length
+              );
+              continue;
+            }
+          }
+          this.deliverSseFrame(client, event, frame, coalesceKey);
+          this.setClientTranscriptSyncState(client, sessionId, transcriptSyncState);
+          this.syncMetrics.recordSseTranscriptDelivery('full');
+          continue;
+        }
+        this.deliverSseFrame(client, event, frame, coalesceKey);
+        if (event === 'transcript') {
+          this.syncMetrics.recordSseTranscriptDelivery('full');
+        }
       } catch {
         this.removeSseClient(client);
       }
@@ -621,7 +824,7 @@ export class ControlServer {
       if (this.sseClients.size === 0) return;
       for (const client of this.sseClients) {
         try {
-          this.writeSseFrame(client, ': ping\n\n');
+          this.writeSseFrame(client, ': ping\n\n', 'ping');
         } catch {
           this.removeSseClient(client);
         }
@@ -657,6 +860,13 @@ export class ControlServer {
     opts: { mobile: boolean } = { mobile: false }
   ): http.RequestListener {
     return async (req, res) => {
+      const reqStart = performance.now();
+      const url = new URL(req.url || '/', 'http://127.0.0.1');
+      const routeKey = normalizeMetricRoute(req.method || 'GET', url);
+      const requestTransport: MobileTransport | undefined = opts.mobile
+        ? classifyRequestTransport(req.socket.remoteAddress, req.headers['x-superharness-transport'])
+        : undefined;
+      const metricTransport = requestTransport ?? 'local';
       const acceptsGzip = String(req.headers['accept-encoding'] || '').includes('gzip');
       const sendJson = (payload: unknown, statusCode = 200): void => {
         const buf = Buffer.from(JSON.stringify(payload), 'utf8');
@@ -670,12 +880,23 @@ export class ControlServer {
           if (req.headers['if-none-match'] === etag) {
             res.statusCode = 304;
             res.end();
+            this.syncMetrics.recordRequest({
+              routeKey,
+              statusCode: 304,
+              durationMs: performance.now() - reqStart,
+              rawBytes: buf.length,
+              wireBytes: 0,
+              gzipped: false,
+              gzipEligible: false,
+              transport: metricTransport,
+            });
             return;
           }
         }
         res.statusCode = statusCode;
         res.setHeader('Content-Type', 'application/json');
-        if (acceptsGzip && buf.length > 1024) {
+        const gzipEligible = buf.length > 1024;
+        if (acceptsGzip && gzipEligible) {
           // Compress on libuv's thread pool: this process's main thread is also the
           // desktop window's UI thread, so a synchronous gzip of a large transcript stalls it.
           zlib.gzip(buf, { level: 6 }, (err, gz) => {
@@ -683,23 +904,48 @@ export class ControlServer {
             if (err) {
               res.setHeader('Content-Length', String(buf.length));
               res.end(buf);
+              this.syncMetrics.recordRequest({
+                routeKey,
+                statusCode,
+                durationMs: performance.now() - reqStart,
+                rawBytes: buf.length,
+                wireBytes: buf.length,
+                gzipped: false,
+                gzipEligible: true,
+                transport: metricTransport,
+              });
               return;
             }
             res.setHeader('Content-Encoding', 'gzip');
             res.setHeader('Vary', 'Accept-Encoding');
             res.setHeader('Content-Length', String(gz.length));
             res.end(gz);
+            this.syncMetrics.recordRequest({
+              routeKey,
+              statusCode,
+              durationMs: performance.now() - reqStart,
+              rawBytes: buf.length,
+              wireBytes: gz.length,
+              gzipped: true,
+              gzipEligible: true,
+              transport: metricTransport,
+            });
           });
         } else {
           res.setHeader('Content-Length', String(buf.length));
           res.end(buf);
+          this.syncMetrics.recordRequest({
+            routeKey,
+            statusCode,
+            durationMs: performance.now() - reqStart,
+            rawBytes: buf.length,
+            wireBytes: buf.length,
+            gzipped: false,
+            gzipEligible,
+            transport: metricTransport,
+          });
         }
       };
-
-      const url = new URL(req.url || '/', 'http://127.0.0.1');
-      const requestTransport: MobileTransport | undefined = opts.mobile
-        ? classifyRequestTransport(req.socket.remoteAddress, req.headers['x-superharness-transport'])
-        : undefined;
 
       // Pairing routes are the only unauthenticated ones, and only on the phone listener.
       const pairing = this.hooks.pairing;
@@ -806,6 +1052,26 @@ export class ControlServer {
           return;
         }
 
+        if (req.method === 'GET' && url.pathname === '/api/metrics') {
+          sendJson(
+            this.syncMetrics.snapshot({
+              seq: this.eventSeq,
+              activeSseClients: this.sseClients.size,
+              activeGzipSseClients: this.sseGzipByRes.size,
+              activeDeltaSseClients: this.sseDeltaClients.size,
+              catalog: this.hooks.getCatalogStats?.(),
+            })
+          );
+          return;
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/metrics/client') {
+          const body = await readBody();
+          const saved = this.syncMetrics.recordClientRollup(body);
+          sendJson({ ok: Boolean(saved) }, saved ? 200 : 400);
+          return;
+        }
+
         if (req.method === 'GET' && url.pathname === '/api/dictate/status') {
           const saved = this.store.getState().settings.dictation;
           const effective = this.hooks.resolveDictationSettings
@@ -850,6 +1116,8 @@ export class ControlServer {
 
         if (req.method === 'GET' && url.pathname === '/api/events') {
           const clientId = (url.searchParams.get('clientId') || '').trim();
+          const supportsDelta =
+            url.searchParams.get('delta') === '1' || url.searchParams.get('delta') === 'true';
           const lastEventRaw =
             (req.headers['last-event-id'] as string | undefined) ||
             url.searchParams.get('lastEventId') ||
@@ -867,33 +1135,48 @@ export class ControlServer {
             sseHeaders['Vary'] = 'Accept-Encoding';
           }
           res.writeHead(200, sseHeaders);
+          this.syncMetrics.recordSseConnect(metricTransport);
           if (acceptsGzip) {
             const gz = zlib.createGzip({ level: 5 });
             gz.on('error', () => this.removeSseClient(res));
             gz.pipe(res);
+            gz.on('data', (chunk: Buffer) => {
+              this.syncMetrics.recordSseCompressedWireBytes(chunk.length);
+            });
             this.sseGzipByRes.set(res, gz);
           }
-          let initialBurst = `id: ${this.eventSeq}\nevent: connected\ndata: ${JSON.stringify({
-            ok: true,
-            protocolVersion: MOBILE_PROTOCOL_VERSION,
-            seq: this.eventSeq,
-          })}\n\n`;
+          const initialFrames: Array<{ event: string; frame: string }> = [
+            {
+              event: 'connected',
+              frame: `id: ${this.eventSeq}\nevent: connected\ndata: ${JSON.stringify({
+                ok: true,
+                protocolVersion: MOBILE_PROTOCOL_VERSION,
+                seq: this.eventSeq,
+              })}\n\n`,
+            },
+          ];
 
           if (Number.isFinite(lastSeq) && lastSeq > 0) {
             if (lastSeq > this.eventSeq) {
-              initialBurst += `id: ${this.eventSeq}\nevent: resync_required\ndata: ${JSON.stringify({
-                reason: 'host_restarted',
-                lastSeq,
-                currentSeq: this.eventSeq,
-              })}\n\n`;
+              initialFrames.push({
+                event: 'resync_required',
+                frame: `id: ${this.eventSeq}\nevent: resync_required\ndata: ${JSON.stringify({
+                  reason: 'host_restarted',
+                  lastSeq,
+                  currentSeq: this.eventSeq,
+                })}\n\n`,
+              });
             } else if (lastSeq < this.eventSeq) {
               const oldestSeq = this.eventBuffer[0]?.seq ?? this.eventSeq + 1;
               if (lastSeq + 1 < oldestSeq) {
-                initialBurst += `id: ${this.eventSeq}\nevent: resync_required\ndata: ${JSON.stringify({
-                  reason: 'buffer_gap',
-                  lastSeq,
-                  currentSeq: this.eventSeq,
-                })}\n\n`;
+                initialFrames.push({
+                  event: 'resync_required',
+                  frame: `id: ${this.eventSeq}\nevent: resync_required\ndata: ${JSON.stringify({
+                    reason: 'buffer_gap',
+                    lastSeq,
+                    currentSeq: this.eventSeq,
+                  })}\n\n`,
+                });
               } else {
                 if (clientId) this.sseClientIdByRes.set(res, clientId);
                 // Deduplicate replaceable snapshot events (transcript/state/activity/usage/sessions)
@@ -910,14 +1193,21 @@ export class ControlServer {
                 for (const item of replayable) {
                   const key = sseCoalesceKey(item.event, item.sessionId);
                   if (key && lastSeqByCoalesceKey.get(key) !== item.seq) continue;
-                  initialBurst += item.frame;
+                  initialFrames.push({ event: item.event, frame: item.frame });
+                  if (supportsDelta && item.event === 'transcript' && item.sessionId && item.transcriptSyncState) {
+                    this.setClientTranscriptSyncState(res, item.sessionId, item.transcriptSyncState);
+                  }
                 }
               }
             }
           }
-          this.writeSseFrame(res, initialBurst);
+          for (const f of initialFrames) {
+            this.syncMetrics.recordSseFrame(f.event, Buffer.byteLength(f.frame, 'utf8'), acceptsGzip);
+          }
+          this.writeSseFrame(res, initialFrames.map((f) => f.frame).join(''));
 
           if (clientId) this.sseClientIdByRes.set(res, clientId);
+          if (supportsDelta) this.sseDeltaClients.add(res);
           this.sseClients.add(res);
           this.ensureKeepalive();
           req.on('close', () => {
@@ -985,7 +1275,7 @@ export class ControlServer {
 
         if (req.method === 'POST' && url.pathname === '/api/watch') {
           if (!this.hooks.watchSession) {
-            res.end(JSON.stringify({ ok: true }));
+            sendJson({ ok: true });
             return;
           }
           const body = await readBody();
@@ -999,8 +1289,11 @@ export class ControlServer {
           } else {
             this.watchedLimitByClient.delete(clientId);
           }
-          if (prevSession && prevSession !== sessionId && !this.hasWatcherForSession(prevSession)) {
-            this.lastTranscriptJsonBySession.delete(prevSession);
+          if (prevSession && prevSession !== sessionId) {
+            this.clearClientTranscriptSyncStateForClientId(clientId, prevSession);
+            if (!this.hasWatcherForSession(prevSession)) {
+              this.lastTranscriptJsonBySession.delete(prevSession);
+            }
           }
           await this.hooks.watchSession(`mobile:${clientId}`, sessionId, limit);
           if (sessionId) {
@@ -1021,7 +1314,7 @@ export class ControlServer {
               void this.triggerRefresh();
             }
           }
-          res.end(JSON.stringify({ ok: true, paneId: `mobile:${clientId}`, sessionId }));
+          sendJson({ ok: true, paneId: `mobile:${clientId}`, sessionId });
           return;
         }
 
@@ -1146,7 +1439,7 @@ export class ControlServer {
 
         if (req.method === 'GET' && url.pathname === '/api/harnesses') {
           const { harnesses } = await this.registry.discover();
-          res.end(JSON.stringify({ harnesses }));
+          sendJson({ harnesses });
           return;
         }
 
@@ -1315,6 +1608,26 @@ export class ControlServer {
             }
           }
 
+          sendJson(result);
+          return;
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/queue/manage') {
+          const body = await readBody();
+          const sessionId = String(body.sessionId || '');
+          const id = String(body.id || '');
+          const action = body.action === 'send' || body.action === 'remove' ? body.action : null;
+          if (!sessionId || !id || !action) {
+            sendJson({ ok: false, error: 'sessionId, id, and action ("send" | "remove") are required' }, 400);
+            return;
+          }
+          const result = this.hooks.manageQueuedMessage
+            ? await this.hooks.manageQueuedMessage(sessionId, id, action)
+            : await this.dispatcher.manageQueuedMessage(sessionId, id, action);
+          if (result.ok && action === 'send' && !result.queued) {
+            void this.hooks.watchSession?.('mobile-active', sessionId, 20).catch(() => {});
+            this.hooks.onMessageSent?.(sessionId);
+          }
           sendJson(result);
           return;
         }
@@ -1695,6 +2008,8 @@ export class ControlServer {
     this.sseDrainTimerByRes.clear();
     this.ssePendingByRes.clear();
     this.sseDrainArmed.clear();
+    this.sseDeltaClients.clear();
+    this.sseTranscriptSyncByRes.clear();
     this.watchedLimitByClient.clear();
     this.lastTranscriptJsonBySession.clear();
     for (const client of this.sseClients) {

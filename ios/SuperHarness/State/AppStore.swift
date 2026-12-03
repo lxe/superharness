@@ -2295,6 +2295,8 @@ public final class AppStore {
             clearStaleTranscriptActivity()
         case .transcript(let tr):
             applyTranscriptUpdate(tr)
+        case .transcriptDelta(let delta):
+            applyTranscriptDelta(delta)
         case .usage(let snapshot):
             if usage != snapshot {
                 usage = snapshot
@@ -2460,6 +2462,46 @@ public final class AppStore {
         merged.messages = Array(existing.messages[..<overlapIndex]) + incoming.messages
         merged.hasMore = existing.hasMore
         return merged
+    }
+
+    /// Applies an incremental SSE `transcript_delta` by anchoring on `baseTailId` inside the
+    /// locally cached transcript (safe even when the phone has loaded older history above the
+    /// host's 20-message SSE tail window). On any baseline mismatch, self-heals with a full fetch.
+    @discardableResult
+    public func applyTranscriptDelta(_ delta: TranscriptDeltaEnvelope) -> Bool {
+        guard let existing = transcriptsBySessionId[delta.sessionId] else {
+            SyncMetricsRecorder.shared.recordDeltaFallback()
+            Task { [weak self] in await self?.loadTranscript(for: delta.sessionId) }
+            return false
+        }
+        if existing.sourceMtimeMs > 0,
+           delta.sourceMtimeMs > 0,
+           delta.sourceMtimeMs < existing.sourceMtimeMs,
+           existing.sourceMtimeMs - delta.sourceMtimeMs < 30_000 {
+            return false
+        }
+        guard !delta.baseTailId.isEmpty,
+              let anchorIdx = existing.messages.lastIndex(where: { $0.id == delta.baseTailId }),
+              anchorIdx + 1 >= delta.keepCount else {
+            SyncMetricsRecorder.shared.recordDeltaFallback()
+            Task { [weak self] in await self?.loadTranscript(for: delta.sessionId) }
+            return false
+        }
+
+        let mergedMessages = Array(existing.messages[...anchorIdx]) + delta.appendMessages
+        // Preserve existing.hasMore when the phone holds older history before the host's SSE window.
+        let mergedHasMore = (anchorIdx + 1 > delta.keepCount) ? existing.hasMore : delta.hasMore
+        let stitched = SessionTranscriptResult(
+            sessionId: delta.sessionId,
+            messages: mergedMessages,
+            totalCount: max(delta.totalCount, mergedMessages.count),
+            hasMore: mergedHasMore,
+            sourceMtimeMs: delta.sourceMtimeMs,
+            liveActivity: delta.liveActivity,
+            stats: delta.stats ?? existing.stats
+        )
+        SyncMetricsRecorder.shared.recordDeltaApplied()
+        return applyTranscriptUpdate(stitched)
     }
 
     /// Deduplicates unchanged transcript pushes (e.g. idle WAL heartbeats) so SwiftUI avoids needless re-renders.
@@ -3609,9 +3651,16 @@ public final class AppStore {
         transcriptsBySessionId[sessionId]?.liveActivity
     }
 
+    /// Shows Superharness-held queued items and actionable native Codex queue items (`codex-q-*`),
+    /// while keeping transient native steering echoes (e.g. `agy-q-*`) out of the tray.
+    static func isDisplayableHostQueuedItem(_ item: QueuedMessageItem) -> Bool {
+        if item.source.lowercased() != "native" { return true }
+        return item.id.hasPrefix("codex-q-") && item.id != "codex-q-unknown"
+    }
+
     /// Explicitly queued messages to render in `QueuedMessagesTrayView` for a session.
-    /// Excludes harness-internal transient steering handoffs (`source == "native"`),
-    /// active steer pending bubbles, and items already persisted into the transcript after they were queued.
+    /// Excludes harness-internal transient steering handoffs, active steer pending bubbles,
+    /// and items already persisted into the transcript after they were queued.
     public func queuedMessages(for sessionId: String) -> [QueuedMessageItem] {
         let transcript = transcriptsBySessionId[sessionId]
         return Self.resolveQueuedMessages(
@@ -3675,7 +3724,7 @@ public final class AppStore {
 
         var resolved: [QueuedMessageItem] = []
         for item in hostQueued {
-            if item.source.lowercased() == "native" { continue }
+            guard isDisplayableHostQueuedItem(item) else { continue }
             guard hasContent(item) else { continue }
             let norm = normalizeForDedup(item.text)
             if !norm.isEmpty && activeSteerNorms.contains(norm) { continue }
@@ -3694,6 +3743,100 @@ public final class AppStore {
         }
 
         return resolved
+    }
+
+    /// Sends/steers a queued message immediately (matching Desktop `QueuedMessagesTray.onSendNow`).
+    @discardableResult
+    public func sendQueuedMessageNow(for sessionId: String, id: String) async -> Bool {
+        if var optList = optimisticQueuedBySessionId[sessionId],
+           let idx = optList.firstIndex(where: { $0.id == id }) {
+            let item = optList.remove(at: idx)
+            if optList.isEmpty {
+                optimisticQueuedBySessionId.removeValue(forKey: sessionId)
+            } else {
+                optimisticQueuedBySessionId[sessionId] = optList
+            }
+            await sendMessage(for: sessionId, text: item.text, attachments: item.attachments ?? [], mode: .steer)
+            return true
+        }
+        return await manageHostQueuedMessage(for: sessionId, id: id, action: "send")
+    }
+
+    /// Removes a queued message from the queue and restores its text + attachments into the composer draft.
+    @discardableResult
+    public func editQueuedMessage(for sessionId: String, id: String) async -> Bool {
+        let localItem: QueuedMessageItem? = optimisticQueuedBySessionId[sessionId]?.first(where: { $0.id == id })
+        let hostItem: QueuedMessageItem? = transcriptsBySessionId[sessionId]?.liveActivity?.queuedMessages?
+            .first(where: { $0.id == id && $0.source.lowercased() == "super-harness" })
+        guard let item = localItem ?? hostItem else { return false }
+
+        if localItem != nil {
+            if var optList = optimisticQueuedBySessionId[sessionId] {
+                optList.removeAll { $0.id == id }
+                if optList.isEmpty {
+                    optimisticQueuedBySessionId.removeValue(forKey: sessionId)
+                } else {
+                    optimisticQueuedBySessionId[sessionId] = optList
+                }
+            }
+        } else {
+            let removed = await manageHostQueuedMessage(for: sessionId, id: id, action: "remove")
+            guard removed else { return false }
+        }
+
+        let existingDraft = draftInputs[sessionId] ?? ""
+        if !item.text.isEmpty {
+            draftInputs[sessionId] = existingDraft.isEmpty ? item.text : "\(item.text)\n\(existingDraft)"
+        }
+        if let atts = item.attachments, !atts.isEmpty {
+            draftAttachments[sessionId] = atts + (draftAttachments[sessionId] ?? [])
+        }
+        return true
+    }
+
+    /// Deletes a queued message without sending it (matching Desktop `QueuedMessagesTray.onRemove`).
+    @discardableResult
+    public func removeQueuedMessage(for sessionId: String, id: String) async -> Bool {
+        if var optList = optimisticQueuedBySessionId[sessionId],
+           let idx = optList.firstIndex(where: { $0.id == id }) {
+            optList.remove(at: idx)
+            if optList.isEmpty {
+                optimisticQueuedBySessionId.removeValue(forKey: sessionId)
+            } else {
+                optimisticQueuedBySessionId[sessionId] = optList
+            }
+            return true
+        }
+        return await manageHostQueuedMessage(for: sessionId, id: id, action: "remove")
+    }
+
+    private func manageHostQueuedMessage(for sessionId: String, id: String, action: String) async -> Bool {
+        dismissSessionNotice(for: sessionId)
+        do {
+            let result = try await client.manageQueuedMessage(sessionId: sessionId, id: id, action: action)
+            if !result.ok {
+                reportSessionError(result.error ?? "Could not update the queued message.", sessionId: sessionId)
+                return false
+            }
+            // Optimistically prune the acted-on item so the tray updates immediately without flicker.
+            if var tr = transcriptsBySessionId[sessionId], var activity = tr.liveActivity {
+                let remaining = activity.queuedMessages?.filter { $0.id != id }
+                activity.queuedMessages = (remaining?.isEmpty == false) ? remaining : nil
+                tr.liveActivity = activity
+                transcriptsBySessionId[sessionId] = tr
+                transcriptRevisionBySessionId[sessionId, default: 0] += 1
+            }
+            if action == "send", result.queued != true {
+                hostWorkingSessionIds.insert(sessionId)
+            }
+            Task { [weak self] in
+                await self?.loadTranscript(for: sessionId)
+            }
+            return true
+        } catch {
+            reportSessionError(error, sessionId: sessionId)
+            return false
+        }
     }
 
     /// Returns the exact active tint shown by the harness's radial gauge, including
@@ -4351,7 +4494,7 @@ public final class AppStore {
     ) {
         guard let current = optimisticQueuedBySessionId[sessionId], !current.isEmpty else { return }
         let hostQueued = transcript.liveActivity?.queuedMessages ?? []
-        let nonNativeHost = hostQueued.filter { $0.source.lowercased() != "native" }
+        let displayableHost = hostQueued.filter { Self.isDisplayableHostQueuedItem($0) }
         let persistedUsers = transcript.messages.filter {
             $0.role == .user && !$0.id.hasPrefix("mobile-opt-") && !$0.id.hasPrefix("pending-")
         }
@@ -4385,8 +4528,8 @@ public final class AppStore {
         }
 
         let remaining = current.filter { opt in
-            // 1. Host's authoritative super-harness queue now carries this item -> hand off cleanly.
-            if nonNativeHost.contains(where: { sameItem($0, opt) }) { return false }
+            // 1. Host's authoritative queue now carries this item -> hand off cleanly.
+            if displayableHost.contains(where: { sameItem($0, opt) }) { return false }
             // 2. The item was dequeued and persisted as a user message.
             if delivered(opt) { return false }
             // 3. Safety valve: session went idle with no matching queue item (native or super-harness)

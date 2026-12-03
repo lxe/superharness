@@ -1077,6 +1077,7 @@ const controlServer = new ControlServer(
       }
       return catalogService.getCatalog(sessions, force);
     },
+    getCatalogStats: () => catalogService.getStats(),
     sendMessage: async (sessionId, prompt, attachments, opts) => {
       if (sessionId === 'master:root' && masterEngineRef) {
         return masterEngineRef.handlePrompt(prompt, attachments);
@@ -1104,6 +1105,16 @@ const controlServer = new ControlServer(
         return masterEngineRef.handlePrompt(prompt, attachments);
       }
       return dispatcher.queueToSession(sessionId, prompt, attachments);
+    },
+    manageQueuedMessage: async (sessionId, id, action) => {
+      const res = await dispatcher.manageQueuedMessage(sessionId, id, action);
+      registry.noteActivity(sessionId);
+      registry.invalidateTranscriptCache(sessionId);
+      liveSyncRef?.notifyExternalActivity(sessionId);
+      if (res.ok && action === 'send' && !res.queued) {
+        markSessionDispatched(sessionId);
+      }
+      return res;
     },
     registerPushDevice: (opts) => pushNotifier.registerDevice(opts),
     startHarnessUpdate: (harness) => harnessUpdates.startUpdate(harness),
@@ -1957,7 +1968,15 @@ app.whenReady().then(async () => {
   registerIpcHandlers();
   // Kick off initial session discovery in parallel with BrowserWindow startup so
   // `sh:bootstrap` resolves immediately instead of waiting for React mount first.
-  void registry.discover().catch((err) => console.error('[Registry] startup discover failed:', err));
+  // Once discovery completes, pre-warm the model/project catalog out-of-band on
+  // the worker_threads offload pool so cold mobile /api/bootstrap hits warm cache
+  // with zero main-thread / UI contention.
+  void registry
+    .discover()
+    .then(({ sessions }) => {
+      catalogService.prewarm(sessions);
+    })
+    .catch((err) => console.error('[Registry] startup discover failed:', err));
   if (!HEADLESS) createWindow();
   await startWebServer();
   liveSync.start();

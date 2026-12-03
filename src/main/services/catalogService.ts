@@ -17,6 +17,8 @@ import { projectNameFromCwd, whichBinary } from '../utils/system';
 import { runPiRpcQuery } from './piRpcClient';
 import { readGrokModelsCache, resolveGrokBinary } from '../adapters/grokAdapter';
 import { acpModelsFor, loadAcpAgents } from '../adapters/acpAdapter';
+import { offloadPool } from '../workers/offloadPool';
+import type { CatalogMetricsSnapshot } from './syncMetrics';
 
 const execFileAsync = promisify(execFile);
 
@@ -446,268 +448,337 @@ export function mergeHarnessProjects(
 
 const CATALOG_TTL_MS = 5 * 60_000;
 
+/** Minimal structured-cloneable session fields required by the worker-thread catalog builder. */
+export interface CatalogSessionHint {
+  harnessGroup: HarnessGroup | 'master';
+  cwd?: string;
+  model?: string;
+  nativeSection?: string;
+  updatedAt?: number;
+}
+
+function toSessionHints(sessions: UnifiedSession[]): CatalogSessionHint[] {
+  return sessions.map((s) => ({
+    harnessGroup: s.harnessGroup,
+    cwd: s.cwd,
+    model: s.model,
+    nativeSection: s.nativeSection,
+    updatedAt: s.updatedAt,
+  }));
+}
+
+async function fetchAgyModels(sessions: CatalogSessionHint[] = []): Promise<HarnessModelOption[]> {
+  try {
+    const bin = await whichBinary('agy');
+    if (bin) {
+      const { stdout } = await execFileAsync(bin, ['models'], {
+        timeout: 10_000,
+        maxBuffer: 1024 * 1024,
+      });
+      const parsed = parseAgyModelsOutput(stdout);
+      if (parsed.length > 0) return parsed;
+    }
+  } catch {
+    // Fall through to fallback list when `agy` CLI is not independently signed in
+  }
+  return collectAgyFallbackModels(sessions);
+}
+
+function collectAgyFallbackModels(sessions: CatalogSessionHint[]): HarnessModelOption[] {
+  const knownLines = [
+    'gemini-4-neon-high\tGemini 4 Neon (High)',
+    'gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)',
+    'gemini-4-neon-medium\tGemini 4 Neon (Medium)',
+    'gemini-4-neon-low\tGemini 4 Neon (Low)',
+    'gemini-4-carbon-high\tGemini 4 Carbon (High)',
+    'gemini-4-carbon-medium\tGemini 4 Carbon (Medium)',
+    'gemini-4-carbon-low\tGemini 4 Carbon (Low)',
+    'gemini-4-argon-high\tGemini 4 Argon (High)',
+    'gemini-4-argon-medium\tGemini 4 Argon (Medium)',
+    'gemini-4-argon-low\tGemini 4 Argon (Low)',
+    'gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)',
+    'gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)',
+    'gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)',
+    'gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)',
+    'gemini-3.8-flash-high\tGemini 3.8 Flash (High)',
+    'gemini-3.8-flash-medium\tGemini 3.8 Flash (Medium)',
+    'gemini-3.8-flash-low\tGemini 3.8 Flash (Low)',
+    'claude-opus-5-5-high\tClaude Opus 5.5 (High)',
+    'claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)',
+    'claude-opus-5-5-low\tClaude Opus 5.5 (Low)',
+    'claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)',
+    'claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)',
+    'claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)',
+    'gpt-oss-120b-medium\tGPT-OSS 120B (Medium)',
+  ];
+  for (const s of sessions) {
+    if (s.harnessGroup !== 'antigravity') continue;
+    const m = (s.model || '').trim();
+    if (m && !knownLines.some((l) => l.startsWith(`${m}\t`))) {
+      knownLines.push(`${m}\t${m}`);
+    }
+  }
+  return parseAgyModelsOutput(knownLines.join('\n'));
+}
+
+/** OpenCode's models from its running server; empty while the server is down. */
+async function fetchOpencodeModels(): Promise<{ models: HarnessModelOption[]; variant?: string }> {
+  const client = new OpencodeServerClient();
+  try {
+    if (!client.record()) return { models: [] };
+    const [models, def] = await Promise.all([
+      client.get<unknown[]>('/api/model', 15_000),
+      client.get<Record<string, unknown>>('/api/model/default', 15_000).catch(() => null),
+    ]);
+    const defaultRef =
+      def && typeof def.providerID === 'string' && typeof def.id === 'string' ? `${def.providerID}/${def.id}` : undefined;
+    return { models: parseOpencodeModels(models, defaultRef) };
+  } catch {
+    return { models: [] };
+  }
+}
+
+async function fetchPiModels(): Promise<{ models: HarnessModelOption[]; thinking?: string }> {
+  try {
+    const bin = await whichBinary('pi');
+    if (!bin) return { models: [] };
+    const [models, state] = await runPiRpcQuery(bin, [{ type: 'get_available_models' }, { type: 'get_state' }]);
+    const model = (state?.model ?? {}) as Record<string, unknown>;
+    const defaultRef =
+      typeof model.provider === 'string' && typeof model.id === 'string' ? `${model.provider}/${model.id}` : undefined;
+    const thinking = typeof state?.thinkingLevel === 'string' ? state.thinkingLevel : undefined;
+    return { models: parsePiModels(models?.models, defaultRef, thinking), thinking };
+  } catch {
+    return { models: [] };
+  }
+}
+
+/** Grok's own model catalog (`~/.grok/models_cache.json`); the default comes from `grok models`. */
+async function fetchGrokModels(): Promise<{ models: HarnessModelOption[]; effort?: string }> {
+  let defaultId: string | undefined;
+  try {
+    const bin = await resolveGrokBinary();
+    if (bin) {
+      const { stdout } = await execFileAsync(bin, ['--no-auto-update', 'models'], { timeout: 10_000, maxBuffer: 1024 * 1024 });
+      defaultId = parseGrokModelsDefault(stdout);
+    }
+  } catch {
+    // not signed in or offline: the cache still lists the models
+  }
+  const models = parseGrokModels(readGrokModelsCache(), defaultId);
+  return { models, effort: models.find((m) => m.isDefault)?.defaultReasoningLevel };
+}
+
+async function fetchMuseModels(defaultModelId?: string): Promise<HarnessModelOption[]> {
+  try {
+    const bin = await whichBinary('muse');
+    if (!bin) return [];
+    const { stdout } = await execFileAsync(bin, ['exec', '--list-models'], {
+      timeout: 10_000,
+      maxBuffer: 1024 * 1024,
+    });
+    return parseMuseModelsOutput(stdout, defaultModelId);
+  } catch {
+    return [];
+  }
+}
+
+async function fetchCodexProjects(): Promise<
+  Array<{ name?: string; path: string; harness: HarnessGroup }>
+> {
+  if (!fs.existsSync(CODEX_STATE_DB)) return [];
+  const rows = await querySqliteReadOnly<{ name: string | null; path: string | null }>(
+    CODEX_STATE_DB,
+    `SELECT p.name, r.path
+     FROM projects p
+     JOIN project_roots r ON r.project_id = p.id
+     WHERE r.path IS NOT NULL`
+  );
+  return rows
+    .filter((r) => Boolean(r.path))
+    .map((r) => ({
+      name: r.name || undefined,
+      path: r.path!,
+      harness: 'codex' as const,
+    }));
+}
+
+async function fetchAgyProjects(): Promise<
+  Array<{ name?: string; path: string; harness: HarnessGroup }>
+> {
+  const out: Array<{ name?: string; path: string; harness: HarnessGroup }> = [];
+  for (const dbPath of [AGY_APP_DB, AGY_CLI_DB]) {
+    if (!fs.existsSync(dbPath)) continue;
+    const rows = await querySqliteReadOnly<{ workspace_uris: string | null }>(
+      dbPath,
+      'SELECT DISTINCT workspace_uris FROM conversation_summaries WHERE workspace_uris IS NOT NULL'
+    );
+    for (const r of rows) {
+      if (!r.workspace_uris) continue;
+      try {
+        const arr = JSON.parse(r.workspace_uris) as unknown;
+        if (Array.isArray(arr)) {
+          for (const uri of arr) {
+            if (typeof uri === 'string' && uri.trim()) {
+              out.push({
+                path: uri.replace(/^file:\/\//, ''),
+                harness: 'antigravity',
+              });
+            }
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Pure worker-thread-safe catalog builder. Runs all synchronous filesystem,
+ * SQLite, JSON/TOML reads and CLI/RPC model probes out-of-band inside
+ * `offloadPool` so Electron's main/UI thread never blocks.
+ */
+export async function buildCatalogSnapshot(
+  sessionHints: CatalogSessionHint[] = []
+): Promise<HarnessCatalog> {
+  const museCfg = readMuseSettingsDefaults();
+  const acpAgents = loadAcpAgents();
+  const [agyModels, museModels, pi, opencode, grok, codexProjects, agyProjects, acpModels] = await Promise.all([
+    fetchAgyModels(sessionHints),
+    fetchMuseModels(museCfg.model),
+    fetchPiModels(),
+    fetchOpencodeModels(),
+    fetchGrokModels(),
+    fetchCodexProjects(),
+    fetchAgyProjects(),
+    Promise.all(acpAgents.map((a) => acpModelsFor(a))),
+  ]);
+
+  const codexCfg = readCodexConfigDefaults();
+  const codexModels = fs.existsSync(CODEX_MODELS_CACHE)
+    ? parseCodexModelsCache(fs.readFileSync(CODEX_MODELS_CACHE, 'utf8'), codexCfg.model)
+    : [];
+  const claudeModels = collectClaudeModels();
+  const claudeEffort = readClaudeDefaultEffort();
+
+  const rawProjects: Array<{
+    name?: string;
+    path: string;
+    harness: HarnessGroup;
+    lastUsedAt?: number;
+  }> = [...codexProjects, ...agyProjects];
+
+  for (const s of sessionHints) {
+    if (s.harnessGroup === 'master' || !s.cwd) continue;
+    rawProjects.push({
+      name:
+        s.nativeSection && s.nativeSection !== 'Ungrouped' && s.nativeSection !== 'Pinned'
+          ? s.nativeSection
+          : undefined,
+      path: s.cwd,
+      harness: s.harnessGroup,
+      lastUsedAt: s.updatedAt,
+    });
+  }
+
+  return {
+    models: {
+      antigravity: agyModels,
+      codex: codexModels,
+      claude: claudeModels,
+      muse: museModels,
+      pi: pi.models,
+      opencode: opencode.models,
+      grok: grok.models,
+    },
+    defaultReasoningEffort: {
+      codex: codexCfg.reasoningEffort,
+      claude: claudeEffort,
+      antigravity: agyModels[0]?.defaultReasoningLevel || 'high',
+      muse: museCfg.reasoningEffort,
+      pi: pi.thinking,
+      opencode: opencode.variant,
+      grok: grok.effort,
+    },
+    projects: mergeHarnessProjects(rawProjects),
+    acpAgents: acpAgents.map((a, i) => ({
+      id: a.id,
+      name: a.name ?? a.id,
+      models: acpModels[i]?.models.map((m) => ({ id: m.id, label: m.label, isDefault: m.id === acpModels[i]?.current })),
+    })),
+    updatedAt: Date.now(),
+  };
+}
+
 export class HarnessCatalogService {
   private cache: HarnessCatalog | null = null;
   private inFlight: Promise<HarnessCatalog> | null = null;
+  private lastBuildMs: number | null = null;
+  private lastBuiltOnWorker = false;
+  private readonly usingDefaultPool: boolean;
+  private readonly runner: (hints: CatalogSessionHint[]) => Promise<HarnessCatalog>;
+
+  constructor(runner?: (hints: CatalogSessionHint[]) => Promise<HarnessCatalog>) {
+    this.usingDefaultPool = !runner;
+    this.runner = runner ?? ((hints) => offloadPool.run('buildCatalog', hints));
+  }
 
   async getCatalog(
     sessions: UnifiedSession[],
     force = false
   ): Promise<HarnessCatalog> {
-    if (!force && this.cache && Date.now() - this.cache.updatedAt < CATALOG_TTL_MS) {
+    if (!force && this.cache) {
+      if (Date.now() - this.cache.updatedAt >= CATALOG_TTL_MS && !this.inFlight) {
+        // Stale-while-revalidate off the main thread so callers never stall on TTL expiry.
+        void this.refreshOffMainThread(sessions).catch(() => {});
+      }
       return this.cache;
     }
-    if (this.inFlight) return this.inFlight;
+    return this.refreshOffMainThread(sessions);
+  }
 
-    this.inFlight = (async () => {
-      const museCfg = readMuseSettingsDefaults();
-      const acpAgents = loadAcpAgents();
-      const [agyModels, museModels, pi, opencode, grok, codexProjects, agyProjects, acpModels] = await Promise.all([
-        this.fetchAgyModels(sessions),
-        this.fetchMuseModels(museCfg.model),
-        this.fetchPiModels(),
-        this.fetchOpencodeModels(),
-        this.fetchGrokModels(),
-        this.fetchCodexProjects(),
-        this.fetchAgyProjects(),
-        Promise.all(acpAgents.map((a) => acpModelsFor(a))),
-      ]);
+  /**
+   * Fires an out-of-band worker-thread catalog warm-up without blocking startup or UI.
+   * Deduplicates against any in-flight build and no-ops if a fresh cache is already warm.
+   */
+  prewarm(sessions: UnifiedSession[]): void {
+    if (this.inFlight) return;
+    if (this.cache && Date.now() - this.cache.updatedAt < CATALOG_TTL_MS) return;
+    void this.refreshOffMainThread(sessions).catch(() => {});
+  }
 
-      const codexCfg = readCodexConfigDefaults();
-      const codexModels = fs.existsSync(CODEX_MODELS_CACHE)
-        ? parseCodexModelsCache(fs.readFileSync(CODEX_MODELS_CACHE, 'utf8'), codexCfg.model)
-        : [];
-      const claudeModels = collectClaudeModels();
-      const claudeEffort = readClaudeDefaultEffort();
-
-      const rawProjects: Array<{
-        name?: string;
-        path: string;
-        harness: HarnessGroup;
-        lastUsedAt?: number;
-      }> = [...codexProjects, ...agyProjects];
-
-      for (const s of sessions) {
-        if (s.harnessGroup === 'master' || !s.cwd) continue;
-        rawProjects.push({
-          name:
-            s.nativeSection && s.nativeSection !== 'Ungrouped' && s.nativeSection !== 'Pinned'
-              ? s.nativeSection
-              : undefined,
-          path: s.cwd,
-          harness: s.harnessGroup,
-          lastUsedAt: s.updatedAt,
-        });
-      }
-
-      const catalog: HarnessCatalog = {
-        models: {
-          antigravity: agyModels,
-          codex: codexModels,
-          claude: claudeModels,
-          muse: museModels,
-          pi: pi.models,
-          opencode: opencode.models,
-          grok: grok.models,
-        },
-        defaultReasoningEffort: {
-          codex: codexCfg.reasoningEffort,
-          claude: claudeEffort,
-          antigravity: agyModels[0]?.defaultReasoningLevel || 'high',
-          muse: museCfg.reasoningEffort,
-          pi: pi.thinking,
-          opencode: opencode.variant,
-          grok: grok.effort,
-        },
-        projects: mergeHarnessProjects(rawProjects),
-        acpAgents: acpAgents.map((a, i) => ({
-          id: a.id,
-          name: a.name ?? a.id,
-          models: acpModels[i]?.models.map((m) => ({ id: m.id, label: m.label, isDefault: m.id === acpModels[i]?.current })),
-        })),
-        updatedAt: Date.now(),
-      };
-      this.cache = catalog;
-      return catalog;
-    })();
-
-    try {
-      return await this.inFlight;
-    } finally {
-      this.inFlight = null;
-    }
+  getStats(): CatalogMetricsSnapshot {
+    return {
+      cached: Boolean(this.cache),
+      updatedAt: this.cache?.updatedAt ?? null,
+      lastBuildMs: this.lastBuildMs,
+      lastBuiltOnWorker: this.lastBuiltOnWorker,
+    };
   }
 
   invalidate(): void {
     this.cache = null;
   }
 
-  private async fetchAgyModels(sessions: UnifiedSession[] = []): Promise<HarnessModelOption[]> {
+  private async refreshOffMainThread(sessions: UnifiedSession[]): Promise<HarnessCatalog> {
+    if (this.inFlight) return this.inFlight;
+    const hints = toSessionHints(sessions);
+    const t0 = performance.now();
+    const job = (async () => {
+      const catalog = await this.runner(hints);
+      this.cache = catalog;
+      this.lastBuildMs = Math.round((performance.now() - t0) * 10) / 10;
+      this.lastBuiltOnWorker = this.usingDefaultPool && offloadPool.usesWorkers;
+      return catalog;
+    })();
+    this.inFlight = job;
     try {
-      const bin = await whichBinary('agy');
-      if (bin) {
-        const { stdout } = await execFileAsync(bin, ['models'], {
-          timeout: 10_000,
-          maxBuffer: 1024 * 1024,
-        });
-        const parsed = parseAgyModelsOutput(stdout);
-        if (parsed.length > 0) return parsed;
-      }
-    } catch {
-      // Fall through to fallback list when `agy` CLI is not independently signed in
+      return await job;
+    } finally {
+      if (this.inFlight === job) this.inFlight = null;
     }
-    return this.collectAgyFallbackModels(sessions);
-  }
-
-  private collectAgyFallbackModels(sessions: UnifiedSession[]): HarnessModelOption[] {
-    const knownLines = [
-      'gemini-4-neon-high\tGemini 4 Neon (High)',
-      'gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)',
-      'gemini-4-neon-medium\tGemini 4 Neon (Medium)',
-      'gemini-4-neon-low\tGemini 4 Neon (Low)',
-      'gemini-4-carbon-high\tGemini 4 Carbon (High)',
-      'gemini-4-carbon-medium\tGemini 4 Carbon (Medium)',
-      'gemini-4-carbon-low\tGemini 4 Carbon (Low)',
-      'gemini-4-argon-high\tGemini 4 Argon (High)',
-      'gemini-4-argon-medium\tGemini 4 Argon (Medium)',
-      'gemini-4-argon-low\tGemini 4 Argon (Low)',
-      'gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)',
-      'gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)',
-      'gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)',
-      'gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)',
-      'gemini-3.8-flash-high\tGemini 3.8 Flash (High)',
-      'gemini-3.8-flash-medium\tGemini 3.8 Flash (Medium)',
-      'gemini-3.8-flash-low\tGemini 3.8 Flash (Low)',
-      'claude-opus-5-5-high\tClaude Opus 5.5 (High)',
-      'claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)',
-      'claude-opus-5-5-low\tClaude Opus 5.5 (Low)',
-      'claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)',
-      'claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)',
-      'claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)',
-      'gpt-oss-120b-medium\tGPT-OSS 120B (Medium)',
-    ];
-    for (const s of sessions) {
-      if (s.harnessGroup !== 'antigravity') continue;
-      const m = (s.model || '').trim();
-      if (m && !knownLines.some((l) => l.startsWith(`${m}\t`))) {
-        knownLines.push(`${m}\t${m}`);
-      }
-    }
-    return parseAgyModelsOutput(knownLines.join('\n'));
-  }
-
-  /** OpenCode's models from its running server; empty while the server is down. */
-  private async fetchOpencodeModels(): Promise<{ models: HarnessModelOption[]; variant?: string }> {
-    const client = new OpencodeServerClient();
-    try {
-      if (!client.record()) return { models: [] };
-      const [models, def] = await Promise.all([
-        client.get<unknown[]>('/api/model', 15_000),
-        client.get<Record<string, unknown>>('/api/model/default', 15_000).catch(() => null),
-      ]);
-      const defaultRef =
-        def && typeof def.providerID === 'string' && typeof def.id === 'string' ? `${def.providerID}/${def.id}` : undefined;
-      return { models: parseOpencodeModels(models, defaultRef) };
-    } catch {
-      return { models: [] };
-    }
-  }
-
-  private async fetchPiModels(): Promise<{ models: HarnessModelOption[]; thinking?: string }> {
-    try {
-      const bin = await whichBinary('pi');
-      if (!bin) return { models: [] };
-      const [models, state] = await runPiRpcQuery(bin, [{ type: 'get_available_models' }, { type: 'get_state' }]);
-      const model = (state?.model ?? {}) as Record<string, unknown>;
-      const defaultRef =
-        typeof model.provider === 'string' && typeof model.id === 'string' ? `${model.provider}/${model.id}` : undefined;
-      const thinking = typeof state?.thinkingLevel === 'string' ? state.thinkingLevel : undefined;
-      return { models: parsePiModels(models?.models, defaultRef, thinking), thinking };
-    } catch {
-      return { models: [] };
-    }
-  }
-
-  /** Grok's own model catalog (`~/.grok/models_cache.json`); the default comes from `grok models`. */
-  private async fetchGrokModels(): Promise<{ models: HarnessModelOption[]; effort?: string }> {
-    let defaultId: string | undefined;
-    try {
-      const bin = await resolveGrokBinary();
-      if (bin) {
-        const { stdout } = await execFileAsync(bin, ['--no-auto-update', 'models'], { timeout: 10_000, maxBuffer: 1024 * 1024 });
-        defaultId = parseGrokModelsDefault(stdout);
-      }
-    } catch {
-      // not signed in or offline: the cache still lists the models
-    }
-    const models = parseGrokModels(readGrokModelsCache(), defaultId);
-    return { models, effort: models.find((m) => m.isDefault)?.defaultReasoningLevel };
-  }
-
-  private async fetchMuseModels(defaultModelId?: string): Promise<HarnessModelOption[]> {
-    try {
-      const bin = await whichBinary('muse');
-      if (!bin) return [];
-      const { stdout } = await execFileAsync(bin, ['exec', '--list-models'], {
-        timeout: 10_000,
-        maxBuffer: 1024 * 1024,
-      });
-      return parseMuseModelsOutput(stdout, defaultModelId);
-    } catch {
-      return [];
-    }
-  }
-
-  private async fetchCodexProjects(): Promise<
-    Array<{ name?: string; path: string; harness: HarnessGroup }>
-  > {
-    if (!fs.existsSync(CODEX_STATE_DB)) return [];
-    const rows = await querySqliteReadOnly<{ name: string | null; path: string | null }>(
-      CODEX_STATE_DB,
-      `SELECT p.name, r.path
-       FROM projects p
-       JOIN project_roots r ON r.project_id = p.id
-       WHERE r.path IS NOT NULL`
-    );
-    return rows
-      .filter((r) => Boolean(r.path))
-      .map((r) => ({
-        name: r.name || undefined,
-        path: r.path!,
-        harness: 'codex' as const,
-      }));
-  }
-
-  private async fetchAgyProjects(): Promise<
-    Array<{ name?: string; path: string; harness: HarnessGroup }>
-  > {
-    const out: Array<{ name?: string; path: string; harness: HarnessGroup }> = [];
-    for (const dbPath of [AGY_APP_DB, AGY_CLI_DB]) {
-      if (!fs.existsSync(dbPath)) continue;
-      const rows = await querySqliteReadOnly<{ workspace_uris: string | null }>(
-        dbPath,
-        'SELECT DISTINCT workspace_uris FROM conversation_summaries WHERE workspace_uris IS NOT NULL'
-      );
-      for (const r of rows) {
-        if (!r.workspace_uris) continue;
-        try {
-          const arr = JSON.parse(r.workspace_uris) as unknown;
-          if (Array.isArray(arr)) {
-            for (const uri of arr) {
-              if (typeof uri === 'string' && uri.trim()) {
-                out.push({
-                  path: uri.replace(/^file:\/\//, ''),
-                  harness: 'antigravity',
-                });
-              }
-            }
-          }
-        } catch {
-          // ignore
-        }
-      }
-    }
-    return out;
   }
 }
 

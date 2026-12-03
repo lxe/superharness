@@ -2967,6 +2967,154 @@ final class AppStoreTests: XCTestCase {
         await store.controlHarness(.claude, action: .openLoginTerminal)
         XCTAssertNil(store.lastError)
     }
+
+    @MainActor
+    func testTranscriptDeltaStitchesTailPreservesOlderHistoryAndSelfHealsOnMismatch() async {
+        let sid = "codex:delta-test"
+        let msgs = (1...6).map { idx in
+            UnifiedMessage(id: "m\(idx)", role: .assistant, timestamp: Double(idx * 1000), blocks: [.text(text: "msg-\(idx)")])
+        }
+        let spy = MachineCacheSpyClient(
+            sessions: [],
+            harnesses: [],
+            folders: [],
+            transcripts: [
+                sid: SessionTranscriptResult(
+                    sessionId: sid,
+                    messages: msgs,
+                    totalCount: 6,
+                    hasMore: false,
+                    sourceMtimeMs: 9000
+                )
+            ],
+            mediaByPath: [:],
+            dictation: nil
+        )
+        let store = AppStore(client: spy)
+        defer { store.stopEventStream() }
+
+        // Seed 6 messages (simulating user loaded older history m1..m3 above a 3-message SSE tail window m4..m6)
+        store.applyTranscriptUpdate(SessionTranscriptResult(
+            sessionId: sid,
+            messages: msgs,
+            totalCount: 6,
+            hasMore: false,
+            sourceMtimeMs: 1000,
+            liveActivity: LiveActivityState(isWorking: true)
+        ))
+
+        // 1. Delta anchored at m5 with keepCount = 3 (host's 4-message window m3..m6 -> m3..m5 + m6')
+        // Must preserve older history m1..m5 AND preserve existing.hasMore == false!
+        let updatedTail = UnifiedMessage(id: "m6", role: .assistant, timestamp: 6000, blocks: [.text(text: "msg-6-updated")])
+        let delta = TranscriptDeltaEnvelope(
+            sessionId: sid,
+            keepCount: 3,
+            baseTailId: "m5",
+            appendMessages: [updatedTail],
+            totalCount: 6,
+            hasMore: true,
+            sourceMtimeMs: 2000,
+            liveActivity: LiveActivityState(isWorking: true)
+        )
+        XCTAssertTrue(store.applyTranscriptDelta(delta))
+        guard let after1 = store.transcriptsBySessionId[sid] else {
+            return XCTFail("Expected stitched transcript")
+        }
+        XCTAssertEqual(after1.messages.map(\.id), ["m1", "m2", "m3", "m4", "m5", "m6"])
+        XCTAssertEqual(after1.hasMore, false, "Older loaded history hasMore=false must be preserved across tail deltas")
+        if case .text(let txt) = after1.messages.last?.blocks.first {
+            XCTAssertEqual(txt, "msg-6-updated")
+        } else {
+            XCTFail("Expected updated tail text block")
+        }
+
+        // 2. LiveActivity-only delta (appendMessages empty) transitions isWorking -> false without re-sending messages
+        let activityDelta = TranscriptDeltaEnvelope(
+            sessionId: sid,
+            keepCount: 4,
+            baseTailId: "m6",
+            appendMessages: [],
+            totalCount: 6,
+            hasMore: true,
+            sourceMtimeMs: 3000,
+            liveActivity: LiveActivityState(isWorking: false)
+        )
+        XCTAssertTrue(store.applyTranscriptDelta(activityDelta))
+        XCTAssertEqual(store.transcriptsBySessionId[sid]?.liveActivity?.isWorking, false)
+        XCTAssertEqual(store.transcriptsBySessionId[sid]?.messages.count, 6)
+
+        // 3. Mismatched baseTailId self-heals by triggering a full loadTranscript fetch
+        let beforeFetches = await spy.transcriptFetchCount[sid] ?? 0
+        let mismatch = TranscriptDeltaEnvelope(
+            sessionId: sid,
+            keepCount: 4,
+            baseTailId: "m-nonexistent",
+            appendMessages: [updatedTail],
+            totalCount: 6,
+            hasMore: false,
+            sourceMtimeMs: 4000
+        )
+        XCTAssertFalse(store.applyTranscriptDelta(mismatch))
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        let afterFetches = await spy.transcriptFetchCount[sid] ?? 0
+        XCTAssertGreaterThan(afterFetches, beforeFetches, "Delta mismatch must self-heal via full transcript fetch")
+    }
+
+    @MainActor
+    func testQueuedMessagesActionsSendEditRemoveAndNativeCodexVisibility() async {
+        let store = await makeStore()
+        defer { store.stopEventStream() }
+        let sid = "codex:queue-actions-test"
+        let now = Date().timeIntervalSince1970 * 1000.0
+        let att = ImageAttachment(name: "diagram.png", path: "/tmp/diagram.png", mimeType: "image/png")
+
+        let shItem = QueuedMessageItem(id: "sh-q-1", text: "first queued", attachments: [att], createdAt: now, source: "super-harness")
+        let codexNative = QueuedMessageItem(id: "codex-q-99", text: "native codex item", createdAt: now + 10, source: "native")
+        let agyEcho = QueuedMessageItem(id: "agy-q-1", text: "transient echo", createdAt: now + 20, source: "native")
+
+        // Visibility: super-harness + codex-q-* appear; agy-q-* stays hidden
+        let resolved = AppStore.resolveQueuedMessages(
+            hostQueued: [shItem, codexNative, agyEcho],
+            optimisticQueued: [],
+            persistedMessages: []
+        )
+        XCTAssertEqual(resolved.map(\.id), ["sh-q-1", "codex-q-99"])
+        XCTAssertTrue(QueuedMessagesTrayView.isEditable(shItem))
+        XCTAssertFalse(QueuedMessagesTrayView.isEditable(codexNative))
+        XCTAssertTrue(QueuedMessagesTrayView.isActionable(codexNative, canManageNative: true))
+        XCTAssertFalse(QueuedMessagesTrayView.isActionable(codexNative, canManageNative: false))
+
+        // Seed host mock transcript via live busy queue and exercise Edit, Remove, and Send Now
+        store.applyTranscriptUpdate(SessionTranscriptResult(
+            sessionId: sid,
+            messages: [],
+            totalCount: 0,
+            hasMore: false,
+            liveActivity: LiveActivityState(isWorking: true)
+        ))
+        // Optimistic queue item -> Edit restores text & attachment into composer draft
+        store.optimisticQueuedBySessionId[sid] = [shItem]
+        let edited = await store.editQueuedMessage(for: sid, id: "sh-q-1")
+        XCTAssertTrue(edited)
+        XCTAssertTrue(store.queuedMessages(for: sid).isEmpty)
+        XCTAssertEqual(store.draftInputs[sid], "first queued")
+        XCTAssertEqual(store.draftAttachments[sid]?.map(\.name), ["diagram.png"])
+
+        // Optimistic queue item -> Remove deletes cleanly
+        store.optimisticQueuedBySessionId[sid] = [shItem]
+        let removed = await store.removeQueuedMessage(for: sid, id: "sh-q-1")
+        XCTAssertTrue(removed)
+        XCTAssertTrue(store.queuedMessages(for: sid).isEmpty)
+
+        // Host queued item via MockSuperHarnessClient -> Send Now dispatches immediately and prunes tray
+        let mockBusyId = "claude:tmux-demo"
+        await store.loadTranscript(for: mockBusyId)
+        if let firstHostQueueId = store.queuedMessages(for: mockBusyId).first?.id {
+            let sent = await store.sendQueuedMessageNow(for: mockBusyId, id: firstHostQueueId)
+            XCTAssertTrue(sent)
+            XCTAssertFalse(store.queuedMessages(for: mockBusyId).contains(where: { $0.id == firstHostQueueId }))
+        }
+    }
 }
 
 private actor MachineCacheSpyClient: SuperHarnessClientProtocol {
