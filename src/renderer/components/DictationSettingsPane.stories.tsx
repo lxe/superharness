@@ -397,7 +397,7 @@ export const ExternalServer: StoryObj = {
         dictation: {
           mode: 'external',
           baseUrl: 'http://192.168.0.10:8122',
-          apiKey: 'secret-token',
+          hasApiKey: true,
           model: 'large-v3-turbo',
           language: '',
         },

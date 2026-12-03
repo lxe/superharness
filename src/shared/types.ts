@@ -516,8 +516,11 @@ export interface MobileApiSettings {
   enabled: boolean;
   bindHost: string;
   port: number;
-  /** Legacy shared Bearer token (phones set up before pairing). Still accepted on every route. */
-  token: string;
+  /**
+   * Legacy shared Bearer token (phones set up before pairing). Still accepted on every route.
+   * Absent in the state clients receive.
+   */
+  token?: string;
   /** Stable random id for this desktop, carried in the pairing QR code and Bonjour TXT record. */
   hostId?: string;
   /** Phones paired with a one-time code; each has its own token, stored only as a hash. */
@@ -599,8 +602,10 @@ export interface DictationSettings {
   /** 'external' (default) or 'local' (built-in self-hosted Whisper server). */
   mode?: DictationMode;
   baseUrl: string;
-  /** Sent as `Authorization: Bearer <apiKey>` when set. */
+  /** Sent as `Authorization: Bearer <apiKey>` when set. Never sent to the renderer or phones. */
   apiKey?: string;
+  /** What clients see instead of `apiKey`: a key is saved. Not stored. */
+  hasApiKey?: boolean;
   model?: string;
   language?: string;
   /** Desktop shortcut that toggles recording in the focused composer (default Ctrl+Shift+Space). */

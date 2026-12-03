@@ -173,8 +173,67 @@ describe('redactStateForClients', () => {
     expect(JSON.stringify(out)).not.toContain('secret');
     expect(JSON.stringify(out)).not.toContain('"key"');
     expect(out.settings.dictation).toEqual({ baseUrl: 'http://h', hasApiKey: true });
-    // The original object is untouched (the desktop renderer still needs the full state).
+    // The original object is untouched (the main process still needs the full state).
     expect(state.settings.mobileApi?.token).toBe('secret');
+  });
+
+  it('drops paired-device token hashes and never echoes a stale hasApiKey', () => {
+    const state = {
+      settings: {
+        mobileApi: {
+          enabled: true,
+          bindHost: '0.0.0.0',
+          port: 47890,
+          token: 'legacy-secret',
+          pairedDevices: [{ id: 'd1', name: 'Phone', tokenHash: 'abc123hash', createdAt: 1 }],
+        },
+        dictation: { baseUrl: 'http://h', hasApiKey: true },
+      },
+    } as unknown as SuperHarnessState;
+    const out = redactStateForClients(state);
+    expect(JSON.stringify(out)).not.toContain('abc123hash');
+    expect(JSON.stringify(out)).not.toContain('legacy-secret');
+    expect(out.settings.mobileApi?.pairedDevices).toEqual([{ id: 'd1', name: 'Phone', createdAt: 1 }]);
+    // No apiKey saved: hasApiKey must not survive from the input.
+    expect(out.settings.dictation).toEqual({ baseUrl: 'http://h' });
+  });
+
+  it('is applied to every state the desktop renderer and web mode receive', () => {
+    const main = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'index.ts'), 'utf8');
+    expect(main).toContain(`broadcastToRenderer('sh:state-changed', redactStateForClients(state))`);
+    expect(main).toContain('state: redactStateForClients(store.getState())');
+    expect(main).toContain('return redactStateForClients(store.clearMasterMessages())');
+    // sh:organize and sh:update-settings both return the redacted next state.
+    expect(main.match(/return redactStateForClients\(next\)/g)?.length).toBe(2);
+    expect(main).not.toMatch(/broadcastToRenderer\('sh:state-changed', state\)/);
+  });
+});
+
+describe('ConfigStore dictation API key without renderer access', () => {
+  it('keeps the saved key on patches that omit it, ignores hasApiKey, and clears on empty string', async () => {
+    const { vi } = await import('vitest');
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-home-'));
+    const prevHome = process.env.HOME;
+    process.env.HOME = home;
+    try {
+      vi.resetModules();
+      const { ConfigStore } = await import('../src/main/store/configStore');
+      const store = new ConfigStore();
+      store.updateSettings({ dictation: { baseUrl: 'http://a', apiKey: 'k1' } });
+      // What a renderer sends back after editing the URL: redacted settings plus the change.
+      const seen = redactStateForClients(store.getState()).settings.dictation!;
+      expect(seen).toEqual({ baseUrl: 'http://a', hasApiKey: true });
+      store.updateSettings({ dictation: { ...seen, baseUrl: 'http://b' } });
+      expect(store.getState().settings.dictation).toEqual({ baseUrl: 'http://b', apiKey: 'k1' });
+      const saved = JSON.parse(fs.readFileSync(path.join(home, '.config', 'super-harness', 'state.json'), 'utf8'));
+      expect(saved.settings.dictation.hasApiKey).toBeUndefined();
+      store.updateSettings({ dictation: { ...seen, apiKey: '' } });
+      expect(store.getState().settings.dictation?.apiKey).toBe('');
+      expect(redactStateForClients(store.getState()).settings.dictation?.hasApiKey).toBeUndefined();
+    } finally {
+      process.env.HOME = prevHome;
+      vi.resetModules();
+    }
   });
 });
 
