@@ -1,3 +1,4 @@
+import DOMPurify from 'dompurify';
 import { Marked, type Tokens } from 'marked';
 import type { HarnessGroup, HarnessKind, UnifiedSession } from '../../shared/types';
 
@@ -112,7 +113,7 @@ const markdownParser = new Marked({
           `<div class="sh-code-block" data-has-lang="true">` +
           `<div class="sh-code-header">` +
           `<span class="sh-code-lang">${safeLang}</span>` +
-          `<button type="button" class="sh-code-copy" data-sh-copy-code="true" aria-label="Copy code" title="Copy">${COPY_BTN_ICONS}</button>` +
+          `<button type="button" class="sh-code-copy" data-sh-copy-code="true" aria-label="Copy code" title="Copy"></button>` +
           `</div>` +
           `<pre><code${langClass}>${safeCode}</code></pre>` +
           `</div>\n`
@@ -120,7 +121,7 @@ const markdownParser = new Marked({
       }
       return (
         `<div class="sh-code-block" data-has-lang="false">` +
-        `<button type="button" class="sh-code-copy sh-code-copy-float" data-sh-copy-code="true" aria-label="Copy code" title="Copy">${COPY_BTN_ICONS}</button>` +
+        `<button type="button" class="sh-code-copy sh-code-copy-float" data-sh-copy-code="true" aria-label="Copy code" title="Copy"></button>` +
         `<pre><code>${safeCode}</code></pre>` +
         `</div>\n`
       );
@@ -181,6 +182,54 @@ export function installMarkdownCodeCopy(): void {
   });
 }
 
+/**
+ * Allowlist for transcript HTML. Agent text, tool output and fetched pages are untrusted, so
+ * everything Markdown can produce (plus our own code-block chrome) is kept and nothing active is:
+ * no scripts, event handlers, frames, forms, objects, styles, or SVG.
+ * Agent HTML embeds are not rendered here; they run in their own sandboxed iframe.
+ */
+const SANITIZE_CONFIG = {
+  ALLOWED_TAGS: [
+    'a', 'b', 'blockquote', 'br', 'button', 'code', 'del', 'details', 'div', 'em', 'figcaption',
+    'figure', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'i', 'img', 'input', 'kbd', 'li', 'mark',
+    'ol', 'p', 'pre', 's', 'small', 'span', 'strong', 'sub', 'summary', 'sup', 'table', 'tbody',
+    'td', 'tfoot', 'th', 'thead', 'tr', 'u', 'ul',
+  ],
+  ALLOWED_ATTR: [
+    'href', 'title', 'src', 'alt', 'class', 'align', 'start', 'colspan', 'rowspan', 'loading',
+    'type', 'checked', 'disabled', 'aria-label', 'aria-hidden', 'open',
+  ],
+  ALLOW_DATA_ATTR: true,
+  // http(s), mail, local media, and the session deep-link schemes parseSessionLinkHref knows;
+  // relative URLs (web mode's `media?…`) pass. `data:` is allowed on <img> only (DOMPurify default).
+  ALLOWED_URI_REGEXP:
+    /^(?:(?:https?|mailto|tel|file|blob|sh-media|conversation|session|sh|super-harness|superharness|antigravity|agy|codex|claude|muse|pi|opencode|grok|acp):|[^a-z]|[a-z+.-]+(?:[^a-z+.\-:]|$))/i,
+};
+
+let purifier: ReturnType<typeof DOMPurify> | null = null;
+
+function sanitizeHtml(html: string): string {
+  if (!purifier) {
+    if (typeof window === 'undefined') throw new Error('No DOM to sanitize with');
+    purifier = DOMPurify(window);
+    // Task-list checkboxes are the only inputs Markdown makes; buttons are only our copy button.
+    purifier.addHook('uponSanitizeElement', (node, data) => {
+      const el = node as Element;
+      if (data.tagName === 'input' && el.getAttribute?.('type') !== 'checkbox') el.remove();
+    });
+    purifier.addHook('afterSanitizeAttributes', (node) => {
+      const el = node as Element;
+      if (el.tagName === 'INPUT') el.setAttribute('disabled', '');
+      if (el.tagName === 'BUTTON') el.setAttribute('type', 'button');
+    });
+  }
+  // The copy icons are constant markup, added after sanitizing: walking their SVG nodes would
+  // cost more than the rest of a code-heavy message.
+  return purifier
+    .sanitize(html, SANITIZE_CONFIG)
+    .replace(/(<button [^>]*data-sh-copy-code="true"[^>]*>)<\/button>/g, `$1${COPY_BTN_ICONS}</button>`);
+}
+
 const MARKDOWN_CACHE_MAX = 600;
 const MARKDOWN_CACHE_MAX_INPUT = 120_000;
 const markdownHtmlCache = new Map<string, string>();
@@ -209,8 +258,7 @@ export function renderMarkdownHtml(md: string, opts?: { baseDir?: string }): str
   const prevBaseDir = activeMarkdownBaseDir;
   activeMarkdownBaseDir = baseDir;
   try {
-    const safe = md.replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '');
-    const html = markdownParser.parse(safe, { async: false }) as string;
+    const html = sanitizeHtml(markdownParser.parse(md, { async: false }) as string);
     if (cacheable) {
       markdownHtmlCache.set(cacheKey, html);
       if (markdownHtmlCache.size > MARKDOWN_CACHE_MAX) {
@@ -220,7 +268,8 @@ export function renderMarkdownHtml(md: string, opts?: { baseDir?: string }): str
     }
     return html;
   } catch {
-    return md;
+    // Never fall back to the raw input as HTML.
+    return `<p>${escapeHtmlAttr(md)}</p>`;
   } finally {
     activeMarkdownBaseDir = prevBaseDir;
   }
