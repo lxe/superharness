@@ -1,3 +1,5 @@
+// @vitest-environment jsdom
+// The renderer sanitizes Markdown with DOMPurify, which needs a DOM.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';

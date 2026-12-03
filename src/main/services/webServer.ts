@@ -230,7 +230,8 @@ export class WebServer {
         // The UI is laid out for the desktop window (980px minimum), so a phone renders it
         // zoomed out at desktop width, like "desktop site", instead of crushing it.
         .replace(/<meta name="viewport"[^>]*>/i, '<meta name="viewport" content="width=1024" />')
-        .replace(/<head\b[^>]*>/i, (m) => `${m}\n<script>window.__SH_WEB__=true</script><script src="./web-bridge.js"></script>`);
+        // Module scripts are deferred. Install the bridge after the CSP takes effect.
+        .replace(/<\/head>/i, '<script src="./web-bridge.js"></script></head>');
       res.writeHead(200, { 'Content-Type': MIME['.html'], 'Cache-Control': 'no-store' });
       res.end(html);
       return;
@@ -250,7 +251,9 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
  * server, so the bridge uses browser equivalents for those.
  */
 export function bridgeScript(): string {
+  // Sets the web-mode flag here rather than in an inline script, which the page's CSP blocks.
   return `(() => {
+  window.__SH_WEB__ = true;
   const INVOKE = ${JSON.stringify(INVOKE_CHANNELS)};
   const SEND = ${JSON.stringify(SEND_CHANNELS)};
   const EVENTS = ${JSON.stringify(EVENT_CHANNELS)};

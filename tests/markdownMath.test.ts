@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
 import { renderMarkdownHtml } from '../src/renderer/utils/format';
 
@@ -62,4 +63,13 @@ describe('LaTeX math in chat markdown', () => {
     expect(html).toContain('href="https://example.com"');
     expect(hasMath(html)).toBe(true);
   });
+});
+
+it('preserves KaTeX layout and accessibility without allowing transcript styles or MathML', () => {
+  const html = renderMarkdownHtml('Test $x^2$ and <span style="position:fixed">plain</span> <math></math>');
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  expect(doc.querySelector('.katex-html [style]')).not.toBeNull();
+  expect(doc.querySelector('.katex-mathml math')).not.toBeNull();
+  expect(doc.querySelectorAll('math')).toHaveLength(1);
+  expect(html).not.toContain('position:fixed');
 });
