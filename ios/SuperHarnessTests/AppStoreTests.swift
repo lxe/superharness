@@ -1698,6 +1698,18 @@ final class AppStoreTests: XCTestCase {
         XCTAssertEqual(SHRecentPhotosLoader.jpegFilename(from: "Screenshot"), "Screenshot.jpg")
         XCTAssertEqual(SHRecentPhotosLoader.jpegFilename(from: nil), "recent-photo.jpg")
         XCTAssertEqual(SHRecentPhotosLoader.jpegFilename(from: "   "), "recent-photo.jpg")
+
+        let mp4 = SHRecentPhotosLoader.videoFilenameAndMime(from: "RPReplay_1234.MP4")
+        XCTAssertEqual(mp4.filename, "RPReplay_1234.mp4")
+        XCTAssertEqual(mp4.mimeType, "video/mp4")
+
+        let mov = SHRecentPhotosLoader.videoFilenameAndMime(from: "IMG_9999.MOV")
+        XCTAssertEqual(mov.filename, "IMG_9999.mov")
+        XCTAssertEqual(mov.mimeType, "video/quicktime")
+
+        let fallback = SHRecentPhotosLoader.videoFilenameAndMime(from: nil)
+        XCTAssertEqual(fallback.filename, "recent-video.mov")
+        XCTAssertEqual(fallback.mimeType, "video/quicktime")
     }
 
     func testAttachPopoverGeometryAndPreferredSizes() {
@@ -1712,12 +1724,9 @@ final class AppStoreTests: XCTestCase {
         XCTAssertEqual(denied.height, 102)
         XCTAssertEqual(emptyAuthorized.height, denied.height)
 
-        let anchor = CGRect(x: 0, y: 0, width: 38, height: 38)
-        let rect = SHAttachPopoverGeometry.sourceRect(anchorBounds: anchor, popoverSize: withPhotos)
-        // Popover bottom sits 8pt above the + button (centerY = -8 - height/2)
-        XCTAssertEqual(rect.origin.y, -SHAttachPopoverGeometry.verticalGap - withPhotos.height / 2, accuracy: 0.01)
-        // Popover left edge aligns flush with composer edge (centerX = -leadingOutset + width/2)
-        XCTAssertEqual(rect.origin.x, -SHAttachPopoverGeometry.leadingOutset + withPhotos.width / 2, accuracy: 0.01)
+        let anchorRect = SHAttachPopoverGeometry.attachmentAnchorRect(controlHeight: 38)
+        XCTAssertEqual(anchorRect.origin.x, SHAttachPopoverGeometry.anchorX)
+        XCTAssertEqual(anchorRect.size.height, 38)
     }
 
     func testCommitSessionModelProtectsAgainstStalePollsAndClearsOnServerEcho() async {

@@ -593,8 +593,8 @@ public struct ComposerView: View {
 
     private var attachMenuButton: some View {
         SHAttachMenu(
-            onTapRecentPhoto: { assetId in
-                attachRecentPhoto(id: assetId)
+            onTapRecentMedia: { assetId in
+                attachRecentMedia(id: assetId)
             },
             onChoosePhotosAndVideos: {
                 isPhotoPickerPresented = true
@@ -605,13 +605,18 @@ public struct ComposerView: View {
         )
     }
 
-    private func attachRecentPhoto(id assetId: String) {
+    private func attachRecentMedia(id assetId: String) {
         #if canImport(UIKit)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         #endif
         Task { @MainActor in
-            guard let loaded = await SHRecentPhotosLoader.shared.loadFullJPEGData(for: assetId) else { return }
-            onPickPhotoData(loaded.data, loaded.filename)
+            guard let payload = await SHRecentPhotosLoader.shared.loadMediaPayload(for: assetId) else { return }
+            switch payload {
+            case .photo(let data, let filename):
+                onPickPhotoData(data, filename)
+            case .video(let data, let mimeType, let filename, let previewJPEG):
+                onPickFileData?(data, mimeType, filename, previewJPEG)
+            }
         }
     }
 
@@ -1142,7 +1147,7 @@ public struct ComposerView: View {
         }
     }
 
-    nonisolated private static func videoThumbnailJPEG(url: URL) async -> Data? {
+    nonisolated static func videoThumbnailJPEG(url: URL) async -> Data? {
         #if canImport(UIKit)
         let asset = AVURLAsset(url: url)
         let gen = AVAssetImageGenerator(asset: asset)
@@ -2526,9 +2531,28 @@ enum SHRecentPhotosAccessState: Equatable, Sendable {
 
 struct SHAttachRecentPhoto: Identifiable {
     let id: String
+    let isVideo: Bool
     #if canImport(UIKit)
     let image: UIImage?
     #endif
+
+    #if canImport(UIKit)
+    init(id: String, isVideo: Bool = false, image: UIImage?) {
+        self.id = id
+        self.isVideo = isVideo
+        self.image = image
+    }
+    #else
+    init(id: String, isVideo: Bool = false) {
+        self.id = id
+        self.isVideo = isVideo
+    }
+    #endif
+}
+
+enum SHRecentMediaPayload: Sendable {
+    case photo(data: Data, filename: String)
+    case video(data: Data, mimeType: String, filename: String, previewJPEG: Data?)
 }
 
 #if canImport(Photos)
@@ -2545,12 +2569,17 @@ private final class SHPhotoLibraryChangeBridge: NSObject, PHPhotoLibraryChangeOb
 }
 #endif
 
-/// Shared background-driven cache for the 3 most recent Photo Library images/screenshots.
+/// Shared background-driven cache for the 3 most recent Photo Library photos, screenshots, and videos.
 /// Never runs PhotoKit queries on the main thread so tapping `+` presents instantaneously.
 @MainActor
 final class SHRecentPhotosLoader: ObservableObject {
     static let shared = SHRecentPhotosLoader()
     static let maxCount = 3
+
+    private struct FetchedAssetMeta: Sendable {
+        let id: String
+        let isVideo: Bool
+    }
 
     @Published private(set) var accessState: SHRecentPhotosAccessState = .notDetermined
     @Published private(set) var items: [SHAttachRecentPhoto] = []
@@ -2568,13 +2597,31 @@ final class SHRecentPhotosLoader: ObservableObject {
     private var libraryObserver: SHPhotoLibraryChangeBridge?
     #endif
 
-    /// Builds a clean `.jpg` attachment filename from a PhotoKit asset's original filename.
+    /// Builds a clean `.jpg` attachment filename from a PhotoKit image asset's original filename.
     nonisolated static func jpegFilename(from originalFilename: String?) -> String {
         guard let raw = originalFilename?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return "recent-photo.jpg"
         }
         let stem = (raw as NSString).deletingPathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
         return stem.isEmpty ? "recent-photo.jpg" : "\(stem).jpg"
+    }
+
+    /// Builds a clean video attachment filename and MIME type from a PhotoKit video asset's original filename.
+    nonisolated static func videoFilenameAndMime(from originalFilename: String?) -> (filename: String, mimeType: String) {
+        let raw = originalFilename?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawExt = (raw as NSString).pathExtension.lowercased()
+        let stem = (raw as NSString).deletingPathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ext: String
+        let mime: String
+        if rawExt == "mp4" || rawExt == "m4v" {
+            ext = "mp4"
+            mime = "video/mp4"
+        } else {
+            ext = "mov"
+            mime = "video/quicktime"
+        }
+        let cleanStem = stem.isEmpty ? "recent-video" : stem
+        return ("\(cleanStem).\(ext)", mime)
     }
 
     #if canImport(Photos)
@@ -2592,7 +2639,7 @@ final class SHRecentPhotosLoader: ObservableObject {
     }
     #endif
 
-    /// Refreshes authorization status and the top 3 recent image thumbnails completely off
+    /// Refreshes authorization status and the top 3 recent image/video thumbnails completely off
     /// the main thread. Safe to call on app launch, foreground return, and popover open;
     /// never triggers a system permission prompt if status is `.notDetermined`.
     func refreshInBackgroundIfAuthorized() {
@@ -2619,30 +2666,35 @@ final class SHRecentPhotosLoader: ObservableObject {
             }
 
             let fetchOptions = PHFetchOptions()
+            fetchOptions.predicate = NSPredicate(
+                format: "mediaType == %d OR mediaType == %d",
+                PHAssetMediaType.image.rawValue,
+                PHAssetMediaType.video.rawValue
+            )
             fetchOptions.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
             fetchOptions.fetchLimit = Self.maxCount
-            let result = PHAsset.fetchAssets(with: .image, options: fetchOptions)
+            let result = PHAsset.fetchAssets(with: fetchOptions)
 
-            var fetchedIds: [String] = []
+            var fetchedMeta: [FetchedAssetMeta] = []
             var assetsToDecode: [(String, PHAsset)] = []
-            fetchedIds.reserveCapacity(min(result.count, Self.maxCount))
+            fetchedMeta.reserveCapacity(min(result.count, Self.maxCount))
             result.enumerateObjects { asset, _, stop in
                 let id = asset.localIdentifier
-                fetchedIds.append(id)
+                fetchedMeta.append(FetchedAssetMeta(id: id, isVideo: asset.mediaType == .video))
                 if !cachedReadyIds.contains(id) {
                     assetsToDecode.append((id, asset))
                 }
-                if fetchedIds.count >= Self.maxCount {
+                if fetchedMeta.count >= Self.maxCount {
                     stop.pointee = true
                 }
             }
 
-            let orderedIds = fetchedIds
+            let orderedMeta = fetchedMeta
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.accessState = .authorized
                 self.registerLibraryObserverIfNeeded()
-                self.applyFetchedAssetIds(orderedIds)
+                self.applyFetchedAssets(orderedMeta)
                 self.finishBackgroundRefresh()
             }
 
@@ -2714,17 +2766,19 @@ final class SHRecentPhotosLoader: ObservableObject {
     }
 
     #if canImport(UIKit)
-    private func applyFetchedAssetIds(_ orderedIds: [String]) {
-        let activeSet = Set(orderedIds)
+    private func applyFetchedAssets(_ orderedMeta: [FetchedAssetMeta]) {
+        let activeSet = Set(orderedMeta.map(\.id))
         activeAssetIds = activeSet
         thumbnailsById = thumbnailsById.filter { activeSet.contains($0.key) }
         degradedThumbnailIds = degradedThumbnailIds.filter { activeSet.contains($0) }
 
-        let nextItems = orderedIds.map { id in
-            SHAttachRecentPhoto(id: id, image: thumbnailsById[id])
+        let nextItems = orderedMeta.map { meta in
+            SHAttachRecentPhoto(id: meta.id, isVideo: meta.isVideo, image: thumbnailsById[meta.id])
         }
         let unchanged = nextItems.count == items.count
-            && zip(nextItems, items).allSatisfy { $0.id == $1.id && $0.image === $1.image }
+            && zip(nextItems, items).allSatisfy {
+                $0.id == $1.id && $0.isVideo == $1.isVideo && $0.image === $1.image
+            }
         if !unchanged {
             items = nextItems
         }
@@ -2739,82 +2793,126 @@ final class SHRecentPhotosLoader: ObservableObject {
             degradedThumbnailIds.remove(assetId)
         }
         if let idx = items.firstIndex(where: { $0.id == assetId }) {
-            items[idx] = SHAttachRecentPhoto(id: assetId, image: image)
+            let existing = items[idx]
+            items[idx] = SHAttachRecentPhoto(id: assetId, isVideo: existing.isVideo, image: image)
         }
     }
     #endif
 
-    /// Loads and downscales the full image bytes off the main thread for one-tap attachment.
-    nonisolated func loadFullJPEGData(for assetId: String) async -> (data: Data, filename: String)? {
+    /// Loads either a downscaled JPEG photo or raw video bytes + preview thumbnail off the main thread.
+    nonisolated func loadMediaPayload(for assetId: String) async -> SHRecentMediaPayload? {
         #if canImport(Photos) && canImport(UIKit)
-        let loaded: (Data, String)? = await withCheckedContinuation { continuation in
+        enum RawLoaded: Sendable {
+            case image(data: Data, filename: String)
+            case videoFile(url: URL, filename: String, mimeType: String)
+        }
+
+        let rawLoaded: RawLoaded? = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [assetId], options: nil).firstObject else {
                     continuation.resume(returning: nil)
                     return
                 }
-                let originalName = PHAssetResource.assetResources(for: asset).first?.originalFilename
-                let filename = Self.jpegFilename(from: originalName)
-
+                let resources = PHAssetResource.assetResources(for: asset)
                 let once = OSAllocatedUnfairLock(initialState: false)
-                let options = PHImageRequestOptions()
-                options.deliveryMode = .highQualityFormat
-                options.version = .current
-                options.isNetworkAccessAllowed = true
-
-                PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, _, _, _ in
+                let finish: @Sendable (RawLoaded?) -> Void = { value in
                     let shouldResume = once.withLock { resumed -> Bool in
                         if resumed { return false }
                         resumed = true
                         return true
                     }
-                    guard shouldResume else { return }
-                    if let data, !data.isEmpty {
-                        continuation.resume(returning: (data, filename))
-                    } else {
-                        continuation.resume(returning: nil)
+                    if shouldResume {
+                        continuation.resume(returning: value)
+                    }
+                }
+
+                if asset.mediaType == .video {
+                    guard let resource = resources.first(where: { $0.type == .fullSizeVideo })
+                        ?? resources.first(where: { $0.type == .video })
+                        ?? resources.first else {
+                        finish(nil)
+                        return
+                    }
+                    let (filename, mimeType) = Self.videoFilenameAndMime(from: resource.originalFilename)
+                    let ext = (filename as NSString).pathExtension
+                    let tmpURL = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("sh-recent-video-\(UUID().uuidString).\(ext.isEmpty ? "mov" : ext)")
+                    try? FileManager.default.removeItem(at: tmpURL)
+                    let resOptions = PHAssetResourceRequestOptions()
+                    resOptions.isNetworkAccessAllowed = true
+                    PHAssetResourceManager.default().writeData(for: resource, toFile: tmpURL, options: resOptions) { error in
+                        if error == nil {
+                            finish(.videoFile(url: tmpURL, filename: filename, mimeType: mimeType))
+                        } else {
+                            try? FileManager.default.removeItem(at: tmpURL)
+                            finish(nil)
+                        }
+                    }
+                } else {
+                    let filename = Self.jpegFilename(from: resources.first?.originalFilename)
+                    let options = PHImageRequestOptions()
+                    options.deliveryMode = .highQualityFormat
+                    options.version = .current
+                    options.isNetworkAccessAllowed = true
+                    PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, _, _, _ in
+                        if let data, !data.isEmpty {
+                            finish(.image(data: data, filename: filename))
+                        } else {
+                            finish(nil)
+                        }
                     }
                 }
             }
         }
-        guard let (rawData, filename) = loaded else { return nil }
-        let jpeg = await Task.detached(priority: .userInitiated) {
-            ComposerView.downscaledJPEG(from: rawData, maxDimension: 1600, quality: 0.75) ?? rawData
-        }.value
-        return (jpeg, filename)
+
+        guard let rawLoaded else { return nil }
+        switch rawLoaded {
+        case .image(let rawData, let filename):
+            let jpeg = await Task.detached(priority: .userInitiated) {
+                ComposerView.downscaledJPEG(from: rawData, maxDimension: 1600, quality: 0.75) ?? rawData
+            }.value
+            return .photo(data: jpeg, filename: filename)
+        case .videoFile(let url, let filename, let mimeType):
+            return await Task.detached(priority: .userInitiated) { () -> SHRecentMediaPayload? in
+                defer { try? FileManager.default.removeItem(at: url) }
+                guard let raw = try? Data(contentsOf: url), !raw.isEmpty else { return nil }
+                let preview = await ComposerView.videoThumbnailJPEG(url: url)
+                return .video(data: raw, mimeType: mimeType, filename: filename, previewJPEG: preview)
+            }.value
+        }
         #else
         return nil
         #endif
     }
 }
 
-/// Geometry helper for anchoring the arrowless attachment popover directly above the `+` button
-/// so all four iOS 26 Liquid Glass corners stay symmetrically rounded without arrow pinching.
+/// Anchor configuration for the native SwiftUI attachment popover.
+/// Uses the same native `.popover(..., arrowEdge: .bottom)` presentation as `SHModelEffortMenu`
+/// so both popovers share identical iOS 26 Liquid Glass spring-bloom animations while keeping
+/// enough horizontal clearance from the popover's left edge so the bottom-left corner stays round.
 enum SHAttachPopoverGeometry {
-    static let verticalGap: CGFloat = 8
-    /// Pulls the popover's left edge slightly left of the `+` button so it aligns cleanly with
-    /// the composer's outer edge rather than indenting past the left margin.
-    static let leadingOutset: CGFloat = 10
+    static let anchorX: CGFloat = 44
 
-    nonisolated static func sourceRect(anchorBounds: CGRect, popoverSize: CGSize) -> CGRect {
-        CGRect(
-            x: anchorBounds.minX - leadingOutset + popoverSize.width / 2,
-            y: anchorBounds.minY - verticalGap - popoverSize.height / 2,
-            width: 1,
-            height: 1
-        )
+    nonisolated static func attachmentAnchorRect(controlHeight: CGFloat) -> CGRect {
+        CGRect(x: anchorX, y: 0, width: 1, height: controlHeight)
     }
 }
 
-/// Isolated `+` attach control and arrowless Liquid Glass popover presenter.
-/// Kept in its own view so tapping `+` never invalidates the enclosing `ComposerView`.
+/// Isolated `+` attach control using native SwiftUI `.popover` matching `SHModelEffortMenu`'s
+/// exact presentation and dismissal animation heuristics.
 private struct SHAttachMenu: View {
-    let onTapRecentPhoto: (String) -> Void
+    private enum PendingAction {
+        case photoPicker
+        case fileImporter
+    }
+
+    let onTapRecentMedia: (String) -> Void
     let onChoosePhotosAndVideos: () -> Void
     let onChooseFiles: () -> Void
 
     @State private var isPresented: Bool = false
     @State private var isClosing: Bool = false
+    @State private var pendingAction: PendingAction? = nil
 
     var body: some View {
         Button {
@@ -2842,230 +2940,88 @@ private struct SHAttachMenu: View {
         ))
         .accessibilityLabel("Attach media or file")
         .accessibilityIdentifier("composer.attach")
-        .background(
-            SHAttachPopoverPresenter(
-                isPresented: $isPresented,
-                isClosing: $isClosing,
+        .popover(
+            isPresented: $isPresented,
+            attachmentAnchor: .rect(.rect(SHAttachPopoverGeometry.attachmentAnchorRect(controlHeight: ComposerView.controlSize))),
+            arrowEdge: .bottom
+        ) {
+            SHAttachPopoverContainer(
                 loader: SHRecentPhotosLoader.shared,
-                onTapRecentPhoto: onTapRecentPhoto,
-                onChoosePhotosAndVideos: onChoosePhotosAndVideos,
-                onChooseFiles: onChooseFiles
-            )
-        )
-    }
-}
-
-#if canImport(UIKit)
-/// Presents `SHAttachPopoverContainer` inside a native UIKit `UIPopoverPresentationController`
-/// with `permittedArrowDirections = []` so iOS 26 Liquid Glass renders all four corners with
-/// identical concentric radii while perched cleanly 8pt above the `+` button.
-private struct SHAttachPopoverPresenter: UIViewControllerRepresentable {
-    @Binding var isPresented: Bool
-    @Binding var isClosing: Bool
-    let loader: SHRecentPhotosLoader
-    let onTapRecentPhoto: (String) -> Void
-    let onChoosePhotosAndVideos: () -> Void
-    let onChooseFiles: () -> Void
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(parent: self)
-    }
-
-    func makeUIViewController(context: Context) -> AnchorViewController {
-        let vc = AnchorViewController()
-        vc.view.backgroundColor = .clear
-        vc.view.isUserInteractionEnabled = false
-        return vc
-    }
-
-    func updateUIViewController(_ controller: AnchorViewController, context: Context) {
-        context.coordinator.parent = self
-        if isPresented {
-            context.coordinator.presentIfNeeded(from: controller)
-        } else {
-            context.coordinator.dismissIfNeeded(completion: nil)
-        }
-    }
-
-    static func dismantleUIViewController(_ controller: AnchorViewController, coordinator: Coordinator) {
-        coordinator.dismissImmediately()
-    }
-
-    final class AnchorViewController: UIViewController {}
-
-    @MainActor
-    final class Coordinator: NSObject, UIPopoverPresentationControllerDelegate {
-        var parent: SHAttachPopoverPresenter
-        weak var presentedHost: UIHostingController<SHAttachPopoverContainer>?
-        weak var anchorView: UIView?
-        private var isDismissingProgrammatically = false
-
-        init(parent: SHAttachPopoverPresenter) {
-            self.parent = parent
-        }
-
-        func presentIfNeeded(from anchor: AnchorViewController) {
-            guard presentedHost == nil, anchor.view.window != nil else { return }
-            guard anchor.presentedViewController == nil else { return }
-
-            let loader = parent.loader
-            let initialSize = SHAttachPopoverBody.preferredSize(
-                accessState: loader.accessState,
-                recentPhotoCount: loader.items.count
-            )
-
-            let container = SHAttachPopoverContainer(
-                loader: loader,
-                onPreferredSizeChange: { [weak self] newSize in
-                    self?.updatePopoverSize(newSize)
+                onTapRecentMedia: { assetId in
+                    isPresented = false
+                    onTapRecentMedia(assetId)
                 },
-                onTapRecentPhoto: { [weak self] assetId in
-                    guard let self else { return }
-                    let handler = self.parent.onTapRecentPhoto
-                    self.dismissIfNeeded(completion: nil)
-                    handler(assetId)
+                onChoosePhotosAndVideos: {
+                    pendingAction = .photoPicker
+                    isPresented = false
                 },
-                onChoosePhotosAndVideos: { [weak self] in
-                    guard let self else { return }
-                    let handler = self.parent.onChoosePhotosAndVideos
-                    self.dismissIfNeeded(completion: handler)
+                onChooseFiles: {
+                    pendingAction = .fileImporter
+                    isPresented = false
                 },
-                onChooseFiles: { [weak self] in
-                    guard let self else { return }
-                    let handler = self.parent.onChooseFiles
-                    self.dismissIfNeeded(completion: handler)
+                onWillClose: {
+                    isClosing = true
+                },
+                onDidClose: {
+                    isClosing = false
+                    flushPendingAction()
                 }
             )
-
-            let host = UIHostingController(rootView: container)
-            host.overrideUserInterfaceStyle = .dark
-            host.view.backgroundColor = .clear
-            host.modalPresentationStyle = .popover
-            host.preferredContentSize = initialSize
-
-            if let pop = host.popoverPresentationController {
-                pop.delegate = self
-                pop.permittedArrowDirections = []
-                pop.sourceView = anchor.view
-                pop.sourceRect = SHAttachPopoverGeometry.sourceRect(
-                    anchorBounds: anchor.view.bounds,
-                    popoverSize: initialSize
-                )
-            }
-
-            self.presentedHost = host
-            self.anchorView = anchor.view
-            anchor.present(host, animated: true)
+            .presentationCompactAdaptation(.popover)
         }
-
-        func updatePopoverSize(_ newSize: CGSize) {
-            guard let host = presentedHost, host.preferredContentSize != newSize else { return }
-            host.preferredContentSize = newSize
-            if let pop = host.popoverPresentationController, let sourceView = anchorView ?? pop.sourceView {
-                pop.sourceRect = SHAttachPopoverGeometry.sourceRect(
-                    anchorBounds: sourceView.bounds,
-                    popoverSize: newSize
-                )
-            }
-        }
-
-        func dismissIfNeeded(completion: (() -> Void)?) {
-            guard let host = presentedHost else {
-                completion?()
-                return
-            }
-            guard !isDismissingProgrammatically else { return }
-            isDismissingProgrammatically = true
-            parent.isClosing = true
-            host.dismiss(animated: true) { [weak self] in
-                Task { @MainActor [weak self] in
-                    self?.finishDismissal()
-                    completion?()
+        .onChange(of: isPresented) { _, presented in
+            if !presented {
+                isClosing = false
+                if pendingAction != nil {
+                    // Fallback in case viewDidDisappear doesn't fire (e.g. non-UIKit previews).
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(260))
+                        flushPendingAction()
+                    }
                 }
             }
         }
+    }
 
-        func dismissImmediately() {
-            presentedHost?.dismiss(animated: false)
-            presentedHost = nil
-            anchorView = nil
-            isDismissingProgrammatically = false
-        }
-
-        private func finishDismissal() {
-            presentedHost = nil
-            anchorView = nil
-            isDismissingProgrammatically = false
-            parent.isClosing = false
-            if parent.isPresented {
-                parent.isPresented = false
-            }
-        }
-
-        nonisolated func adaptivePresentationStyle(
-            for controller: UIPresentationController,
-            traitCollection: UITraitCollection
-        ) -> UIModalPresentationStyle {
-            .none
-        }
-
-        nonisolated func presentationControllerWillDismiss(_ presentationController: UIPresentationController) {
-            Task { @MainActor [weak self] in
-                self?.parent.isClosing = true
-            }
-        }
-
-        nonisolated func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
-            Task { @MainActor [weak self] in
-                self?.finishDismissal()
-            }
+    private func flushPendingAction() {
+        guard let action = pendingAction else { return }
+        pendingAction = nil
+        switch action {
+        case .photoPicker:
+            onChoosePhotosAndVideos()
+        case .fileImporter:
+            onChooseFiles()
         }
     }
 }
-#else
-private struct SHAttachPopoverPresenter: View {
-    @Binding var isPresented: Bool
-    @Binding var isClosing: Bool
-    let loader: SHRecentPhotosLoader
-    let onTapRecentPhoto: (String) -> Void
-    let onChoosePhotosAndVideos: () -> Void
-    let onChooseFiles: () -> Void
-    var body: some View { Color.clear }
-}
-#endif
 
-/// Observes `SHRecentPhotosLoader` inside the presented popover so async thumbnail decodes
+/// Observes `SHRecentPhotosLoader` inside the presented native popover so async thumbnail decodes
 /// and newly granted Photo Library access update the open popover immediately.
 private struct SHAttachPopoverContainer: View {
     @ObservedObject var loader: SHRecentPhotosLoader
-    let onPreferredSizeChange: (CGSize) -> Void
-    let onTapRecentPhoto: (String) -> Void
+    let onTapRecentMedia: (String) -> Void
     let onChoosePhotosAndVideos: () -> Void
     let onChooseFiles: () -> Void
+    let onWillClose: () -> Void
+    let onDidClose: () -> Void
 
     var body: some View {
-        let size = SHAttachPopoverBody.preferredSize(
-            accessState: loader.accessState,
-            recentPhotoCount: loader.items.count
-        )
         SHAttachPopoverBody(
             recentPhotos: loader.items,
             photoAccessState: loader.accessState,
             onRequestPhotoAccess: { loader.requestAccessAndReload() },
-            onTapRecentPhoto: onTapRecentPhoto,
+            onTapRecentPhoto: onTapRecentMedia,
             onChoosePhotosAndVideos: onChoosePhotosAndVideos,
-            onChooseFiles: onChooseFiles
+            onChooseFiles: onChooseFiles,
+            onWillClose: onWillClose,
+            onDidClose: onDidClose
         )
-        .environment(\.colorScheme, .dark)
-        .onChange(of: size) { _, newSize in
-            onPreferredSizeChange(newSize)
-        }
     }
 }
 
-/// Compact Liquid Glass attachment popover perched directly above the composer `+` button.
-/// Displays the 3 most recent Photo Library images/screenshots on top for one-tap attachment,
-/// followed by "Photos & Videos" above "Files".
+/// Compact Liquid Glass attachment popover anchored above the composer `+` button.
+/// Displays the 3 most recent Photo Library photos, screenshots, and videos (with a play badge)
+/// on top for one-tap attachment, followed by "Photos & Videos" above "Files".
 struct SHAttachPopoverBody: View {
     let recentPhotos: [SHAttachRecentPhoto]
     let photoAccessState: SHRecentPhotosAccessState
@@ -3073,6 +3029,8 @@ struct SHAttachPopoverBody: View {
     let onTapRecentPhoto: (String) -> Void
     let onChoosePhotosAndVideos: () -> Void
     let onChooseFiles: () -> Void
+    var onWillClose: () -> Void = {}
+    var onDidClose: () -> Void = {}
 
     static let popoverWidth: CGFloat = 244
     private static let tileSize: CGFloat = 72
@@ -3146,11 +3104,28 @@ struct SHAttachPopoverBody: View {
                                         .frame(width: Self.tileSize, height: Self.tileSize)
                                         .clipped()
                                 } else {
-                                    Image(systemName: "photo")
+                                    Image(systemName: photo.isVideo ? "video" : "photo")
                                         .font(.system(size: 16, weight: .regular))
                                         .foregroundStyle(SHColor.inkFaint)
                                 }
                                 #endif
+                                if photo.isVideo {
+                                    shape.fill(Color.black.opacity(0.14))
+                                    ZStack {
+                                        Circle()
+                                            .fill(Color.black.opacity(0.54))
+                                            .overlay(
+                                                Circle()
+                                                    .strokeBorder(Color.white.opacity(0.32), lineWidth: 0.75)
+                                            )
+                                            .shadow(color: .black.opacity(0.35), radius: 3, y: 1)
+                                        Image(systemName: "play.fill")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(Color.white)
+                                            .offset(x: 1)
+                                    }
+                                    .frame(width: 26, height: 26)
+                                }
                             }
                             .frame(width: Self.tileSize, height: Self.tileSize)
                             .clipShape(shape)
@@ -3160,7 +3135,7 @@ struct SHAttachPopoverBody: View {
                             .contentShape(shape)
                         }
                         .buttonStyle(SHRecentPhotoTileButtonStyle())
-                        .accessibilityLabel("Attach recent photo \(index + 1)")
+                        .accessibilityLabel(photo.isVideo ? "Attach recent video \(index + 1)" : "Attach recent photo \(index + 1)")
                         .accessibilityIdentifier("composer.attach.recent.\(index)")
                     }
                     if visiblePhotos.count < SHRecentPhotosLoader.maxCount {
@@ -3247,6 +3222,13 @@ struct SHAttachPopoverBody: View {
         .clipped()
         .animation(.spring(response: 0.30, dampingFraction: 0.86), value: photoAccessState)
         .animation(.spring(response: 0.30, dampingFraction: 0.86), value: visiblePhotos.count)
+        .background(
+            SHPopoverLifecycleHook(
+                preferredSize: CGSize(width: Self.popoverWidth, height: totalHeight),
+                onWillDisappear: onWillClose,
+                onDidDisappear: onDidClose
+            )
+        )
     }
 
     private func actionRowLabel(title: String, systemImage: String) -> some View {
