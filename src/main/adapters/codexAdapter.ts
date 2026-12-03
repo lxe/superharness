@@ -1426,18 +1426,33 @@ export function createCodexDriver(): HarnessDriver {
           for (const session of local.sessions) session.isRemote = status === 'connected';
         }
       }
+      for (const session of local.sessions) {
+        if (session.status !== 'archived' && appServer.isWaitingForUserInput(session.nativeId)) {
+          session.status = 'waiting_input';
+          session.isLive = true;
+        }
+      }
       // Codex threads on this account's other remote-control machines that Superharness can
       // reach over SSH (see services/remoteCodex). Local threads win on an id clash.
       const localIds = new Set(local.sessions.map((s) => s.id));
-      const remoteSessions = remote.cachedSessions().filter((s) => !localIds.has(s.id));
+      const remoteSessions = remote.cachedSessions().filter((s) => !localIds.has(s.id)).map((s) => {
+        const rcx = s.hostAddress ? remote.clientFor(s.hostAddress) : undefined;
+        if (s.status !== 'archived' && rcx?.isWaitingForUserInput(s.nativeId)) {
+          return { ...s, status: 'waiting_input' as const, isLive: true };
+        }
+        return s;
+      });
       return remoteSessions.length ? { ...local, sessions: [...local.sessions, ...remoteSessions] } : local;
     },
 
     async getTranscriptFingerprint(session) {
-      if (session.hostAddress) return `remote:${session.updatedAt}:${session.status}`;
+      const cx = session.hostAddress ? remote.clientFor(session.hostAddress) : appServer;
+      const pendingQId = cx?.getPendingQuestion(session.nativeId)?.itemId ?? '';
+      if (session.hostAddress) return `remote:${session.updatedAt}:${session.status}|q:${pendingQId}`;
       // Daemon push notifications advance the registry's activity generation, which is part of
       // the cache key, so a push is seen even before the SQLite projection catches up.
-      return getCodexTranscriptFingerprint(session.nativeId, session.transcriptPath);
+      const base = await getCodexTranscriptFingerprint(session.nativeId, session.transcriptPath);
+      return pendingQId ? `${base}|q:${pendingQId}` : base;
     },
 
     async loadTranscript(session, limit) {
@@ -1492,22 +1507,42 @@ export function createCodexDriver(): HarnessDriver {
                 // keep own/foreign/rollout signal
               }
             }
-            const isWorking = resolveCodexWorkingState({
-              ownActiveTurn: cx.hasOwnActiveTurn(session.nativeId),
-              foreignActiveTurn: cx.hasForeignActiveTurn(session.nativeId),
-              daemonTurns,
-              rolloutActivity,
-            });
+            const pendingQ = cx.getPendingQuestion(session.nativeId);
+            const isWorking = pendingQ
+              ? false
+              : resolveCodexWorkingState({
+                  ownActiveTurn: cx.hasOwnActiveTurn(session.nativeId),
+                  foreignActiveTurn: cx.hasForeignActiveTurn(session.nativeId),
+                  daemonTurns,
+                  rolloutActivity,
+                });
             const sliced =
               messagesAll.length > limit
                 ? messagesAll.slice(messagesAll.length - limit)
-                : messagesAll;
+                : messagesAll.slice();
+            if (pendingQ) {
+              const last = sliced[sliced.length - 1];
+              if (last && last.role === 'assistant') {
+                sliced[sliced.length - 1] = {
+                  ...last,
+                  blocks: [...last.blocks, pendingQ.block],
+                };
+              } else {
+                sliced.push({
+                  id: `codex-question-${pendingQ.itemId}`,
+                  role: 'assistant',
+                  timestamp: pendingQ.createdAt,
+                  blocks: [pendingQ.block],
+                });
+              }
+            }
             const latestMsgTs = sliced[sliced.length - 1]?.timestamp ?? 0;
             const latestQueueTs = queuedMessages?.[queuedMessages.length - 1]?.createdAt ?? 0;
             const stableMtimeMs = Math.max(
               rolloutActivity.mtimeMs,
               latestMsgTs,
-              latestQueueTs
+              latestQueueTs,
+              pendingQ?.createdAt ?? 0
             );
             return {
               sessionId: session.id,
@@ -1603,6 +1638,14 @@ export function createCodexDriver(): HarnessDriver {
           error:
             'Your message was not delivered: the Codex app-server daemon is not running and could not be started. Open Codex Desktop or run `codex app-server daemon start`, then press Retry.',
         };
+      }
+
+      // If Codex is currently paused on a live `item/tool/requestUserInput` prompt, answer
+      // that server request directly so the active turn resumes with the user's choice(s).
+      if (cx.getPendingQuestion(session.nativeId) && cx.answerPendingQuestion(session.nativeId, prompt)) {
+        ctx.triggerRefresh(250);
+        ctx.triggerRefresh(1200);
+        return { ok: true, runId, dispatchedVia: 'Codex requestUserInput' };
       }
 
       if (opts?.force) {
@@ -1803,6 +1846,7 @@ export function createCodexDriver(): HarnessDriver {
         };
       }
       const nativeId = sessionId.slice('codex:'.length);
+      cx.dismissPendingQuestion(nativeId);
       const rolloutActivity = inspectCodexRolloutActivity(session?.transcriptPath, true);
       const res = await cx.interruptTurn(nativeId, {
         rolloutActive: rolloutActivity.working,

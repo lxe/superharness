@@ -3,10 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  buildClaudeAskQuestionControlResponse,
   buildClaudeControlRequest,
   buildClaudeControlResponse,
   buildClaudeStreamUserMessage,
   buildClaudeStreamWorkerArgs,
+  parseClaudeControlAskQuestion,
 } from '../src/main/services/claudeStreamClient';
 import {
   parseClaudeStreamLine,
@@ -79,6 +81,84 @@ describe('buildClaudeControlResponse (Desktop SDK shapes, verified in app.asar)'
         subtype: 'error',
         request_id: 'req-1',
         error: 'Superharness does not handle hook_callback',
+      },
+    });
+  });
+
+  it('parses AskUserQuestion can_use_tool requests and formats updatedInput.answers responses', () => {
+    const rawInput = {
+      questions: [
+        {
+          question: 'Which approach should I take?',
+          header: 'Approach',
+          options: [
+            { label: 'Wire native pickers', description: 'Codex + Claude stream-json' },
+            { label: 'Plain-text detection', description: 'Universal badge' },
+          ],
+          multiSelect: true,
+        },
+        {
+          question: 'Deploy OTA after?',
+          header: 'OTA',
+          options: [
+            { label: 'Yes', description: 'Publish OTA' },
+            { label: 'No', description: 'Local only' },
+          ],
+          multiSelect: false,
+        },
+      ],
+    };
+    const pending = parseClaudeControlAskQuestion({
+      type: 'control_request',
+      request_id: 'req-ask-9',
+      request: {
+        subtype: 'can_use_tool',
+        tool_name: 'AskUserQuestion',
+        input: rawInput,
+      },
+    });
+    expect(pending).not.toBeNull();
+    expect(pending!.requestId).toBe('req-ask-9');
+    expect(pending!.block.questions).toEqual([
+      {
+        question: 'Which approach should I take?',
+        options: ['Wire native pickers', 'Plain-text detection'],
+        multiSelect: true,
+      },
+      {
+        question: 'Deploy OTA after?',
+        options: ['Yes', 'No'],
+      },
+    ]);
+
+    // Non-AskUserQuestion tool requests return null
+    expect(
+      parseClaudeControlAskQuestion({
+        type: 'control_request',
+        request_id: 'req-bash',
+        request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'ls' } },
+      })
+    ).toBeNull();
+
+    const response = buildClaudeAskQuestionControlResponse(
+      pending!,
+      'Which approach should I take?: Wire native pickers, Plain-text detection\nDeploy OTA after?: Yes'
+    );
+    expect(response).toEqual({
+      type: 'control_response',
+      response: {
+        subtype: 'success',
+        request_id: 'req-ask-9',
+        response: {
+          behavior: 'allow',
+          updatedInput: {
+            ...rawInput,
+            answers: {
+              'Which approach should I take?': 'Wire native pickers, Plain-text detection',
+              'Deploy OTA after?': 'Yes',
+            },
+          },
+        },
       },
     });
   });

@@ -5,7 +5,8 @@ import http from 'node:http';
 import net, { type Socket } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import type { AbortRunResult, ImageAttachment, QueuedMessageItem, StreamEvent } from '../../shared/types';
+import type { AbortRunResult, ImageAttachment, QueuedMessageItem, StreamEvent, UnifiedBlock } from '../../shared/types';
+import { resolveClaudeQuestionAnswers } from '../adapters/claudeQuestionTui';
 
 /** Matches both camelCase (`inProgress`) and snake_case (`in_progress`) turn statuses. */
 export function isCodexTurnInProgressStatus(status: unknown): boolean {
@@ -215,6 +216,103 @@ export function buildCodexServerRequestResponse(
   }
 }
 
+export interface PendingCodexQuestion {
+  requestId: number | string;
+  threadId: string;
+  turnId: string;
+  itemId: string;
+  createdAt: number;
+  questionIds: string[];
+  block: Extract<UnifiedBlock, { type: 'question' }>;
+}
+
+/**
+ * Parses a live Codex `item/tool/requestUserInput` server request into a Superharness
+ * `question` block paired with the original question IDs for answering back over JSON-RPC.
+ */
+export function parseCodexUserInputRequest(
+  requestId: number | string,
+  params: Record<string, unknown>,
+  nowMs = Date.now()
+): PendingCodexQuestion | null {
+  const threadId = typeof params.threadId === 'string' ? params.threadId : '';
+  const rawQuestions = Array.isArray(params.questions) ? params.questions : [];
+  if (!threadId || rawQuestions.length === 0) return null;
+
+  const questionIds: string[] = [];
+  const questions: Extract<UnifiedBlock, { type: 'question' }>['questions'] = [];
+  for (let i = 0; i < rawQuestions.length; i++) {
+    const q = rawQuestions[i] as Record<string, unknown> | null;
+    if (!q || typeof q !== 'object') continue;
+    const qText =
+      (typeof q.question === 'string' && q.question.trim()) ||
+      (typeof q.header === 'string' && q.header.trim()) ||
+      '';
+    if (!qText) continue;
+    const qId = typeof q.id === 'string' && q.id.trim() ? q.id.trim() : `q-${i + 1}`;
+    const rawOpts = Array.isArray(q.options) ? q.options : [];
+    const options = rawOpts
+      .map((opt) => {
+        if (typeof opt === 'string') return opt.trim();
+        if (opt && typeof opt === 'object') {
+          const rec = opt as Record<string, unknown>;
+          return typeof rec.label === 'string' ? rec.label.trim() : '';
+        }
+        return '';
+      })
+      .filter(Boolean);
+    questionIds.push(qId);
+    questions.push({ question: qText, options });
+  }
+  if (questions.length === 0) return null;
+
+  return {
+    requestId,
+    threadId,
+    turnId: typeof params.turnId === 'string' ? params.turnId : '',
+    itemId: typeof params.itemId === 'string' && params.itemId ? params.itemId : String(requestId),
+    createdAt: nowMs,
+    questionIds,
+    block: {
+      type: 'question',
+      questions,
+      answered: false,
+    },
+  };
+}
+
+/**
+ * Maps a user's reply (either Superharness's `<Question>: <Answer>` card submission or a direct
+ * composer reply) into Codex's `ToolRequestUserInputResponse.answers` payload keyed by question id.
+ */
+export function buildCodexUserInputAnswers(
+  pending: PendingCodexQuestion,
+  prompt: string
+): Record<string, { answers: string[] }> {
+  const answers: Record<string, { answers: string[] }> = {};
+  const resolved = resolveClaudeQuestionAnswers(pending.block.questions, prompt);
+  if (resolved && resolved.length === pending.questionIds.length) {
+    for (let i = 0; i < pending.questionIds.length; i++) {
+      const qId = pending.questionIds[i]!;
+      const choice = resolved[i]!;
+      if (choice.kind === 'option') {
+        answers[qId] = { answers: [choice.label] };
+      } else if (choice.kind === 'multi') {
+        const list = [...choice.labels, ...(choice.customText ? [choice.customText] : [])];
+        answers[qId] = { answers: list };
+      } else {
+        answers[qId] = { answers: [choice.text] };
+      }
+    }
+    return answers;
+  }
+  const trimmed = prompt.trim();
+  if (trimmed && pending.questionIds.length === 1) {
+    answers[pending.questionIds[0]!] = { answers: [trimmed] };
+  }
+  return answers;
+}
+
 /** Maps one native `thread/queue/list` submission into the queue tray. */
 export function mapCodexQueuedSubmission(raw: unknown): QueuedMessageItem | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -278,6 +376,10 @@ export class CodexAppServerClient {
   private activeTurns = new Map<string, ActiveTurnRun>(); // nativeThreadId -> run
   /** Turns started by other clients (Desktop/TUI), learned from turn/started. */
   private foreignTurnIds = new Map<string, string>(); // nativeThreadId -> turnId
+  /** Live interactive `item/tool/requestUserInput` prompts held open for the user to answer. */
+  private pendingQuestions = new Map<string, PendingCodexQuestion>(); // nativeThreadId -> pending
+  /** Threads whose daemon status reports `waitingOnUserInput` or holds an unanswered prompt. */
+  private waitingInputThreads = new Set<string>();
   /** Threads where Stop was pressed while turn/start was still awaiting a turnId. */
   private pendingInterrupts = new Set<string>();
   /** Cooldown until timestamp (ms) when another writer (Codex Desktop) holds the thread lock. */
@@ -352,6 +454,57 @@ export class CodexAppServerClient {
 
   hasActiveTurn(nativeThreadId: string): boolean {
     return this.activeTurns.has(nativeThreadId) || this.foreignTurnIds.has(nativeThreadId);
+  }
+
+  getPendingQuestion(nativeThreadId: string): PendingCodexQuestion | undefined {
+    return this.pendingQuestions.get(nativeThreadId);
+  }
+
+  isWaitingForUserInput(nativeThreadId: string): boolean {
+    return this.pendingQuestions.has(nativeThreadId) || this.waitingInputThreads.has(nativeThreadId);
+  }
+
+  /** Resolves a held `item/tool/requestUserInput` server request with the user's answer(s). */
+  answerPendingQuestion(nativeThreadId: string, prompt: string): boolean {
+    const pending = this.pendingQuestions.get(nativeThreadId);
+    if (!pending) return false;
+    const answers = buildCodexUserInputAnswers(pending, prompt);
+    try {
+      this.sendJson({
+        jsonrpc: '2.0',
+        id: pending.requestId,
+        result: { answers },
+      });
+    } catch {
+      return false;
+    }
+    this.pendingQuestions.delete(nativeThreadId);
+    this.waitingInputThreads.delete(nativeThreadId);
+    const run = this.activeTurns.get(nativeThreadId);
+    if (run) {
+      run.onEvent({ sessionId: run.shSessionId, runId: run.runId, kind: 'start' });
+    }
+    this.emitDaemonActivity(nativeThreadId);
+    return true;
+  }
+
+  /** Settles a held `item/tool/requestUserInput` request with empty answers (e.g. on Stop/Abort). */
+  dismissPendingQuestion(nativeThreadId: string): boolean {
+    const pending = this.pendingQuestions.get(nativeThreadId);
+    if (!pending) return false;
+    this.pendingQuestions.delete(nativeThreadId);
+    this.waitingInputThreads.delete(nativeThreadId);
+    try {
+      this.sendJson({
+        jsonrpc: '2.0',
+        id: pending.requestId,
+        result: { answers: {} },
+      });
+    } catch {
+      // socket gone
+    }
+    this.emitDaemonActivity(nativeThreadId);
+    return true;
   }
 
   isExternallyOwned(nativeThreadId: string, now = Date.now()): boolean {
@@ -506,6 +659,8 @@ export class CodexAppServerClient {
     }
     this.activeTurns.clear();
     this.foreignTurnIds.clear();
+    this.pendingQuestions.clear();
+    this.waitingInputThreads.clear();
     this.pendingInterrupts.clear();
     this.externalWriterCooldownUntil.clear();
   }
@@ -567,6 +722,24 @@ export class CodexAppServerClient {
     // 2. Server -> Client request (id + method): approvals, elicitation,
     // user input, dynamic tools. Must always be answered or the turn stalls.
     if (method && msg.id !== undefined && msg.id !== null) {
+      if (method === 'item/tool/requestUserInput') {
+        const pending = parseCodexUserInputRequest(msg.id as number | string, params);
+        if (pending) {
+          this.pendingQuestions.set(pending.threadId, pending);
+          this.waitingInputThreads.add(pending.threadId);
+          const run = this.activeTurns.get(pending.threadId);
+          if (run) {
+            run.onEvent({
+              sessionId: run.shSessionId,
+              runId: run.runId,
+              kind: 'block',
+              block: pending.block,
+            });
+          }
+          this.emitDaemonActivity(pending.threadId);
+          return;
+        }
+      }
       const response = buildCodexServerRequestResponse(method, params);
       try {
         this.sendJson(
@@ -590,6 +763,16 @@ export class CodexAppServerClient {
     // or not Superharness started the turn (Desktop/TUI turns included).
     this.emitDaemonActivity(threadId);
 
+    if (method === 'serverRequest/resolved') {
+      const resolvedId = params.requestId;
+      const existing = this.pendingQuestions.get(threadId);
+      if (existing && (resolvedId === undefined || existing.requestId === resolvedId)) {
+        this.pendingQuestions.delete(threadId);
+        this.waitingInputThreads.delete(threadId);
+      }
+      return;
+    }
+
     if (method === 'turn/started') {
       const turn = params.turn as Record<string, unknown> | undefined;
       if (typeof turn?.id === 'string' && turn.id) {
@@ -601,13 +784,22 @@ export class CodexAppServerClient {
     }
     if (method === 'turn/completed') {
       this.foreignTurnIds.delete(threadId);
+      this.pendingQuestions.delete(threadId);
+      this.waitingInputThreads.delete(threadId);
       this.pendingInterrupts.delete(threadId);
     }
     if (method === 'thread/status/changed') {
       const status = params.status as Record<string, unknown> | undefined;
       const statusType = typeof status?.type === 'string' ? status.type : '';
-      if (statusType === 'idle' || statusType === 'notLoaded' || statusType === 'systemError') {
+      const flags = Array.isArray(status?.activeFlags) ? (status.activeFlags as unknown[]) : [];
+      if (statusType === 'active' && flags.includes('waitingOnUserInput')) {
+        this.waitingInputThreads.add(threadId);
+      } else if (statusType === 'idle' || statusType === 'notLoaded' || statusType === 'systemError') {
         this.foreignTurnIds.delete(threadId);
+        this.pendingQuestions.delete(threadId);
+        this.waitingInputThreads.delete(threadId);
+      } else if (statusType === 'active' && !this.pendingQuestions.has(threadId)) {
+        this.waitingInputThreads.delete(threadId);
       }
     }
 
@@ -1206,6 +1398,8 @@ export class CodexAppServerClient {
     this.pending.clear();
     this.activeTurns.clear();
     this.foreignTurnIds.clear();
+    this.pendingQuestions.clear();
+    this.waitingInputThreads.clear();
     this.pendingInterrupts.clear();
     this.externalWriterCooldownUntil.clear();
   }

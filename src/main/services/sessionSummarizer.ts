@@ -425,6 +425,10 @@ export class SessionSummarizer {
     return this.entries[sessionId]?.text;
   }
 
+  getEntry(sessionId: string): SummaryEntry | undefined {
+    return this.entries[sessionId];
+  }
+
   getAll(): Record<string, SummaryEntry> {
     return { ...this.entries };
   }

@@ -1,7 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
-import type { ImageAttachment, StreamEvent } from '../../shared/types';
+import type { ImageAttachment, StreamEvent, UnifiedBlock } from '../../shared/types';
+import { resolveClaudeQuestionAnswers } from '../adapters/claudeQuestionTui';
 import { whichBinary } from '../utils/system';
 
 
@@ -177,6 +178,120 @@ export function buildClaudeControlResponse(
   }
 }
 
+export interface PendingClaudeStreamQuestion {
+  requestId: string;
+  createdAt: number;
+  rawInput: Record<string, unknown>;
+  block: Extract<UnifiedBlock, { type: 'question' }>;
+}
+
+/**
+ * Parses a Claude CLI `control_request` (`subtype: 'can_use_tool'`, `tool_name: 'AskUserQuestion'`)
+ * into a held interactive question prompt so Superharness can render the picker and reply with
+ * `{ behavior: 'allow', updatedInput: { ...input, answers } }`.
+ */
+export function parseClaudeControlAskQuestion(
+  msg: Record<string, unknown>,
+  nowMs = Date.now()
+): PendingClaudeStreamQuestion | null {
+  if (msg.type !== 'control_request') return null;
+  const requestId = typeof msg.request_id === 'string' ? msg.request_id : '';
+  const request = (msg.request ?? {}) as Record<string, unknown>;
+  if (!requestId || request.subtype !== 'can_use_tool' || request.tool_name !== 'AskUserQuestion') {
+    return null;
+  }
+  const rawInput =
+    request.input && typeof request.input === 'object' && !Array.isArray(request.input)
+      ? (request.input as Record<string, unknown>)
+      : null;
+  const rawQuestions = rawInput && Array.isArray(rawInput.questions) ? rawInput.questions : [];
+  if (!rawInput || rawQuestions.length === 0) return null;
+
+  const questions: Extract<UnifiedBlock, { type: 'question' }>['questions'] = [];
+  for (const rawQ of rawQuestions) {
+    if (!rawQ || typeof rawQ !== 'object') continue;
+    const q = rawQ as Record<string, unknown>;
+    const qText =
+      (typeof q.question === 'string' && q.question.trim()) ||
+      (typeof q.header === 'string' && q.header.trim()) ||
+      '';
+    if (!qText) continue;
+    const rawOpts = Array.isArray(q.options) ? q.options : [];
+    const options = rawOpts
+      .map((opt) => {
+        if (typeof opt === 'string') return opt.trim();
+        if (opt && typeof opt === 'object') {
+          const rec = opt as Record<string, unknown>;
+          return typeof rec.label === 'string' ? rec.label.trim() : '';
+        }
+        return '';
+      })
+      .filter(Boolean);
+    questions.push({
+      question: qText,
+      options,
+      ...(q.multiSelect === true ? { multiSelect: true } : {}),
+    });
+  }
+  if (questions.length === 0) return null;
+
+  return {
+    requestId,
+    createdAt: nowMs,
+    rawInput,
+    block: {
+      type: 'question',
+      questions,
+      answered: false,
+    },
+  };
+}
+
+/**
+ * Formats the user's picker selection or free-text reply into Claude Code's `can_use_tool`
+ * `AskUserQuestion` response envelope (`updatedInput.answers` keyed by question text).
+ */
+export function buildClaudeAskQuestionControlResponse(
+  pending: PendingClaudeStreamQuestion,
+  prompt: string
+): Record<string, unknown> {
+  const answers: Record<string, string> = {};
+  const resolved = resolveClaudeQuestionAnswers(pending.block.questions, prompt);
+  if (resolved && resolved.length === pending.block.questions.length) {
+    for (let i = 0; i < pending.block.questions.length; i++) {
+      const q = pending.block.questions[i]!;
+      const choice = resolved[i]!;
+      if (choice.kind === 'option') {
+        answers[q.question] = choice.label;
+      } else if (choice.kind === 'multi') {
+        const parts = [...choice.labels, ...(choice.customText ? [choice.customText] : [])];
+        answers[q.question] = parts.join(', ');
+      } else {
+        answers[q.question] = choice.text;
+      }
+    }
+  } else {
+    const trimmed = prompt.trim();
+    if (trimmed && pending.block.questions.length === 1) {
+      answers[pending.block.questions[0]!.question] = trimmed;
+    }
+  }
+  return {
+    type: 'control_response',
+    response: {
+      subtype: 'success',
+      request_id: pending.requestId,
+      response: {
+        behavior: 'allow',
+        updatedInput: {
+          ...pending.rawInput,
+          answers,
+        },
+      },
+    },
+  };
+}
+
 interface ActiveTurnState {
   runId: string;
   /** Per-segment flag: partial deltas streamed for the current block. */
@@ -200,6 +315,8 @@ interface WarmClaudeWorker {
   stdoutBuf: string;
   stderrTail: string;
   activeTurn: ActiveTurnState | null;
+  /** Held `AskUserQuestion` control_request awaiting the user's answer. */
+  pendingQuestion: PendingClaudeStreamQuestion | null;
   /** User frames submitted while busy; the CLI queues them natively in order. */
   queuedTurns: Array<{ turn: ActiveTurnState; payload: Record<string, unknown> }>;
   controlSeq: number;
@@ -220,8 +337,39 @@ interface WarmClaudeWorker {
  */
 export class ClaudeStreamPool {
   private workers = new Map<string, WarmClaudeWorker>(); // shSessionId -> worker
+  private onActivity: ((shSessionId: string) => void) | null = null;
 
   constructor(private readonly parseStreamLine: ClaudeStreamLineHandler) {}
+
+  setActivitySink(sink: ((shSessionId: string) => void) | null): void {
+    this.onActivity = sink;
+  }
+
+  getPendingQuestion(shSessionId: string): PendingClaudeStreamQuestion | undefined {
+    return this.workers.get(shSessionId)?.pendingQuestion ?? undefined;
+  }
+
+  answerPendingQuestion(shSessionId: string, prompt: string): boolean {
+    const worker = this.workers.get(shSessionId);
+    const pending = worker?.pendingQuestion;
+    if (!worker || !pending) return false;
+    const response = buildClaudeAskQuestionControlResponse(pending, prompt);
+    try {
+      worker.proc.stdin?.write(`${JSON.stringify(response)}\n`);
+    } catch {
+      return false;
+    }
+    worker.pendingQuestion = null;
+    if (worker.activeTurn) {
+      worker.activeTurn.onEvent({
+        sessionId: worker.shSessionId,
+        runId: worker.activeTurn.runId,
+        kind: 'start',
+      });
+    }
+    this.onActivity?.(worker.shSessionId);
+    return true;
+  }
 
   hasWorker(shSessionId: string): boolean {
     return this.workers.has(shSessionId);
@@ -310,6 +458,7 @@ export class ClaudeStreamPool {
       stdoutBuf: '',
       stderrTail: '',
       activeTurn: null,
+      pendingQuestion: null,
       queuedTurns: [],
       controlSeq: 0,
       abortTimer: null,
@@ -320,15 +469,34 @@ export class ClaudeStreamPool {
       const trimmed = rawLine.trim();
       if (!trimmed) return;
 
-      let obj: { type?: string; is_error?: boolean; result?: unknown } | null = null;
+      let obj: { type?: string; is_error?: boolean; result?: unknown; request_id?: string } | null = null;
       try {
-        obj = JSON.parse(trimmed) as { type?: string; is_error?: boolean; result?: unknown };
+        obj = JSON.parse(trimmed) as {
+          type?: string;
+          is_error?: boolean;
+          result?: unknown;
+          request_id?: string;
+        };
       } catch {
         obj = null;
       }
 
       // CLI -> host control requests are answered even between turns.
       if (obj?.type === 'control_request') {
+        const askQ = parseClaudeControlAskQuestion(obj as Record<string, unknown>);
+        if (askQ) {
+          worker.pendingQuestion = askQ;
+          if (worker.activeTurn) {
+            worker.activeTurn.onEvent({
+              sessionId: worker.shSessionId,
+              runId: worker.activeTurn.runId,
+              kind: 'block',
+              block: askQ.block,
+            });
+          }
+          this.onActivity?.(worker.shSessionId);
+          return;
+        }
         const response = buildClaudeControlResponse(
           obj as Record<string, unknown>,
           worker.permissionMode
@@ -342,7 +510,17 @@ export class ClaudeStreamPool {
         }
         return;
       }
-      if (obj?.type === 'control_response' || obj?.type === 'control_cancel_request') {
+      if (obj?.type === 'control_cancel_request') {
+        if (
+          worker.pendingQuestion &&
+          (!obj.request_id || obj.request_id === worker.pendingQuestion.requestId)
+        ) {
+          worker.pendingQuestion = null;
+          this.onActivity?.(worker.shSessionId);
+        }
+        return;
+      }
+      if (obj?.type === 'control_response') {
         return;
       }
 
@@ -378,6 +556,7 @@ export class ClaudeStreamPool {
           });
         }
         worker.activeTurn = null;
+        worker.pendingQuestion = null;
         worker.lastTranscriptMtimeMs = this.getFileMtime(worker.transcriptPath);
         turn.onEvent({ sessionId: worker.shSessionId, runId: turn.runId, kind: 'done' });
         turn.onComplete();
@@ -594,6 +773,23 @@ export class ClaudeStreamPool {
   abort(shSessionId: string, emitStream: (ev: StreamEvent) => void): boolean {
     const worker = this.workers.get(shSessionId);
     if (!worker) return false;
+    if (worker.pendingQuestion) {
+      const deny = {
+        type: 'control_response',
+        response: {
+          subtype: 'success',
+          request_id: worker.pendingQuestion.requestId,
+          response: { behavior: 'deny', message: 'Interrupted by user.' },
+        },
+      };
+      worker.pendingQuestion = null;
+      try {
+        worker.proc.stdin?.write(`${JSON.stringify(deny)}\n`);
+      } catch {
+        // worker closing
+      }
+      this.onActivity?.(shSessionId);
+    }
     if (!worker.activeTurn && worker.queuedTurns.length === 0) {
       this.closeWorker(shSessionId);
       emitStream({ sessionId: shSessionId, runId: 'abort', kind: 'done' });

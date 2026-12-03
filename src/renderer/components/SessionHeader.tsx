@@ -6,6 +6,7 @@ import {
   Columns2,
   Folder,
   GitBranch,
+  HelpCircle,
   MoreHorizontal,
   Pencil,
   Pin,
@@ -128,6 +129,16 @@ export const SessionHeader: React.FC<SessionHeaderProps> = React.memo(
             <div className="flex items-center gap-2 min-w-0">
               <HarnessLogo harness={session.harness} size={15} />
               <h1 className="text-label font-medium text-ink-primary truncate">{session.title}</h1>
+              {session.status === 'waiting_input' && (
+                <span
+                  data-waiting-input-pill="true"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-micro font-medium bg-amber-500/12 text-amber-300 ring-1 ring-inset ring-amber-400/25 shrink-0"
+                  title="This thread is waiting for your input"
+                >
+                  <HelpCircle className="w-3 h-3 shrink-0" />
+                  Needs input
+                </span>
+              )}
             </div>
           )}
         </div>

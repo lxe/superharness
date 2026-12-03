@@ -1,4 +1,10 @@
 import { readLastUserText } from '../utils/lastUserText';
+import {
+  detectPlainTextNeedsReply,
+  resolvePlainTextWaitingStatus,
+  type PlainTextWaitingRecord,
+  type SummaryStatusHint,
+} from '../utils/needsReply';
 import { isInternalSummarizerCwd, isSummarizerPid } from '../services/sessionSummarizer';
 import type {
   ForkOrigin,
@@ -38,6 +44,8 @@ export class HarnessRegistry {
   });
 
   private summaryLookup: (sessionId: string) => string | undefined = () => undefined;
+  private summaryEntryLookup: (sessionId: string) => SummaryStatusHint | undefined = () => undefined;
+  private plainTextWaiting = new Map<string, PlainTextWaitingRecord>();
   private livePickPending: (sessionId: string) => boolean = () => false;
   private heldMessagesLookup: (sessionId: string) => QueuedMessageItem[] = () => [];
 
@@ -73,6 +81,32 @@ export class HarnessRegistry {
   /** Source of one-line thread summaries overlaid on each discovered session. */
   setSummaryLookup(fn: (sessionId: string) => string | undefined): void {
     this.summaryLookup = fn;
+  }
+
+  /** Source of timestamped summary entries so fresh `Waiting:` / `Done:` labels inform session status. */
+  setSummaryEntryLookup(fn: (sessionId: string) => SummaryStatusHint | undefined): void {
+    this.summaryEntryLookup = fn;
+  }
+
+  /** Records immediate plain-text question detection from a loaded/completed transcript. */
+  noteTranscriptForWaitingCheck(
+    sessionId: string,
+    messages: ReadonlyArray<Pick<UnifiedMessage, 'role' | 'blocks' | 'streaming' | 'timestamp'>>,
+    sessionUpdatedAt = 0
+  ): boolean {
+    if (!sessionId || sessionId.startsWith('master:')) return false;
+    const res = detectPlainTextNeedsReply(messages);
+    const lastTs = messages.length > 0 ? (messages[messages.length - 1]?.timestamp ?? 0) : 0;
+    const updatedAt = Math.max(sessionUpdatedAt, lastTs);
+    if (updatedAt > 0) {
+      this.plainTextWaiting.set(sessionId, { updatedAt, waiting: res.needsReply });
+    }
+    return res.needsReply;
+  }
+
+  /** Clears any inferred plain-text waiting state when the user replies or resumes the session. */
+  clearPlainTextWaiting(sessionId: string): void {
+    this.plainTextWaiting.delete(sessionId);
   }
 
   getDrivers(): readonly HarnessDriver[] {
@@ -227,8 +261,18 @@ export class HarnessRegistry {
       )
       .map((raw) => {
         const lastUserText = raw.lastUserText ?? readLastUserText(raw.transcriptPath, raw.harnessGroup);
-        const summary = this.summaryLookup(raw.id);
-        const withText = lastUserText || summary ? { ...raw, lastUserText, summary } : raw;
+        const summaryEntry = this.summaryEntryLookup(raw.id);
+        const summary = summaryEntry?.text ?? this.summaryLookup(raw.id);
+        const resolvedStatus = resolvePlainTextWaitingStatus({
+          rawStatus: raw.status,
+          updatedAt: raw.updatedAt,
+          summaryEntry,
+          heuristic: this.plainTextWaiting.get(raw.id),
+        });
+        const withText =
+          lastUserText || summary || resolvedStatus !== raw.status
+            ? { ...raw, status: resolvedStatus, lastUserText, summary }
+            : raw;
         // Claude sessions log bare model names; report the picker row's ID so clients match it.
         const canonModel =
           withText.harnessGroup === 'claude' ? canonicalClaudeModelId(withText.model) : withText.model;
@@ -378,6 +422,9 @@ export class HarnessRegistry {
     const loaded = await this.transcriptCache.getOrLoad(sessionId, fp, limit, () =>
       driver.loadTranscript(target, limit)
     );
+    if (!loaded.liveActivity?.isWorking && loaded.messages.length > 0) {
+      this.noteTranscriptForWaitingCheck(sessionId, loaded.messages, target.updatedAt);
+    }
     return this.withHeldQueuedMessages(sessionId, loaded);
   }
 

@@ -3038,6 +3038,12 @@ export function createClaudeDriver(): HarnessDriver {
             }
           })
       );
+      for (const s of local.sessions) {
+        if (s.status !== 'archived' && streamPool.getPendingQuestion(s.id)) {
+          s.status = 'waiting_input';
+          s.isLive = true;
+        }
+      }
       const localIds = new Set(local.sessions.map((s) => s.id));
       const extra = remoteSessions.filter((s) => !localIds.has(s.id));
       if (extra.length === 0) return local;
@@ -3053,6 +3059,7 @@ export function createClaudeDriver(): HarnessDriver {
 
     setActivitySink(sink) {
       remote.setActivitySink(sink);
+      streamPool.setActivitySink(sink);
     },
 
     async getTranscriptFingerprint(session) {
@@ -3071,7 +3078,8 @@ export function createClaudeDriver(): HarnessDriver {
         const parsed = parseClaudeQuestionFromTmuxPane(pane);
         if (parsed) tmuxQuestionFp = parsed.signature;
       }
-      return `${mainFp}|${pidFp}|${subFp}|${tmuxQuestionFp}`;
+      const streamQuestionFp = streamPool.getPendingQuestion(session.id)?.requestId ?? '';
+      return `${mainFp}|${pidFp}|${subFp}|${tmuxQuestionFp}|${streamQuestionFp}`;
     },
 
     async loadTranscript(session, limit) {
@@ -3125,6 +3133,33 @@ export function createClaudeDriver(): HarnessDriver {
             focus: undefined,
           };
         }
+      }
+      const pendingStreamQ = streamPool.getPendingQuestion(session.id);
+      if (pendingStreamQ && !extractPendingQuestionBlock(result)) {
+        const lastTs = result.messages[result.messages.length - 1]?.timestamp ?? 0;
+        const last = result.messages[result.messages.length - 1];
+        if (last && last.role === 'assistant') {
+          last.blocks.push(pendingStreamQ.block);
+        } else {
+          result.messages.push({
+            id: `claude-stream-q:${pendingStreamQ.requestId}`,
+            role: 'assistant',
+            timestamp: Math.max(pendingStreamQ.createdAt, lastTs + 1),
+            blocks: [pendingStreamQ.block],
+          });
+          result.totalCount += 1;
+        }
+        result.liveActivity = {
+          ...(result.liveActivity ?? { isWorking: false }),
+          isWorking: false,
+          focus: undefined,
+        };
+      } else if (pendingStreamQ) {
+        result.liveActivity = {
+          ...(result.liveActivity ?? { isWorking: false }),
+          isWorking: false,
+          focus: undefined,
+        };
       }
       return result;
     },
@@ -3201,6 +3236,16 @@ export function createClaudeDriver(): HarnessDriver {
     ): Promise<SendMessageResult> {
       if (remote.isRemote(session.id)) {
         return remote.sendMessage(session.id, prompt, attachments);
+      }
+      // If our stream-json worker is currently paused on a live AskUserQuestion `can_use_tool`
+      // control_request, answer it directly so Claude resumes with the user's selected choices.
+      if (streamPool.getPendingQuestion(session.id) && streamPool.answerPendingQuestion(session.id, prompt)) {
+        ctx.triggerRefresh(300);
+        ctx.triggerRefresh(1200);
+        return {
+          ok: true,
+          dispatchedVia: 'Claude AskUserQuestion (stream-json)',
+        };
       }
       const promptWithImages = formatPromptWithImagePaths(prompt, attachments);
 

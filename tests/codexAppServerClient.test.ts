@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   buildCodexServerRequestResponse,
+  buildCodexUserInputAnswers,
   CodexAppServerClient,
   encodeWsClientFrame,
   mapCodexQueuedSubmission,
+  parseCodexUserInputRequest,
   WsFrameDecoder,
 } from '../src/main/services/codexAppServerClient';
 
@@ -115,6 +117,130 @@ describe('mapCodexQueuedSubmission (thread/queue/list -> queue tray)', () => {
   it('returns null for empty submissions', () => {
     expect(mapCodexQueuedSubmission({ id: 'q2', input: [] })).toBeNull();
     expect(mapCodexQueuedSubmission(null)).toBeNull();
+  });
+});
+
+describe('Codex item/tool/requestUserInput interactive picker', () => {
+  it('parses ToolRequestUserInputParams and maps <Question>: <Answer> replies back by question id', () => {
+    const pending = parseCodexUserInputRequest(42, {
+      threadId: 'thr-1',
+      turnId: 'turn-1',
+      itemId: 'item-1',
+      questions: [
+        {
+          id: 'scope',
+          header: 'Scope',
+          question: 'Which platforms should we release?',
+          isOther: true,
+          isSecret: false,
+          options: [
+            { label: 'Desktop + iOS', description: 'Both platforms' },
+            { label: 'Desktop only', description: 'Skip iOS' },
+          ],
+        },
+        {
+          id: 'tag',
+          header: 'Version',
+          question: 'Should we bump the minor version?',
+          isOther: false,
+          isSecret: false,
+          options: [
+            { label: 'Yes', description: 'Bump minor' },
+            { label: 'No', description: 'Patch only' },
+          ],
+        },
+      ],
+    });
+    expect(pending).not.toBeNull();
+    expect(pending!.questionIds).toEqual(['scope', 'tag']);
+    expect(pending!.block.questions).toEqual([
+      { question: 'Which platforms should we release?', options: ['Desktop + iOS', 'Desktop only'] },
+      { question: 'Should we bump the minor version?', options: ['Yes', 'No'] },
+    ]);
+
+    const answers = buildCodexUserInputAnswers(
+      pending!,
+      'Which platforms should we release?: Desktop + iOS\nShould we bump the minor version?: No'
+    );
+    expect(answers).toEqual({
+      scope: { answers: ['Desktop + iOS'] },
+      tag: { answers: ['No'] },
+    });
+  });
+
+  it('holds live item/tool/requestUserInput open, exposes waiting status, and resolves on user reply or serverRequest/resolved', () => {
+    const activity = vi.fn();
+    const client = new CodexAppServerClient('/tmp/nonexistent.sock', undefined, activity);
+    const sent: Array<Record<string, unknown>> = [];
+    vi.spyOn(
+      client as unknown as { sendJson: (obj: Record<string, unknown>) => void },
+      'sendJson'
+    ).mockImplementation((obj) => {
+      sent.push(obj);
+    });
+
+    const handleMessage = (
+      client as unknown as { handleMessage: (msg: Record<string, unknown>) => void }
+    ).handleMessage.bind(client);
+
+    handleMessage({
+      jsonrpc: '2.0',
+      id: 77,
+      method: 'item/tool/requestUserInput',
+      params: {
+        threadId: 'thr-live',
+        turnId: 'turn-9',
+        itemId: 'item-9',
+        questions: [
+          {
+            id: 'q1',
+            header: 'Deploy',
+            question: 'Deploy to production?',
+            options: [{ label: 'Yes', description: 'Deploy now' }, { label: 'No', description: 'Wait' }],
+          },
+        ],
+      },
+    });
+
+    // Held open (not auto-answered with empty answers)
+    expect(sent).toEqual([]);
+    expect(client.isWaitingForUserInput('thr-live')).toBe(true);
+    expect(client.getPendingQuestion('thr-live')?.block.questions[0]?.question).toBe(
+      'Deploy to production?'
+    );
+
+    // Answering resolves the RPC with the exact Codex response shape and clears pending state
+    expect(client.answerPendingQuestion('thr-live', 'Deploy to production?: Yes')).toBe(true);
+    expect(sent).toEqual([
+      {
+        jsonrpc: '2.0',
+        id: 77,
+        result: { answers: { q1: { answers: ['Yes'] } } },
+      },
+    ]);
+    expect(client.isWaitingForUserInput('thr-live')).toBe(false);
+    expect(client.getPendingQuestion('thr-live')).toBeUndefined();
+
+    // If another client (Codex Desktop) resolves a second prompt, serverRequest/resolved clears it cleanly
+    handleMessage({
+      jsonrpc: '2.0',
+      id: 78,
+      method: 'item/tool/requestUserInput',
+      params: {
+        threadId: 'thr-live',
+        turnId: 'turn-10',
+        itemId: 'item-10',
+        questions: [{ id: 'q2', header: 'Confirm', question: 'Continue?', options: [{ label: 'Yes', description: '' }] }],
+      },
+    });
+    expect(client.isWaitingForUserInput('thr-live')).toBe(true);
+    handleMessage({
+      jsonrpc: '2.0',
+      method: 'serverRequest/resolved',
+      params: { threadId: 'thr-live', requestId: 78 },
+    });
+    expect(client.isWaitingForUserInput('thr-live')).toBe(false);
+    expect(client.getPendingQuestion('thr-live')).toBeUndefined();
   });
 });
 

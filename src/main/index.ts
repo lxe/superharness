@@ -20,6 +20,7 @@ import type {
   StartSessionRequest,
   StreamEvent,
   SuperHarnessSettings,
+  UnifiedBlock,
 } from '../shared/types';
 import { HarnessRegistry } from './adapters/registry';
 import { resolveMasterHarness } from '../shared/harnessAvailability';
@@ -62,6 +63,7 @@ import { UsageService } from './services/usageService';
 import { ConfigStore } from './store/configStore';
 import { HarnessUpdateService } from './services/harnessUpdates';
 import { closeSqlitePool } from './utils/sqlite';
+import { detectPlainTextNeedsReply } from './utils/needsReply';
 import { notificationTextFromMarkdown } from './utils/notificationText';
 import { ensureRichPath, whichBinary } from './utils/system';
 import { claudeTmuxRecords } from './adapters/claudeTmuxRevival';
@@ -625,7 +627,13 @@ function getUnreadBadgeCount(ensureSessionId?: string): number {
 }
 
 type NotificationTranscriptLike = {
-  messages?: Array<{ id?: string; role: string; blocks: Array<{ type: string; text?: string }> }>;
+  messages?: Array<{
+    id?: string;
+    role: 'user' | 'assistant' | 'system';
+    timestamp?: number;
+    streaming?: boolean;
+    blocks: UnifiedBlock[];
+  }>;
 };
 
 function extractAssistantReply(transcript?: NotificationTranscriptLike): {
@@ -664,6 +672,7 @@ async function notifyTaskCompleted(
   if (!sessionId || sessionId.startsWith('master:')) return;
   const sess = registry.getSession(sessionId);
   const prev = lastNotifiedCompletionBySession.get(sessionId);
+  let inspectedTranscript = transcript;
   let reply = extractAssistantReply(transcript);
 
   // When triggered from discovery (or if the transcript hasn't flushed the newest reply yet),
@@ -677,12 +686,34 @@ async function notifyTaskCompleted(
     }
     try {
       const fresh = await registry.getTranscript(sessionId, 8);
+      inspectedTranscript = fresh;
       const freshReply = extractAssistantReply(fresh);
       if (freshReply.snippet) {
         reply = freshReply;
       }
     } catch {
       // fall back to preview below
+    }
+  }
+
+  const inspectedMessages = inspectedTranscript?.messages ?? [];
+  const plainReplyCheck =
+    inspectedMessages.length > 0
+      ? detectPlainTextNeedsReply(inspectedMessages)
+      : { needsReply: false };
+  if (inspectedMessages.length > 0) {
+    registry.noteTranscriptForWaitingCheck(
+      sessionId,
+      inspectedMessages.map((m) => ({
+        role: m.role,
+        blocks: m.blocks,
+        streaming: m.streaming,
+        timestamp: m.timestamp ?? sess?.updatedAt ?? Date.now(),
+      })),
+      sess?.updatedAt ?? Date.now()
+    );
+    if (plainReplyCheck.needsReply && sess?.status === 'idle') {
+      void refreshAndBroadcast();
     }
   }
 
@@ -693,18 +724,23 @@ async function notifyTaskCompleted(
   }
   lastNotifiedCompletionBySession.set(sessionId, nextSig);
 
-  showDesktopNotification({ title: sess?.title || 'Task completed', body, sessionId });
+  const needsReply = plainReplyCheck.needsReply || sess?.status === 'waiting_input';
+  const notifKind = needsReply ? 'input_needed' : 'task_completed';
+  const baseTitle = sess?.title || (needsReply ? 'Needs reply' : 'Task completed');
+  const notifTitle = needsReply && sess?.title ? `${sess.title} · Needs reply` : baseTitle;
+
+  showDesktopNotification({ title: notifTitle, body, sessionId });
   const res = await pushNotifier.notify({
-    kind: 'task_completed',
+    kind: notifKind,
     sessionId,
     harness: sess?.harness,
-    title: sess?.title || 'Task completed',
+    title: notifTitle,
     body,
     badge: getUnreadBadgeCount(sessionId),
   });
   if (res.results.length > 0) {
     console.log(
-      `[push] task_completed session=${sessionId} sent=${res.sent}/${res.results.length}`,
+      `[push] ${notifKind} session=${sessionId} sent=${res.sent}/${res.results.length}`,
       res.results.map((r) => `${r.rid}:${r.status}${r.reason ? `(${r.reason})` : ''}`).join(',')
     );
   }
@@ -740,7 +776,40 @@ function broadcastActivityIfChanged(): void {
 }
 
 const emitStream = (ev: StreamEvent) => {
-  if (ev.kind === 'start' || ev.kind === 'delta' || ev.kind === 'block') {
+  const isPendingQuestionBlock =
+    ev.kind === 'block' &&
+    ev.block?.type === 'question' &&
+    !ev.block.answered &&
+    !ev.block.questions.some((q) => Boolean(q.answer));
+
+  if (isPendingQuestionBlock) {
+    activeStreamingSessionIds.delete(ev.sessionId);
+    liveWorkingSessionIds.delete(ev.sessionId);
+    liveWorkingAddedAt.delete(ev.sessionId);
+    void refreshAndBroadcast();
+    if (!ev.sessionId.startsWith('master:') && !sessionNotifiedInputIds.has(ev.sessionId)) {
+      sessionNotifiedInputIds.add(ev.sessionId);
+      const sess = registry.getSession(ev.sessionId);
+      const qText =
+        ev.block?.type === 'question'
+          ? ev.block.questions[0]?.question || 'Waiting for your choice'
+          : 'Waiting for your choice';
+      const title = sess?.title ? `${sess.title} · Needs input` : 'Needs input';
+      showDesktopNotification({ title, body: qText, sessionId: ev.sessionId });
+      void pushNotifier.notify({
+        kind: 'input_needed',
+        sessionId: ev.sessionId,
+        harness: sess?.harness,
+        title,
+        body: qText,
+        badge: getUnreadBadgeCount(ev.sessionId),
+      });
+    }
+  } else if (ev.kind === 'start' || ev.kind === 'delta' || ev.kind === 'block') {
+    if (ev.kind === 'start') {
+      registry.clearPlainTextWaiting(ev.sessionId);
+      sessionNotifiedInputIds.delete(ev.sessionId);
+    }
     activeStreamingSessionIds.add(ev.sessionId);
     const now = Date.now();
     workingTracker.markWorking(ev.sessionId, now);
@@ -917,6 +986,7 @@ const sessionSummarizer = new SessionSummarizer({
   },
 });
 registry.setSummaryLookup((id) => sessionSummarizer.get(id));
+registry.setSummaryEntryLookup((id) => sessionSummarizer.getEntry(id));
 
 // Harness updates: installed vs latest per harness, and running each harness's own updater.
 const harnessUpdates = new HarnessUpdateService({
@@ -947,6 +1017,7 @@ const markSessionDispatched = (sessionId: string) => {
     liveWorkingAddedAt.set(sessionId, now);
     workingTracker.markWorking(sessionId, now);
     liveActivitySync.noteSessionWorking(sessionId, now);
+    registry.clearPlainTextWaiting(sessionId);
     sessionNotifiedInputIds.delete(sessionId);
     broadcastActivityIfChanged();
   }
