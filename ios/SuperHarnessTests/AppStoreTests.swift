@@ -1700,6 +1700,26 @@ final class AppStoreTests: XCTestCase {
         XCTAssertEqual(SHRecentPhotosLoader.jpegFilename(from: "   "), "recent-photo.jpg")
     }
 
+    func testAttachPopoverGeometryAndPreferredSizes() {
+        let withPhotos = SHAttachPopoverBody.preferredSize(accessState: .authorized, recentPhotoCount: 3)
+        let withPrompt = SHAttachPopoverBody.preferredSize(accessState: .notDetermined, recentPhotoCount: 0)
+        let denied = SHAttachPopoverBody.preferredSize(accessState: .denied, recentPhotoCount: 0)
+        let emptyAuthorized = SHAttachPopoverBody.preferredSize(accessState: .authorized, recentPhotoCount: 0)
+
+        XCTAssertEqual(withPhotos.width, SHAttachPopoverBody.popoverWidth)
+        XCTAssertEqual(withPhotos.height, 190)
+        XCTAssertEqual(withPrompt.height, 162)
+        XCTAssertEqual(denied.height, 102)
+        XCTAssertEqual(emptyAuthorized.height, denied.height)
+
+        let anchor = CGRect(x: 0, y: 0, width: 38, height: 38)
+        let rect = SHAttachPopoverGeometry.sourceRect(anchorBounds: anchor, popoverSize: withPhotos)
+        // Popover bottom sits 8pt above the + button (centerY = -8 - height/2)
+        XCTAssertEqual(rect.origin.y, -SHAttachPopoverGeometry.verticalGap - withPhotos.height / 2, accuracy: 0.01)
+        // Popover left edge aligns flush with composer edge (centerX = -leadingOutset + width/2)
+        XCTAssertEqual(rect.origin.x, -SHAttachPopoverGeometry.leadingOutset + withPhotos.width / 2, accuracy: 0.01)
+    }
+
     func testCommitSessionModelProtectsAgainstStalePollsAndClearsOnServerEcho() async {
         let suite = "sh.tests.modelreconcile.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!

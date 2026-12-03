@@ -61,19 +61,10 @@ public struct ComposerView: View {
     public let onSend: (SendMode) -> Void
     public let onAbort: () -> Void
 
-    private enum PendingAttachAction {
-        case photoPicker
-        case fileImporter
-    }
-
     @State private var selectedMediaItems: [PhotosPickerItem] = []
     @State private var isDictationReasonPresented = false
-    @State private var isAttachPopoverPresented: Bool = false
-    @State private var isAttachPopoverClosing: Bool = false
-    @State private var pendingAttachAction: PendingAttachAction? = nil
     @State private var isPhotoPickerPresented: Bool = false
     @State private var isFileImporterPresented: Bool = false
-    @StateObject private var recentPhotos = SHRecentPhotosLoader()
     @State private var dictation = DictationController()
     /// Set when send is tapped while dictation is recording or transcribing: the message goes
     /// out with this mode as soon as the dictated text has landed in the composer.
@@ -584,7 +575,7 @@ public struct ComposerView: View {
             stopDebounceTask = nil
             postSendHoldUntil = .distantPast
             debouncedStopVisible = rawWantsStop
-            recentPhotos.refreshIfAuthorized()
+            SHRecentPhotosLoader.shared.refreshInBackgroundIfAuthorized()
         }
         .onChange(of: stopSyncKey) { _, _ in
             reconcileStopButtonDebounce()
@@ -601,91 +592,25 @@ public struct ComposerView: View {
     }
 
     private var attachMenuButton: some View {
-        Button {
-            #if canImport(UIKit)
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            #endif
-            if !isAttachPopoverPresented {
-                recentPhotos.refreshIfAuthorized()
-                isAttachPopoverClosing = false
-                isAttachPopoverPresented = true
-            } else {
-                isAttachPopoverPresented = false
+        SHAttachMenu(
+            onTapRecentPhoto: { assetId in
+                attachRecentPhoto(id: assetId)
+            },
+            onChoosePhotosAndVideos: {
+                isPhotoPickerPresented = true
+            },
+            onChooseFiles: {
+                isFileImporterPresented = true
             }
-        } label: {
-            Image(systemName: "plus")
-                .font(.system(size: 16.5, weight: .semibold))
-                .foregroundStyle(SHColor.inkSecondary)
-                .frame(width: ComposerView.controlSize, height: ComposerView.controlSize)
-        }
-        .buttonStyle(SHControlPressStyle(
-            fill: SHColor.surfaceBubble,
-            shape: Circle(),
-            isOn: isAttachPopoverPresented && !isAttachPopoverClosing
-        ))
-        .accessibilityLabel("Attach media or file")
-        .accessibilityIdentifier("composer.attach")
-        .popover(
-            isPresented: $isAttachPopoverPresented,
-            attachmentAnchor: .rect(.bounds),
-            arrowEdge: .bottom
-        ) {
-            SHAttachPopoverContainer(
-                loader: recentPhotos,
-                onTapRecentPhoto: { assetId in
-                    isAttachPopoverPresented = false
-                    attachRecentPhoto(id: assetId)
-                },
-                onChoosePhotosAndVideos: {
-                    pendingAttachAction = .photoPicker
-                    isAttachPopoverPresented = false
-                },
-                onChooseFiles: {
-                    pendingAttachAction = .fileImporter
-                    isAttachPopoverPresented = false
-                },
-                onWillClose: {
-                    isAttachPopoverClosing = true
-                },
-                onDidClose: {
-                    isAttachPopoverClosing = false
-                    flushPendingAttachAction()
-                }
-            )
-            .presentationCompactAdaptation(.popover)
-        }
-        .onChange(of: isAttachPopoverPresented) { _, presented in
-            if !presented {
-                isAttachPopoverClosing = false
-                if pendingAttachAction != nil {
-                    // Fallback in case viewDidDisappear doesn't fire (e.g. non-UIKit previews).
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(260))
-                        flushPendingAttachAction()
-                    }
-                }
-            }
-        }
-    }
-
-    private func flushPendingAttachAction() {
-        guard let action = pendingAttachAction else { return }
-        pendingAttachAction = nil
-        switch action {
-        case .photoPicker:
-            isPhotoPickerPresented = true
-        case .fileImporter:
-            isFileImporterPresented = true
-        }
+        )
     }
 
     private func attachRecentPhoto(id assetId: String) {
         #if canImport(UIKit)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         #endif
-        let loader = recentPhotos
         Task { @MainActor in
-            guard let loaded = await loader.loadFullJPEGData(for: assetId) else { return }
+            guard let loaded = await SHRecentPhotosLoader.shared.loadFullJPEGData(for: assetId) else { return }
             onPickPhotoData(loaded.data, loaded.filename)
         }
     }
@@ -2593,7 +2518,7 @@ final class SHModelEffortDraft: ObservableObject {
 
 // MARK: - Attachment Popover & Recent Photo Library Strip
 
-enum SHRecentPhotosAccessState: Equatable {
+enum SHRecentPhotosAccessState: Equatable, Sendable {
     case authorized
     case notDetermined
     case denied
@@ -2606,19 +2531,41 @@ struct SHAttachRecentPhoto: Identifiable {
     #endif
 }
 
+#if canImport(Photos)
+private final class SHPhotoLibraryChangeBridge: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sendable {
+    private let onChange: @Sendable () -> Void
+
+    init(onChange: @escaping @Sendable () -> Void) {
+        self.onChange = onChange
+    }
+
+    func photoLibraryDidChange(_ changeInstance: PHChange) {
+        onChange()
+    }
+}
+#endif
+
+/// Shared background-driven cache for the 3 most recent Photo Library images/screenshots.
+/// Never runs PhotoKit queries on the main thread so tapping `+` presents instantaneously.
 @MainActor
 final class SHRecentPhotosLoader: ObservableObject {
+    static let shared = SHRecentPhotosLoader()
     static let maxCount = 3
 
     @Published private(set) var accessState: SHRecentPhotosAccessState = .notDetermined
     @Published private(set) var items: [SHAttachRecentPhoto] = []
 
-    #if canImport(Photos)
-    private var assetsById: [String: PHAsset] = [:]
-    #endif
+    private let workerQueue = DispatchQueue(label: "superharness.recentPhotos", qos: .userInitiated)
+    private var isRefreshingInBackground = false
+    private var needsTrailingRefresh = false
+    private var hasRegisteredLibraryObserver = false
+    private var activeAssetIds: Set<String> = []
     #if canImport(UIKit)
     private var thumbnailsById: [String: UIImage] = [:]
     private var degradedThumbnailIds: Set<String> = []
+    #endif
+    #if canImport(Photos)
+    private var libraryObserver: SHPhotoLibraryChangeBridge?
     #endif
 
     /// Builds a clean `.jpg` attachment filename from a PhotoKit asset's original filename.
@@ -2630,30 +2577,101 @@ final class SHRecentPhotosLoader: ObservableObject {
         return stem.isEmpty ? "recent-photo.jpg" : "\(stem).jpg"
     }
 
-    func refreshStatusOnly() {
-        #if canImport(Photos)
-        switch PHPhotoLibrary.authorizationStatus(for: .readWrite) {
+    #if canImport(Photos)
+    private nonisolated static func mapStatus(_ status: PHAuthorizationStatus) -> SHRecentPhotosAccessState {
+        switch status {
         case .authorized, .limited:
-            accessState = .authorized
+            return .authorized
         case .notDetermined:
-            accessState = .notDetermined
+            return .notDetermined
         case .denied, .restricted:
-            accessState = .denied
+            return .denied
         @unknown default:
-            accessState = .denied
+            return .denied
+        }
+    }
+    #endif
+
+    /// Refreshes authorization status and the top 3 recent image thumbnails completely off
+    /// the main thread. Safe to call on app launch, foreground return, and popover open;
+    /// never triggers a system permission prompt if status is `.notDetermined`.
+    func refreshInBackgroundIfAuthorized() {
+        #if canImport(Photos) && canImport(UIKit)
+        if isRefreshingInBackground {
+            needsTrailingRefresh = true
+            return
+        }
+        isRefreshingInBackground = true
+        needsTrailingRefresh = false
+
+        let cachedReadyIds = Set(thumbnailsById.keys).subtracting(degradedThumbnailIds)
+        workerQueue.async { [weak self] in
+            let state = Self.mapStatus(PHPhotoLibrary.authorizationStatus(for: .readWrite))
+            guard state == .authorized else {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.accessState = state
+                    if !self.items.isEmpty { self.items = [] }
+                    self.activeAssetIds = []
+                    self.finishBackgroundRefresh()
+                }
+                return
+            }
+
+            let fetchOptions = PHFetchOptions()
+            fetchOptions.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+            fetchOptions.fetchLimit = Self.maxCount
+            let result = PHAsset.fetchAssets(with: .image, options: fetchOptions)
+
+            var fetchedIds: [String] = []
+            var assetsToDecode: [(String, PHAsset)] = []
+            fetchedIds.reserveCapacity(min(result.count, Self.maxCount))
+            result.enumerateObjects { asset, _, stop in
+                let id = asset.localIdentifier
+                fetchedIds.append(id)
+                if !cachedReadyIds.contains(id) {
+                    assetsToDecode.append((id, asset))
+                }
+                if fetchedIds.count >= Self.maxCount {
+                    stop.pointee = true
+                }
+            }
+
+            let orderedIds = fetchedIds
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.accessState = .authorized
+                self.registerLibraryObserverIfNeeded()
+                self.applyFetchedAssetIds(orderedIds)
+                self.finishBackgroundRefresh()
+            }
+
+            guard !assetsToDecode.isEmpty else { return }
+            let imgOptions = PHImageRequestOptions()
+            imgOptions.deliveryMode = .opportunistic
+            imgOptions.resizeMode = .fast
+            imgOptions.isNetworkAccessAllowed = true
+            let targetSize = CGSize(width: 240, height: 240)
+            let manager = PHImageManager.default()
+
+            for (assetId, asset) in assetsToDecode {
+                manager.requestImage(
+                    for: asset,
+                    targetSize: targetSize,
+                    contentMode: .aspectFill,
+                    options: imgOptions
+                ) { [weak self] image, info in
+                    guard let image else { return }
+                    let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                    Task { @MainActor [weak self] in
+                        self?.storeDecodedThumbnail(image, for: assetId, isDegraded: isDegraded)
+                    }
+                }
+            }
         }
         #else
         accessState = .denied
         #endif
-    }
-
-    func refreshIfAuthorized() {
-        refreshStatusOnly()
-        guard accessState == .authorized else {
-            items = []
-            return
-        }
-        loadRecentAssets()
     }
 
     func requestAccessAndReload() {
@@ -2661,111 +2679,105 @@ final class SHRecentPhotosLoader: ObservableObject {
         Task { @MainActor [weak self] in
             let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
             guard let self else { return }
-            switch status {
-            case .authorized, .limited:
-                self.accessState = .authorized
-                self.loadRecentAssets()
-            case .notDetermined:
-                self.accessState = .notDetermined
+            let mapped = Self.mapStatus(status)
+            self.accessState = mapped
+            if mapped == .authorized {
+                self.refreshInBackgroundIfAuthorized()
+            } else {
                 self.items = []
-            case .denied, .restricted:
-                self.accessState = .denied
-                self.items = []
-            @unknown default:
-                self.accessState = .denied
-                self.items = []
+                self.activeAssetIds = []
             }
         }
         #endif
     }
 
-    private func loadRecentAssets() {
+    private func finishBackgroundRefresh() {
+        isRefreshingInBackground = false
+        if needsTrailingRefresh {
+            needsTrailingRefresh = false
+            refreshInBackgroundIfAuthorized()
+        }
+    }
+
+    private func registerLibraryObserverIfNeeded() {
+        #if canImport(Photos)
+        guard !hasRegisteredLibraryObserver else { return }
+        hasRegisteredLibraryObserver = true
+        let bridge = SHPhotoLibraryChangeBridge { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.refreshInBackgroundIfAuthorized()
+            }
+        }
+        libraryObserver = bridge
+        PHPhotoLibrary.shared().register(bridge)
+        #endif
+    }
+
+    #if canImport(UIKit)
+    private func applyFetchedAssetIds(_ orderedIds: [String]) {
+        let activeSet = Set(orderedIds)
+        activeAssetIds = activeSet
+        thumbnailsById = thumbnailsById.filter { activeSet.contains($0.key) }
+        degradedThumbnailIds = degradedThumbnailIds.filter { activeSet.contains($0) }
+
+        let nextItems = orderedIds.map { id in
+            SHAttachRecentPhoto(id: id, image: thumbnailsById[id])
+        }
+        let unchanged = nextItems.count == items.count
+            && zip(nextItems, items).allSatisfy { $0.id == $1.id && $0.image === $1.image }
+        if !unchanged {
+            items = nextItems
+        }
+    }
+
+    private func storeDecodedThumbnail(_ image: UIImage, for assetId: String, isDegraded: Bool) {
+        guard activeAssetIds.contains(assetId) else { return }
+        thumbnailsById[assetId] = image
+        if isDegraded {
+            degradedThumbnailIds.insert(assetId)
+        } else {
+            degradedThumbnailIds.remove(assetId)
+        }
+        if let idx = items.firstIndex(where: { $0.id == assetId }) {
+            items[idx] = SHAttachRecentPhoto(id: assetId, image: image)
+        }
+    }
+    #endif
+
+    /// Loads and downscales the full image bytes off the main thread for one-tap attachment.
+    nonisolated func loadFullJPEGData(for assetId: String) async -> (data: Data, filename: String)? {
         #if canImport(Photos) && canImport(UIKit)
-        let fetchOptions = PHFetchOptions()
-        fetchOptions.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-        fetchOptions.fetchLimit = Self.maxCount
-        let result = PHAsset.fetchAssets(with: .image, options: fetchOptions)
+        let loaded: (Data, String)? = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [assetId], options: nil).firstObject else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let originalName = PHAssetResource.assetResources(for: asset).first?.originalFilename
+                let filename = Self.jpegFilename(from: originalName)
 
-        var fetchedAssets: [PHAsset] = []
-        fetchedAssets.reserveCapacity(min(result.count, Self.maxCount))
-        result.enumerateObjects { asset, _, stop in
-            fetchedAssets.append(asset)
-            if fetchedAssets.count >= Self.maxCount {
-                stop.pointee = true
-            }
-        }
+                let once = OSAllocatedUnfairLock(initialState: false)
+                let options = PHImageRequestOptions()
+                options.deliveryMode = .highQualityFormat
+                options.version = .current
+                options.isNetworkAccessAllowed = true
 
-        let activeIds = Set(fetchedAssets.map(\.localIdentifier))
-        assetsById = Dictionary(uniqueKeysWithValues: fetchedAssets.map { ($0.localIdentifier, $0) })
-        thumbnailsById = thumbnailsById.filter { activeIds.contains($0.key) }
-        degradedThumbnailIds = degradedThumbnailIds.filter { activeIds.contains($0) }
-
-        items = fetchedAssets.map { asset in
-            SHAttachRecentPhoto(id: asset.localIdentifier, image: thumbnailsById[asset.localIdentifier])
-        }
-
-        let imgOptions = PHImageRequestOptions()
-        imgOptions.deliveryMode = .opportunistic
-        imgOptions.resizeMode = .fast
-        imgOptions.isNetworkAccessAllowed = true
-        let targetSize = CGSize(width: 240, height: 240)
-        let manager = PHImageManager.default()
-
-        for asset in fetchedAssets {
-            let assetId = asset.localIdentifier
-            if thumbnailsById[assetId] != nil && !degradedThumbnailIds.contains(assetId) {
-                continue
-            }
-            manager.requestImage(
-                for: asset,
-                targetSize: targetSize,
-                contentMode: .aspectFill,
-                options: imgOptions
-            ) { [weak self] image, info in
-                guard let image else { return }
-                let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
-                Task { @MainActor [weak self] in
-                    guard let self, self.assetsById[assetId] != nil else { return }
-                    self.thumbnailsById[assetId] = image
-                    if isDegraded {
-                        self.degradedThumbnailIds.insert(assetId)
+                PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, _, _, _ in
+                    let shouldResume = once.withLock { resumed -> Bool in
+                        if resumed { return false }
+                        resumed = true
+                        return true
+                    }
+                    guard shouldResume else { return }
+                    if let data, !data.isEmpty {
+                        continuation.resume(returning: (data, filename))
                     } else {
-                        self.degradedThumbnailIds.remove(assetId)
-                    }
-                    if let idx = self.items.firstIndex(where: { $0.id == assetId }) {
-                        self.items[idx] = SHAttachRecentPhoto(id: assetId, image: image)
+                        continuation.resume(returning: nil)
                     }
                 }
             }
         }
-        #endif
-    }
-
-    func loadFullJPEGData(for assetId: String) async -> (data: Data, filename: String)? {
-        #if canImport(Photos) && canImport(UIKit)
-        guard let asset = assetsById[assetId] else { return nil }
-        let originalName = PHAssetResource.assetResources(for: asset).first?.originalFilename
-        let filename = Self.jpegFilename(from: originalName)
-
-        let rawData: Data? = await withCheckedContinuation { continuation in
-            let once = OSAllocatedUnfairLock(initialState: false)
-            let options = PHImageRequestOptions()
-            options.deliveryMode = .highQualityFormat
-            options.version = .current
-            options.isNetworkAccessAllowed = true
-
-            PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, _, _, _ in
-                let shouldResume = once.withLock { resumed -> Bool in
-                    if resumed { return false }
-                    resumed = true
-                    return true
-                }
-                if shouldResume {
-                    continuation.resume(returning: data)
-                }
-            }
-        }
-        guard let rawData, !rawData.isEmpty else { return nil }
+        guard let (rawData, filename) = loaded else { return nil }
         let jpeg = await Task.detached(priority: .userInitiated) {
             ComposerView.downscaledJPEG(from: rawData, maxDimension: 1600, quality: 0.75) ?? rawData
         }.value
@@ -2776,31 +2788,282 @@ final class SHRecentPhotosLoader: ObservableObject {
     }
 }
 
+/// Geometry helper for anchoring the arrowless attachment popover directly above the `+` button
+/// so all four iOS 26 Liquid Glass corners stay symmetrically rounded without arrow pinching.
+enum SHAttachPopoverGeometry {
+    static let verticalGap: CGFloat = 8
+    /// Pulls the popover's left edge slightly left of the `+` button so it aligns cleanly with
+    /// the composer's outer edge rather than indenting past the left margin.
+    static let leadingOutset: CGFloat = 10
+
+    nonisolated static func sourceRect(anchorBounds: CGRect, popoverSize: CGSize) -> CGRect {
+        CGRect(
+            x: anchorBounds.minX - leadingOutset + popoverSize.width / 2,
+            y: anchorBounds.minY - verticalGap - popoverSize.height / 2,
+            width: 1,
+            height: 1
+        )
+    }
+}
+
+/// Isolated `+` attach control and arrowless Liquid Glass popover presenter.
+/// Kept in its own view so tapping `+` never invalidates the enclosing `ComposerView`.
+private struct SHAttachMenu: View {
+    let onTapRecentPhoto: (String) -> Void
+    let onChoosePhotosAndVideos: () -> Void
+    let onChooseFiles: () -> Void
+
+    @State private var isPresented: Bool = false
+    @State private var isClosing: Bool = false
+
+    var body: some View {
+        Button {
+            #if canImport(UIKit)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            #endif
+            if !isPresented {
+                isClosing = false
+                isPresented = true
+                // Refresh asynchronously in the background; cached thumbnails display on frame 0.
+                SHRecentPhotosLoader.shared.refreshInBackgroundIfAuthorized()
+            } else {
+                isPresented = false
+            }
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 16.5, weight: .semibold))
+                .foregroundStyle(SHColor.inkSecondary)
+                .frame(width: ComposerView.controlSize, height: ComposerView.controlSize)
+        }
+        .buttonStyle(SHControlPressStyle(
+            fill: SHColor.surfaceBubble,
+            shape: Circle(),
+            isOn: isPresented && !isClosing
+        ))
+        .accessibilityLabel("Attach media or file")
+        .accessibilityIdentifier("composer.attach")
+        .background(
+            SHAttachPopoverPresenter(
+                isPresented: $isPresented,
+                isClosing: $isClosing,
+                loader: SHRecentPhotosLoader.shared,
+                onTapRecentPhoto: onTapRecentPhoto,
+                onChoosePhotosAndVideos: onChoosePhotosAndVideos,
+                onChooseFiles: onChooseFiles
+            )
+        )
+    }
+}
+
+#if canImport(UIKit)
+/// Presents `SHAttachPopoverContainer` inside a native UIKit `UIPopoverPresentationController`
+/// with `permittedArrowDirections = []` so iOS 26 Liquid Glass renders all four corners with
+/// identical concentric radii while perched cleanly 8pt above the `+` button.
+private struct SHAttachPopoverPresenter: UIViewControllerRepresentable {
+    @Binding var isPresented: Bool
+    @Binding var isClosing: Bool
+    let loader: SHRecentPhotosLoader
+    let onTapRecentPhoto: (String) -> Void
+    let onChoosePhotosAndVideos: () -> Void
+    let onChooseFiles: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIViewController(context: Context) -> AnchorViewController {
+        let vc = AnchorViewController()
+        vc.view.backgroundColor = .clear
+        vc.view.isUserInteractionEnabled = false
+        return vc
+    }
+
+    func updateUIViewController(_ controller: AnchorViewController, context: Context) {
+        context.coordinator.parent = self
+        if isPresented {
+            context.coordinator.presentIfNeeded(from: controller)
+        } else {
+            context.coordinator.dismissIfNeeded(completion: nil)
+        }
+    }
+
+    static func dismantleUIViewController(_ controller: AnchorViewController, coordinator: Coordinator) {
+        coordinator.dismissImmediately()
+    }
+
+    final class AnchorViewController: UIViewController {}
+
+    @MainActor
+    final class Coordinator: NSObject, UIPopoverPresentationControllerDelegate {
+        var parent: SHAttachPopoverPresenter
+        weak var presentedHost: UIHostingController<SHAttachPopoverContainer>?
+        weak var anchorView: UIView?
+        private var isDismissingProgrammatically = false
+
+        init(parent: SHAttachPopoverPresenter) {
+            self.parent = parent
+        }
+
+        func presentIfNeeded(from anchor: AnchorViewController) {
+            guard presentedHost == nil, anchor.view.window != nil else { return }
+            guard anchor.presentedViewController == nil else { return }
+
+            let loader = parent.loader
+            let initialSize = SHAttachPopoverBody.preferredSize(
+                accessState: loader.accessState,
+                recentPhotoCount: loader.items.count
+            )
+
+            let container = SHAttachPopoverContainer(
+                loader: loader,
+                onPreferredSizeChange: { [weak self] newSize in
+                    self?.updatePopoverSize(newSize)
+                },
+                onTapRecentPhoto: { [weak self] assetId in
+                    guard let self else { return }
+                    let handler = self.parent.onTapRecentPhoto
+                    self.dismissIfNeeded(completion: nil)
+                    handler(assetId)
+                },
+                onChoosePhotosAndVideos: { [weak self] in
+                    guard let self else { return }
+                    let handler = self.parent.onChoosePhotosAndVideos
+                    self.dismissIfNeeded(completion: handler)
+                },
+                onChooseFiles: { [weak self] in
+                    guard let self else { return }
+                    let handler = self.parent.onChooseFiles
+                    self.dismissIfNeeded(completion: handler)
+                }
+            )
+
+            let host = UIHostingController(rootView: container)
+            host.overrideUserInterfaceStyle = .dark
+            host.view.backgroundColor = .clear
+            host.modalPresentationStyle = .popover
+            host.preferredContentSize = initialSize
+
+            if let pop = host.popoverPresentationController {
+                pop.delegate = self
+                pop.permittedArrowDirections = []
+                pop.sourceView = anchor.view
+                pop.sourceRect = SHAttachPopoverGeometry.sourceRect(
+                    anchorBounds: anchor.view.bounds,
+                    popoverSize: initialSize
+                )
+            }
+
+            self.presentedHost = host
+            self.anchorView = anchor.view
+            anchor.present(host, animated: true)
+        }
+
+        func updatePopoverSize(_ newSize: CGSize) {
+            guard let host = presentedHost, host.preferredContentSize != newSize else { return }
+            host.preferredContentSize = newSize
+            if let pop = host.popoverPresentationController, let sourceView = anchorView ?? pop.sourceView {
+                pop.sourceRect = SHAttachPopoverGeometry.sourceRect(
+                    anchorBounds: sourceView.bounds,
+                    popoverSize: newSize
+                )
+            }
+        }
+
+        func dismissIfNeeded(completion: (() -> Void)?) {
+            guard let host = presentedHost else {
+                completion?()
+                return
+            }
+            guard !isDismissingProgrammatically else { return }
+            isDismissingProgrammatically = true
+            parent.isClosing = true
+            host.dismiss(animated: true) { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.finishDismissal()
+                    completion?()
+                }
+            }
+        }
+
+        func dismissImmediately() {
+            presentedHost?.dismiss(animated: false)
+            presentedHost = nil
+            anchorView = nil
+            isDismissingProgrammatically = false
+        }
+
+        private func finishDismissal() {
+            presentedHost = nil
+            anchorView = nil
+            isDismissingProgrammatically = false
+            parent.isClosing = false
+            if parent.isPresented {
+                parent.isPresented = false
+            }
+        }
+
+        nonisolated func adaptivePresentationStyle(
+            for controller: UIPresentationController,
+            traitCollection: UITraitCollection
+        ) -> UIModalPresentationStyle {
+            .none
+        }
+
+        nonisolated func presentationControllerWillDismiss(_ presentationController: UIPresentationController) {
+            Task { @MainActor [weak self] in
+                self?.parent.isClosing = true
+            }
+        }
+
+        nonisolated func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+            Task { @MainActor [weak self] in
+                self?.finishDismissal()
+            }
+        }
+    }
+}
+#else
+private struct SHAttachPopoverPresenter: View {
+    @Binding var isPresented: Bool
+    @Binding var isClosing: Bool
+    let loader: SHRecentPhotosLoader
+    let onTapRecentPhoto: (String) -> Void
+    let onChoosePhotosAndVideos: () -> Void
+    let onChooseFiles: () -> Void
+    var body: some View { Color.clear }
+}
+#endif
+
 /// Observes `SHRecentPhotosLoader` inside the presented popover so async thumbnail decodes
 /// and newly granted Photo Library access update the open popover immediately.
 private struct SHAttachPopoverContainer: View {
     @ObservedObject var loader: SHRecentPhotosLoader
+    let onPreferredSizeChange: (CGSize) -> Void
     let onTapRecentPhoto: (String) -> Void
     let onChoosePhotosAndVideos: () -> Void
     let onChooseFiles: () -> Void
-    let onWillClose: () -> Void
-    let onDidClose: () -> Void
 
     var body: some View {
+        let size = SHAttachPopoverBody.preferredSize(
+            accessState: loader.accessState,
+            recentPhotoCount: loader.items.count
+        )
         SHAttachPopoverBody(
             recentPhotos: loader.items,
             photoAccessState: loader.accessState,
             onRequestPhotoAccess: { loader.requestAccessAndReload() },
             onTapRecentPhoto: onTapRecentPhoto,
             onChoosePhotosAndVideos: onChoosePhotosAndVideos,
-            onChooseFiles: onChooseFiles,
-            onWillClose: onWillClose,
-            onDidClose: onDidClose
+            onChooseFiles: onChooseFiles
         )
+        .environment(\.colorScheme, .dark)
+        .onChange(of: size) { _, newSize in
+            onPreferredSizeChange(newSize)
+        }
     }
 }
 
-/// Compact Liquid Glass attachment popover anchored above the composer `+` button.
+/// Compact Liquid Glass attachment popover perched directly above the composer `+` button.
 /// Displays the 3 most recent Photo Library images/screenshots on top for one-tap attachment,
 /// followed by "Photos & Videos" above "Files".
 struct SHAttachPopoverBody: View {
@@ -2810,15 +3073,34 @@ struct SHAttachPopoverBody: View {
     let onTapRecentPhoto: (String) -> Void
     let onChoosePhotosAndVideos: () -> Void
     let onChooseFiles: () -> Void
-    let onWillClose: () -> Void
-    let onDidClose: () -> Void
 
     static let popoverWidth: CGFloat = 244
     private static let tileSize: CGFloat = 72
     private static let tileGap: CGFloat = 6
-    private static let topOuterRadius: CGFloat = SHRadius.systemPopover - SHPopoverRowMetrics.sideInset
+    /// Concentric with iOS 26's ~30pt Liquid Glass popover corner (`30 - 8pt side/top inset`).
+    private static let topOuterRadius: CGFloat = 22
     private static let tileInnerRadius: CGFloat = 10
     private static let actionRowHeight: CGFloat = 44
+
+    nonisolated static func preferredSize(
+        accessState: SHRecentPhotosAccessState,
+        recentPhotoCount: Int
+    ) -> CGSize {
+        let showsPhotoStrip = accessState == .authorized && recentPhotoCount > 0
+        let showsAccessPrompt = accessState == .notDetermined
+        let topSectionHeight: CGFloat
+        if showsPhotoStrip {
+            // 8pt top + 72pt tiles + 8pt bottom + 1pt divider + 5pt gap
+            topSectionHeight = 8 + tileSize + 8 + 1 + 5
+        } else if showsAccessPrompt {
+            // 8pt top + 44pt row + 8pt bottom + 1pt divider + 5pt gap
+            topSectionHeight = 8 + actionRowHeight + 8 + 1 + 5
+        } else {
+            topSectionHeight = SHPopoverRowMetrics.bottomInset
+        }
+        let height = topSectionHeight + actionRowHeight * 2 + 2 + SHPopoverRowMetrics.bottomInset
+        return CGSize(width: popoverWidth, height: height)
+    }
 
     private var showsPhotoStrip: Bool {
         photoAccessState == .authorized && !recentPhotos.isEmpty
@@ -2833,18 +3115,7 @@ struct SHAttachPopoverBody: View {
     }
 
     private var totalHeight: CGFloat {
-        let topSectionHeight: CGFloat
-        if showsPhotoStrip {
-            // 8pt top + 72pt tiles + 8pt bottom + 1pt divider + 5pt gap
-            topSectionHeight = 8 + Self.tileSize + 8 + 1 + 5
-        } else if showsAccessPrompt {
-            // 8pt top + 44pt row + 8pt bottom + 1pt divider + 5pt gap
-            topSectionHeight = 8 + Self.actionRowHeight + 8 + 1 + 5
-        } else {
-            topSectionHeight = SHPopoverRowMetrics.bottomInset
-        }
-        // Two 44pt action rows with 2pt spacing + bottom inset
-        return topSectionHeight + Self.actionRowHeight * 2 + 2 + SHPopoverRowMetrics.bottomInset
+        Self.preferredSize(accessState: photoAccessState, recentPhotoCount: recentPhotos.count).height
     }
 
     var body: some View {
@@ -2976,13 +3247,6 @@ struct SHAttachPopoverBody: View {
         .clipped()
         .animation(.spring(response: 0.30, dampingFraction: 0.86), value: photoAccessState)
         .animation(.spring(response: 0.30, dampingFraction: 0.86), value: visiblePhotos.count)
-        .background(
-            SHPopoverLifecycleHook(
-                preferredSize: CGSize(width: Self.popoverWidth, height: totalHeight),
-                onWillDisappear: onWillClose,
-                onDidDisappear: onDidClose
-            )
-        )
     }
 
     private func actionRowLabel(title: String, systemImage: String) -> some View {

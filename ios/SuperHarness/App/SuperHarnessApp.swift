@@ -21,6 +21,7 @@ struct SuperHarnessApp: App {
                 .task {
                     PushNotificationCoordinator.shared.configure(store: store)
                     LiveActivityManager.shared.configure(store: store)
+                    SHRecentPhotosLoader.shared.refreshInBackgroundIfAuthorized()
                     await store.bootstrap()
                     store.syncAppIconBadge()
                     store.handleAppBecameActiveForLiveActivity()
@@ -42,6 +43,7 @@ struct SuperHarnessApp: App {
                     }
                     if newPhase == .active {
                         store.handleAppBecameActiveForLiveActivity()
+                        SHRecentPhotosLoader.shared.refreshInBackgroundIfAuthorized()
                     }
                     if newPhase == .background {
                         PushNotificationCoordinator.shared.scheduleBackgroundRefresh()
