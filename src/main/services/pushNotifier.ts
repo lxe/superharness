@@ -15,7 +15,7 @@ export interface RegisteredPushDevice {
   /**
    * Relay signing key (hex) derived from the token the phone registered with. Paired phones
    * each have their own token, so each needs its own key; legacy registrations omit it and
-   * use the key derived from settings.mobileApi.token.
+   * use the host-only legacyPushKeyHex derived during migration.
    */
   keyHex?: string;
   /** The paired device this registration belongs to (dropped when that device is revoked). */
@@ -110,7 +110,7 @@ export class PushNotifier {
   private devices = new Map<string, RegisteredPushDevice>();
   private lastSentByKey = new Map<string, number>();
 
-  constructor(private readonly getMobileToken: () => string) {
+  constructor(private readonly getLegacyPushKeyHex: () => string) {
     this.devicesFile = path.join(os.homedir(), '.config', 'super-harness', 'push-devices.json');
     this.loadDevices();
   }
@@ -181,11 +181,11 @@ export class PushNotifier {
     authToken?: string;
     pairedDeviceId?: string;
   }): RegisteredPushDevice | null {
-    const legacy = this.getMobileToken().trim();
-    const authToken = opts.authToken?.trim() || legacy;
-    if (!authToken) return null;
-    const derived = deriveRelayCredentials(authToken);
-    const rid = (opts.rid || derived.rid).trim();
+    const keyHex = opts.pairedDeviceId && opts.authToken
+      ? deriveRelayCredentials(opts.authToken).key.toString('hex')
+      : this.getLegacyPushKeyHex();
+    if (!keyHex) return null;
+    const rid = (opts.rid || sha256Hex(Buffer.from(keyHex, 'hex')).slice(0, 32)).trim();
     const relayUrl = (opts.relayUrl || DEFAULT_RELAY_URL).trim().replace(/\/+$/, '');
     const prevSame = this.devices.get(rid);
     const resolvedBadgeEnabled =
@@ -203,7 +203,7 @@ export class PushNotifier {
         ? { liveActivitiesEnabled: resolvedLiveActivitiesEnabled }
         : {}),
       updatedAt: Date.now(),
-      ...(authToken !== legacy ? { keyHex: derived.key.toString('hex') } : {}),
+      ...(opts.pairedDeviceId ? { keyHex } : {}),
       ...(opts.pairedDeviceId ? { pairedDeviceId: opts.pairedDeviceId } : {}),
     };
     // Replace any stale registrations for the same paired device so re-pairing never sends duplicate pushes
@@ -231,6 +231,18 @@ export class PushNotifier {
     if (changed) this.saveDevices();
   }
 
+  /** Forgets registrations signed with the legacy shared token's key (it was turned off). */
+  removeLegacyRegistrations(): void {
+    let changed = false;
+    for (const [rid, dev] of this.devices) {
+      if (!dev.keyHex) {
+        this.devices.delete(rid);
+        changed = true;
+      }
+    }
+    if (changed) this.saveDevices();
+  }
+
   getRegisteredDevices(): RegisteredPushDevice[] {
     return [...this.devices.values()].map(({ keyHex: _key, ...d }) => d);
   }
@@ -249,7 +261,7 @@ export class PushNotifier {
     payload: PushSendPayload,
     opts?: { bypassCooldown?: boolean }
   ): Promise<{ sent: number; held?: boolean; results: Array<{ rid: string; status: number; reason?: string }> }> {
-    const token = this.getMobileToken().trim();
+    const legacyKeyHex = this.getLegacyPushKeyHex();
     if (this.devices.size === 0) {
       return { sent: 0, results: [] };
     }
@@ -268,7 +280,7 @@ export class PushNotifier {
       this.lastSentByKey.set(dedupeKey, now);
     }
 
-    const legacyKey = token ? deriveRelayCredentials(token).key : null;
+    const legacyKey = legacyKeyHex ? Buffer.from(legacyKeyHex, 'hex') : null;
     const { badge: rawBadge, collapseId: explicitCollapseId, ...restPayload } = payload;
     const collapseId =
       explicitCollapseId ||
@@ -332,13 +344,13 @@ export class PushNotifier {
   async syncLiveActivity(
     payload: LiveActivityPushPayload
   ): Promise<{ sent: number; heldStart?: boolean; results: Array<{ rid: string; status: number; action?: string; reason?: string }> }> {
-    const token = this.getMobileToken().trim();
+    const legacyKeyHex = this.getLegacyPushKeyHex();
     if (this.devices.size === 0) {
       return { sent: 0, results: [] };
     }
     const isHolding = Boolean(this.holdCheck?.());
     const allowStart = payload.event === 'sync' && !isHolding;
-    const legacyKey = token ? deriveRelayCredentials(token).key : null;
+    const legacyKey = legacyKeyHex ? Buffer.from(legacyKeyHex, 'hex') : null;
     const wirePayload = {
       ...payload,
       allowStart,

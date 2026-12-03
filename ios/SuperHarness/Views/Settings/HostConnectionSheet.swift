@@ -255,7 +255,7 @@ public struct HostConnectionSheet: View {
                                 .foregroundStyle(SHColor.inkPrimary)
                                 .lineLimit(1)
                             if store.connectionMode != .demo {
-                                Text(transport.label)
+                                Text(transport == .lan ? "LAN · unencrypted" : transport.label)
                                     .font(.system(size: 10, weight: .semibold))
                                     .foregroundStyle(transportTint)
                                     .padding(.horizontal, 6)

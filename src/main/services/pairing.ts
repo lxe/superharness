@@ -22,6 +22,8 @@ export const PAIRING_MAX_WRONG_ATTEMPTS = 5;
 /** Per-address limit on POST /api/pair, independent of the code's own attempt counter. */
 export const PAIRING_RATE_LIMIT = { windowMs: 60_000, max: 10 };
 const LAST_SEEN_THROTTLE_MS = 2 * 60 * 1000;
+/** lastSeenWritten key for the legacy token (device ids are hex, so this can't collide). */
+const LEGACY_KEY = '<legacy>';
 
 interface StoreLike {
   getState(): SuperHarnessState;
@@ -70,7 +72,16 @@ export interface PairingServiceOptions {
   onEvent?: (ev: PairingEvent) => void;
   /** Called after a device is revoked, so open connections and push keys can be dropped. */
   onRevoke?: (deviceId: string) => void;
+  /** Called after the legacy shared token is retired, so its push registrations can be dropped. */
+  onLegacyTokenRetired?: () => void;
 }
+
+/** The 401 body a phone gets when it still sends the retired shared token. */
+export const LEGACY_TOKEN_RETIRED = {
+  error: 'legacy_token_retired',
+  message:
+    'This desktop no longer accepts the shared phone token. Pair this phone again: open Settings → Mobile on the desktop and scan the pairing code.',
+} as const;
 
 export class PairingService {
   private active: (PairingCode & { wrongAttempts: number }) | null = null;
@@ -115,7 +126,6 @@ export class PairingService {
         enabled: cur?.enabled ?? false,
         bindHost: cur?.bindHost ?? '0.0.0.0',
         port: cur?.port ?? 47890,
-        token: cur?.token ?? '',
         ...cur,
         ...patch,
       },
@@ -243,13 +253,22 @@ export class PairingService {
    */
   authenticate(
     bearer: string,
-    legacyToken: string | undefined,
     transport?: MobileTransport
   ): AuthResult | null {
     if (!bearer) return null;
-    if (legacyToken && safeEqual(bearer, legacyToken)) return { kind: 'legacy' };
+    const mobile = this.mobile();
     const hash = hashToken(bearer);
-    const devices = this.mobile()?.pairedDevices ?? [];
+    const verifier = mobile?.legacyTokenHash ?? (mobile?.token ? hashToken(mobile.token) : undefined);
+    if (!mobile?.retiredLegacyTokenHash && verifier && safeEqual(hash, verifier)) {
+      const t = this.now();
+      const last = this.lastSeenWritten.get(LEGACY_KEY) ?? this.mobile()?.legacyTokenLastUsedAt ?? 0;
+      if (t - last >= LAST_SEEN_THROTTLE_MS) {
+        this.lastSeenWritten.set(LEGACY_KEY, t);
+        this.updateMobile({ legacyTokenLastUsedAt: t });
+      }
+      return { kind: 'legacy' };
+    }
+    const devices = mobile?.pairedDevices ?? [];
     const device = devices.find((d) => safeEqual(d.tokenHash, hash));
     if (!device) return null;
     const t = this.now();
@@ -266,6 +285,32 @@ export class PairingService {
       });
     }
     return { kind: 'device', deviceId: device.id };
+  }
+
+  /** Whether `bearer` is the shared token that was turned off (so the 401 can say what to do). */
+  isRetiredLegacyToken(bearer: string): boolean {
+    const retired = this.mobile()?.retiredLegacyTokenHash;
+    return Boolean(bearer && retired && safeEqual(hashToken(bearer), retired));
+  }
+
+  /**
+   * Turns the legacy shared token off for good. Paired phones keep their own tokens; phones that
+   * still use the shared token get LEGACY_TOKEN_RETIRED and must pair again.
+   */
+  retireLegacyToken(): boolean {
+    const mobile = this.mobile();
+    const verifier = mobile?.legacyTokenHash ?? (mobile?.token ? hashToken(mobile.token) : undefined);
+    if (!verifier || mobile?.retiredLegacyTokenHash) return false;
+    this.updateMobile({
+      token: undefined,
+      legacyTokenHash: undefined,
+      legacyPushKeyHex: undefined,
+      retiredLegacyTokenHash: verifier,
+      legacyTokenLastUsedAt: undefined,
+    });
+    this.lastSeenWritten.delete(LEGACY_KEY);
+    this.opts.onLegacyTokenRetired?.();
+    return true;
   }
 
   revoke(deviceId: string): boolean {

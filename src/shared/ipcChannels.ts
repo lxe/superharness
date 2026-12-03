@@ -67,6 +67,7 @@ export const INVOKE_CHANNELS: { readonly [K in InvokeMethod]: { channel: string;
   openPairing: { channel: 'sh:pairing-open', web: true },
   closePairing: { channel: 'sh:pairing-close', web: true },
   revokePairedDevice: { channel: 'sh:revoke-device', web: true },
+  retireLegacyMobileToken: { channel: 'sh:retire-legacy-mobile-token', web: true },
   checkHarnessUpdates: { channel: 'sh:harness-updates-check', web: true },
   startHarnessUpdate: { channel: 'sh:harness-update-start', web: true },
   cancelHarnessUpdate: { channel: 'sh:harness-update-cancel', web: true },

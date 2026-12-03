@@ -48,8 +48,19 @@ targets:
         UIUserInterfaceStyle: Dark
         UILaunchScreen:
           UIColorName: LaunchBackground
+        # Plain HTTP only to the desktop: IP addresses, .local and bare names (LAN, Tailscale IPs,
+        # the Tailcat loopback proxy), and Tailscale MagicDNS names under ts.net. Everything else,
+        # such as the push relay, must use HTTPS.
         NSAppTransportSecurity:
-          NSAllowsArbitraryLoads: true
+          NSAllowsLocalNetworking: true
+          NSExceptionDomains:
+            "100.64.0.0/10":
+              NSExceptionAllowsInsecureHTTPLoads: true
+            "fd7a:115c:a1e0::/48":
+              NSExceptionAllowsInsecureHTTPLoads: true
+            ts.net:
+              NSIncludesSubdomains: true
+              NSExceptionAllowsInsecureHTTPLoads: true
         NSLocalNetworkUsageDescription: "Superharness finds and connects to your desktop over your local network or Tailscale."
         NSBonjourServices:
           - _superharness._tcp
