@@ -26,7 +26,7 @@ import { HarnessRegistry } from './adapters/registry';
 import { resolveMasterHarness } from '../shared/harnessAvailability';
 import { getDictationReadiness } from '../shared/dictationReadiness';
 import { createProjectDirectory, HarnessCatalogService } from './services/catalogService';
-import { ControlServer } from './services/controlServer';
+import { ControlServer, redactStateForClients } from './services/controlServer';
 import { LiveModelApplier } from './services/liveModelApplier';
 import { checkDictationServer, transcribeAudio } from './services/dictation';
 import { LocalDictationService } from './services/localDictation';
@@ -1281,7 +1281,7 @@ const masterEngine = new MasterEngine(
 masterEngineRef = masterEngine;
 
 store.subscribe((state) => {
-  broadcastToRenderer('sh:state-changed', state);
+  broadcastToRenderer('sh:state-changed', redactStateForClients(state));
   controlServer.broadcastEvent('state', state);
   schedulePolling(state.settings.pollIntervalMs);
   syncPushToTalk();
@@ -1419,7 +1419,7 @@ function registerIpcHandlers(): void {
     return {
       harnesses,
       sessions,
-      state: store.getState(),
+      state: redactStateForClients(store.getState()),
       controlPort: controlServer.port,
     };
   });
@@ -1636,7 +1636,7 @@ function registerIpcHandlers(): void {
       }
     }
     void refreshAndBroadcast();
-    return next;
+    return redactStateForClients(next);
   });
 
   handle(
@@ -1681,7 +1681,7 @@ function registerIpcHandlers(): void {
       void localDictation.stop();
     }
     void refreshAndBroadcast();
-    return next;
+    return redactStateForClients(next);
   });
 
   handle('sh:refresh-summaries', async () => sessionSummarizer.refresh({ force: true }));
@@ -1689,7 +1689,9 @@ function registerIpcHandlers(): void {
   handle('sh:reset-summary-stats', async () => sessionSummarizer.resetUsageStats());
 
   handle('sh:dictation-status', async (_ev, draft?: DictationSettings) => {
-    const raw = draft ?? store.getState().settings.dictation;
+    // The renderer never holds the saved API key, so a draft without one tests with it.
+    const saved = store.getState().settings.dictation;
+    const raw = draft ? { ...draft, apiKey: draft.apiKey || saved?.apiKey } : saved;
     return checkDictationServer(
       localDictation.resolveEffectiveSettings(raw),
       4000,
@@ -1768,7 +1770,7 @@ function registerIpcHandlers(): void {
   handle('sh:revoke-device', async (_ev, deviceId: string) => pairingService.revoke(deviceId));
 
   handle('sh:clear-master', async () => {
-    return store.clearMasterMessages();
+    return redactStateForClients(store.clearMasterMessages());
   });
 
   handle('sh:pick-directory', async () => {

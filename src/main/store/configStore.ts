@@ -220,6 +220,7 @@ export class ConfigStore {
         : [];
       patch = { ...patch, pinnedOrder: ids };
     }
+    const { hasApiKey: _hasApiKey, ...dictationPatch } = patch.dictation ?? { baseUrl: '' };
     this.state.settings = {
       ...this.state.settings,
       ...patch,
@@ -245,8 +246,10 @@ export class ConfigStore {
       },
       // Partial patches merge; an empty baseUrl means "not configured" (kept, so the one-time
       // YapYap prefill doesn't come back).
+      // Clients never see the API key (only `hasApiKey`), so a patch without one keeps it and
+      // `apiKey: ''` clears it.
       dictation: patch.dictation
-        ? { ...(this.state.settings.dictation ?? { baseUrl: '' }), ...patch.dictation }
+        ? { ...(this.state.settings.dictation ?? { baseUrl: '' }), ...dictationPatch }
         : this.state.settings.dictation,
     };
     this.save();

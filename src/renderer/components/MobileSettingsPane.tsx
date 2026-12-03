@@ -68,7 +68,6 @@ export const MobileSettingsPane: React.FC<Props> = ({ settings, onUpdateSettings
     enabled: false,
     bindHost: '0.0.0.0',
     port: 47890,
-    token: '',
   };
   const updateMobile = (patch: Partial<MobileApiSettings>) => {
     const { pairedDevices: _pd, hostId: _hid, ...editableMobile } = mobile;

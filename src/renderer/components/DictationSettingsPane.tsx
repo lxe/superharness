@@ -363,9 +363,10 @@ export const DictationSettingsPane: React.FC<Props> = ({
   const saved: DictationSettings = settings.dictation ?? { baseUrl: '' };
   const mode: DictationMode = saved.mode ?? (saved.baseUrl?.trim() ? 'external' : 'local');
 
+  // The saved API key never reaches the renderer (only `hasApiKey`); the field holds a new key.
   const [draft, setDraft] = useState({
     baseUrl: saved.baseUrl ?? '',
-    apiKey: saved.apiKey ?? '',
+    apiKey: '',
     model: saved.model ?? '',
     language: saved.language ?? '',
   });
@@ -407,11 +408,11 @@ export const DictationSettingsPane: React.FC<Props> = ({
   useEffect(() => {
     setDraft({
       baseUrl: saved.baseUrl ?? '',
-      apiKey: saved.apiKey ?? '',
+      apiKey: '',
       model: saved.model ?? '',
       language: saved.language ?? '',
     });
-  }, [saved.baseUrl, saved.apiKey, saved.model, saved.language]);
+  }, [saved.baseUrl, saved.hasApiKey, saved.model, saved.language]);
 
   // Fetch local hardware/model/server state & subscribe to live updates.
   useEffect(() => {
@@ -438,6 +439,12 @@ export const DictationSettingsPane: React.FC<Props> = ({
     const value = draft[key].trim();
     if ((saved[key] ?? '') === value) return;
     onUpdateSettings({ dictation: { ...saved, [key]: value } });
+    if (key === 'apiKey') setDraft((d) => ({ ...d, apiKey: '' }));
+    setTest({ kind: 'idle' });
+  };
+
+  const clearApiKey = () => {
+    onUpdateSettings({ dictation: { ...saved, apiKey: '' } });
     setTest({ kind: 'idle' });
   };
 
@@ -709,7 +716,7 @@ export const DictationSettingsPane: React.FC<Props> = ({
                   mono
                   className="w-60"
                   type={showKey ? 'text' : 'password'}
-                  placeholder="Optional"
+                  placeholder={saved.hasApiKey ? 'Key saved' : 'Optional'}
                   autoComplete="off"
                   spellCheck={false}
                   {...field('apiKey')}
@@ -717,6 +724,11 @@ export const DictationSettingsPane: React.FC<Props> = ({
                 <IconButton label={showKey ? 'Hide API key' : 'Show API key'} onClick={() => setShowKey((v) => !v)}>
                   {showKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
                 </IconButton>
+                {saved.hasApiKey && (
+                  <IconButton label="Remove saved API key" onClick={clearApiKey}>
+                    <X className="w-3.5 h-3.5" />
+                  </IconButton>
+                )}
               </div>
             }
           />

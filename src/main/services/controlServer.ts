@@ -345,8 +345,9 @@ interface BufferedEvent {
 const SESSION_SCOPED_EVENTS = new Set(['transcript', 'transcript_updated']);
 
 /**
- * The state sent to phones and MCP clients: settings minus secrets (the legacy mobile token,
- * the dictation API key). The desktop renderer gets the full state over IPC instead.
+ * The state sent to every client (the desktop renderer, web mode, phones, MCP): settings minus
+ * secrets (the legacy mobile token, paired-device token hashes, the dictation API key). The
+ * dictation key shows up as `hasApiKey`; settings screens replace or clear it, never read it.
  */
 export function redactStateForClients<T extends { settings?: SuperHarnessSettings }>(state: T): T {
   if (!state || typeof state !== 'object' || !state.settings) return state;
@@ -361,7 +362,7 @@ export function redactStateForClients<T extends { settings?: SuperHarnessSetting
     } as typeof settings.mobileApi;
   }
   if (settings.dictation) {
-    const { apiKey, ...dictRest } = settings.dictation;
+    const { apiKey, hasApiKey: _stale, ...dictRest } = settings.dictation;
     settings.dictation = { ...dictRest, ...(apiKey ? { hasApiKey: true } : {}) } as typeof settings.dictation;
   }
   return { ...state, settings };
