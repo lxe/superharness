@@ -569,6 +569,7 @@ const pairingService = new PairingService(store, {
     controlServer.dropDeviceConnections(deviceId);
     pushNotifier.removePairedDevice(deviceId);
   },
+  onLegacyTokenRetired: () => pushNotifier.removeLegacyRegistrations(),
 });
 
 const liveActivitySync = new LiveActivitySyncService({
@@ -1766,6 +1767,7 @@ function registerIpcHandlers(): void {
   );
   handle('sh:pairing-close', async () => pairingService.close('cancelled'));
   handle('sh:revoke-device', async (_ev, deviceId: string) => pairingService.revoke(deviceId));
+  handle('sh:retire-legacy-mobile-token', async () => pairingService.retireLegacyToken());
 
   handle('sh:clear-master', async () => {
     return store.clearMasterMessages();

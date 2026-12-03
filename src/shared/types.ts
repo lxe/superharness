@@ -516,8 +516,18 @@ export interface MobileApiSettings {
   enabled: boolean;
   bindHost: string;
   port: number;
-  /** Legacy shared Bearer token (phones set up before pairing). Still accepted on every route. */
+  /**
+   * Legacy shared Bearer token (phones set up before pairing), accepted on every route until it
+   * is turned off. Empty once retired.
+   */
   token: string;
+  /**
+   * sha256 of the legacy token after it was turned off in Settings → Mobile. Its presence means
+   * the shared token is retired for good; a phone still sending it gets pairing guidance.
+   */
+  retiredLegacyTokenHash?: string;
+  /** When a phone last authenticated with the legacy token (updated at most every two minutes). */
+  legacyTokenLastUsedAt?: number;
   /** Stable random id for this desktop, carried in the pairing QR code and Bonjour TXT record. */
   hostId?: string;
   /** Phones paired with a one-time code; each has its own token, stored only as a hash. */
@@ -1125,6 +1135,8 @@ export interface SuperHarnessApi {
   openPairing: () => Promise<PairingSession | { error: string }>;
   closePairing: () => Promise<void>;
   revokePairedDevice: (deviceId: string) => Promise<boolean>;
+  /** Turns off the legacy shared phone token for good (Settings → Mobile). */
+  retireLegacyMobileToken: () => Promise<boolean>;
   onPairingEvent: (cb: (ev: PairingEvent) => void) => () => void;
   /** Checks every harness for a newer version now (normally every few hours). */
   checkHarnessUpdates: () => Promise<HarnessDetection[]>;

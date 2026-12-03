@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { ORCHESTRATOR_MEMORY_PATH, readOrchestratorMemory, writeOrchestratorMemory } from './orchestratorMemory';
 import { DictationError, audioExtensionFor, checkDictationServer, transcribeAudio } from './dictation';
-import type { AuthResult, PairingService } from './pairing';
+import { LEGACY_TOKEN_RETIRED, type AuthResult, type PairingService } from './pairing';
 import type net from 'node:net';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -990,7 +990,10 @@ export class ControlServer {
       const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
       const authResult = bearer ? authenticate(bearer, requestTransport) : null;
       if (!authResult) {
-        sendJson({ error: 'Unauthorized' }, 401);
+        sendJson(
+          opts.mobile && pairing?.isRetiredLegacyToken(bearer) ? LEGACY_TOKEN_RETIRED : { error: 'Unauthorized' },
+          401
+        );
         return;
       }
       if (authResult.kind === 'device') this.trackDeviceSocket(authResult.deviceId, req.socket);

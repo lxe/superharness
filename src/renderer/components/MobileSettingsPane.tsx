@@ -26,7 +26,7 @@ type PairingPanel =
 const ADDRESS_LABEL: Record<MobileAddress['kind'], string> = {
   'tailscale-dns': 'Tailscale name',
   'tailscale-ip': 'Tailscale IP',
-  lan: 'Local network',
+  lan: 'Local network · unencrypted',
   tailcat: 'Tailcat',
 };
 
@@ -38,7 +38,7 @@ function transportBadgeMeta(transport: MobileTransport): {
     case 'tailscale':
       return { label: 'Tailscale', tone: 'accent' };
     case 'lan':
-      return { label: 'LAN', tone: 'neutral' };
+      return { label: 'LAN · unencrypted', tone: 'neutral' };
     case 'tailcat':
     default:
       return { label: 'Tailcat', tone: 'success' };
@@ -71,7 +71,13 @@ export const MobileSettingsPane: React.FC<Props> = ({ settings, onUpdateSettings
     token: '',
   };
   const updateMobile = (patch: Partial<MobileApiSettings>) => {
-    const { pairedDevices: _pd, hostId: _hid, ...editableMobile } = mobile;
+    const {
+      pairedDevices: _pd,
+      hostId: _hid,
+      retiredLegacyTokenHash: _retired,
+      legacyTokenLastUsedAt: _legacyUsed,
+      ...editableMobile
+    } = mobile;
     onUpdateSettings({ mobileApi: { ...editableMobile, ...patch } });
   };
 
@@ -82,6 +88,7 @@ export const MobileSettingsPane: React.FC<Props> = ({ settings, onUpdateSettings
   const [now, setNow] = useState(() => Date.now());
   const [copied, setCopied] = useState<string | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<{ id: string; name: string } | null>(null);
+  const [confirmRetire, setConfirmRetire] = useState(false);
   const panelRef = useRef(panel);
   const pairAreaRef = useRef<HTMLDivElement | null>(null);
   panelRef.current = panel;
@@ -380,10 +387,34 @@ export const MobileSettingsPane: React.FC<Props> = ({ settings, onUpdateSettings
         )}
       </SettingsGroup>
 
+      <SettingsGroup title="Shared phone token">
+        {mobile.retiredLegacyTokenHash ? (
+          <SettingsRow
+            label="Off"
+            description="Phones connect only with their own paired token. A phone still using the shared token is told to pair again."
+            control={null}
+          />
+        ) : (
+          <SettingsRow
+            label="Accepted"
+            description={`Phones set up before pairing share one token that can’t be revoked per phone. ${
+              mobile.legacyTokenLastUsedAt
+                ? `Last used ${formatRelativeTime(mobile.legacyTokenLastUsedAt) === 'now' ? 'just now' : `${formatRelativeTime(mobile.legacyTokenLastUsedAt)} ago`}.`
+                : 'No phone has used it recently.'
+            } Turn it off once every phone is listed under Paired devices.`}
+            control={
+              <Button size="xs" variant="danger" onClick={() => setConfirmRetire(true)}>
+                Turn off
+              </Button>
+            }
+          />
+        )}
+      </SettingsGroup>
+
       {mobile.enabled && (
         <SettingsGroup
           title="Network"
-          description="Pairing works when your phone and this desktop are on the same network. Tailscale on both works best: it connects from anywhere and is encrypted."
+          description="Tailscale and Tailcat connections are encrypted. Local network connections use plain HTTP, so other devices on the same Wi‑Fi can read the traffic; use Tailscale on both devices when you can."
         >
           {info && info.addresses.length === 0 && (
             <div className="py-4 text-caption text-ink-muted">No network addresses found.</div>
@@ -442,6 +473,35 @@ export const MobileSettingsPane: React.FC<Props> = ({ settings, onUpdateSettings
             }
           />
         </SettingsGroup>
+      )}
+
+      {confirmRetire && (
+        <Modal
+          onClose={() => setConfirmRetire(false)}
+          title="Turn off the shared phone token?"
+          width="sm"
+          footer={
+            <>
+              <Button variant="ghost" onClick={() => setConfirmRetire(false)}>
+                Cancel
+              </Button>
+              <Button
+                variant="danger"
+                onClick={() => {
+                  void window.superHarness.retireLegacyMobileToken();
+                  setConfirmRetire(false);
+                }}
+              >
+                Turn off
+              </Button>
+            </>
+          }
+        >
+          <p className="text-body text-ink-secondary">
+            Paired phones keep working. A phone that still uses the shared token is disconnected and asked
+            to pair again. This can’t be undone.
+          </p>
+        </Modal>
       )}
 
       {revokeTarget && (

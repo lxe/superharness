@@ -231,6 +231,18 @@ export class PushNotifier {
     if (changed) this.saveDevices();
   }
 
+  /** Forgets registrations signed with the legacy shared token's key (it was turned off). */
+  removeLegacyRegistrations(): void {
+    let changed = false;
+    for (const [rid, dev] of this.devices) {
+      if (!dev.keyHex) {
+        this.devices.delete(rid);
+        changed = true;
+      }
+    }
+    if (changed) this.saveDevices();
+  }
+
   getRegisteredDevices(): RegisteredPushDevice[] {
     return [...this.devices.values()].map(({ keyHex: _key, ...d }) => d);
   }

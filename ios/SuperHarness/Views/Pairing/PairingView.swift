@@ -44,7 +44,7 @@ public struct PairingView: View {
                 nearbySection
                 manualButton
 
-                Text("Connects automatically over Tailscale when on the same tailnet, or Tailcat encrypted tunnel from anywhere.")
+                Text("Connects automatically over Tailscale when on the same tailnet, or Tailcat encrypted tunnel from anywhere. Tailscale and Tailcat are encrypted; a same-Wi‑Fi (LAN) connection is not.")
                     .font(SHTypography.caption)
                     .foregroundStyle(SHColor.inkMuted)
                     .multilineTextAlignment(.center)
