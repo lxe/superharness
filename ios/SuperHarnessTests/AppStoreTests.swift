@@ -2755,6 +2755,12 @@ final class AppStoreTests: XCTestCase {
 
         // Only Claude should prompt for terminal sign-in.
         XCTAssertEqual(store.harnessesNeedingLogin.map(\.id), [.claude])
+        // Draft tiles show ready harnesses first, followed by enabled installed startable
+        // harnesses needing desktop sign-in (rendered disabled), while hiding disabled/uninstalled ones.
+        XCTAssertEqual(store.draftDisplayHarnesses, [.codex, .claudeTmux])
+        XCTAssertNil(store.signInRequiredDetection(for: .codex))
+        XCTAssertEqual(store.signInRequiredDetection(for: .claude)?.id, .claude)
+        XCTAssertNil(store.signInRequiredDetection(for: .muse))
 
         // Opening New Chat with a disabled/logged-out preference falls back to Codex.
         store.newThreadConfig.harness = .claudeTmux

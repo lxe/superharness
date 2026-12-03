@@ -425,7 +425,8 @@ public struct HostConnectionSheet: View {
                             detail: {
                                 guard let detection else { return nil }
                                 if store.isHarnessEnabled(group), detection.installed, detection.auth?.loggedIn == false {
-                                    return "Not signed in · open terminal to sign in"
+                                    let host = store.pairedHostName.isEmpty ? "desktop" : store.pairedHostName
+                                    return "Sign in required on \(host)"
                                 }
                                 return "\(detection.activeSessionCount) active · \(detection.totalSessionCount) total"
                             }()
@@ -435,27 +436,6 @@ public struct HostConnectionSheet: View {
                 .tint(SHColor.toggleOn)
                 .modifier(RowPadding())
                 .accessibilityIdentifier("settings.harness.\(group.rawValue)")
-                if store.isHarnessEnabled(group), detection?.installed == true, detection?.auth?.loggedIn == false {
-                    Button {
-                        Task { await store.controlHarness(group, action: .openLoginTerminal) }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "terminal")
-                                .font(.system(size: 12, weight: .semibold))
-                            Text("Open Terminal to Sign In")
-                                .font(SHTypography.caption.weight(.semibold))
-                        }
-                        .foregroundStyle(SHColor.inkPrimary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(SHColor.surfaceRaised)
-                        .clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.leading, Self.labelInset)
-                    .padding(.trailing, Self.rowInset)
-                    .padding(.bottom, 12)
-                }
                 // The harness's update, if it has one: version change, Update button, progress.
                 if HarnessUpdateRow.content(info: detection?.update, job: store.harnessUpdateJobs[group]) != .none {
                     HarnessUpdateRow(store: store, group: group)

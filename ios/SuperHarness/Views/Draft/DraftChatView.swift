@@ -27,8 +27,15 @@ public struct DraftChatView: View {
 
     @State private var isStarting: Bool = false
     @State private var didApplyInitialHarness: Bool = false
-    @State private var openingLoginFor: HarnessGroup? = nil
-    @State private var loginLaunchMessage: String? = nil
+    @State private var signInToast: SignInToast? = nil
+    @State private var toastDismissTask: Task<Void, Never>? = nil
+
+    private struct SignInToast: Equatable, Identifiable {
+        let id = UUID()
+        let harness: HarnessGroup
+        let title: String
+        let detail: String
+    }
 
     public init(
         store: AppStore,
@@ -58,6 +65,10 @@ public struct DraftChatView: View {
 
     private var pickableHarnesses: [StartHarnessKind] {
         store.pickableStartHarnesses
+    }
+
+    private var displayHarnesses: [StartHarnessKind] {
+        store.draftDisplayHarnesses
     }
 
     private var hasStartableHarness: Bool {
@@ -118,12 +129,11 @@ public struct DraftChatView: View {
                     Spacer(minLength: SHSpacing.lg)
                     hero
                     Spacer(minLength: SHSpacing.lg)
-                    if hasStartableHarness {
+                    if !displayHarnesses.isEmpty {
                         harnessGrid
-                        optionsCard
                     }
-                    if !store.harnessesNeedingLogin.isEmpty {
-                        needsLoginCard
+                    if hasStartableHarness {
+                        optionsCard
                     }
                 }
                 .padding(.horizontal, SHSpacing.lg)
@@ -134,6 +144,15 @@ public struct DraftChatView: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .background { SHColor.surfaceCanvas.ignoresSafeArea(.all) }
+        .overlay(alignment: .top) {
+            if let toast = signInToast {
+                signInToastBanner(toast)
+                    .padding(.horizontal, SHSpacing.lg)
+                    .padding(.top, SHSpacing.sm)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.34, dampingFraction: 0.86), value: signInToast)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if hasStartableHarness {
                 VStack(spacing: SHSpacing.sm) {
@@ -265,6 +284,10 @@ public struct DraftChatView: View {
         .onChange(of: store.catalog) { _, _ in
             syncSetupForCurrentHarness()
         }
+        .onDisappear {
+            toastDismissTask?.cancel()
+            toastDismissTask = nil
+        }
     }
 
     // MARK: - Harness Picker (on the page)
@@ -332,118 +355,160 @@ public struct DraftChatView: View {
         }
     }
 
-    /// The available, enabled, signed-in harnesses as raised cards, two to a row. An odd one out takes a full row.
+    /// Enabled, installed, startable harnesses tiled in a uniform two-column grid.
+    /// Harnesses that require sign-in on the desktop render disabled in the same grid;
+    /// tapping one shows an unobtrusive toast rather than selecting it.
     private var harnessGrid: some View {
-        let kinds = pickableHarnesses
-        let rows = stride(from: 0, to: kinds.count, by: 2).map { Array(kinds[$0..<min($0 + 2, kinds.count)]) }
-        return VStack(spacing: 10) {
-            ForEach(rows, id: \.self) { row in
-                HStack(spacing: 10) {
-                    ForEach(row) { kind in
-                        harnessCard(kind)
-                    }
-                }
+        let kinds = displayHarnesses
+        let columnCount = kinds.count <= 1 ? 1 : 2
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 10), count: columnCount)
+        return LazyVGrid(columns: columns, spacing: 10) {
+            ForEach(kinds) { kind in
+                harnessCard(kind, signInRequired: store.signInRequiredDetection(for: kind.harnessGroup))
             }
         }
     }
 
-    private var needsLoginCard: some View {
-        let hostName = store.pairedHostName.isEmpty ? "desktop" : store.pairedHostName
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                Image(systemName: "terminal")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Color.orange.opacity(0.9))
-                Text("Sign in required on \(hostName)")
-                    .font(SHTypography.caption.weight(.semibold))
-                    .foregroundStyle(SHColor.inkPrimary)
-            }
-            ForEach(store.harnessesNeedingLogin) { detection in
-                let cmd = detection.auth?.loginCommand ?? detection.id.rawValue
-                let isOpening = openingLoginFor == detection.id
-                HStack(spacing: 10) {
-                    HarnessLogoView(group: detection.id, size: 17)
-                        .frame(width: 20, height: 20)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(detection.id.title)
-                            .font(SHTypography.label.weight(.semibold))
-                            .foregroundStyle(SHColor.inkPrimary)
-                        Text("Run `\(cmd)` in terminal to sign in")
-                            .font(SHTypography.micro)
-                            .foregroundStyle(SHColor.inkMuted)
-                    }
-                    Spacer(minLength: 6)
-                    Button {
-                        Task {
-                            openingLoginFor = detection.id
-                            await store.controlHarness(detection.id, action: .openLoginTerminal)
-                            openingLoginFor = nil
-                            loginLaunchMessage = "Opened terminal on \(hostName) for \(detection.id.title)."
-                        }
-                    } label: {
-                        Text(isOpening ? "Opening…" : "Open Terminal")
-                            .font(SHTypography.micro.weight(.semibold))
-                            .foregroundStyle(SHColor.inkPrimary)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .background(SHColor.surfaceRaised)
-                            .clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isOpening)
-                }
-            }
-            if let msg = loginLaunchMessage {
-                Text(msg)
-                    .font(SHTypography.micro)
-                    .foregroundStyle(SHColor.inkSecondary)
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .shRaisedSurface(SHColor.surfaceSubtle, cornerRadius: SHRadius.lg, elevation: .tile)
-        .accessibilityIdentifier("draft.needsLogin")
-    }
+    private func harnessCard(_ kind: StartHarnessKind, signInRequired: HarnessDetection?) -> some View {
+        let needsSignIn = signInRequired != nil
+        let isSelected = !needsSignIn && selectedHarness == kind
+        let title = Self.cardTitle(kind)
+        let caption = needsSignIn ? "Sign in on desktop" : Self.cardCaption(kind)
+        let shape = RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous)
 
-    private func harnessCard(_ kind: StartHarnessKind) -> some View {
-        let isSelected = selectedHarness == kind
         return Button {
-            #if canImport(UIKit)
-            UISelectionFeedbackGenerator().selectionChanged()
-            #endif
-            withAnimation(.easeInOut(duration: 0.18)) {
-                selectHarness(kind)
+            if let detection = signInRequired {
+                #if canImport(UIKit)
+                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                #endif
+                showSignInToast(for: kind, detection: detection)
+            } else {
+                #if canImport(UIKit)
+                UISelectionFeedbackGenerator().selectionChanged()
+                #endif
+                dismissSignInToast()
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    selectHarness(kind)
+                }
             }
         } label: {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 8) {
                     HarnessLogoView(harness: kind.kind, size: 17)
                         .frame(width: 18, height: 18)
-                    Text(Self.cardTitle(kind))
+                        .saturation(needsSignIn ? 0.25 : 1)
+                        .opacity(needsSignIn ? 0.48 : 1)
+                    Text(title)
                         .font(SHTypography.label.weight(.semibold))
-                        .foregroundStyle(isSelected ? SHColor.inkPrimary : SHColor.inkSecondary)
+                        .foregroundStyle(
+                            needsSignIn
+                                ? SHColor.inkMuted.opacity(0.72)
+                                : (isSelected ? SHColor.inkPrimary : SHColor.inkSecondary)
+                        )
                         .lineLimit(1)
+                    if needsSignIn {
+                        Spacer(minLength: 4)
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(SHColor.inkFaint)
+                    }
                 }
-                Text(Self.cardCaption(kind))
+                Text(caption)
                     .font(SHTypography.micro)
-                    .foregroundStyle(isSelected ? SHColor.inkMuted : SHColor.inkFaint)
+                    .foregroundStyle(
+                        needsSignIn
+                            ? SHColor.inkFaint.opacity(0.85)
+                            : (isSelected ? SHColor.inkMuted : SHColor.inkFaint)
+                    )
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 13)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .shRaisedSurface(
-                isSelected ? SHColor.surfaceBubble : SHColor.surfaceSubtle,
-                cornerRadius: SHRadius.lg,
-                elevation: isSelected ? .card : .tile
-            )
-            .contentShape(RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous))
+            .modifier(HarnessTileSurfaceModifier(needsSignIn: needsSignIn, isSelected: isSelected))
+            .contentShape(shape)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(Self.cardTitle(kind)), \(Self.cardCaption(kind))")
+        .accessibilityLabel(needsSignIn ? "\(title), sign in required on desktop" : "\(title), \(caption)")
+        .accessibilityHint(needsSignIn ? "Double tap for desktop sign-in details" : "")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .accessibilityIdentifier("draft.harness.\(kind.rawValue)")
+        .accessibilityIdentifier(needsSignIn ? "draft.harness.\(kind.rawValue).disabled" : "draft.harness.\(kind.rawValue)")
+    }
+
+    private func showSignInToast(for kind: StartHarnessKind, detection: HarnessDetection) {
+        let hostName = store.pairedHostName.isEmpty ? "your desktop" : store.pairedHostName
+        let cmd = detection.auth?.loginCommand ?? detection.id.rawValue
+        let title = "Sign in to \(Self.cardTitle(kind)) on \(hostName)"
+        let detail = "Sign-in is required on desktop. Run \(cmd) in terminal."
+        toastDismissTask?.cancel()
+        signInToast = SignInToast(harness: kind.harnessGroup, title: title, detail: detail)
+        #if canImport(UIKit)
+        UIAccessibility.post(notification: .announcement, argument: "\(title). \(detail)")
+        #endif
+        toastDismissTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(3.6))
+            guard !Task.isCancelled else { return }
+            signInToast = nil
+        }
+    }
+
+    private func dismissSignInToast() {
+        toastDismissTask?.cancel()
+        toastDismissTask = nil
+        signInToast = nil
+    }
+
+    private func signInToastBanner(_ toast: SignInToast) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        return HStack(spacing: 11) {
+            ZStack(alignment: .bottomTrailing) {
+                HarnessLogoView(group: toast.harness, size: 19)
+                    .frame(width: 30, height: 30)
+                    .background(SHColor.surfaceSubtle.opacity(0.8), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                Image(systemName: "desktopcomputer")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(SHColor.inkPrimary)
+                    .padding(3)
+                    .background(SHColor.surfaceRaised, in: Circle())
+                    .offset(x: 4, y: 4)
+            }
+            .padding(.trailing, 2)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(toast.title)
+                    .font(SHTypography.caption.weight(.semibold))
+                    .foregroundStyle(SHColor.inkPrimary)
+                    .lineLimit(1)
+                Text(toast.detail)
+                    .font(SHTypography.micro)
+                    .foregroundStyle(SHColor.inkSecondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button {
+                dismissSignInToast()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(SHColor.inkMuted)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .shGlassSurface(in: shape)
+        .shadow(color: Color.black.opacity(0.28), radius: 14, y: 6)
+        .onTapGesture {
+            dismissSignInToast()
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("draft.signInToast")
     }
 
     private var optionsCard: some View {
@@ -603,6 +668,30 @@ public struct DraftChatView: View {
                 store.submitMessage(for: newId, text: "", attachments: pendingAttachments)
             }
             onSessionCreated(newId)
+        }
+    }
+}
+
+private struct HarnessTileSurfaceModifier: ViewModifier {
+    let needsSignIn: Bool
+    let isSelected: Bool
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous)
+        if needsSignIn {
+            content
+                .shRecessedWell(SHColor.surfaceSubtle.opacity(0.62), cornerRadius: SHRadius.lg)
+                .overlay(
+                    shape.strokeBorder(Color.white.opacity(0.055), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                )
+        } else {
+            content
+                .shRaisedSurface(
+                    isSelected ? SHColor.surfaceBubble : SHColor.surfaceSubtle,
+                    cornerRadius: SHRadius.lg,
+                    elevation: isSelected ? .card : .tile
+                )
         }
     }
 }

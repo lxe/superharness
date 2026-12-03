@@ -5116,6 +5116,34 @@ public final class AppStore {
         }
     }
 
+    /// Harnesses tiled in the New Chat grid: enabled, installed, startable harnesses,
+    /// with signed-in harnesses first and any desktop-sign-in-required harnesses tiled
+    /// alongside them (rendered disabled until signed in on the desktop).
+    public var draftDisplayHarnesses: [StartHarnessKind] {
+        guard !harnesses.isEmpty else {
+            return StartHarnessKind.pickable.filter { isHarnessEnabled($0.harnessGroup) }
+        }
+        let ready = pickableStartHarnesses
+        let readySet = Set(ready)
+        let needsLogin = StartHarnessKind.pickable.filter { kind in
+            guard !readySet.contains(kind) else { return false }
+            let group = kind.harnessGroup
+            guard isHarnessEnabled(group),
+                  let detection = harnesses.first(where: { $0.id == group })
+            else { return false }
+            return detection.installed
+                && detection.capabilities.canStartNew
+                && detection.auth?.loggedIn == false
+        }
+        return ready + needsLogin
+    }
+
+    /// Returns the desktop detection when `harness` is enabled, installed, startable, and
+    /// currently requires sign-in on the paired desktop.
+    public func signInRequiredDetection(for harness: HarnessGroup) -> HarnessDetection? {
+        harnessesNeedingLogin.first { $0.id == harness }
+    }
+
     /// Resolves a valid startable harness for New Chat, preferring `preferred`, then the
     /// currently stored draft harness, and otherwise the first available harness.
     public func resolvedStartHarness(preferred: HarnessGroup? = nil) -> StartHarnessKind? {

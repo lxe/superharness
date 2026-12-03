@@ -19,18 +19,6 @@ export interface HarnessAuthCheckOptions {
   nowMs?: number;
 }
 
-const GENERIC_LLM_ENV_KEYS = [
-  'ANTHROPIC_API_KEY',
-  'OPENAI_API_KEY',
-  'GEMINI_API_KEY',
-  'GOOGLE_API_KEY',
-  'OPENROUTER_API_KEY',
-  'XAI_API_KEY',
-  'GROQ_API_KEY',
-  'MISTRAL_API_KEY',
-  'DEEPSEEK_API_KEY',
-];
-
 const KEYCHAIN_CACHE_TTL_MS = 30_000;
 const keychainCache = new Map<string, { present: boolean; checkedAt: number }>();
 
@@ -327,50 +315,6 @@ function checkGrokAuth(home: string, env: NodeJS.ProcessEnv): HarnessAuthStatus 
   return notLoggedIn('Grok', 'grok');
 }
 
-function checkOpencodeAuth(
-  home: string,
-  env: NodeJS.ProcessEnv,
-  platform: NodeJS.Platform
-): HarnessAuthStatus {
-  if (hasNonEmptyEnv(env, GENERIC_LLM_ENV_KEYS)) {
-    return { loggedIn: true };
-  }
-
-  const xdgData = env.XDG_DATA_HOME?.trim() || path.join(home, '.local', 'share');
-  const xdgConfig = env.XDG_CONFIG_HOME?.trim() || path.join(home, '.config');
-
-  const authCandidates = [
-    path.join(xdgData, 'opencode', 'auth.json'),
-    ...(platform === 'darwin'
-      ? [path.join(home, 'Library', 'Application Support', 'opencode', 'auth.json')]
-      : []),
-  ];
-  for (const p of authCandidates) {
-    const auth = readJsonFile(p);
-    if (auth && Object.keys(auth).length > 0) {
-      return { loggedIn: true };
-    }
-  }
-
-  const configCandidates = [
-    path.join(xdgConfig, 'opencode', 'opencode.json'),
-    path.join(xdgConfig, 'opencode', 'config.json'),
-  ];
-  for (const p of configCandidates) {
-    const cfg = readJsonFile(p);
-    if (!cfg) continue;
-    const provider =
-      cfg.provider && typeof cfg.provider === 'object' && !Array.isArray(cfg.provider)
-        ? (cfg.provider as Record<string, unknown>)
-        : null;
-    if (provider && Object.keys(provider).length > 0) {
-      return { loggedIn: true };
-    }
-  }
-
-  return notLoggedIn('OpenCode', 'opencode');
-}
-
 /**
  * Inspects local credential/config files (and macOS Keychain metadata when applicable)
  * to determine whether an installed harness is signed in. Returns `undefined` when the
@@ -404,7 +348,10 @@ export function detectHarnessAuth(
       // There is no harness-wide login prerequisite; let Pi resolve provider auth at runtime.
       return undefined;
     case 'opencode':
-      return checkOpencodeAuth(home, env, platform);
+      // OpenCode ships built-in free `opencode/*` models, stores v2 provider credentials in
+      // SQLite (`opencode.db`), and supports local/custom providers. There is no harness-wide
+      // login prerequisite; let OpenCode resolve provider auth at runtime.
+      return undefined;
     default:
       return { loggedIn: true };
   }

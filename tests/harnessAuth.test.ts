@@ -145,13 +145,13 @@ describe('detectHarnessAuth', () => {
         hasKeychainEntry: () => false,
       });
 
-      // Harnesses with a login prerequisite are logged out initially; Pi has no such prerequisite.
+      // Harnesses with a login prerequisite are logged out initially; Pi and OpenCode have no universal login gate.
       expect(detectHarnessAuth('antigravity', mk('agy'))?.loggedIn).toBe(false);
       expect(detectHarnessAuth('antigravity', mk('agy'))?.loginCommand).toBe('agy');
       expect(detectHarnessAuth('muse', mk('muse'))?.loggedIn).toBe(false);
       expect(detectHarnessAuth('grok', mk('grok'))?.loggedIn).toBe(false);
       expect(detectHarnessAuth('pi', mk('pi'))).toBeUndefined();
-      expect(detectHarnessAuth('opencode', mk('opencode'))?.loggedIn).toBe(false);
+      expect(detectHarnessAuth('opencode', mk('opencode'))).toBeUndefined();
 
       // Antigravity onboarding pbtxt
       writeFile(
@@ -183,12 +183,12 @@ describe('detectHarnessAuth', () => {
       );
       expect(detectHarnessAuth('pi', mk('pi'))).toBeUndefined();
 
-      // OpenCode custom provider config
+      // OpenCode ships built-in free models and v2 SQLite credentials with no harness-wide login gate.
       writeFile(
         path.join(home, '.config', 'opencode', 'opencode.json'),
         JSON.stringify({ provider: { ollama: { models: {} } } })
       );
-      expect(detectHarnessAuth('opencode', mk('opencode'))?.loggedIn).toBe(true);
+      expect(detectHarnessAuth('opencode', mk('opencode'))).toBeUndefined();
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
     }

@@ -1284,14 +1284,15 @@ private struct SHNativeHarnessTabBarHost: View {
                     ) {
                         if store.isHarnessAvailableToStart(group) {
                             Button("New \(group.title) Session") { store.openDraftChat(for: group) }
-                        } else if store.harnessesNeedingLogin.contains(where: { $0.id == group }) {
-                            Button("Open Terminal to Sign In") {
-                                Task { await store.controlHarness(group, action: .openLoginTerminal) }
-                            }
                         }
                         Button("\(group.title) Usage") { store.openUsageSheet(for: group) }
                     } message: {
-                        Text("Hold and drag a gauge to reorder the harnesses.")
+                        if store.signInRequiredDetection(for: group) != nil {
+                            let host = store.pairedHostName.isEmpty ? "your desktop" : store.pairedHostName
+                            Text("Sign in to \(group.title) on \(host) to start new sessions.")
+                        } else {
+                            Text("Hold and drag a gauge to reorder the harnesses.")
+                        }
                     }
                     .position(x: rect.midX, y: rect.midY)
                     .allowsHitTesting(false)
@@ -1849,14 +1850,15 @@ private struct HarnessSwitcherStrip: View {
             ) {
                 if store.isHarnessAvailableToStart(group) {
                     Button("New \(group.title) Session") { store.openDraftChat(for: group) }
-                } else if store.harnessesNeedingLogin.contains(where: { $0.id == group }) {
-                    Button("Open Terminal to Sign In") {
-                        Task { await store.controlHarness(group, action: .openLoginTerminal) }
-                    }
                 }
                 Button("\(group.title) Usage") { store.openUsageSheet(for: group) }
             } message: {
-                Text("Hold and drag a gauge to reorder the harnesses.")
+                if store.signInRequiredDetection(for: group) != nil {
+                    let host = store.pairedHostName.isEmpty ? "your desktop" : store.pairedHostName
+                    Text("Sign in to \(group.title) on \(host) to start new sessions.")
+                } else {
+                    Text("Hold and drag a gauge to reorder the harnesses.")
+                }
             }
             .scaleEffect(isDragged ? 1.14 : 1)
             .shadow(color: .black.opacity(isDragged ? 0.45 : 0), radius: 8, y: 3)
