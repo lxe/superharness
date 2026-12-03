@@ -297,7 +297,8 @@ public final class SSEClient: Sendable {
         latestEventId: (@Sendable () -> String?)? = nil,
         onStateChange: (@Sendable (Bool, String?) -> Void)? = nil,
         onEventIdUpdate: (@Sendable (String) -> Void)? = nil,
-        onChunk: (@Sendable (Int, Int) -> Void)? = nil
+        onChunk: (@Sendable (Int, Int) -> Void)? = nil,
+        onActivity: (@Sendable () -> Void)? = nil
     ) -> AsyncStream<SSEFrame> {
         AsyncStream { continuation in
             let task = Task {
@@ -334,8 +335,10 @@ public final class SSEClient: Sendable {
                                 // The retry delay resets only once a stream has stayed up a while, so a
                                 // stream that connects and drops at once backs off instead of cycling.
                                 connectedAt = Date()
+                                onActivity?()
                                 onStateChange?(true, nil)
                             case .chunk(let data):
+                                onActivity?()
                                 let frames = decoder.feed(data)
                                 onChunk?(data.count, frames.count)
                                 for frame in frames {

@@ -2511,6 +2511,168 @@ final class AppStoreTests: XCTestCase {
         XCTAssertTrue(modes.contains("audio"), "Expected UIBackgroundModes to contain 'audio' so speech recording survives screen lock")
     }
 
+    func testSpeculativeWarmResumeSocketRaceBeatsBlackholedKeepAliveAndSkipsFreshOnHealthyLink() async throws {
+        // 1. Blackholed pooled socket stalls; fresh socket wins quickly after the grace window.
+        let blackholedCfg = URLSessionConfiguration.ephemeral
+        blackholedCfg.protocolClasses = [BlackholedTestURLProtocol.self]
+        let blackholedSession = URLSession(configuration: blackholedCfg)
+
+        let freshFactoryCalls = LockedCounterBox()
+        let freshFactory: @Sendable () -> URLSession = {
+            freshFactoryCalls.increment()
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.protocolClasses = [FastBootstrapTestURLProtocol.self]
+            return URLSession(configuration: cfg)
+        }
+
+        let racedClient = LiveSuperHarnessClient(
+            baseURL: URL(string: "http://100.64.0.10:47890")!,
+            token: "test-tok",
+            transport: .tailscale,
+            session: blackholedSession,
+            clientId: "race-test-1",
+            freshSessionFactory: freshFactory,
+            speculativeRaceGraceNs: 40_000_000
+        )
+
+        let start = Date()
+        let payload = try await racedClient.fetchBootstrap(
+            lite: true,
+            watchSessionId: "codex:s1",
+            transcriptLimit: 40,
+            sinceTailId: "m4",
+            raceFreshSocket: true
+        )
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertLessThan(elapsed, 1.5, "Fresh socket should beat blackholed pooled keep-alive quickly")
+        XCTAssertEqual(freshFactoryCalls.get(), 1)
+        XCTAssertEqual(payload.seq, 42)
+        XCTAssertEqual(payload.watchedTranscriptDelta?.baseTailId, "m4")
+
+        // 2. Healthy fast pooled socket finishes before grace delay -> fresh socket is NEVER opened.
+        let fastCfg = URLSessionConfiguration.ephemeral
+        fastCfg.protocolClasses = [FastBootstrapTestURLProtocol.self]
+        let fastSession = URLSession(configuration: fastCfg)
+        let unusedFreshCalls = LockedCounterBox()
+
+        let healthyClient = LiveSuperHarnessClient(
+            baseURL: URL(string: "http://100.64.0.10:47890")!,
+            token: "test-tok",
+            transport: .tailscale,
+            session: fastSession,
+            clientId: "race-test-2",
+            freshSessionFactory: {
+                unusedFreshCalls.increment()
+                let cfg = URLSessionConfiguration.ephemeral
+                cfg.protocolClasses = [FastBootstrapTestURLProtocol.self]
+                return URLSession(configuration: cfg)
+            },
+            speculativeRaceGraceNs: 350_000_000
+        )
+        let payload2 = try await healthyClient.fetchBootstrap(
+            lite: true,
+            watchSessionId: nil,
+            transcriptLimit: nil,
+            sinceTailId: nil,
+            raceFreshSocket: true
+        )
+        XCTAssertEqual(payload2.seq, 42)
+        XCTAssertEqual(unusedFreshCalls.get(), 0, "Healthy pooled socket should win before opening a fresh socket")
+    }
+
+    func testTranscriptFetchResultDecodesDeltaFullAndLegacyRawFormats() throws {
+        let decoder = JSONDecoder()
+
+        let deltaJSON = """
+        {"kind":"delta","delta":{"sessionId":"codex:s1","keepCount":3,"baseTailId":"m3","appendMessages":[{"id":"m4","role":"assistant","timestamp":2000,"blocks":[{"type":"text","text":"new"}]}],"totalCount":4,"hasMore":false,"sourceMtimeMs":2000}}
+        """.data(using: .utf8)!
+        if case .delta(let d) = try decoder.decode(TranscriptFetchResult.self, from: deltaJSON) {
+            XCTAssertEqual(d.baseTailId, "m3")
+            XCTAssertEqual(d.appendMessages.map(\.id), ["m4"])
+        } else {
+            XCTFail("Expected .delta")
+        }
+
+        let fullJSON = """
+        {"kind":"full","transcript":{"sessionId":"codex:s1","messages":[{"id":"m1","role":"user","timestamp":1000,"blocks":[{"type":"text","text":"hi"}]}],"totalCount":1,"hasMore":false,"sourceMtimeMs":1000}}
+        """.data(using: .utf8)!
+        if case .full(let tr) = try decoder.decode(TranscriptFetchResult.self, from: fullJSON) {
+            XCTAssertEqual(tr.messages.map(\.id), ["m1"])
+        } else {
+            XCTFail("Expected .full")
+        }
+
+        // Legacy host ignoring ?delta=1 returns raw SessionTranscriptResult without `kind`.
+        let legacyJSON = """
+        {"sessionId":"codex:s1","messages":[{"id":"m1","role":"user","timestamp":1000,"blocks":[{"type":"text","text":"legacy"}]}],"totalCount":1,"hasMore":false,"sourceMtimeMs":1000}
+        """.data(using: .utf8)!
+        if case .full(let tr) = try decoder.decode(TranscriptFetchResult.self, from: legacyJSON) {
+            XCTAssertEqual(tr.messages.map(\.id), ["m1"])
+        } else {
+            XCTFail("Expected legacy .full")
+        }
+    }
+
+    func testResyncAppliesInlineBootstrapTranscriptDeltaWithoutExtraRoundTrips() async throws {
+        let session = UnifiedSession(
+            id: "codex:s1",
+            nativeId: "s1",
+            harness: .codex,
+            harnessGroup: .codex,
+            title: "Perf Thread",
+            preview: "hi",
+            cwd: "/tmp/proj",
+            projectName: "proj",
+            status: .idle,
+            isLive: true,
+            createdAt: 1000,
+            updatedAt: 2000
+        )
+        let baseMsgs = (1...4).map { idx in
+            UnifiedMessage(id: "m\(idx)", role: .assistant, timestamp: Double(idx * 1000), blocks: [.text(text: "msg \(idx)")])
+        }
+        let baseTr = SessionTranscriptResult(
+            sessionId: "codex:s1",
+            messages: baseMsgs,
+            totalCount: 4,
+            hasMore: false,
+            sourceMtimeMs: 4000
+        )
+        let inlineDelta = TranscriptDeltaEnvelope(
+            sessionId: "codex:s1",
+            keepCount: 4,
+            baseTailId: "m4",
+            appendMessages: [
+                UnifiedMessage(id: "m5", role: .assistant, timestamp: 5000, blocks: [.text(text: "pipelined reply")])
+            ],
+            totalCount: 5,
+            hasMore: false,
+            sourceMtimeMs: 5000
+        )
+        let mock = InlineBootstrapDeltaMockClient(session: session, initialTranscript: baseTr, inlineDelta: inlineDelta)
+        let defaults = UserDefaults(suiteName: "InlineResyncTest.\(UUID().uuidString)")!
+        let store = AppStore(client: mock, keychain: InMemoryKeychainStore(), defaults: defaults)
+        await store.bootstrap()
+        store.selectSession("codex:s1")
+        await store.loadTranscript(for: "codex:s1")
+
+        let watchBefore = await mock.watchCount
+        let fetchBefore = await mock.transcriptFetchCount
+        await store.resync(raceFreshSocket: true)
+        let watchAfter = await mock.watchCount
+        let fetchAfter = await mock.transcriptFetchCount
+        let sawRace = await mock.sawRaceFreshSocket
+        let sawTailAnchor = await mock.lastSinceTailId
+
+        XCTAssertTrue(sawRace)
+        XCTAssertEqual(sawTailAnchor, "m4")
+        XCTAssertEqual(watchAfter, watchBefore, "1-RTT inline bootstrap should not fire a separate POST /api/watch")
+        XCTAssertEqual(fetchAfter, fetchBefore, "1-RTT inline bootstrap should not fire a separate GET /api/transcript")
+        let renderedIds = store.messages(for: "codex:s1").map { $0.id }
+        XCTAssertEqual(renderedIds, ["m1", "m2", "m3", "m4", "m5"])
+        store.stopEventStream()
+    }
+
     func testComposerStopButtonPolicyDebouncesReturnToSendWithoutFlashing() {
         let t0 = Date(timeIntervalSince1970: 1_000)
 
@@ -3319,6 +3481,147 @@ private actor MachineCacheSpyClient: SuperHarnessClientProtocol {
     }
     func testConnection() async throws -> ConnectionTestResult {
         ConnectionTestResult(ok: true, latencyMs: 5, harnessCount: harnesses.count, message: "ok")
+    }
+    nonisolated func eventStream() -> AsyncStream<SuperHarnessServerEvent> {
+        AsyncStream { _ in }
+    }
+}
+
+private final class LockedCounterBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    func increment() {
+        lock.lock()
+        count += 1
+        lock.unlock()
+    }
+    func get() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+}
+
+/// Simulates a half-open blackholed cellular/Tailscale keep-alive socket that never answers.
+private final class BlackholedTestURLProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        // Intentionally hang until cancelled by the speculative fresh-socket racer.
+    }
+    override func stopLoading() {}
+}
+
+/// Simulates a healthy fresh TCP socket replying immediately with a 1-RTT pipelined bootstrap delta.
+private final class FastBootstrapTestURLProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let url = request.url ?? URL(string: "http://100.64.0.10:47890/api/bootstrap")!
+        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let sinceTail = comps?.queryItems?.first(where: { $0.name == "sinceTailId" })?.value
+        let deltaFragment: String = sinceTail.map {
+            """
+            ,"watchedTranscriptDelta":{"sessionId":"codex:s1","keepCount":4,"baseTailId":"\($0)","appendMessages":[{"id":"m5","role":"assistant","timestamp":5000,"blocks":[{"type":"text","text":"raced ok"}]}],"totalCount":5,"hasMore":false,"sourceMtimeMs":5000}
+            """
+        } ?? ""
+        let body = """
+        {"protocolVersion":1,"seq":42,"harnesses":[],"sessions":[]\(deltaFragment)}
+        """.data(using: .utf8)!
+        let resp = HTTPURLResponse(
+            url: url,
+            statusCode: 200,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "application/json"]
+        )!
+        client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+private actor InlineBootstrapDeltaMockClient: SuperHarnessClientProtocol {
+    private let base = MockSuperHarnessClient()
+    private let session: UnifiedSession
+    private let initialTranscript: SessionTranscriptResult
+    private let inlineDelta: TranscriptDeltaEnvelope
+    private(set) var watchCount = 0
+    private(set) var transcriptFetchCount = 0
+    private(set) var sawRaceFreshSocket = false
+    private(set) var lastSinceTailId: String?
+
+    init(
+        session: UnifiedSession,
+        initialTranscript: SessionTranscriptResult,
+        inlineDelta: TranscriptDeltaEnvelope
+    ) {
+        self.session = session
+        self.initialTranscript = initialTranscript
+        self.inlineDelta = inlineDelta
+    }
+
+    func fetchBootstrap() async throws -> BootstrapPayload {
+        BootstrapPayload(protocolVersion: 1, seq: 1, harnesses: [], sessions: [session], state: SuperHarnessState())
+    }
+
+    func fetchBootstrap(
+        lite: Bool,
+        watchSessionId: String?,
+        transcriptLimit: Int?,
+        sinceTailId: String?,
+        raceFreshSocket: Bool
+    ) async throws -> BootstrapPayload {
+        if raceFreshSocket { sawRaceFreshSocket = true }
+        lastSinceTailId = sinceTailId
+        let useDelta = watchSessionId == session.id && sinceTailId == inlineDelta.baseTailId
+        return BootstrapPayload(
+            protocolVersion: 1,
+            seq: 2,
+            harnesses: [],
+            sessions: [session],
+            state: SuperHarnessState(),
+            watchedTranscriptDelta: useDelta ? inlineDelta : nil
+        )
+    }
+
+    func fetchSessions(query: String?, harness: HarnessGroup?, liveOnly: Bool) async throws -> [UnifiedSession] { [session] }
+    func fetchHarnesses() async throws -> [HarnessDetection] { [] }
+    func fetchTranscript(sessionId: String, limit: Int) async throws -> SessionTranscriptResult {
+        transcriptFetchCount += 1
+        return initialTranscript
+    }
+    func fetchUsage(force: Bool) async throws -> UsageSnapshot? { nil }
+    func fetchCatalog(force: Bool) async throws -> HarnessCatalog? { nil }
+    func watchSession(sessionId: String?, limit: Int) async { watchCount += 1 }
+    func fetchMedia(path: String) async throws -> Data { Data() }
+    func fetchDictationStatus() async -> DictationStatusResponse? { nil }
+    func transcribeAudio(wavData: Data) async throws -> String { "" }
+    func sendMessage(sessionId: String, message: String, attachments: [ImageAttachment]) async throws -> SendMessageResult {
+        try await base.sendMessage(sessionId: sessionId, message: message, attachments: attachments)
+    }
+    func abortRun(sessionId: String) async throws -> Bool { false }
+    func startSession(_ request: StartSessionRequest) async throws -> StartSessionResponse {
+        try await base.startSession(request)
+    }
+    func organize(actions: [OrganizeAction]) async throws -> OrganizeResponse {
+        try await base.organize(actions: actions)
+    }
+    func archiveSession(sessionId: String, killTmux: Bool) async throws -> ArchiveResponse {
+        try await base.archiveSession(sessionId: sessionId, killTmux: killTmux)
+    }
+    func forkSession(sessionId: String) async throws -> ForkSessionResult {
+        try await base.forkSession(sessionId: sessionId)
+    }
+    func setSessionUnread(sessionId: String, unread: Bool) async throws {}
+    func controlHarness(harness: HarnessGroup, action: HarnessControlAction) async throws -> ControlHarnessResponse {
+        try await base.controlHarness(harness: harness, action: action)
+    }
+    func uploadAttachment(dataUrl: String, filename: String?) async throws -> ImageAttachment {
+        try await base.uploadAttachment(dataUrl: dataUrl, filename: filename)
+    }
+    func testConnection() async throws -> ConnectionTestResult {
+        ConnectionTestResult(ok: true, latencyMs: 5, harnessCount: 0, message: "ok")
     }
     nonisolated func eventStream() -> AsyncStream<SuperHarnessServerEvent> {
         AsyncStream { _ in }

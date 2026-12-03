@@ -129,8 +129,9 @@ function makeFixtureServer() {
     dispatchedVia: action === 'send' ? 'steered-now' : undefined,
   }));
 
+  const watchSession = vi.fn(async () => {});
   const server = new ControlServer(store, registry, dispatcher, async () => {}, {
-    watchSession: vi.fn(async () => {}),
+    watchSession,
     manageQueuedMessage,
     getCatalogStats: () => ({
       cached: true,
@@ -140,7 +141,7 @@ function makeFixtureServer() {
     }),
   });
 
-  return { server, manageQueuedMessage };
+  return { server, manageQueuedMessage, registry, watchSession };
 }
 
 interface ParsedSseEvent {
@@ -627,6 +628,117 @@ describe('ControlServer SSE transcript_delta, gzip SSE, and /api/metrics', () =>
     await sse.waitForCount(3);
     // Must be a full baseline `transcript`, NOT a delta!
     expect(sse.events[2].event).toBe('transcript');
+  });
+
+  it('pipelines watch + active transcript (and incremental delta) into 1-RTT /api/bootstrap and supports HTTP /api/transcript deltas + ETag cache', async () => {
+    const { server, registry, watchSession } = makeFixtureServer();
+    openServers.push(server);
+    const port = await server.start();
+    const authHeaders = { Authorization: `Bearer ${server.token}` };
+
+    const baseMsgs = [
+      makeMsg('m1', 'a'.repeat(500)),
+      makeMsg('m2', 'b'.repeat(500)),
+      makeMsg('m3', 'c'.repeat(500)),
+      makeMsg('m4', 'd'.repeat(500)),
+    ];
+    let currentTr = {
+      sessionId: 'codex:s1',
+      messages: baseMsgs,
+      totalCount: 4,
+      hasMore: false,
+      sourceMtimeMs: 1000,
+    };
+    (registry.getTranscript as ReturnType<typeof vi.fn>).mockImplementation(async () => currentTr);
+
+    // 1. Cold 1-RTT bootstrap with watchSessionId registers watch and returns watchedTranscript inline
+    const boot1 = await fetch(
+      `http://127.0.0.1:${port}/api/bootstrap?lite=1&watchSessionId=codex%3As1&clientId=ios-1&transcriptLimit=40&delta=1`,
+      { headers: authHeaders }
+    );
+    expect(boot1.status).toBe(200);
+    const body1 = (await boot1.json()) as {
+      watchedTranscript?: { sessionId: string; messages: UnifiedMessage[] };
+      watchedTranscriptDelta?: unknown;
+    };
+    expect(watchSession).toHaveBeenCalledWith('mobile:ios-1', 'codex:s1', 40);
+    expect(body1.watchedTranscript?.sessionId).toBe('codex:s1');
+    expect(body1.watchedTranscript?.messages).toHaveLength(4);
+    expect(body1.watchedTranscriptDelta).toBeUndefined();
+
+    // 2. Append 1 new message -> warm 1-RTT bootstrap with sinceTailId=m4 returns watchedTranscriptDelta
+    currentTr = {
+      sessionId: 'codex:s1',
+      messages: [...baseMsgs, makeMsg('m5', 'fresh reply')],
+      totalCount: 5,
+      hasMore: false,
+      sourceMtimeMs: 2000,
+    };
+    const boot2 = await fetch(
+      `http://127.0.0.1:${port}/api/bootstrap?lite=1&watchSessionId=codex%3As1&clientId=ios-1&transcriptLimit=40&delta=1&sinceTailId=m4`,
+      { headers: authHeaders }
+    );
+    expect(boot2.status).toBe(200);
+    const body2 = (await boot2.json()) as {
+      watchedTranscript?: unknown;
+      watchedTranscriptDelta?: {
+        sessionId: string;
+        keepCount: number;
+        baseTailId: string;
+        appendMessages: UnifiedMessage[];
+      };
+    };
+    expect(body2.watchedTranscript).toBeUndefined();
+    expect(body2.watchedTranscriptDelta?.keepCount).toBe(4);
+    expect(body2.watchedTranscriptDelta?.baseTailId).toBe('m4');
+    expect(body2.watchedTranscriptDelta?.appendMessages.map((m) => m.id)).toEqual(['m5']);
+
+    // 3. HTTP GET /api/transcript?delta=1 after another append returns { kind: 'delta', delta }
+    currentTr = {
+      sessionId: 'codex:s1',
+      messages: [...currentTr.messages, makeMsg('m6', 'second fresh reply')],
+      totalCount: 6,
+      hasMore: false,
+      sourceMtimeMs: 3000,
+    };
+    const trDeltaRes = await fetch(
+      `http://127.0.0.1:${port}/api/transcript?sessionId=codex%3As1&limit=40&compact=1&delta=1&clientId=ios-1&sinceTailId=m5`,
+      { headers: authHeaders }
+    );
+    expect(trDeltaRes.status).toBe(200);
+    const trDelta = (await trDeltaRes.json()) as {
+      kind: string;
+      delta?: { baseTailId: string; appendMessages: UnifiedMessage[] };
+    };
+    expect(trDelta.kind).toBe('delta');
+    expect(trDelta.delta?.baseTailId).toBe('m5');
+    expect(trDelta.delta?.appendMessages.map((m) => m.id)).toEqual(['m6']);
+
+    // 4. Mismatched sinceTailId falls back safely to { kind: 'full', transcript }
+    const trMismatchRes = await fetch(
+      `http://127.0.0.1:${port}/api/transcript?sessionId=codex%3As1&limit=40&compact=1&delta=1&clientId=ios-1&sinceTailId=unknown-id`,
+      { headers: authHeaders }
+    );
+    const trMismatch = (await trMismatchRes.json()) as {
+      kind: string;
+      transcript?: { messages: UnifiedMessage[] };
+    };
+    expect(trMismatch.kind).toBe('full');
+    expect(trMismatch.transcript?.messages).toHaveLength(6);
+
+    // 5. Non-delta GET /api/transcript hits pre-serialization wire cache & returns 304 on If-None-Match
+    const trFull1 = await fetch(
+      `http://127.0.0.1:${port}/api/transcript?sessionId=codex%3As1&limit=40&compact=1`,
+      { headers: authHeaders }
+    );
+    expect(trFull1.status).toBe(200);
+    const etag = trFull1.headers.get('etag');
+    expect(etag).toBeTruthy();
+    const trFull2 = await fetch(
+      `http://127.0.0.1:${port}/api/transcript?sessionId=codex%3As1&limit=40&compact=1`,
+      { headers: { ...authHeaders, 'If-None-Match': etag! } }
+    );
+    expect(trFull2.status).toBe(304);
   });
 
   it('coalesces a full transcript snapshot instead of a delta when a delta client is under TCP backpressure', async () => {

@@ -428,6 +428,13 @@ export class ControlServer {
   private sseClientIdByRes = new Map<http.ServerResponse, string>();
   private sseDeltaClients = new Set<http.ServerResponse>();
   private sseTranscriptSyncByRes = new Map<http.ServerResponse, Map<string, TranscriptSyncState>>();
+  /** Per-clientId HTTP/SSE transcript sync states for delta responses across reconnects & warm resumes. */
+  private clientHttpTranscriptSync = new Map<string, Map<string, TranscriptSyncState>>();
+  /** Pre-serialized wire cache keyed by registry transcript object identity (auto-GC'd via WeakMap). */
+  private transcriptWireCache = new WeakMap<
+    object,
+    Map<string, { buf: Buffer; etag: string; gzBuf?: Buffer }>
+  >();
   private ssePendingByRes = new Map<http.ServerResponse, Map<string, { event: string; frame: string }>>();
   private sseDrainArmed = new Set<http.ServerResponse>();
   private sseDrainTimerByRes = new Map<http.ServerResponse, NodeJS.Timeout>();
@@ -510,6 +517,147 @@ export class ControlServer {
       this.sseTranscriptSyncByRes.set(res, bySession);
     }
     bySession.set(sessionId, state);
+    const clientId = this.sseClientIdByRes.get(res);
+    if (clientId) {
+      this.recordHttpTranscriptSync(clientId, sessionId, state);
+    }
+  }
+
+  private recordHttpTranscriptSync(
+    clientId: string,
+    sessionId: string,
+    state: TranscriptSyncState
+  ): void {
+    let bySession = this.clientHttpTranscriptSync.get(clientId);
+    if (!bySession) {
+      if (this.clientHttpTranscriptSync.size >= 32) {
+        const oldest = this.clientHttpTranscriptSync.keys().next().value;
+        if (oldest !== undefined) this.clientHttpTranscriptSync.delete(oldest);
+      }
+      bySession = new Map();
+      this.clientHttpTranscriptSync.set(clientId, bySession);
+    }
+    if (bySession.size >= 64 && !bySession.has(sessionId)) {
+      const oldestSess = bySession.keys().next().value;
+      if (oldestSess !== undefined) bySession.delete(oldestSess);
+    }
+    bySession.set(sessionId, state);
+  }
+
+  private getLastTranscriptSyncForClient(
+    clientId: string,
+    sessionId: string
+  ): TranscriptSyncState | undefined {
+    for (const [res, cid] of this.sseClientIdByRes.entries()) {
+      if (cid !== clientId) continue;
+      const hit = this.sseTranscriptSyncByRes.get(res)?.get(sessionId);
+      if (hit) return hit;
+    }
+    return this.clientHttpTranscriptSync.get(clientId)?.get(sessionId);
+  }
+
+  private seedSseTranscriptSyncForClient(
+    clientId: string,
+    sessionId: string,
+    state: TranscriptSyncState
+  ): void {
+    this.recordHttpTranscriptSync(clientId, sessionId, state);
+    for (const [res, cid] of this.sseClientIdByRes.entries()) {
+      if (cid !== clientId) continue;
+      let bySession = this.sseTranscriptSyncByRes.get(res);
+      if (!bySession) {
+        bySession = new Map();
+        this.sseTranscriptSyncByRes.set(res, bySession);
+      }
+      bySession.set(sessionId, state);
+    }
+  }
+
+  /**
+   * Computes either a compact `transcript_delta` (when the client explicitly requests deltas,
+   * passes a matching `sinceTailId` anchor, and our remembered per-client state proves no earlier
+   * messages mutated) or the full compacted transcript, and seeds future SSE/HTTP deltas.
+   */
+  private buildClientTranscriptOrDelta(
+    clientId: string,
+    sessionId: string,
+    rawTranscript: unknown,
+    wantDelta: boolean,
+    sinceTailId?: string | null
+  ): { kind: 'delta'; delta: TranscriptDeltaPayload } | { kind: 'full'; transcript: unknown } {
+    const compacted = compactTranscriptForMobile(rawTranscript);
+    const nextState = buildTranscriptSyncState(compacted);
+    const prevSync =
+      wantDelta && sinceTailId
+        ? this.getLastTranscriptSyncForClient(clientId, sessionId)
+        : undefined;
+    if (nextState) {
+      this.seedSseTranscriptSyncForClient(clientId, sessionId, nextState);
+    }
+    if (wantDelta && sinceTailId && prevSync && nextState) {
+      const delta = computeTranscriptDelta(prevSync, compacted, nextState);
+      if (delta) {
+        // Confirm the client actually holds `delta.baseTailId`: `sinceTailId` must appear in
+        // `prevSync.ids` at or after `delta.keepCount - 1`.
+        const clientTailIdx = prevSync.ids.lastIndexOf(sinceTailId);
+        if (clientTailIdx >= delta.keepCount - 1) {
+          const deltaLen = JSON.stringify(delta).length;
+          const fullLen = JSON.stringify(compacted).length;
+          if (deltaLen < fullLen) {
+            this.syncMetrics.recordSseTranscriptDelivery('delta', fullLen - deltaLen);
+            return { kind: 'delta', delta };
+          }
+        }
+      }
+    }
+    return { kind: 'full', transcript: compacted };
+  }
+
+  /** Shared watch registration used by both `POST /api/watch` and 1-RTT `GET /api/bootstrap`. */
+  private async applyClientWatch(
+    rawClientId: string,
+    sessionId: string | null,
+    limit: number
+  ): Promise<string> {
+    const clientId = String(rawClientId || 'default').replace(/[^a-zA-Z0-9._-]/g, '_');
+    const prevSession = this.watchedSessionByClient.get(clientId);
+    this.watchedSessionByClient.set(clientId, sessionId);
+    if (sessionId) {
+      this.watchedLimitByClient.set(
+        clientId,
+        Math.max(1, Math.min(Number.isFinite(limit) ? limit : 20, 20))
+      );
+    } else {
+      this.watchedLimitByClient.delete(clientId);
+    }
+    if (prevSession && prevSession !== sessionId) {
+      this.clearClientTranscriptSyncStateForClientId(clientId, prevSession);
+      if (!this.hasWatcherForSession(prevSession)) {
+        this.lastTranscriptJsonBySession.delete(prevSession);
+      }
+    }
+    if (this.hooks.watchSession) {
+      await this.hooks.watchSession(`mobile:${clientId}`, sessionId, limit);
+    }
+    if (sessionId) {
+      // Persist the read mark immediately on open rather than waiting for the next
+      // background discover() poll, so brief opens or quick back-navigations never
+      // snap the session back to unread.
+      const watched =
+        typeof this.registry.getSession === 'function'
+          ? this.registry.getSession(sessionId)
+          : this.registry.getCached?.().sessions.find((s) => s.id === sessionId);
+      const wasUnread = Boolean(watched?.unread);
+      const readAt = Math.max(Date.now(), watched?.updatedAt ?? 0);
+      const changed = Boolean(this.store.markRead?.([{ sessionId, updatedAt: readAt }]));
+      if (watched && wasUnread) {
+        watched.unread = false;
+      }
+      if (changed || wasUnread) {
+        void this.triggerRefresh();
+      }
+    }
+    return clientId;
   }
 
   private clearClientTranscriptSyncStateForClientId(clientId: string, sessionId: string): void {
@@ -1231,7 +1379,16 @@ export class ControlServer {
           // Serve the cached discovery snapshot instantly when available (cold discover() can take
           // ~1s); a background refresh then pushes any changes to the client as sessions_delta.
           // `?lite=1` omits `catalog` and `usage` for fast resyncs when the phone already holds them.
+          // Optional `?watchSessionId=<sid>&clientId=<cid>&transcriptLimit=<N>` pipelines watch
+          // registration + active thread transcript (or incremental delta) into this single RTT.
           const lite = url.searchParams.get('lite') === '1' || url.searchParams.get('lite') === 'true';
+          const watchSessionId = (url.searchParams.get('watchSessionId') || '').trim() || null;
+          const clientId = String(url.searchParams.get('clientId') || 'default').replace(/[^a-zA-Z0-9._-]/g, '_');
+          const rawLimit = Number(url.searchParams.get('transcriptLimit') || '40');
+          const transcriptLimit = Math.max(1, Math.min(Number.isFinite(rawLimit) ? rawLimit : 40, 200));
+          const wantDelta = url.searchParams.get('delta') === '1' || url.searchParams.get('delta') === 'true';
+          const sinceTailId = (url.searchParams.get('sinceTailId') || '').trim() || null;
+
           const cached =
             typeof this.registry.getCached === 'function'
               ? this.registry.getCached()
@@ -1251,13 +1408,29 @@ export class ControlServer {
                 .map((s) => s.id),
             ])
           ).sort();
-          const [usage, catalog, mobileEndpoints] = await Promise.all([
+          const [usage, catalog, mobileEndpoints, watchedRawTranscript] = await Promise.all([
             !lite && this.hooks.getUsage ? this.hooks.getUsage(false).catch(() => undefined) : Promise.resolve(undefined),
             !lite && this.hooks.getCatalog ? this.hooks.getCatalog(false).catch(() => undefined) : Promise.resolve(undefined),
             opts.mobile && this.hooks.getMobileEndpoints
               ? this.hooks.getMobileEndpoints().catch(() => undefined)
               : Promise.resolve(undefined),
+            watchSessionId
+              ? Promise.all([
+                  this.applyClientWatch(clientId, watchSessionId, transcriptLimit).catch(() => clientId),
+                  this.registry.getTranscript(watchSessionId, transcriptLimit).catch(() => undefined),
+                ]).then(([, tr]) => tr)
+              : Promise.resolve(undefined),
           ]);
+          const watchedPayload =
+            watchSessionId && watchedRawTranscript
+              ? this.buildClientTranscriptOrDelta(
+                  clientId,
+                  watchSessionId,
+                  watchedRawTranscript,
+                  wantDelta,
+                  sinceTailId
+                )
+              : null;
           sendJson({
             protocolVersion: MOBILE_PROTOCOL_VERSION,
             seq: this.eventSeq,
@@ -1269,6 +1442,11 @@ export class ControlServer {
             ...(catalog !== undefined ? { catalog } : {}),
             ...(requestTransport ? { transport: requestTransport } : {}),
             ...(mobileEndpoints ? { mobileEndpoints } : {}),
+            ...(watchedPayload?.kind === 'delta'
+              ? { watchedTranscriptDelta: watchedPayload.delta }
+              : watchedPayload?.kind === 'full'
+                ? { watchedTranscript: watchedPayload.transcript }
+                : {}),
           });
           return;
         }
@@ -1279,41 +1457,10 @@ export class ControlServer {
             return;
           }
           const body = await readBody();
-          const clientId = String(body.clientId || 'default').replace(/[^a-zA-Z0-9._-]/g, '_');
+          const rawClientId = String(body.clientId || 'default');
           const sessionId = body.sessionId ? String(body.sessionId) : null;
           const limit = body.limit ? Number(body.limit) : 80;
-          const prevSession = this.watchedSessionByClient.get(clientId);
-          this.watchedSessionByClient.set(clientId, sessionId);
-          if (sessionId) {
-            this.watchedLimitByClient.set(clientId, Math.max(1, Math.min(Number.isFinite(limit) ? limit : 20, 20)));
-          } else {
-            this.watchedLimitByClient.delete(clientId);
-          }
-          if (prevSession && prevSession !== sessionId) {
-            this.clearClientTranscriptSyncStateForClientId(clientId, prevSession);
-            if (!this.hasWatcherForSession(prevSession)) {
-              this.lastTranscriptJsonBySession.delete(prevSession);
-            }
-          }
-          await this.hooks.watchSession(`mobile:${clientId}`, sessionId, limit);
-          if (sessionId) {
-            // Persist the read mark immediately on open rather than waiting for the next
-            // background discover() poll, so brief opens or quick back-navigations never
-            // snap the session back to unread.
-            const watched =
-              typeof this.registry.getSession === 'function'
-                ? this.registry.getSession(sessionId)
-                : this.registry.getCached?.().sessions.find((s) => s.id === sessionId);
-            const wasUnread = Boolean(watched?.unread);
-            const readAt = Math.max(Date.now(), watched?.updatedAt ?? 0);
-            const changed = Boolean(this.store.markRead?.([{ sessionId, updatedAt: readAt }]));
-            if (watched && wasUnread) {
-              watched.unread = false;
-            }
-            if (changed || wasUnread) {
-              void this.triggerRefresh();
-            }
-          }
+          const clientId = await this.applyClientWatch(rawClientId, sessionId, limit);
           sendJson({ ok: true, paneId: `mobile:${clientId}`, sessionId });
           return;
         }
@@ -1538,8 +1685,127 @@ export class ControlServer {
         if (req.method === 'GET' && url.pathname === '/api/transcript') {
           const sessionId = url.searchParams.get('sessionId') || '';
           const limit = Number(url.searchParams.get('limit') || '20');
+          const clampedLimit = Math.max(1, Math.min(Number.isFinite(limit) ? limit : 20, 200));
           const compact = url.searchParams.get('compact') === '1' || url.searchParams.get('compact') === 'true';
-          const tr = await this.registry.getTranscript(sessionId, Math.max(1, Math.min(limit, 200)));
+          const wantDelta = url.searchParams.get('delta') === '1' || url.searchParams.get('delta') === 'true';
+          const sinceTailId = (url.searchParams.get('sinceTailId') || '').trim() || null;
+          const clientId = String(url.searchParams.get('clientId') || 'default').replace(/[^a-zA-Z0-9._-]/g, '_');
+          const tr = await this.registry.getTranscript(sessionId, clampedLimit);
+          if (wantDelta) {
+            const payload = this.buildClientTranscriptOrDelta(clientId, sessionId, tr, true, sinceTailId);
+            sendJson(payload);
+            return;
+          }
+          // Pre-serialization digest + gzip cache: when `registry.transcriptCache` returns the
+          // exact same object identity, reuse its compacted JSON buffer, ETag, and gzipped bytes
+          // without re-compacting, re-stringifying, re-hashing, or re-compressing.
+          if (tr && typeof tr === 'object') {
+            const modeKey = compact ? 'compact' : 'full';
+            let byMode = this.transcriptWireCache.get(tr as object);
+            let cachedWire = byMode?.get(modeKey);
+            if (!cachedWire) {
+              const outObj = compact ? compactTranscriptForMobile(tr) : tr;
+              const buf = Buffer.from(JSON.stringify(outObj), 'utf8');
+              const etag = `"${crypto.createHash('sha1').update(buf).digest('base64url')}"`;
+              cachedWire = { buf, etag };
+              if (!byMode) {
+                byMode = new Map();
+                this.transcriptWireCache.set(tr as object, byMode);
+              }
+              byMode.set(modeKey, cachedWire);
+            }
+            if (compact && url.searchParams.get('clientId')) {
+              const syncState = buildTranscriptSyncState(compactTranscriptForMobile(tr));
+              if (syncState) this.seedSseTranscriptSyncForClient(clientId, sessionId, syncState);
+            }
+            res.setHeader('ETag', cachedWire.etag);
+            res.setHeader('Cache-Control', 'no-cache');
+            if (req.headers['if-none-match'] === cachedWire.etag) {
+              res.statusCode = 304;
+              res.end();
+              this.syncMetrics.recordRequest({
+                routeKey,
+                statusCode: 304,
+                durationMs: performance.now() - reqStart,
+                rawBytes: cachedWire.buf.length,
+                wireBytes: 0,
+                gzipped: false,
+                gzipEligible: false,
+                transport: metricTransport,
+              });
+              return;
+            }
+            res.statusCode = 200;
+            res.setHeader('Content-Type', 'application/json');
+            const gzipEligible = cachedWire.buf.length > 1024;
+            if (acceptsGzip && gzipEligible) {
+              if (cachedWire.gzBuf) {
+                res.setHeader('Content-Encoding', 'gzip');
+                res.setHeader('Vary', 'Accept-Encoding');
+                res.setHeader('Content-Length', String(cachedWire.gzBuf.length));
+                res.end(cachedWire.gzBuf);
+                this.syncMetrics.recordRequest({
+                  routeKey,
+                  statusCode: 200,
+                  durationMs: performance.now() - reqStart,
+                  rawBytes: cachedWire.buf.length,
+                  wireBytes: cachedWire.gzBuf.length,
+                  gzipped: true,
+                  gzipEligible: true,
+                  transport: metricTransport,
+                });
+                return;
+              }
+              const wireEntry = cachedWire;
+              zlib.gzip(wireEntry.buf, { level: 6 }, (err, gz) => {
+                if (res.writableEnded) return;
+                if (err) {
+                  res.setHeader('Content-Length', String(wireEntry.buf.length));
+                  res.end(wireEntry.buf);
+                  this.syncMetrics.recordRequest({
+                    routeKey,
+                    statusCode: 200,
+                    durationMs: performance.now() - reqStart,
+                    rawBytes: wireEntry.buf.length,
+                    wireBytes: wireEntry.buf.length,
+                    gzipped: false,
+                    gzipEligible: true,
+                    transport: metricTransport,
+                  });
+                  return;
+                }
+                wireEntry.gzBuf = gz;
+                res.setHeader('Content-Encoding', 'gzip');
+                res.setHeader('Vary', 'Accept-Encoding');
+                res.setHeader('Content-Length', String(gz.length));
+                res.end(gz);
+                this.syncMetrics.recordRequest({
+                  routeKey,
+                  statusCode: 200,
+                  durationMs: performance.now() - reqStart,
+                  rawBytes: wireEntry.buf.length,
+                  wireBytes: gz.length,
+                  gzipped: true,
+                  gzipEligible: true,
+                  transport: metricTransport,
+                });
+              });
+              return;
+            }
+            res.setHeader('Content-Length', String(cachedWire.buf.length));
+            res.end(cachedWire.buf);
+            this.syncMetrics.recordRequest({
+              routeKey,
+              statusCode: 200,
+              durationMs: performance.now() - reqStart,
+              rawBytes: cachedWire.buf.length,
+              wireBytes: cachedWire.buf.length,
+              gzipped: false,
+              gzipEligible,
+              transport: metricTransport,
+            });
+            return;
+          }
           sendJson(compact ? compactTranscriptForMobile(tr) : tr);
           return;
         }

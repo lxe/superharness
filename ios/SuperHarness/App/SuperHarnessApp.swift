@@ -19,10 +19,13 @@ struct SuperHarnessApp: App {
                 .preferredColorScheme(.dark)
                 .tint(SHColor.accentPrimary)
                 .task {
+                    // Launch network bootstrap immediately so TLS + 1-RTT sync overlap with
+                    // push/LiveActivity/PhotoKit setup instead of waiting behind them.
+                    async let bootstrapTask: Void = store.bootstrap()
                     PushNotificationCoordinator.shared.configure(store: store)
                     LiveActivityManager.shared.configure(store: store)
                     SHRecentPhotosLoader.shared.refreshInBackgroundIfAuthorized()
-                    await store.bootstrap()
+                    await bootstrapTask
                     store.syncAppIconBadge()
                     store.handleAppBecameActiveForLiveActivity()
                     LiveActivityManager.shared.syncTokensToRelayIfNeeded()

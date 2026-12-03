@@ -62,9 +62,24 @@ public protocol DictationUploadStream: AnyObject, Sendable {
 public protocol SuperHarnessClientProtocol: Sendable {
     func fetchBootstrap() async throws -> BootstrapPayload
     func fetchBootstrap(lite: Bool) async throws -> BootstrapPayload
+    func fetchBootstrap(
+        lite: Bool,
+        watchSessionId: String?,
+        transcriptLimit: Int?,
+        sinceTailId: String?,
+        raceFreshSocket: Bool
+    ) async throws -> BootstrapPayload
     func fetchSessions(query: String?, harness: HarnessGroup?, liveOnly: Bool) async throws -> [UnifiedSession]
     func fetchHarnesses() async throws -> [HarnessDetection]
     func fetchTranscript(sessionId: String, limit: Int) async throws -> SessionTranscriptResult
+    func fetchTranscriptDeltaOrFull(
+        sessionId: String,
+        limit: Int,
+        sinceTailId: String?,
+        raceFreshSocket: Bool
+    ) async throws -> TranscriptFetchResult
+    /// Timestamp of the most recent SSE chunk or keepalive ping received on the active stream.
+    var lastSseActivityAt: Date? { get }
     func fetchUsage(force: Bool) async throws -> UsageSnapshot?
     func fetchCatalog(force: Bool) async throws -> HarnessCatalog?
     func watchSession(sessionId: String?, limit: Int) async
@@ -125,6 +140,24 @@ public extension SuperHarnessClientProtocol {
     func fetchBootstrap(lite: Bool) async throws -> BootstrapPayload {
         try await fetchBootstrap()
     }
+    func fetchBootstrap(
+        lite: Bool,
+        watchSessionId: String?,
+        transcriptLimit: Int?,
+        sinceTailId: String?,
+        raceFreshSocket: Bool
+    ) async throws -> BootstrapPayload {
+        try await fetchBootstrap(lite: lite)
+    }
+    func fetchTranscriptDeltaOrFull(
+        sessionId: String,
+        limit: Int,
+        sinceTailId: String?,
+        raceFreshSocket: Bool
+    ) async throws -> TranscriptFetchResult {
+        .full(try await fetchTranscript(sessionId: sessionId, limit: limit))
+    }
+    var lastSseActivityAt: Date? { nil }
     func transcribeAudio(wavData: Data, onProgress: (@Sendable (Double) -> Void)?) async throws -> String {
         onProgress?(0.0)
         let text = try await transcribeAudio(wavData: wavData)
@@ -195,8 +228,26 @@ private final class LockedEventIdBox: @unchecked Sendable {
     }
 }
 
+private final class LockedDateBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Date?
+
+    func get() -> Date? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ next: Date?) {
+        lock.lock()
+        defer { lock.unlock() }
+        value = next
+    }
+}
+
 public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable {
     private static let clientIdDefaultsKey = "sh.mobileClientId"
+    public static let defaultSpeculativeRaceGraceNs: UInt64 = 450_000_000
 
     public let baseURL: URL
     public let clientId: String
@@ -207,6 +258,13 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
     private let decoder: JSONDecoder
     private let encoder: JSONEncoder
     private let lastEventIdBox = LockedEventIdBox()
+    private let lastSseActivityBox = LockedDateBox()
+    private let freshSessionFactory: (@Sendable () -> URLSession)?
+    private let speculativeRaceGraceNs: UInt64
+
+    public var lastSseActivityAt: Date? {
+        lastSseActivityBox.get()
+    }
 
     private static func makeDedicatedSession(transport: MobileTransport) -> URLSession {
         let cfg = URLSessionConfiguration.default
@@ -222,19 +280,34 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
         return URLSession(configuration: cfg)
     }
 
+    private static func makeFreshRaceSession(transport: MobileTransport) -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpMaximumConnectionsPerHost = 2
+        cfg.waitsForConnectivity = false
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.timeoutIntervalForRequest = 35
+        cfg.timeoutIntervalForResource = 60
+        cfg.httpAdditionalHeaders = ["X-SuperHarness-Transport": transport.rawValue]
+        return URLSession(configuration: cfg)
+    }
+
     public init(
         baseURL: URL,
         token: String,
         transport: MobileTransport? = nil,
         session: URLSession? = nil,
         clientId: String? = nil,
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = .standard,
+        freshSessionFactory: (@Sendable () -> URLSession)? = nil,
+        speculativeRaceGraceNs: UInt64 = LiveSuperHarnessClient.defaultSpeculativeRaceGraceNs
     ) {
         let resolvedTransport = transport ?? MobileTransport.classify(url: baseURL)
         self.baseURL = baseURL
         self.transport = resolvedTransport
         self.token = token
         self.session = session ?? Self.makeDedicatedSession(transport: resolvedTransport)
+        self.freshSessionFactory = freshSessionFactory
+        self.speculativeRaceGraceNs = speculativeRaceGraceNs
         self.sseClient = SSEClient(
             additionalHeaders: ["X-SuperHarness-Transport": resolvedTransport.rawValue]
         )
@@ -265,16 +338,54 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
     }
 
     public func fetchBootstrap() async throws -> BootstrapPayload {
-        try await fetchBootstrap(lite: false)
+        try await fetchBootstrap(
+            lite: false,
+            watchSessionId: nil,
+            transcriptLimit: nil,
+            sinceTailId: nil,
+            raceFreshSocket: false
+        )
     }
 
     public func fetchBootstrap(lite: Bool) async throws -> BootstrapPayload {
+        try await fetchBootstrap(
+            lite: lite,
+            watchSessionId: nil,
+            transcriptLimit: nil,
+            sinceTailId: nil,
+            raceFreshSocket: false
+        )
+    }
+
+    public func fetchBootstrap(
+        lite: Bool,
+        watchSessionId: String?,
+        transcriptLimit: Int?,
+        sinceTailId: String?,
+        raceFreshSocket: Bool
+    ) async throws -> BootstrapPayload {
         do {
-            let query = lite ? [URLQueryItem(name: "lite", value: "1")] : []
-            let payload: BootstrapPayload = try await request(
+            var query: [URLQueryItem] = []
+            if lite {
+                query.append(URLQueryItem(name: "lite", value: "1"))
+            }
+            if let watchSessionId, !watchSessionId.isEmpty {
+                query.append(URLQueryItem(name: "watchSessionId", value: watchSessionId))
+                query.append(URLQueryItem(name: "clientId", value: clientId))
+                if let transcriptLimit {
+                    query.append(URLQueryItem(name: "transcriptLimit", value: "\(transcriptLimit)"))
+                }
+                query.append(URLQueryItem(name: "delta", value: "1"))
+                if let sinceTailId, !sinceTailId.isEmpty {
+                    query.append(URLQueryItem(name: "sinceTailId", value: sinceTailId))
+                }
+            }
+            let payload: BootstrapPayload = try await performRequest(
                 path: "/api/bootstrap",
                 method: "GET",
-                queryItems: query
+                queryItems: query,
+                bodyData: nil,
+                raceFreshSocket: raceFreshSocket
             )
             if let seq = payload.seq, seq > 0 {
                 lastEventIdBox.set(String(seq))
@@ -334,7 +445,45 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
                 URLQueryItem(name: "sessionId", value: sessionId),
                 URLQueryItem(name: "limit", value: "\(limit)"),
                 URLQueryItem(name: "compact", value: "1"),
+                URLQueryItem(name: "clientId", value: clientId),
             ]
+        )
+    }
+
+    public func fetchTranscriptDeltaOrFull(
+        sessionId: String,
+        limit: Int = 40,
+        sinceTailId: String?,
+        raceFreshSocket: Bool = false
+    ) async throws -> TranscriptFetchResult {
+        guard let sinceTailId, !sinceTailId.isEmpty else {
+            let full: SessionTranscriptResult = try await performRequest(
+                path: "/api/transcript",
+                method: "GET",
+                queryItems: [
+                    URLQueryItem(name: "sessionId", value: sessionId),
+                    URLQueryItem(name: "limit", value: "\(limit)"),
+                    URLQueryItem(name: "compact", value: "1"),
+                    URLQueryItem(name: "clientId", value: clientId),
+                ],
+                bodyData: nil,
+                raceFreshSocket: raceFreshSocket
+            )
+            return .full(full)
+        }
+        return try await performRequest(
+            path: "/api/transcript",
+            method: "GET",
+            queryItems: [
+                URLQueryItem(name: "sessionId", value: sessionId),
+                URLQueryItem(name: "limit", value: "\(limit)"),
+                URLQueryItem(name: "compact", value: "1"),
+                URLQueryItem(name: "delta", value: "1"),
+                URLQueryItem(name: "clientId", value: clientId),
+                URLQueryItem(name: "sinceTailId", value: sinceTailId),
+            ],
+            bodyData: nil,
+            raceFreshSocket: raceFreshSocket
         )
     }
 
@@ -923,6 +1072,7 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
             return AsyncStream { $0.finish() }
         }
         let idBox = lastEventIdBox
+        let activityBox = lastSseActivityBox
         let metrics = SyncMetricsRecorder.shared
         return AsyncStream { continuation in
             let frames = sseClient.stream(
@@ -932,6 +1082,7 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
                 latestEventId: { idBox.get() },
                 onStateChange: { connected, reason in
                     if connected {
+                        activityBox.set(Date())
                         continuation.yield(.connected)
                     } else {
                         metrics.recordSseReconnect()
@@ -943,6 +1094,9 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
                 },
                 onChunk: { bytes, frameCount in
                     metrics.recordSseChunk(bytes: bytes, frames: frameCount)
+                },
+                onActivity: {
+                    activityBox.set(Date())
                 }
             )
 
@@ -1061,8 +1215,12 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
 
     private func fetchDataWithTransientRetry(
         for req: URLRequest,
-        retryAllowed: Bool
+        retryAllowed: Bool,
+        raceFreshSocket: Bool = false
     ) async throws -> (Data, URLResponse) {
+        if raceFreshSocket {
+            return try await fetchDataWithSpeculativeRace(for: req)
+        }
         do {
             return try await session.data(for: req)
         } catch {
@@ -1076,6 +1234,64 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
         }
     }
 
+    /// Warm-resume speculative socket race: fires immediately on the existing pooled HTTP/1.1
+    /// `URLSession`, and after a short grace window (`speculativeRaceGraceNs`, default 450ms)
+    /// races a fresh ephemeral `URLSession` socket alongside it. On a healthy link the pooled
+    /// socket wins with zero extra handshake; on a half-open blackholed cellular/Tailscale
+    /// keep-alive after backgrounding, the fresh socket wins immediately and evicts the dead
+    /// pooled connections via `session.reset`.
+    private func fetchDataWithSpeculativeRace(for req: URLRequest) async throws -> (Data, URLResponse) {
+        let pooledSession = self.session
+        let transport = self.transport
+        let factory = self.freshSessionFactory
+        let graceNs = self.speculativeRaceGraceNs
+
+        return try await withThrowingTaskGroup(of: (data: Data, response: URLResponse, fromFresh: Bool).self) { group in
+            group.addTask {
+                let (data, response) = try await pooledSession.data(for: req)
+                return (data, response, false)
+            }
+            group.addTask {
+                if graceNs > 0 {
+                    try await Task.sleep(nanoseconds: graceNs)
+                }
+                try Task.checkCancellation()
+                let fresh = factory?() ?? Self.makeFreshRaceSession(transport: transport)
+                defer { fresh.invalidateAndCancel() }
+                var freshReq = req
+                freshReq.cachePolicy = .reloadIgnoringLocalCacheData
+                let (data, response) = try await fresh.data(for: freshReq)
+                return (data, response, true)
+            }
+
+            var lastError: Error?
+            while true {
+                do {
+                    guard let winner = try await group.next() else {
+                        throw lastError ?? URLError(.cannotConnectToHost)
+                    }
+                    group.cancelAll()
+                    if winner.fromFresh {
+                        // A fresh TCP socket beat the pooled keep-alive (which was likely blackholed
+                        // by a cellular NAT timeout or Wi-Fi↔5G handoff); evict dead pooled sockets.
+                        pooledSession.reset {}
+                    }
+                    return (winner.data, winner.response)
+                } catch is CancellationError {
+                    if Task.isCancelled { throw CancellationError() }
+                    if let lastError, group.isEmpty { throw lastError }
+                    continue
+                } catch {
+                    lastError = error
+                    // Keep waiting for the sibling racer if it is still running.
+                    if group.isEmpty {
+                        throw error
+                    }
+                }
+            }
+        }
+    }
+
     private func performRequest<Response: Decodable>(
         path: String,
         method: String,
@@ -1083,7 +1299,8 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
         bodyData: Data?,
         timeout: TimeInterval? = nil,
         retryOnTransientError: Bool? = nil,
-        recordMetrics: Bool = true
+        recordMetrics: Bool = true,
+        raceFreshSocket: Bool = false
     ) async throws -> Response {
         guard let url = makeURL(path: path, queryItems: queryItems) else {
             throw SuperHarnessAPIError.invalidURL(path)
@@ -1104,7 +1321,11 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
 
         let reqStart = CFAbsoluteTimeGetCurrent()
         let shouldRetry = retryOnTransientError ?? (method == "GET")
-        let (data, response) = try await fetchDataWithTransientRetry(for: req, retryAllowed: shouldRetry)
+        let (data, response) = try await fetchDataWithTransientRetry(
+            for: req,
+            retryAllowed: shouldRetry,
+            raceFreshSocket: raceFreshSocket && method == "GET"
+        )
         let rttMs = (CFAbsoluteTimeGetCurrent() - reqStart) * 1000.0
         guard let http = response as? HTTPURLResponse else {
             throw SuperHarnessAPIError.httpError(0, "Invalid HTTP response")

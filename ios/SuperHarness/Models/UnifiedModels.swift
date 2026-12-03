@@ -2193,6 +2193,10 @@ public struct BootstrapPayload: Codable, Sendable, Equatable {
     public var catalog: HarnessCatalog?
     public var transport: MobileTransport?
     public var mobileEndpoints: MobileEndpointsSnapshot?
+    /// Inline active thread transcript returned by 1-RTT pipelined `/api/bootstrap?watchSessionId=...`.
+    public var watchedTranscript: SessionTranscriptResult?
+    /// Inline incremental delta for the active thread when `?delta=1&sinceTailId=...` matched.
+    public var watchedTranscriptDelta: TranscriptDeltaEnvelope?
 
     public init(
         protocolVersion: Int? = nil,
@@ -2204,7 +2208,9 @@ public struct BootstrapPayload: Codable, Sendable, Equatable {
         usage: UsageSnapshot? = nil,
         catalog: HarnessCatalog? = nil,
         transport: MobileTransport? = nil,
-        mobileEndpoints: MobileEndpointsSnapshot? = nil
+        mobileEndpoints: MobileEndpointsSnapshot? = nil,
+        watchedTranscript: SessionTranscriptResult? = nil,
+        watchedTranscriptDelta: TranscriptDeltaEnvelope? = nil
     ) {
         self.protocolVersion = protocolVersion
         self.seq = seq
@@ -2216,6 +2222,8 @@ public struct BootstrapPayload: Codable, Sendable, Equatable {
         self.catalog = catalog
         self.transport = transport
         self.mobileEndpoints = mobileEndpoints
+        self.watchedTranscript = watchedTranscript
+        self.watchedTranscriptDelta = watchedTranscriptDelta
     }
 
     public init(from decoder: Decoder) throws {
@@ -2230,6 +2238,37 @@ public struct BootstrapPayload: Codable, Sendable, Equatable {
         catalog = try? c.decodeIfPresent(HarnessCatalog.self, forKey: .catalog)
         transport = try? c.decodeIfPresent(MobileTransport.self, forKey: .transport)
         mobileEndpoints = try? c.decodeIfPresent(MobileEndpointsSnapshot.self, forKey: .mobileEndpoints)
+        watchedTranscript = try? c.decodeIfPresent(SessionTranscriptResult.self, forKey: .watchedTranscript)
+        watchedTranscriptDelta = try? c.decodeIfPresent(TranscriptDeltaEnvelope.self, forKey: .watchedTranscriptDelta)
+    }
+}
+
+/// Wire response for `GET /api/transcript?delta=1&sinceTailId=...`: decodes either the host's
+/// `{ kind: "delta", delta }` / `{ kind: "full", transcript }` envelope or a legacy raw
+/// `SessionTranscriptResult` from older hosts transparently.
+public enum TranscriptFetchResult: Sendable, Equatable, Decodable {
+    case full(SessionTranscriptResult)
+    case delta(TranscriptDeltaEnvelope)
+
+    private enum CodingKeys: String, CodingKey {
+        case kind
+        case delta
+        case transcript
+    }
+
+    public init(from decoder: Decoder) throws {
+        if let container = try? decoder.container(keyedBy: CodingKeys.self),
+           let kind = try? container.decodeIfPresent(String.self, forKey: .kind) {
+            if kind == "delta", let delta = try? container.decode(TranscriptDeltaEnvelope.self, forKey: .delta) {
+                self = .delta(delta)
+                return
+            }
+            if kind == "full", let tr = try? container.decode(SessionTranscriptResult.self, forKey: .transcript) {
+                self = .full(tr)
+                return
+            }
+        }
+        self = .full(try SessionTranscriptResult(from: decoder))
     }
 }
 

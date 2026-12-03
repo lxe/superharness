@@ -349,6 +349,7 @@ public final class AppStore {
     @ObservationIgnored private var currentLiveClientBaseURL: URL?
     @ObservationIgnored private var didInitialTransportNegotiation = false
     @ObservationIgnored private var wasInBackground = false
+    @ObservationIgnored private var lastBackgroundedAt: Date?
     @ObservationIgnored private var isReconnectingTransport = false
     @ObservationIgnored private var isProbingTailscaleUpgrade = false
     @ObservationIgnored private var lastTailscaleProbeAt: Date = .distantPast
@@ -1118,6 +1119,36 @@ public final class AppStore {
 
     // MARK: - Lifecycle
 
+    private func deltaAnchorId(for sessionId: String, requestedLimit: Int) -> String? {
+        guard let existing = transcriptsBySessionId[sessionId],
+              let tailId = existing.messages.last?.id,
+              !tailId.isEmpty else {
+            return nil
+        }
+        // Only request an incremental delta when refreshing the current window, never when
+        // expanding history via "Load earlier messages" (`requestedLimit` > existing window).
+        let currentCap = max(existing.messages.count, Self.initialTranscriptLimit)
+        guard requestedLimit <= currentCap else { return nil }
+        return tailId
+    }
+
+    private func applyInlineBootstrapTranscript(
+        from payload: BootstrapPayload,
+        watchedSessionId: String?
+    ) -> Bool {
+        guard let sid = watchedSessionId else { return false }
+        if let delta = payload.watchedTranscriptDelta, delta.sessionId == sid {
+            sessionNotices.removeValue(forKey: sid)
+            return applyTranscriptDelta(delta, selfHealOnMismatch: false)
+        }
+        if let tr = payload.watchedTranscript, tr.sessionId == sid {
+            sessionNotices.removeValue(forKey: sid)
+            _ = applyTranscriptUpdate(tr)
+            return true
+        }
+        return false
+    }
+
     public func bootstrap(quiet: Bool = false, preferLite: Bool = false) async {
         guard !needsPairing else { return }
         let generation = machineSwitchGeneration
@@ -1149,19 +1180,70 @@ public final class AppStore {
             }
         }
 
+        // Optimistic cold-start path: when we already have a cached direct Tailscale URL
+        // (and no injected test probe), skip the serial `/api/info` pre-probe and fire
+        // the 1-RTT pipelined `/api/bootstrap` directly. If that fails, fall back cleanly
+        // to full `configureLiveTransport` (Tailscale probe -> Tailcat) and retry once.
+        var usedOptimisticDirectBoot = false
         if connectionMode == .live, !hasInjectedClient, !didInitialTransportNegotiation,
            let machine = activeMachine, !bearerToken.isEmpty {
-            didInitialTransportNegotiation = true
-            isReconnectingTransport = true
-            _ = await configureLiveTransport(for: machine, token: bearerToken, generation: generation)
-            guard machineSwitchGeneration == generation else { return }
-            isReconnectingTransport = false
+            let canOptimisticallySkipProbe = transportProbeService == nil
+                && activeTransport == .tailscale
+                && tailcatProxy == nil
+                && currentLiveClientBaseURL.map { !MobileTransport.isLoopbackHost($0.host ?? "") } == true
+            if canOptimisticallySkipProbe {
+                didInitialTransportNegotiation = true
+                usedOptimisticDirectBoot = true
+            } else {
+                didInitialTransportNegotiation = true
+                isReconnectingTransport = true
+                _ = await configureLiveTransport(for: machine, token: bearerToken, generation: generation)
+                guard machineSwitchGeneration == generation else { return }
+                isReconnectingTransport = false
+            }
+        }
+
+        let pipelinedWatchId: String? = selectedSessionId.flatMap { sid in
+            let shouldReload = !quiet || detailRoute == .session(sid) || transcriptsBySessionId[sid] == nil
+            return shouldReload ? sid : nil
+        }
+        let pipelinedLimit = pipelinedWatchId.map { transcriptLimit(for: $0) }
+        let pipelinedSinceTailId = pipelinedWatchId.flatMap { sid in
+            pipelinedLimit.flatMap { deltaAnchorId(for: sid, requestedLimit: $0) }
         }
 
         do {
             let useLite = preferLite && catalog != nil && usage != nil
             let fetchStart = Date()
-            let payload = try await client.fetchBootstrap(lite: useLite)
+            let payload: BootstrapPayload
+            do {
+                payload = try await client.fetchBootstrap(
+                    lite: useLite,
+                    watchSessionId: pipelinedWatchId,
+                    transcriptLimit: pipelinedLimit,
+                    sinceTailId: pipelinedSinceTailId,
+                    raceFreshSocket: false
+                )
+            } catch {
+                guard usedOptimisticDirectBoot,
+                      machineSwitchGeneration == generation,
+                      !handleAuthFailure(error),
+                      let machine = activeMachine,
+                      !bearerToken.isEmpty else {
+                    throw error
+                }
+                isReconnectingTransport = true
+                _ = await configureLiveTransport(for: machine, token: bearerToken, generation: generation)
+                guard machineSwitchGeneration == generation else { return }
+                isReconnectingTransport = false
+                payload = try await client.fetchBootstrap(
+                    lite: useLite,
+                    watchSessionId: pipelinedWatchId,
+                    transcriptLimit: pipelinedLimit,
+                    sinceTailId: pipelinedSinceTailId,
+                    raceFreshSocket: false
+                )
+            }
             guard machineSwitchGeneration == generation else { return }
             lastHostRoundTripSeconds = Date().timeIntervalSince(fetchStart)
             consecutiveNetworkTimeouts = 0
@@ -1190,11 +1272,16 @@ public final class AppStore {
             if let sid = selectedSessionId {
                 let shouldReloadSelected = !quiet || detailRoute == .session(sid) || transcriptsBySessionId[sid] == nil
                 if shouldReloadSelected {
-                    sessionNotices.removeValue(forKey: sid)
-                    await client.watchSession(sessionId: sid, limit: transcriptLimit(for: sid))
-                    guard machineSwitchGeneration == generation else { return }
-                    await loadTranscript(for: sid)
-                    guard machineSwitchGeneration == generation else { return }
+                    let appliedInline = applyInlineBootstrapTranscript(from: payload, watchedSessionId: sid)
+                    if !appliedInline {
+                        sessionNotices.removeValue(forKey: sid)
+                        let activeClient = client
+                        let activeLimit = transcriptLimit(for: sid)
+                        async let watchTask: Void = activeClient.watchSession(sessionId: sid, limit: activeLimit)
+                        async let transcriptTask: Void = loadTranscript(for: sid)
+                        _ = await (watchTask, transcriptTask)
+                        guard machineSwitchGeneration == generation else { return }
+                    }
                 }
             }
             startBackgroundPrefetch()
@@ -1319,7 +1406,7 @@ public final class AppStore {
     }
 
     /// Lightweight bidirectional resync triggered by SSE `resync_required`, reconnect, or returning to foreground.
-    public func resync() async {
+    public func resync(raceFreshSocket: Bool = false) async {
         guard !needsPairing, !isResyncing, !isBootstrapping else {
             clientLog("resync skipped (resyncing=\(isResyncing) bootstrapping=\(isBootstrapping))")
             return
@@ -1332,10 +1419,22 @@ public final class AppStore {
             }
         }
 
+        let pipelinedWatchId = selectedSessionId
+        let pipelinedLimit = pipelinedWatchId.map { transcriptLimit(for: $0) }
+        let pipelinedSinceTailId = pipelinedWatchId.flatMap { sid in
+            pipelinedLimit.flatMap { deltaAnchorId(for: sid, requestedLimit: $0) }
+        }
+
         do {
             let useLite = catalog != nil && usage != nil
             let fetchStart = Date()
-            let payload = try await client.fetchBootstrap(lite: useLite)
+            let payload = try await client.fetchBootstrap(
+                lite: useLite,
+                watchSessionId: pipelinedWatchId,
+                transcriptLimit: pipelinedLimit,
+                sinceTailId: pipelinedSinceTailId,
+                raceFreshSocket: raceFreshSocket
+            )
             guard machineSwitchGeneration == generation else { return }
             lastHostRoundTripSeconds = Date().timeIntervalSince(fetchStart)
             consecutiveNetworkTimeouts = 0
@@ -1356,9 +1455,14 @@ public final class AppStore {
             lastError = nil
             if isSceneActive { thawList() }
             if let sid = selectedSessionId {
-                await client.watchSession(sessionId: sid, limit: transcriptLimit(for: sid))
-                guard machineSwitchGeneration == generation else { return }
-                await loadTranscript(for: sid)
+                let appliedInline = applyInlineBootstrapTranscript(from: payload, watchedSessionId: sid)
+                if !appliedInline {
+                    let activeClient = client
+                    let activeLimit = transcriptLimit(for: sid)
+                    async let watchTask: Void = activeClient.watchSession(sessionId: sid, limit: activeLimit)
+                    async let transcriptTask: Void = loadTranscript(for: sid)
+                    _ = await (watchTask, transcriptTask)
+                }
             }
         } catch {
             guard machineSwitchGeneration == generation else { return }
@@ -1405,6 +1509,7 @@ public final class AppStore {
             await handleSceneBecameActive()
         case .background:
             wasInBackground = true
+            lastBackgroundedAt = Date()
             flushDrafts()
             if saveSnapshotTask != nil {
                 saveSnapshotTask?.cancel()
@@ -1426,7 +1531,9 @@ public final class AppStore {
     public func handleSceneBecameActive() async {
         isSceneActive = true
         let resumedFromBackground = wasInBackground
+        let backgroundDuration = lastBackgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
         wasInBackground = false
+        lastBackgroundedAt = nil
         autoReconnectAttempt = 0
         startListThawTimeout()
         let generation = machineSwitchGeneration
@@ -1462,10 +1569,26 @@ public final class AppStore {
                     guard machineSwitchGeneration == generation else { return }
                 }
 
-                await resync()
+                await resync(raceFreshSocket: resumedFromBackground)
                 guard machineSwitchGeneration == generation else { return }
-                if connectionHealth == .connected, sseTask == nil {
-                    startEventStream()
+                if connectionHealth == .connected {
+                    let sseLooksStale: Bool = {
+                        guard resumedFromBackground else { return false }
+                        if backgroundDuration >= 5 { return true }
+                        if let lastAct = client.lastSseActivityAt {
+                            return Date().timeIntervalSince(lastAct) >= 16
+                        }
+                        return false
+                    }()
+                    if sseTask == nil {
+                        startEventStream()
+                    } else if sseLooksStale && !hasInjectedClient {
+                        // Proactively replace potentially half-open/NAT-reaped SSE sockets on
+                        // foreground wake without flashing offline or clearing UI state.
+                        sseTask?.cancel()
+                        sseTask = nil
+                        startEventStream()
+                    }
                 }
                 // If we woke up on Tailscale and resync failed (e.g. Tailscale dropped while
                 // backgrounded), immediately renegotiate transport to fall back to Tailcat.
@@ -2468,10 +2591,15 @@ public final class AppStore {
     /// locally cached transcript (safe even when the phone has loaded older history above the
     /// host's 20-message SSE tail window). On any baseline mismatch, self-heals with a full fetch.
     @discardableResult
-    public func applyTranscriptDelta(_ delta: TranscriptDeltaEnvelope) -> Bool {
+    public func applyTranscriptDelta(
+        _ delta: TranscriptDeltaEnvelope,
+        selfHealOnMismatch: Bool = true
+    ) -> Bool {
         guard let existing = transcriptsBySessionId[delta.sessionId] else {
             SyncMetricsRecorder.shared.recordDeltaFallback()
-            Task { [weak self] in await self?.loadTranscript(for: delta.sessionId) }
+            if selfHealOnMismatch {
+                Task { [weak self] in await self?.loadTranscript(for: delta.sessionId) }
+            }
             return false
         }
         if existing.sourceMtimeMs > 0,
@@ -2484,7 +2612,9 @@ public final class AppStore {
               let anchorIdx = existing.messages.lastIndex(where: { $0.id == delta.baseTailId }),
               anchorIdx + 1 >= delta.keepCount else {
             SyncMetricsRecorder.shared.recordDeltaFallback()
-            Task { [weak self] in await self?.loadTranscript(for: delta.sessionId) }
+            if selfHealOnMismatch {
+                Task { [weak self] in await self?.loadTranscript(for: delta.sessionId) }
+            }
             return false
         }
 
@@ -3558,9 +3688,24 @@ public final class AppStore {
                 }
             }
             do {
-                let result = try await activeClient.fetchTranscript(sessionId: sessionId, limit: resolvedLimit)
+                let sinceTailId = self.deltaAnchorId(for: sessionId, requestedLimit: resolvedLimit)
+                let response = try await activeClient.fetchTranscriptDeltaOrFull(
+                    sessionId: sessionId,
+                    limit: resolvedLimit,
+                    sinceTailId: sinceTailId,
+                    raceFreshSocket: false
+                )
                 guard !Task.isCancelled, self.machineSwitchGeneration == generation else { return }
-                _ = self.applyTranscriptUpdate(result)
+                switch response {
+                case .full(let result):
+                    _ = self.applyTranscriptUpdate(result)
+                case .delta(let delta):
+                    if !self.applyTranscriptDelta(delta, selfHealOnMismatch: false) {
+                        let full = try await activeClient.fetchTranscript(sessionId: sessionId, limit: resolvedLimit)
+                        guard !Task.isCancelled, self.machineSwitchGeneration == generation else { return }
+                        _ = self.applyTranscriptUpdate(full)
+                    }
+                }
                 self.sessionNotices.removeValue(forKey: sessionId)
             } catch {
                 guard !Task.isCancelled, self.machineSwitchGeneration == generation else { return }
