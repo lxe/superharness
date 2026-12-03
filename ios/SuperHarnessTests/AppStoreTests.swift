@@ -1712,7 +1712,7 @@ final class AppStoreTests: XCTestCase {
         XCTAssertEqual(fallback.mimeType, "video/quicktime")
     }
 
-    func testAttachPopoverGeometryAndPreferredSizes() {
+    func testAttachPopoverPreferredSizes() {
         let withPhotos = SHAttachPopoverBody.preferredSize(accessState: .authorized, recentPhotoCount: 3)
         let withPrompt = SHAttachPopoverBody.preferredSize(accessState: .notDetermined, recentPhotoCount: 0)
         let denied = SHAttachPopoverBody.preferredSize(accessState: .denied, recentPhotoCount: 0)
@@ -1723,10 +1723,6 @@ final class AppStoreTests: XCTestCase {
         XCTAssertEqual(withPrompt.height, 162)
         XCTAssertEqual(denied.height, 102)
         XCTAssertEqual(emptyAuthorized.height, denied.height)
-
-        let anchorRect = SHAttachPopoverGeometry.attachmentAnchorRect(controlHeight: 38)
-        XCTAssertEqual(anchorRect.origin.x, SHAttachPopoverGeometry.anchorX)
-        XCTAssertEqual(anchorRect.size.height, 38)
     }
 
     func testCommitSessionModelProtectsAgainstStalePollsAndClearsOnServerEcho() async {

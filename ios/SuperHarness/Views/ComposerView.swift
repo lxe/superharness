@@ -2886,20 +2886,10 @@ final class SHRecentPhotosLoader: ObservableObject {
     }
 }
 
-/// Anchor configuration for the native SwiftUI attachment popover.
-/// Uses the same native `.popover(..., arrowEdge: .bottom)` presentation as `SHModelEffortMenu`
-/// so both popovers share identical iOS 26 Liquid Glass spring-bloom animations while keeping
-/// enough horizontal clearance from the popover's left edge so the bottom-left corner stays round.
-enum SHAttachPopoverGeometry {
-    static let anchorX: CGFloat = 44
-
-    nonisolated static func attachmentAnchorRect(controlHeight: CGFloat) -> CGRect {
-        CGRect(x: anchorX, y: 0, width: 1, height: controlHeight)
-    }
-}
-
-/// Isolated `+` attach control using native SwiftUI `.popover` matching `SHModelEffortMenu`'s
-/// exact presentation and dismissal animation heuristics.
+/// Isolated `+` attach control using native SwiftUI `.popover` paired with Apple's native
+/// `.navigationTransition(.zoom)` from the circular `+` button. On iOS 26 this morphs the
+/// button directly into a chevron-free Liquid Glass popover with all four corners symmetrically
+/// rounded.
 private struct SHAttachMenu: View {
     private enum PendingAction {
         case photoPicker
@@ -2910,6 +2900,7 @@ private struct SHAttachMenu: View {
     let onChoosePhotosAndVideos: () -> Void
     let onChooseFiles: () -> Void
 
+    @Namespace private var attachTransition
     @State private var isPresented: Bool = false
     @State private var isClosing: Bool = false
     @State private var pendingAction: PendingAction? = nil
@@ -2938,11 +2929,16 @@ private struct SHAttachMenu: View {
             shape: Circle(),
             isOn: isPresented && !isClosing
         ))
+        .matchedTransitionSource(id: "composer.attach", in: attachTransition) { source in
+            source
+                .background(.clear)
+                .clipShape(RoundedRectangle(cornerRadius: ComposerView.controlSize / 2, style: .continuous))
+        }
         .accessibilityLabel("Attach media or file")
         .accessibilityIdentifier("composer.attach")
         .popover(
             isPresented: $isPresented,
-            attachmentAnchor: .rect(.rect(SHAttachPopoverGeometry.attachmentAnchorRect(controlHeight: ComposerView.controlSize))),
+            attachmentAnchor: .rect(.bounds),
             arrowEdge: .bottom
         ) {
             SHAttachPopoverContainer(
@@ -2968,6 +2964,7 @@ private struct SHAttachMenu: View {
                 }
             )
             .presentationCompactAdaptation(.popover)
+            .navigationTransition(.zoom(sourceID: "composer.attach", in: attachTransition))
         }
         .onChange(of: isPresented) { _, presented in
             if !presented {
