@@ -2435,6 +2435,82 @@ final class AppStoreTests: XCTestCase {
         )
     }
 
+    func testDictationIdleTimerGuardRefCountsAndReleasesOnDeinit() async {
+        var transitions: [Bool] = []
+        let guardObj = DictationIdleTimerGuard { disabled in
+            transitions.append(disabled)
+        }
+        XCTAssertFalse(guardObj.isKeepingScreenAwake)
+
+        let hold1 = guardObj.acquireHold()
+        let hold2 = guardObj.acquireHold()
+        XCTAssertTrue(guardObj.isKeepingScreenAwake)
+        XCTAssertEqual(transitions, [true])
+
+        // Releasing once while a second hold exists keeps the screen awake; double release is a no-op.
+        guardObj.releaseHold(hold1)
+        guardObj.releaseHold(hold1)
+        XCTAssertTrue(guardObj.isKeepingScreenAwake)
+        XCTAssertEqual(transitions, [true])
+
+        guardObj.releaseHold(hold2)
+        XCTAssertFalse(guardObj.isKeepingScreenAwake)
+        XCTAssertEqual(transitions, [true, false])
+
+        // Dropping a hold via deinit automatically restores normal auto-lock without leaking.
+        var ephemeral: DictationIdleTimerHold? = guardObj.acquireHold()
+        XCTAssertTrue(guardObj.isKeepingScreenAwake)
+        XCTAssertEqual(transitions, [true, false, true])
+        ephemeral = nil
+        _ = ephemeral
+        for _ in 0..<20 where guardObj.isKeepingScreenAwake {
+            await Task.yield()
+        }
+        XCTAssertFalse(guardObj.isKeepingScreenAwake)
+        XCTAssertEqual(transitions, [true, false, true, false])
+    }
+
+    func testDictationControllerKeepsScreenAwakeDuringTranscriptionAndRestoresOnFinishOrCancel() async {
+        var transitions: [Bool] = []
+        let guardObj = DictationIdleTimerGuard { disabled in
+            transitions.append(disabled)
+        }
+        let controller = DictationController(idleTimerGuard: guardObj)
+
+        let text = await controller.runBufferedTranscription(wavData: Data(repeating: 1, count: 256)) { _, onProgress in
+            let awakeDuringRun = await MainActor.run { guardObj.isKeepingScreenAwake }
+            XCTAssertTrue(awakeDuringRun)
+            onProgress(1.0)
+            return "hello world"
+        }
+        XCTAssertEqual(text, "hello world")
+        XCTAssertEqual(controller.state, .idle)
+        XCTAssertFalse(guardObj.isKeepingScreenAwake)
+        XCTAssertEqual(transitions, [true, false])
+
+        // Also restores normal auto-lock when cancelled mid-flight.
+        let cancelTask = Task {
+            await controller.runBufferedTranscription(wavData: Data(repeating: 2, count: 256)) { _, _ in
+                try await Task.sleep(nanoseconds: 5_000_000_000)
+                return "never"
+            }
+        }
+        for _ in 0..<40 where controller.state != .transcribing {
+            await Task.yield()
+        }
+        XCTAssertTrue(guardObj.isKeepingScreenAwake)
+        controller.cancel()
+        _ = await cancelTask.value
+        XCTAssertEqual(controller.state, .idle)
+        XCTAssertFalse(guardObj.isKeepingScreenAwake)
+        XCTAssertEqual(transitions, [true, false, true, false])
+    }
+
+    func testInfoPlistEnablesBackgroundAudioForDictation() {
+        let modes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String] ?? []
+        XCTAssertTrue(modes.contains("audio"), "Expected UIBackgroundModes to contain 'audio' so speech recording survives screen lock")
+    }
+
     func testComposerStopButtonPolicyDebouncesReturnToSendWithoutFlashing() {
         let t0 = Date(timeIntervalSince1970: 1_000)
 

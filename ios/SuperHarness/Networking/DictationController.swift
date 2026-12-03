@@ -1,6 +1,9 @@
 import AVFoundation
 import Foundation
 import Observation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 private struct UncheckedRecorderBox: @unchecked Sendable {
     let recorder: AVAudioRecorder
@@ -542,6 +545,81 @@ private final class LockedLiveUploadStats: @unchecked Sendable {
     }
 }
 
+/// RAII token for an active screen-awake hold; releasing explicitly or via `deinit` is idempotent
+/// and thread-safe, so `isIdleTimerDisabled` can never leak if a controller is deallocated mid-run.
+final class DictationIdleTimerHold: @unchecked Sendable {
+    private let lock = NSLock()
+    private var released = false
+    private let onAsyncDeinitRelease: @Sendable () -> Void
+
+    init(onAsyncDeinitRelease: @escaping @Sendable () -> Void) {
+        self.onAsyncDeinitRelease = onAsyncDeinitRelease
+    }
+
+    func markReleased() -> Bool {
+        lock.lock()
+        let shouldRelease = !released
+        released = true
+        lock.unlock()
+        return shouldRelease
+    }
+
+    deinit {
+        if markReleased() {
+            onAsyncDeinitRelease()
+        }
+    }
+}
+
+/// Reference-counted guard that keeps the iOS screen awake (`isIdleTimerDisabled = true`)
+/// while dictation is recording or transcribing — preventing iOS Low Power Mode's 30-second
+/// Auto-Lock from locking the phone mid-speech — and restores normal auto-lock once idle.
+@MainActor
+final class DictationIdleTimerGuard {
+    static let shared = DictationIdleTimerGuard()
+
+    private var activeCount: Int = 0
+    private let applyDisabled: @MainActor (Bool) -> Void
+
+    init(applyDisabled: @escaping @MainActor (Bool) -> Void = { disabled in
+        #if canImport(UIKit)
+        UIApplication.shared.isIdleTimerDisabled = disabled
+        #endif
+    }) {
+        self.applyDisabled = applyDisabled
+    }
+
+    var isKeepingScreenAwake: Bool { activeCount > 0 }
+
+    func acquireHold() -> DictationIdleTimerHold {
+        activeCount += 1
+        if activeCount == 1 {
+            applyDisabled(true)
+        }
+        return DictationIdleTimerHold { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.decrement()
+            }
+        }
+    }
+
+    /// Synchronously releases the hold on `@MainActor`, restoring auto-lock immediately
+    /// when the last active dictation session returns to `.idle`.
+    func releaseHold(_ hold: DictationIdleTimerHold) {
+        if hold.markReleased() {
+            decrement()
+        }
+    }
+
+    fileprivate func decrement() {
+        guard activeCount > 0 else { return }
+        activeCount -= 1
+        if activeCount == 0 {
+            applyDisabled(false)
+        }
+    }
+}
+
 /// Records voice dictation on iOS and streams compressed 16 kHz mono 24 kbps ADTS AAC audio
 /// to the host's dictation proxy (`/api/dictate`) while the user is speaking (with automatic
 /// buffered fallback and real-time upload progress + cancellation).
@@ -618,8 +696,29 @@ public final class DictationController {
     private var transcriptionTask: Task<String, Error>?
     private var startedAt: Date?
     private var meterTask: Task<Void, Never>?
+    private let idleTimerGuard: DictationIdleTimerGuard
+    private var idleTimerHold: DictationIdleTimerHold?
 
-    public init() {}
+    public init() {
+        self.idleTimerGuard = .shared
+    }
+
+    init(idleTimerGuard: DictationIdleTimerGuard) {
+        self.idleTimerGuard = idleTimerGuard
+    }
+
+    private func keepScreenAwake() {
+        if idleTimerHold == nil {
+            idleTimerHold = idleTimerGuard.acquireHold()
+        }
+    }
+
+    private func allowScreenSleep() {
+        if let hold = idleTimerHold {
+            idleTimerHold = nil
+            idleTimerGuard.releaseHold(hold)
+        }
+    }
 
     public var formattedDuration: String {
         let total = max(0, Int(elapsedSeconds.rounded(.down)))
@@ -705,6 +804,7 @@ public final class DictationController {
         normalizedLevel = 0
         levelHistory = Self.silentHistory
         state = .recording
+        keepScreenAwake()
         startMeterLoop()
 
         #if DEBUG
@@ -961,6 +1061,7 @@ public final class DictationController {
         let runToken = reusingToken ?? UUID()
         transcriptionToken = runToken
         state = .transcribing
+        keepScreenAwake()
         normalizedLevel = 0
         uploadProgress = 0
 
@@ -1015,6 +1116,7 @@ public final class DictationController {
         normalizedLevel = 0
         uploadProgress = 0
         isStreamingUpload = false
+        allowScreenSleep()
     }
 
     private static func isCancellationError(_ error: Error) -> Bool {
