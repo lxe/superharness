@@ -961,10 +961,21 @@ export class UsageService {
 
   async getUsage(force = false): Promise<UsageSnapshot> {
     const now = Date.now();
-    if (!force && this.cache && now - this.lastComputedAt < 30_000) {
+    if (!force && this.cache) {
+      // Stale-while-revalidate: serve the cached snapshot immediately (~1ms) so cold
+      // mobile /api/bootstrap calls never block ~2s every 30-60s waiting on quota probes,
+      // while kicking off a background refresh when older than 30s.
+      if (now - this.lastComputedAt >= 30_000 && !this.inFlight) {
+        void this.computeUsage(false).catch(() => {});
+      }
       return this.cache;
     }
+    return this.computeUsage(force);
+  }
+
+  private async computeUsage(force: boolean): Promise<UsageSnapshot> {
     if (this.inFlight) return this.inFlight;
+    const now = Date.now();
 
     this.inFlight = (async () => {
       let dirty = false;
