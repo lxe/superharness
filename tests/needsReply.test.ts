@@ -99,6 +99,26 @@ describe('detectPlainTextNeedsReply', () => {
 
     expect(
       detectPlainTextNeedsReply([
+        msg('user', 'Check EDD'),
+        msg(
+          'assistant',
+          '**Your next certification is due to become available on December 6.** No action is required today.\n\n<oai-mem-citation>\nMEMORY.md:90-100\n</oai-mem-citation>'
+        ),
+      ]).needsReply
+    ).toBe(false);
+
+    expect(
+      detectPlainTextNeedsReply([
+        msg('user', 'Explain phoneuse'),
+        msg(
+          'assistant',
+          'That’s different from `agent-browser`, which is a mobile-sized browser running on this computer. I can also control the actual browser on your iPhone using the `phoneuse` skill.'
+        ),
+      ]).needsReply
+    ).toBe(false);
+
+    expect(
+      detectPlainTextNeedsReply([
         msg('assistant', 'Should I push?'),
         msg('user', 'Yes, go ahead.'),
       ]).needsReply
@@ -159,7 +179,7 @@ describe('resolvePlainTextWaitingStatus', () => {
   const now = 1_800_000_000_000;
   const recent = now - 60_000;
 
-  it('promotes idle sessions via fresh heuristic or Waiting: summary and lets fresh Done: override heuristic', () => {
+  it('promotes idle sessions strictly from fresh verified transcript inspection, never noisy Waiting: summaries', () => {
     expect(
       resolvePlainTextWaitingStatus({
         rawStatus: 'idle',
@@ -169,22 +189,23 @@ describe('resolvePlainTextWaitingStatus', () => {
       })
     ).toBe('waiting_input');
 
+    // Stale or hallucinated "Waiting: ..." summaries in summaries.json must never trigger a ? badge.
     expect(
       resolvePlainTextWaitingStatus({
         rawStatus: 'idle',
         updatedAt: recent,
         now,
-        summaryEntry: { text: 'Waiting: confirmation before pushing to main', updatedAt: recent },
+        summaryEntry: { text: 'Waiting: no new messages yet', updatedAt: recent },
       })
-    ).toBe('waiting_input');
+    ).toBe('idle');
 
     expect(
       resolvePlainTextWaitingStatus({
         rawStatus: 'idle',
         updatedAt: recent,
         now,
-        summaryEntry: { text: 'Done: shipped release v0.1.12', updatedAt: recent },
-        heuristic: { updatedAt: recent, waiting: true },
+        summaryEntry: { text: 'Waiting: confirm whether card design tweaks match', updatedAt: recent },
+        heuristic: { updatedAt: recent, waiting: false },
       })
     ).toBe('idle');
   });

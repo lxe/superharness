@@ -39,9 +39,10 @@ const EXPLICIT_BLOCKING_PROMPT =
 const SHORT_FOLLOWUP_AFTER_QUESTION =
   /\b(?:let me know|reply|confirm|tell me|your call|i(?:'ll| will) (?:wait|hold off|proceed|do|archive|apply|push|run|update|remove|keep)|otherwise\b|if you(?:'d| would)? rather|just say)\b/i;
 
-/** Strips fenced code, inline code, and URLs so query strings (`?foo=bar`) never look like questions. */
+/** Strips fenced code, inline code, XML citation tags, and URLs so non-prose never looks like a question. */
 export function stripNonProseForQuestionCheck(raw: string): string {
   return raw
+    .replace(/<oai-mem-citation>[\s\S]*?<\/oai-mem-citation>/gi, ' ')
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/`[^`\n]*`/g, ' ')
     .replace(/\[([^\]]+)\]\((?:https?:\/\/|file:\/\/)[^)]+\)/g, '$1')
@@ -172,9 +173,12 @@ export function summarySignalsDone(summary: string | undefined): boolean {
 }
 
 /**
- * Resolves whether an `idle` session should be promoted to `waiting_input` based on
- * fresh LLM summary classification (`Waiting: ` vs `Done: `) and immediate plain-text
- * question detection on the latest transcript.
+ * Resolves whether an `idle` session should be promoted to `waiting_input` based strictly
+ * on verified transcript inspection (`detectPlainTextNeedsReply` on the session's actual
+ * final assistant message).
+ *
+ * Intentionally does NOT promote from `summaries.json` `"Waiting: ..."` strings: LLM
+ * list summaries frequently emit `"Waiting: "` on empty/idle or completed threads.
  */
 export function resolvePlainTextWaitingStatus(opts: {
   rawStatus: SessionStatus;
@@ -188,13 +192,6 @@ export function resolvePlainTextWaitingStatus(opts: {
   const now = opts.now ?? Date.now();
   const windowMs = opts.recencyWindowMs ?? PLAIN_TEXT_WAITING_RECENCY_MS;
   if (!opts.updatedAt || now - opts.updatedAt > windowMs) return 'idle';
-
-  const summaryFresh =
-    opts.summaryEntry !== undefined && opts.summaryEntry.updatedAt >= opts.updatedAt - 2000;
-  if (summaryFresh) {
-    if (summarySignalsWaiting(opts.summaryEntry!.text)) return 'waiting_input';
-    if (summarySignalsDone(opts.summaryEntry!.text)) return 'idle';
-  }
 
   const heuristicFresh =
     opts.heuristic !== undefined && opts.heuristic.updatedAt >= opts.updatedAt - 2000;
