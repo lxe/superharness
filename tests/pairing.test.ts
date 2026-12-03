@@ -291,6 +291,74 @@ describe('pairing API', () => {
   });
 });
 
+describe('retiring the legacy shared token', () => {
+  it('keeps paired phones working and tells a legacy phone to pair again', async () => {
+    const { pair, pairing, state, server } = await setup();
+    const { token } = await (await pair({ code: pairing.open().code, deviceName: 'p', deviceId: 'keep' })).json();
+
+    expect(pairing.retireLegacyToken()).toBe(true);
+    expect(state.settings.mobileApi?.token).toBe('');
+    expect(state.settings.mobileApi?.retiredLegacyTokenHash).toBe(hashToken(LEGACY));
+    expect(JSON.stringify(state)).not.toContain(LEGACY);
+    // The app re-syncs the listener on every state change; do the same here.
+    const base = `http://127.0.0.1:${await server.syncMobileListener(state.settings.mobileApi)}`;
+    const get = (t: string) => fetch(`${base}/api/health`, { headers: { Authorization: `Bearer ${t}` } });
+
+    expect((await get(token)).status).toBe(200);
+    const legacy = await get(LEGACY);
+    expect(legacy.status).toBe(401);
+    expect(await legacy.json()).toMatchObject({ error: 'legacy_token_retired', message: expect.stringMatching(/pair/i) });
+    // An empty legacy token must not match an empty bearer, and other tokens get a plain 401.
+    expect(await (await get('nope')).json()).toEqual({ error: 'Unauthorized' });
+    expect(pairing.retireLegacyToken()).toBe(false);
+  });
+
+  it('records when a phone last used the legacy token, at most every two minutes', async () => {
+    const { authed, state } = await setup();
+    expect((await authed(LEGACY)).status).toBe(200);
+    const first = state.settings.mobileApi?.legacyTokenLastUsedAt;
+    expect(first).toBe(clock);
+    clock += 60_000;
+    await authed(LEGACY);
+    expect(state.settings.mobileApi?.legacyTokenLastUsedAt).toBe(first);
+    clock += 61_000;
+    await authed(LEGACY);
+    expect(state.settings.mobileApi?.legacyTokenLastUsedAt).toBe(clock);
+  });
+
+  it('stays retired in ConfigStore across stale settings echoes and restarts, and drops legacy push registrations', async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-retire-'));
+    const prevHome = process.env.HOME;
+    process.env.HOME = home;
+    try {
+      vi.resetModules();
+      const { ConfigStore } = await import('../src/main/store/configStore');
+      const store = new ConfigStore();
+      const stale = store.getState().settings.mobileApi!;
+      const oldToken = stale.token;
+      expect(oldToken).toMatch(/^[0-9a-f]{48}$/);
+      const push = new PushNotifier(() => store.getState().settings.mobileApi?.token ?? '');
+      push.registerDevice({ relayUrl: 'http://127.0.0.1:1' }); // legacy-token registration
+      push.registerDevice({ relayUrl: 'http://127.0.0.1:1', authToken: 'paired-token', pairedDeviceId: 'd' });
+      const pairing = new PairingService(store, { onLegacyTokenRetired: () => push.removeLegacyRegistrations() });
+
+      pairing.retireLegacyToken();
+      expect(push.getRegisteredDevices().map((d) => d.pairedDeviceId)).toEqual(['d']);
+      // A renderer holding pre-retirement settings sends them back with an unrelated change.
+      store.updateSettings({ mobileApi: { ...stale, port: 47891 } });
+      const after = store.getState().settings.mobileApi!;
+      expect(after).toMatchObject({ token: '', port: 47891, retiredLegacyTokenHash: hashToken(oldToken) });
+
+      const reloaded = new ConfigStore().getState().settings.mobileApi!;
+      expect(reloaded.token).toBe('');
+      expect(new PairingService(new ConfigStore()).isRetiredLegacyToken(oldToken)).toBe(true);
+    } finally {
+      process.env.HOME = prevHome;
+      vi.resetModules();
+    }
+  });
+});
+
 describe('push relay keys for paired devices', () => {
   it('derives the relay key from the token the phone registered with and drops it on revoke', async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-push-'));

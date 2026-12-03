@@ -156,7 +156,9 @@ export class ConfigStore {
           mobileApi: {
             ...def.settings.mobileApi!,
             ...(raw.settings?.mobileApi ?? {}),
-            token: raw.settings?.mobileApi?.token || def.settings.mobileApi!.token,
+            token: raw.settings?.mobileApi?.retiredLegacyTokenHash
+              ? ''
+              : raw.settings?.mobileApi?.token || def.settings.mobileApi!.token,
           },
         },
         folders: Array.isArray(raw.folders) ? raw.folders : def.folders,
@@ -242,6 +244,10 @@ export class ConfigStore {
         port: this.state.settings.mobileApi?.port ?? 47890,
         token: this.state.settings.mobileApi?.token || crypto.randomBytes(24).toString('hex'),
         ...(patch.mobileApi ?? {}),
+        // Once retired, the shared token stays off: a stale settings echo can't bring it back.
+        ...(this.state.settings.mobileApi?.retiredLegacyTokenHash
+          ? { token: '', retiredLegacyTokenHash: this.state.settings.mobileApi.retiredLegacyTokenHash }
+          : {}),
       },
       // Partial patches merge; an empty baseUrl means "not configured" (kept, so the one-time
       // YapYap prefill doesn't come back).
