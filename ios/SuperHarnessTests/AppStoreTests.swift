@@ -2673,6 +2673,73 @@ final class AppStoreTests: XCTestCase {
         store.stopEventStream()
     }
 
+    func testHostConnectionSheetNeverShowsContradictingTestResultAndHealth() {
+        let okRes = ConnectionTestResult(ok: true, latencyMs: 1700, harnessCount: 6, message: "Connected (1700ms) · 6 harnesses")
+        let failRes = ConnectionTestResult(ok: false, latencyMs: 0, harnessCount: 0, message: "Timed out")
+
+        // Stale green "Connected" must be suppressed when live status is Offline
+        let staleGreen = HostConnectionSheet.resolvedDetail(
+            isActive: true,
+            isTesting: false,
+            connectionMode: .live,
+            connectionHealth: .offline("Lost network"),
+            testResult: okRes,
+            fallbackAddress: "100.64.0.10:47890"
+        )
+        XCTAssertEqual(staleGreen.text, "100.64.0.10:47890")
+
+        // Stale red error must be suppressed once live status recovers to Connected
+        let staleRed = HostConnectionSheet.resolvedDetail(
+            isActive: true,
+            isTesting: false,
+            connectionMode: .live,
+            connectionHealth: .connected,
+            testResult: failRes,
+            fallbackAddress: "100.64.0.10:47890"
+        )
+        XCTAssertEqual(staleRed.text, "100.64.0.10:47890")
+
+        // Consistent green result shows when live status is Connected
+        let matchingGreen = HostConnectionSheet.resolvedDetail(
+            isActive: true,
+            isTesting: false,
+            connectionMode: .live,
+            connectionHealth: .connected,
+            testResult: okRes,
+            fallbackAddress: "100.64.0.10:47890"
+        )
+        XCTAssertEqual(matchingGreen.text, okRes.message)
+    }
+
+    func testActiveConnectionPromotesOfflineLiveStoreToConnectedOnSuccess() async {
+        let session = UnifiedSession(
+            id: "codex:s1",
+            nativeId: "s1",
+            harness: .codex,
+            harnessGroup: .codex,
+            title: "Test",
+            preview: "hi",
+            cwd: "/tmp/proj",
+            projectName: "proj",
+            status: .idle,
+            isLive: true,
+            createdAt: 1000,
+            updatedAt: 2000
+        )
+        let baseTr = SessionTranscriptResult(sessionId: "codex:s1", messages: [], totalCount: 0, hasMore: false)
+        let delta = TranscriptDeltaEnvelope(sessionId: "codex:s1", keepCount: 0, baseTailId: "", appendMessages: [], totalCount: 0, hasMore: false)
+        let mock = InlineBootstrapDeltaMockClient(session: session, initialTranscript: baseTr, inlineDelta: delta)
+        let defaults = UserDefaults(suiteName: "TestActiveConn.\(UUID().uuidString)")!
+        let store = AppStore(client: mock, keychain: InMemoryKeychainStore(), defaults: defaults)
+        store.connectionMode = .live
+        store.connectionHealth = .offline("Stale tunnel")
+
+        let res = await store.testActiveConnection()
+        XCTAssertTrue(res.ok)
+        XCTAssertEqual(store.connectionHealth, .connected)
+        store.stopEventStream()
+    }
+
     func testComposerStopButtonPolicyDebouncesReturnToSendWithoutFlashing() {
         let t0 = Date(timeIntervalSince1970: 1_000)
 

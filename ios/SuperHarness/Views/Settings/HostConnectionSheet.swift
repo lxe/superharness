@@ -139,6 +139,13 @@ public struct HostConnectionSheet: View {
                 isPairingSheetPresented = false
                 testResult = nil
             }
+            // Clear stale test banners whenever live health transitions into a contradicting state.
+            .onChange(of: store.connectionHealth) { _, nextHealth in
+                guard !isTesting, let result = testResult, store.connectionMode == .live else { return }
+                if (result.ok && nextHealth != .connected) || (!result.ok && nextHealth == .connected) {
+                    testResult = nil
+                }
+            }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -210,11 +217,16 @@ public struct HostConnectionSheet: View {
             if store.connectionMode == .demo { return "Demo" }
             return store.connectionHealth.label
         }()
-        let detail: String = {
-            if isActive, isTesting { return "Testing…" }
-            if isActive, let message = testResult?.message { return message }
-            return machine.address
-        }()
+        let resolved = Self.resolvedDetail(
+            isActive: isActive,
+            isTesting: isTesting,
+            connectionMode: store.connectionMode,
+            connectionHealth: store.connectionHealth,
+            testResult: testResult,
+            fallbackAddress: machine.address
+        )
+        let detail = resolved.text
+        let detailColor = resolved.tint
         let transport = isActive ? store.activeTransport : machine.effectiveTransport
         let transportTint: Color = {
             switch transport {
@@ -250,7 +262,7 @@ public struct HostConnectionSheet: View {
                         }
                         Text(detail)
                             .font(SHTypography.caption)
-                            .foregroundStyle(isActive && testResult != nil && !isTesting ? testResultColor : SHColor.inkMuted)
+                            .foregroundStyle(detailColor)
                             .lineLimit(2)
                     }
                     Spacer(minLength: 8)
@@ -307,9 +319,29 @@ public struct HostConnectionSheet: View {
         .padding(.vertical, SHCardMetrics.rowVerticalPadding)
     }
 
-    private var testResultColor: Color {
-        guard let testResult else { return SHColor.inkMuted }
-        return testResult.ok ? SHColor.statusSuccess : SHColor.statusDanger
+    /// Pure display policy for a machine row's detail line so it never contradicts the live
+    /// connection status pill (e.g. green "Connected (...)" alongside "Offline").
+    static func resolvedDetail(
+        isActive: Bool,
+        isTesting: Bool,
+        connectionMode: ConnectionMode,
+        connectionHealth: ConnectionHealth,
+        testResult: ConnectionTestResult?,
+        fallbackAddress: String
+    ) -> (text: String, tint: Color) {
+        if isActive, isTesting {
+            return ("Testing…", SHColor.inkMuted)
+        }
+        if isActive, let result = testResult {
+            let contradictsLiveHealth = connectionMode == .live && (
+                (result.ok && connectionHealth != .connected) ||
+                (!result.ok && connectionHealth == .connected)
+            )
+            if !contradictsLiveHealth {
+                return (result.message, result.ok ? SHColor.statusSuccess : SHColor.statusDanger)
+            }
+        }
+        return (fallbackAddress, SHColor.inkMuted)
     }
 
     // MARK: - Chat Appearance
@@ -612,6 +644,6 @@ public struct HostConnectionSheet: View {
     private func runConnectionTest() async {
         isTesting = true
         defer { isTesting = false }
-        testResult = await store.testHostConnection(urlString: store.hostURLString, token: store.bearerToken)
+        testResult = await store.testActiveConnection()
     }
 }

@@ -1950,7 +1950,7 @@ public final class AppStore {
         let targetMachineId = machine.id
         let token = bearerToken
         let expectedId = machine.id.hasPrefix("legacy-") ? "" : machine.id
-        let probeService = transportProbeService ?? HTTPPairingService(infoTimeout: 2.5)
+        let probeService = transportProbeService ?? HTTPPairingService(infoTimeout: 4.5)
 
         guard let hit = try? await PairingFlow.firstReachable(
             candidates,
@@ -5736,7 +5736,7 @@ public final class AppStore {
 
         // 1. Check whether we share a Tailscale network with this desktop.
         if !tailscaleCandidates.isEmpty {
-            let probeService = transportProbeService ?? HTTPPairingService(infoTimeout: 2.5)
+            let probeService = transportProbeService ?? HTTPPairingService(infoTimeout: 4.5)
             if let hit = try? await PairingFlow.firstReachable(
                 tailscaleCandidates,
                 expectedHostId: expectedId,
@@ -6278,6 +6278,98 @@ public final class AppStore {
             let url = try LiveSuperHarnessClient.normalizeBaseURL(urlString)
             let probe = LiveSuperHarnessClient(baseURL: url, token: token)
             return try await probe.testConnection()
+        } catch {
+            return ConnectionTestResult(ok: false, latencyMs: 0, harnessCount: 0, message: error.localizedDescription)
+        }
+    }
+
+    /// Tests the active host connection and reconciles live `AppStore` state with the result:
+    /// - When on Tailcat or offline and the saved direct Tailscale URL is reachable, immediately
+    ///   promotes `client` to Tailscale, tears down any stale Tailcat proxy, marks `.connected`,
+    ///   and resyncs.
+    /// - When the active `client` succeeds while marked offline/connecting, marks `.connected`
+    ///   and resumes SSE + resync so the Connections screen never shows "Connected" next to "Offline".
+    public func testActiveConnection() async -> ConnectionTestResult {
+        guard connectionMode == .live else {
+            return await testHostConnection(urlString: hostURLString, token: bearerToken)
+        }
+        let generation = machineSwitchGeneration
+
+        if !hasInjectedClient,
+           (activeTransport != .tailscale || connectionHealth != .connected),
+           let directURL = try? LiveSuperHarnessClient.normalizeBaseURL(hostURLString),
+           !MobileTransport.isLoopbackHost(directURL.host ?? ""),
+           MobileTransport.classify(url: directURL) == .tailscale,
+           !bearerToken.isEmpty {
+            let directProbe = makeLiveClient(baseURL: directURL, token: bearerToken, transport: .tailscale)
+            if let directResult = try? await directProbe.testConnection(), directResult.ok {
+                guard machineSwitchGeneration == generation else { return directResult }
+                let needsClientSwap = activeTransport != .tailscale
+                    || tailcatProxy != nil
+                    || currentLiveClientBaseURL != directURL
+                if needsClientSwap {
+                    stopEventStreamKeepReconnectLoop()
+                    updateActiveMachineTransport(.tailscale, canonicalURL: directURL.absoluteString)
+                    client = directProbe
+                    if let oldProxy = tailcatProxy {
+                        tailcatProxy = nil
+                        await oldProxy.stop()
+                    }
+                    guard machineSwitchGeneration == generation else { return directResult }
+                }
+                lastHostFetchOkAt = Date()
+                consecutiveNetworkTimeouts = 0
+                lastOfflineErrorWasTimeout = false
+                lastOfflineErrorWasConnectionRefused = false
+                autoReconnectAttempt = 0
+                lastError = nil
+                healthChangeSource = "test-connection-ok"
+                connectionHealth = .connected
+                stopAutoReconnectLoop()
+                stopTailscaleUpgradeMonitor()
+                if sseTask == nil {
+                    startEventStream()
+                }
+                Task { [weak self] in
+                    guard let self else { return }
+                    if !self.hasBootstrapped {
+                        await self.bootstrap(quiet: true)
+                    } else {
+                        await self.resync(raceFreshSocket: false)
+                    }
+                }
+                return directResult
+            }
+        }
+
+        do {
+            let result = try await client.testConnection()
+            guard machineSwitchGeneration == generation else { return result }
+            if result.ok {
+                lastHostFetchOkAt = Date()
+                consecutiveNetworkTimeouts = 0
+                lastOfflineErrorWasTimeout = false
+                lastOfflineErrorWasConnectionRefused = false
+                autoReconnectAttempt = 0
+                lastError = nil
+                if connectionHealth != .connected {
+                    healthChangeSource = "test-connection-ok"
+                    connectionHealth = .connected
+                    stopAutoReconnectLoop()
+                    if sseTask == nil {
+                        startEventStream()
+                    }
+                    Task { [weak self] in
+                        guard let self else { return }
+                        if !self.hasBootstrapped {
+                            await self.bootstrap(quiet: true)
+                        } else {
+                            await self.resync(raceFreshSocket: false)
+                        }
+                    }
+                }
+            }
+            return result
         } catch {
             return ConnectionTestResult(ok: false, latencyMs: 0, harnessCount: 0, message: error.localizedDescription)
         }
