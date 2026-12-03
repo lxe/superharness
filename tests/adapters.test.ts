@@ -1808,6 +1808,55 @@ describe('Claude background tasks and live PID working state', () => {
     expect(detected).toEqual([{ id: 'bgchild77', logPath: taskLog, pid: 5001 }]);
   });
 
+  it('renders sdk-cli queued_command mid-turn steers when attachment.prompt is a content-block array', () => {
+    const now = Date.now();
+    const lines = [
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'a1',
+        timestamp: now - 10_000,
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Running test.' }] },
+      }),
+      JSON.stringify({
+        type: 'queue-operation',
+        operation: 'enqueue',
+        timestamp: now - 6_000,
+      }),
+      JSON.stringify({
+        type: 'queue-operation',
+        operation: 'remove',
+        timestamp: now - 3_000,
+        content: 'Compare against hosted API with fixed seed.',
+        reason: 'absorbed_mid_turn',
+      }),
+      JSON.stringify({
+        type: 'attachment',
+        uuid: 'att-steer-1',
+        timestamp: now - 6_000,
+        attachment: {
+          type: 'queued_command',
+          commandMode: 'prompt',
+          prompt: [
+            { type: 'text', text: 'Compare against hosted API with fixed seed.' },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'a2',
+        timestamp: now - 2_000,
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Re-prioritizing to check hosted API.' }] },
+      }),
+    ];
+
+    const parsed = parseClaudeJsonlLines(lines, 'claude:steer-array', now, 40);
+    expect(parsed.messages.map((m) => ({ role: m.role, text: m.blocks.map((b) => (b.type === 'text' ? b.text : b.type)).join('') }))).toEqual([
+      { role: 'assistant', text: 'Running test.' },
+      { role: 'user', text: 'Compare against hosted API with fixed seed.' },
+      { role: 'assistant', text: 'Re-prioritizing to check hosted API.' },
+    ]);
+  });
+
   it('clears Antigravity one-shot schedule timers on sender SYSTEM_MESSAGE without dropping active commands', async () => {
     const { parseAntigravityJsonlLines } = await import('../src/main/adapters/antigravityAdapter');
     const now = Date.now();

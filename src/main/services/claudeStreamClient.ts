@@ -45,29 +45,39 @@ export function buildClaudeStreamUserMessage(
   prompt: string,
   attachments?: ImageAttachment[]
 ): Record<string, unknown> {
-  const content: Array<Record<string, unknown>> = [];
+  const trimmed = prompt.trim();
+  // Text-only turns use a plain string `content` (matching Claude Desktop SDK): Claude Code
+  // `sdk-cli` populates `queue-operation: enqueue` with `content` when it is a string, whereas
+  // array content leaves `enqueue` without `content` until the next tool boundary delivers it.
+  if (!attachments || attachments.length === 0) {
+    return {
+      type: 'user',
+      message: {
+        role: 'user',
+        content: trimmed,
+      },
+    };
+  }
 
-  if (attachments && attachments.length > 0) {
-    for (const att of attachments) {
-      try {
-        const data = fs.readFileSync(att.path).toString('base64');
-        const mediaType =
-          att.mimeType && att.mimeType.startsWith('image/') ? att.mimeType : 'image/png';
-        content.push({
-          type: 'image',
-          source: {
-            type: 'base64',
-            media_type: mediaType,
-            data,
-          },
-        });
-      } catch {
-        content.push({ type: 'text', text: `[Attached image: ${att.path}]` });
-      }
+  const content: Array<Record<string, unknown>> = [];
+  for (const att of attachments) {
+    try {
+      const data = fs.readFileSync(att.path).toString('base64');
+      const mediaType =
+        att.mimeType && att.mimeType.startsWith('image/') ? att.mimeType : 'image/png';
+      content.push({
+        type: 'image',
+        source: {
+          type: 'base64',
+          media_type: mediaType,
+          data,
+        },
+      });
+    } catch {
+      content.push({ type: 'text', text: `[Attached image: ${att.path}]` });
     }
   }
 
-  const trimmed = prompt.trim();
   // No synthesized prompt text: an image-only turn sends only image blocks.
   if (trimmed) {
     content.push({ type: 'text', text: trimmed });
@@ -303,6 +313,13 @@ interface ActiveTurnState {
   onComplete: () => void;
 }
 
+export interface PendingClaudeStreamSteer {
+  id: string;
+  text: string;
+  attachments?: ImageAttachment[];
+  createdAt: number;
+}
+
 interface WarmClaudeWorker {
   shSessionId: string;
   nativeSessionId: string;
@@ -320,6 +337,8 @@ interface WarmClaudeWorker {
   lastTurnCallbacks: { onEvent: (ev: StreamEvent) => void; onComplete: () => void } | null;
   /** Held `AskUserQuestion` control_request awaiting the user's answer. */
   pendingQuestion: PendingClaudeStreamQuestion | null;
+  /** Mid-turn steers written to stdin that may not yet have a rendered JSONL record while a long tool runs. */
+  pendingSteers: PendingClaudeStreamSteer[];
   /** User frames submitted while busy; the CLI queues them natively in order. */
   queuedTurns: Array<{ turn: ActiveTurnState; payload: Record<string, unknown> }>;
   controlSeq: number;
@@ -368,6 +387,16 @@ export class ClaudeStreamPool {
 
   getPendingQuestion(shSessionId: string): PendingClaudeStreamQuestion | undefined {
     return this.workers.get(shSessionId)?.pendingQuestion ?? undefined;
+  }
+
+  getPendingSteers(shSessionId: string): PendingClaudeStreamSteer[] {
+    return [...(this.workers.get(shSessionId)?.pendingSteers ?? [])];
+  }
+
+  prunePendingSteers(shSessionId: string, deliveredIds: Set<string>): void {
+    const worker = this.workers.get(shSessionId);
+    if (!worker || worker.pendingSteers.length === 0) return;
+    worker.pendingSteers = worker.pendingSteers.filter((s) => !deliveredIds.has(s.id));
   }
 
   answerPendingQuestion(shSessionId: string, prompt: string): boolean {
@@ -491,6 +520,7 @@ export class ClaudeStreamPool {
       activeTurn: null,
       lastTurnCallbacks: null,
       pendingQuestion: null,
+      pendingSteers: [],
       queuedTurns: [],
       controlSeq: 0,
       abortTimer: null,
@@ -612,6 +642,7 @@ export class ClaudeStreamPool {
         }
         worker.activeTurn = null;
         worker.pendingQuestion = null;
+        worker.pendingSteers = [];
         worker.lastTranscriptMtimeMs = this.getFileMtime(worker.transcriptPath);
         turn.onEvent({ sessionId: worker.shSessionId, runId: turn.runId, kind: 'done' });
         turn.onComplete();
@@ -827,6 +858,12 @@ export class ClaudeStreamPool {
           this.closeWorker(opts.shSessionId);
           throw err;
         }
+        worker.pendingSteers.push({
+          id: `claude-live-steer-${opts.runId}`,
+          text: opts.prompt.trim(),
+          attachments: opts.attachments,
+          createdAt: Date.now(),
+        });
         this.onActivity?.(opts.shSessionId);
         return 'steered';
       }

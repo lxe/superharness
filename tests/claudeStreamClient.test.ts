@@ -29,6 +29,16 @@ describe('Claude Desktop stream-json worker args', () => {
 });
 
 describe('buildClaudeStreamUserMessage (no synthesized text)', () => {
+  it('text-only turns send plain string content so sdk-cli populates queue-operation enqueue', () => {
+    const msg = buildClaudeStreamUserMessage('  check the baseline  ') as {
+      type: string;
+      message: { role: string; content: unknown };
+    };
+    expect(msg.type).toBe('user');
+    expect(msg.message.role).toBe('user');
+    expect(msg.message.content).toBe('check the baseline');
+  });
+
   it('image-only turns send only image blocks', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-img-'));
     const img = path.join(dir, 'x.png');

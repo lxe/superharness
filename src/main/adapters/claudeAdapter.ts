@@ -1875,11 +1875,45 @@ export function parseClaudeJsonlLines(
       continue;
     }
 
+    const extractQueuedPromptParts = (
+      raw: unknown
+    ): { text: string; blocks: UnifiedBlock[] } => {
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (!trimmed) return { text: '', blocks: [] };
+        const extracted = extractAttachedImagesFromText(stripPastedContentWrappers(trimmed));
+        const blocks: UnifiedBlock[] = [...extracted.images, ...extracted.videos];
+        if (extracted.text.trim()) blocks.push({ type: 'text', text: extracted.text });
+        return { text: trimmed, blocks };
+      }
+      if (Array.isArray(raw)) {
+        const textParts: string[] = [];
+        const blocks: UnifiedBlock[] = [];
+        for (const entry of raw) {
+          if (!entry || typeof entry !== 'object') continue;
+          const b = entry as Record<string, unknown>;
+          if (b.type === 'text' && typeof b.text === 'string' && b.text.trim()) {
+            const trimmed = b.text.trim();
+            textParts.push(trimmed);
+            const extracted = extractAttachedImagesFromText(stripPastedContentWrappers(trimmed));
+            blocks.push(...extracted.images, ...extracted.videos);
+            if (extracted.text.trim()) blocks.push({ type: 'text', text: extracted.text });
+          } else if (b.type === 'image') {
+            const img = parseClaudeImageBlock(b);
+            if (img) blocks.push(img);
+          }
+        }
+        return { text: textParts.join('\n').trim(), blocks };
+      }
+      return { text: '', blocks: [] };
+    };
+
     const type = obj.type;
     if (type === 'queue-operation') {
       const op = String(obj.operation || '');
-      if (op === 'enqueue' && typeof obj.content === 'string' && obj.content.trim()) {
-        const trimmed = obj.content.trim();
+      const opParts = extractQueuedPromptParts(obj.content);
+      if (op === 'enqueue' && opParts.text) {
+        const trimmed = opParts.text;
         recordTaskNotification(trimmed);
         rawNativeQueue.push({
           item: {
@@ -1896,8 +1930,8 @@ export function parseClaudeJsonlLines(
       } else if (op === 'popAll' || op === 'clear') {
         rawNativeQueue.length = 0;
         dequeueCredits = 0;
-      } else if (op === 'remove' && typeof obj.content === 'string') {
-        const target = obj.content.trim();
+      } else if (op === 'remove' && opParts.text) {
+        const target = opParts.text;
         const idx = rawNativeQueue.findIndex((q) => q.item.text === target);
         if (idx >= 0) rawNativeQueue.splice(idx, 1);
       }
@@ -1906,27 +1940,27 @@ export function parseClaudeJsonlLines(
 
     // A message typed while Claude was busy, delivered into the running turn at a tool
     // boundary. It steered that turn, so it belongs in the chat at this point.
+    // Claude Code `sdk-cli` writes `att.prompt` as a content-block array (`[{type:"text",...}]`)
+    // when input arrived via stream-json, whereas interactive TUI writes a plain string.
     if (type === 'attachment') {
       const att = obj.attachment as Record<string, unknown> | undefined;
-      const prompt = typeof att?.prompt === 'string' ? att.prompt.trim() : '';
-      if (att?.type === 'queued_command' && att.commandMode === 'prompt' && prompt) {
-        consumeQueuedText(prompt);
-        if (!isInternalClaudeQueueContent(prompt)) {
-          const extracted = extractAttachedImagesFromText(stripPastedContentWrappers(prompt));
-          const blocks: UnifiedBlock[] = [...extracted.images, ...extracted.videos];
-          if (extracted.text.trim()) blocks.push({ type: 'text', text: extracted.text });
-          if (blocks.length > 0) {
-            currentAssistant = null;
-            const rawTs = normalizeTimestamp(obj.timestamp);
-            dropSteerInterrupt(rawTs);
-            const prevTs = messages.length > 0 ? messages[messages.length - 1].timestamp : 0;
-            messages.push({
-              id: uniqueId(String(obj.uuid || `cq-${seq++}`)),
-              role: 'user',
-              timestamp: Math.max(rawTs, prevTs),
-              blocks,
-            });
-          }
+      if (
+        att?.type === 'queued_command' &&
+        (att.commandMode === 'prompt' || att.commandMode === undefined)
+      ) {
+        const parts = extractQueuedPromptParts(att.prompt);
+        if (parts.text) consumeQueuedText(parts.text);
+        if (parts.blocks.length > 0 && (!parts.text || !isInternalClaudeQueueContent(parts.text))) {
+          currentAssistant = null;
+          const rawTs = normalizeTimestamp(obj.timestamp);
+          dropSteerInterrupt(rawTs);
+          const prevTs = messages.length > 0 ? messages[messages.length - 1].timestamp : 0;
+          messages.push({
+            id: uniqueId(String(obj.uuid || `cq-${seq++}`)),
+            role: 'user',
+            timestamp: Math.max(rawTs, prevTs),
+            blocks: parts.blocks,
+          });
         }
       }
       continue;
@@ -3352,7 +3386,11 @@ export function createClaudeDriver(): HarnessDriver {
         if (parsed) tmuxQuestionFp = parsed.signature;
       }
       const streamQuestionFp = streamPool.getPendingQuestion(session.id)?.requestId ?? '';
-      return `${mainFp}|${pidFp}|${subFp}|${liveTasksFp}|${tmuxQuestionFp}|${streamQuestionFp}`;
+      const streamSteersFp = streamPool
+        .getPendingSteers(session.id)
+        .map((s) => s.id)
+        .join(',');
+      return `${mainFp}|${pidFp}|${subFp}|${liveTasksFp}|${tmuxQuestionFp}|${streamQuestionFp}|${streamSteersFp}`;
     },
 
     async loadTranscript(session, limit) {
@@ -3433,6 +3471,53 @@ export function createClaudeDriver(): HarnessDriver {
           isWorking: false,
           focus: undefined,
         };
+      }
+      const pendingSteers = streamPool.getPendingSteers(session.id);
+      if (pendingSteers.length > 0) {
+        const norm = (s: string): string => s.replace(/\s+/g, ' ').trim();
+        const deliveredIds = new Set<string>();
+        const recentUserTexts = result.messages
+          .filter((m) => m.role === 'user')
+          .slice(-12)
+          .map((m) => ({
+            ts: m.timestamp,
+            text: norm(
+              m.blocks
+                .filter((b): b is Extract<UnifiedBlock, { type: 'text' }> => b.type === 'text')
+                .map((b) => b.text)
+                .join(' ')
+            ),
+          }));
+        for (const steer of pendingSteers) {
+          const target = norm(steer.text);
+          const alreadyPersisted = recentUserTexts.some(
+            (u) => u.ts >= steer.createdAt - 10_000 && target.length > 0 && u.text === target
+          );
+          if (alreadyPersisted) {
+            deliveredIds.add(steer.id);
+            continue;
+          }
+          const blocks: UnifiedBlock[] = [];
+          for (const att of steer.attachments ?? []) {
+            blocks.push({
+              type: 'image',
+              path: att.path,
+              name: att.name,
+            });
+          }
+          if (steer.text) blocks.push({ type: 'text', text: steer.text });
+          if (blocks.length === 0) continue;
+          const lastTs = result.messages[result.messages.length - 1]?.timestamp ?? 0;
+          result.messages.push({
+            id: steer.id,
+            role: 'user',
+            timestamp: Math.max(steer.createdAt, lastTs + 1),
+            blocks,
+          });
+        }
+        if (deliveredIds.size > 0) {
+          streamPool.prunePendingSteers(session.id, deliveredIds);
+        }
       }
       return result;
     },
