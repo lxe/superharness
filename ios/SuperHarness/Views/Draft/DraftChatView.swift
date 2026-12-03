@@ -173,6 +173,7 @@ public struct DraftChatView: View {
                         availableModels: availableModels,
                         reasoningLevels: reasoningLevels,
                         harnessDefaultEffort: store.catalog?.defaultReasoning(for: selectedHarness.harnessGroup),
+                        allowExtremeReasoning: store.allowExtremeReasoning,
                         isSending: isStarting,
                         isStreaming: false,
                         isAgentBusy: false,

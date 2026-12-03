@@ -1,4 +1,8 @@
 import AVFoundation
+import os
+#if canImport(Photos)
+import Photos
+#endif
 import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
@@ -36,6 +40,8 @@ public struct ComposerView: View {
     /// The harness's own default effort from the host's catalog, used when neither the session
     /// nor its model names one.
     public let harnessDefaultEffort: String?
+    /// Whether extreme thinking effort levels (e.g. `max`, `ultra`) are offered in the menu.
+    public let allowExtremeReasoning: Bool
     public let isSending: Bool
     public let isStreaming: Bool
     public let isAgentBusy: Bool
@@ -55,10 +61,19 @@ public struct ComposerView: View {
     public let onSend: (SendMode) -> Void
     public let onAbort: () -> Void
 
+    private enum PendingAttachAction {
+        case photoPicker
+        case fileImporter
+    }
+
     @State private var selectedMediaItems: [PhotosPickerItem] = []
     @State private var isDictationReasonPresented = false
+    @State private var isAttachPopoverPresented: Bool = false
+    @State private var isAttachPopoverClosing: Bool = false
+    @State private var pendingAttachAction: PendingAttachAction? = nil
     @State private var isPhotoPickerPresented: Bool = false
     @State private var isFileImporterPresented: Bool = false
+    @StateObject private var recentPhotos = SHRecentPhotosLoader()
     @State private var dictation = DictationController()
     /// Set when send is tapped while dictation is recording or transcribing: the message goes
     /// out with this mode as soon as the dictated text has landed in the composer.
@@ -86,6 +101,7 @@ public struct ComposerView: View {
         availableModels: [HarnessModelOption] = [],
         reasoningLevels: [String] = [],
         harnessDefaultEffort: String? = nil,
+        allowExtremeReasoning: Bool = false,
         isSending: Bool,
         isStreaming: Bool = false,
         isAgentBusy: Bool = false,
@@ -118,6 +134,7 @@ public struct ComposerView: View {
         self.availableModels = availableModels
         self.reasoningLevels = reasoningLevels
         self.harnessDefaultEffort = harnessDefaultEffort
+        self.allowExtremeReasoning = allowExtremeReasoning
         self.isSending = isSending
         self.isStreaming = isStreaming
         self.isAgentBusy = isAgentBusy
@@ -144,6 +161,7 @@ public struct ComposerView: View {
         availableModels: [HarnessModelOption] = [],
         reasoningLevels: [String] = [],
         harnessDefaultEffort: String? = nil,
+        allowExtremeReasoning: Bool = false,
         isSending: Bool,
         isStreaming: Bool,
         isAgentBusy: Bool,
@@ -176,6 +194,7 @@ public struct ComposerView: View {
             availableModels: availableModels,
             reasoningLevels: reasoningLevels,
             harnessDefaultEffort: harnessDefaultEffort,
+            allowExtremeReasoning: allowExtremeReasoning,
             isSending: isSending,
             isStreaming: isStreaming,
             isAgentBusy: isAgentBusy,
@@ -565,6 +584,7 @@ public struct ComposerView: View {
             stopDebounceTask = nil
             postSendHoldUntil = .distantPast
             debouncedStopVisible = rawWantsStop
+            recentPhotos.refreshIfAuthorized()
         }
         .onChange(of: stopSyncKey) { _, _ in
             reconcileStopButtonDebounce()
@@ -581,27 +601,93 @@ public struct ComposerView: View {
     }
 
     private var attachMenuButton: some View {
-        Menu {
-            Button {
-                isPhotoPickerPresented = true
-            } label: {
-                Label("Photos & Videos", systemImage: "photo.on.rectangle.angled")
-            }
-            Button {
-                isFileImporterPresented = true
-            } label: {
-                Label("Files", systemImage: "folder")
-            }
-            Button {
-                handleClipboardPaste(allowTextFallback: true)
-            } label: {
-                Label("Paste", systemImage: "doc.on.clipboard")
+        Button {
+            #if canImport(UIKit)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            #endif
+            if !isAttachPopoverPresented {
+                recentPhotos.refreshIfAuthorized()
+                isAttachPopoverClosing = false
+                isAttachPopoverPresented = true
+            } else {
+                isAttachPopoverPresented = false
             }
         } label: {
-            SHRoundControlLabel(systemImage: "plus", symbolSize: 16.5)
+            Image(systemName: "plus")
+                .font(.system(size: 16.5, weight: .semibold))
+                .foregroundStyle(SHColor.inkSecondary)
+                .frame(width: ComposerView.controlSize, height: ComposerView.controlSize)
         }
+        .buttonStyle(SHControlPressStyle(
+            fill: SHColor.surfaceBubble,
+            shape: Circle(),
+            isOn: isAttachPopoverPresented && !isAttachPopoverClosing
+        ))
         .accessibilityLabel("Attach media or file")
         .accessibilityIdentifier("composer.attach")
+        .popover(
+            isPresented: $isAttachPopoverPresented,
+            attachmentAnchor: .rect(.bounds),
+            arrowEdge: .bottom
+        ) {
+            SHAttachPopoverContainer(
+                loader: recentPhotos,
+                onTapRecentPhoto: { assetId in
+                    isAttachPopoverPresented = false
+                    attachRecentPhoto(id: assetId)
+                },
+                onChoosePhotosAndVideos: {
+                    pendingAttachAction = .photoPicker
+                    isAttachPopoverPresented = false
+                },
+                onChooseFiles: {
+                    pendingAttachAction = .fileImporter
+                    isAttachPopoverPresented = false
+                },
+                onWillClose: {
+                    isAttachPopoverClosing = true
+                },
+                onDidClose: {
+                    isAttachPopoverClosing = false
+                    flushPendingAttachAction()
+                }
+            )
+            .presentationCompactAdaptation(.popover)
+        }
+        .onChange(of: isAttachPopoverPresented) { _, presented in
+            if !presented {
+                isAttachPopoverClosing = false
+                if pendingAttachAction != nil {
+                    // Fallback in case viewDidDisappear doesn't fire (e.g. non-UIKit previews).
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(260))
+                        flushPendingAttachAction()
+                    }
+                }
+            }
+        }
+    }
+
+    private func flushPendingAttachAction() {
+        guard let action = pendingAttachAction else { return }
+        pendingAttachAction = nil
+        switch action {
+        case .photoPicker:
+            isPhotoPickerPresented = true
+        case .fileImporter:
+            isFileImporterPresented = true
+        }
+    }
+
+    private func attachRecentPhoto(id assetId: String) {
+        #if canImport(UIKit)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        #endif
+        let loader = recentPhotos
+        Task { @MainActor in
+            guard let loaded = await loader.loadFullJPEGData(for: assetId) else { return }
+            onPickPhotoData(loaded.data, loaded.filename)
+        }
     }
 
     @ViewBuilder
@@ -609,15 +695,39 @@ public struct ComposerView: View {
         if !availableModels.isEmpty, let onSelectModel {
             let currentStem = Self.selectedModelStem(model: model, availableModels: availableModels)
             let options = menuModelOptions
+            let supportsReasoning = harness != .master && onSelectReasoningEffort != nil
+            let preferHarnessDefault = harness.harnessGroup != .antigravity
             SHModelEffortMenu(
                 models: options.map { item in
-                    SHModelEffortMenu.ModelItem(
+                    let isCurrent = currentStem == item.stem
+                    let offeredLevels: [String]
+                    if !supportsReasoning {
+                        offeredLevels = []
+                    } else if isCurrent {
+                        offeredLevels = reasoningLevels
+                    } else {
+                        offeredLevels = ReasoningEffortPolicy.offered(
+                            item.representative.reasoningLevels ?? [],
+                            allowExtreme: allowExtremeReasoning
+                        )
+                    }
+                    let preferredDefault = preferHarnessDefault
+                        ? (harnessDefaultEffort ?? item.representative.defaultReasoningLevel)
+                        : (item.representative.defaultReasoningLevel ?? harnessDefaultEffort)
+                    let defaultEffort = ReasoningEffortPolicy.defaultLevel(
+                        from: offeredLevels,
+                        preferred: preferredDefault,
+                        allowExtreme: allowExtremeReasoning
+                    )
+                    return SHModelEffortMenu.ModelItem(
                         id: item.stem,
                         label: item.displayLabel,
-                        isSelected: currentStem == item.stem
+                        isSelected: isCurrent,
+                        efforts: offeredLevels,
+                        defaultEffort: defaultEffort
                     )
                 },
-                efforts: onSelectReasoningEffort == nil ? [] : reasoningLevels.map { level in
+                efforts: !supportsReasoning ? [] : reasoningLevels.map { level in
                     SHModelEffortMenu.EffortItem(level: level, isSelected: activeEffort?.lowercased() == level.lowercased())
                 },
                 harness: harness,
@@ -1890,7 +2000,7 @@ public struct SHThinkingEffortSlider: View {
                         )
                         .frame(width: max(trackHeight, fillWidth), height: trackHeight)
                         .opacity(isOffSelection ? 0 : 1)
-                        .animation(.spring(response: 0.22, dampingFraction: 0.86), value: idx)
+                        .animation(.spring(response: 0.22, dampingFraction: 0.86), value: "\(idx)/\(count)")
 
                     // Discrete stop ticks recessed along the trough
                     if count > 1 {
@@ -1938,7 +2048,7 @@ public struct SHThinkingEffortSlider: View {
                         )
                         .shadow(color: Color.black.opacity(0.14), radius: 1.25, y: 0.5)
                         .position(x: thumbX, y: trackHeight / 2)
-                        .animation(.spring(response: 0.22, dampingFraction: 0.86), value: idx)
+                        .animation(.spring(response: 0.22, dampingFraction: 0.86), value: "\(idx)/\(count)")
                 }
                 .clipShape(Capsule())
                 .frame(width: trackWidth, height: trackHeight)
@@ -1996,7 +2106,7 @@ public struct SHThinkingEffortSlider: View {
                 let rowWidth = max(trackHeight, geo.size.width)
                 let usableWidth = max(1, rowWidth - travelPadding * 2)
                 ZStack(alignment: .topLeading) {
-                    ForEach(Array(levels.enumerated()), id: \.offset) { offset, level in
+                    ForEach(Array(levels.enumerated()), id: \.element) { offset, level in
                         let isSelected = offset == idx
                         let stopX = travelPadding + usableWidth * (count > 1 ? CGFloat(offset) / CGFloat(count - 1) : 0)
                         Button {
@@ -2045,6 +2155,25 @@ struct SHModelEffortMenu: View, Equatable {
         let id: String
         let label: String
         let isSelected: Bool
+        /// Thinking effort levels offered by this model (already filtered by policy).
+        /// When nil, falls back to the menu's top-level `efforts`.
+        let efforts: [String]?
+        /// Default thinking effort to select when switching to this model without a compatible draft.
+        let defaultEffort: String?
+
+        init(
+            id: String,
+            label: String,
+            isSelected: Bool,
+            efforts: [String]? = nil,
+            defaultEffort: String? = nil
+        ) {
+            self.id = id
+            self.label = label
+            self.isSelected = isSelected
+            self.efforts = efforts
+            self.defaultEffort = defaultEffort
+        }
     }
 
     struct EffortItem: Equatable {
@@ -2104,6 +2233,44 @@ struct SHModelEffortMenu: View, Equatable {
             && lhs.identifier == rhs.identifier
     }
 
+    /// Returns the ordered thinking effort levels available for `modelId` within `models`,
+    /// falling back to `fallbackEfforts` when a `ModelItem` does not supply per-model levels.
+    nonisolated static func resolvedEfforts(
+        for modelId: String?,
+        in models: [ModelItem],
+        fallbackEfforts: [EffortItem]
+    ) -> [String] {
+        if let modelId,
+           let item = models.first(where: { $0.id == modelId }),
+           let modelEfforts = item.efforts {
+            return modelEfforts
+        }
+        return fallbackEfforts.map(\.level)
+    }
+
+    /// Resolves the active thinking effort when switching to `modelId` inside the open popover.
+    /// Returns `nil` when the picked model supports no thinking levels; otherwise keeps
+    /// `preferredEffort` if supported by that model, else falls back to the model's default.
+    nonisolated static func resolvedDraftEffort(
+        for modelId: String?,
+        in models: [ModelItem],
+        fallbackEfforts: [EffortItem],
+        preferredEffort: String?
+    ) -> String? {
+        let levels = resolvedEfforts(for: modelId, in: models, fallbackEfforts: fallbackEfforts)
+        guard !levels.isEmpty else { return nil }
+        if let preferredEffort,
+           let match = levels.first(where: { $0.lowercased() == preferredEffort.lowercased() }) {
+            return match
+        }
+        if let modelId,
+           let itemDefault = models.first(where: { $0.id == modelId })?.defaultEffort,
+           let match = levels.first(where: { $0.lowercased() == itemDefault.lowercased() }) {
+            return match
+        }
+        return levels.last
+    }
+
     /// Computes the single commit action to dispatch when the popover closes, or `nil` when
     /// the user dismissed without changing either model or effort.
     nonisolated static func resolveCommit(
@@ -2159,6 +2326,7 @@ struct SHModelEffortMenu: View, Equatable {
         initialModelId = models.first(where: { $0.isSelected })?.id
         initialEffort = liveActiveEffortLevel
         draftEffort = liveActiveEffortLevel
+        draft.preferredEffort = liveActiveEffortLevel
         pendingPickedModelId = nil
         hasActiveDraftSession = true
     }
@@ -2194,9 +2362,17 @@ struct SHModelEffortMenu: View, Equatable {
         // committed when the popover closes.
         let pickedLabel = pendingPickedModelId.flatMap { id in frozenModels.first(where: { $0.id == id })?.label }
         let pillTitle = hasActiveDraftSession ? (pickedLabel ?? frozenTitle) : title
-        let pillEffort = hasActiveDraftSession
-            ? (draftEffort.map(SHThinkingEffortSlider.displayName(for:)) ?? frozenEffortLabel)
-            : effortLabel
+        let pillEffort: String? = {
+            guard hasActiveDraftSession else { return effortLabel }
+            let activeId = pendingPickedModelId ?? initialModelId
+            let activeLevels = Self.resolvedEfforts(
+                for: activeId,
+                in: frozenModels,
+                fallbackEfforts: frozenEfforts
+            )
+            guard !activeLevels.isEmpty else { return nil }
+            return draftEffort.map(SHThinkingEffortSlider.displayName(for:))
+        }()
 
         Button {
             #if canImport(UIKit)
@@ -2266,8 +2442,9 @@ struct SHModelEffortMenu: View, Equatable {
     }
 }
 /// The model and Thinking popover's content. It observes the draft itself, so a pick or a slider
-/// move redraws it directly.
-private struct SHModelEffortPopoverBody: View {
+/// move redraws it directly — including showing, hiding, or updating the thinking slider live
+/// when the user switches between models with different thinking levels.
+struct SHModelEffortPopoverBody: View {
     @ObservedObject var draft: SHModelEffortDraft
     @Namespace private var selectionNamespace
     let activeModels: [SHModelEffortMenu.ModelItem]
@@ -2277,31 +2454,43 @@ private struct SHModelEffortPopoverBody: View {
     /// Called when the popover starts to close (before its dismissal animation).
     let onWillClose: () -> Void
 
+    static let popoverWidth: CGFloat = 296
+
     var body: some View {
+        let activeModelId = draft.pickedModelId ?? initialModelId
+        let currentLevels = SHModelEffortMenu.resolvedEfforts(
+            for: activeModelId,
+            in: activeModels,
+            fallbackEfforts: activeEfforts
+        )
+        let hasThinking = !currentLevels.isEmpty
         let activeEffort = draft.effort
         let rowHeight: CGFloat = 46
         let listHeight = min(CGFloat(max(1, activeModels.count)) * rowHeight - 2 + SHPopoverRowMetrics.bottomInset, 330)
         // Deterministic height independent of the active effort label so moving the slider
         // never alters preferredContentSize or triggers any popover resize/reflow.
-        let thinkingSectionHeight: CGFloat = activeEfforts.isEmpty ? 0 : (14 + 56)
-        // The model list needs no heading; a little space separates it from the Thinking section.
-        let modelHeaderHeight: CGFloat = 6
+        let thinkingSectionHeight: CGFloat = hasThinking ? (14 + 56) : 0
+        // The model list needs no heading; a little space separates it from the Thinking section
+        // (and equals `bottomInset` when no slider sits above the list).
+        let modelHeaderHeight: CGFloat = SHPopoverRowMetrics.bottomInset
         let totalHeight = thinkingSectionHeight + modelHeaderHeight + listHeight
 
         return VStack(alignment: .leading, spacing: 0) {
-            if !activeEfforts.isEmpty {
+            if hasThinking {
                 VStack(alignment: .leading, spacing: 0) {
                     SHThinkingEffortSlider(
-                        levels: activeEfforts.map(\.level),
+                        levels: currentLevels,
                         selectedLevel: activeEffort,
                         accentColor: accentColor,
                         onSelect: { level in
                             draft.effort = level
+                            draft.preferredEffort = level
                         }
                     )
                 }
                 .padding(.horizontal, 17)
                 .padding(.top, 14)
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
             VStack(alignment: .leading, spacing: 0) {
@@ -2315,13 +2504,20 @@ private struct SHModelEffortPopoverBody: View {
                                     #if canImport(UIKit)
                                     UISelectionFeedbackGenerator().selectionChanged()
                                     #endif
-                                    // The popover stays open so the slider can still be set for the new
-                                    // model; both are committed when the popover closes.
-                                    withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                                    // The popover stays open so the slider immediately reflects the
+                                    // picked model's thinking levels; both are committed on dismiss.
+                                    let nextEffort = SHModelEffortMenu.resolvedDraftEffort(
+                                        for: item.id,
+                                        in: activeModels,
+                                        fallbackEfforts: activeEfforts,
+                                        preferredEffort: draft.preferredEffort
+                                    )
+                                    withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
                                         draft.pickedModelId = item.id
+                                        draft.effort = nextEffort
                                     }
                                 } label: {
-                                    let isChecked = (draft.pickedModelId ?? initialModelId) == item.id
+                                    let isChecked = activeModelId == item.id
                                     HStack(spacing: 10) {
                                         Text(item.label)
                                             .font(.system(size: 14.5, weight: isChecked ? .semibold : .regular))
@@ -2342,15 +2538,18 @@ private struct SHModelEffortPopoverBody: View {
                                         // One highlight that slides from row to row, its corners concentric
                                         // with the popover's wherever it sits.
                                         if isChecked {
-                                            SHPopoverRowHighlight(isLast: item.id == activeModels.last?.id)
-                                                .matchedGeometryEffect(id: "model-selection", in: selectionNamespace)
+                                            SHPopoverRowHighlight(
+                                                isFirst: !hasThinking && item.id == activeModels.first?.id,
+                                                isLast: item.id == activeModels.last?.id
+                                            )
+                                            .matchedGeometryEffect(id: "model-selection", in: selectionNamespace)
                                         }
                                     }
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                                 .id(item.id)
-                                .accessibilityAddTraits((draft.pickedModelId ?? initialModelId) == item.id ? .isSelected : [])
+                                .accessibilityAddTraits(activeModelId == item.id ? .isSelected : [])
                                 .accessibilityIdentifier("model.option.\(item.id)")
                             }
                         }
@@ -2368,9 +2567,17 @@ private struct SHModelEffortPopoverBody: View {
                 }
             }
         }
-        .frame(width: 296, height: totalHeight, alignment: .top)
+        .frame(width: Self.popoverWidth, height: totalHeight, alignment: .top)
+        .clipped()
+        .animation(.spring(response: 0.30, dampingFraction: 0.86), value: hasThinking)
         .animation(nil, value: activeEffort)
-        .background(SHWillDisappearHook(action: onWillClose))
+        .background(
+            SHPopoverLifecycleHook(
+                preferredSize: CGSize(width: Self.popoverWidth, height: totalHeight),
+                onWillDisappear: onWillClose,
+                onDidDisappear: nil
+            )
+        )
     }
 }
 
@@ -2379,35 +2586,523 @@ private struct SHModelEffortPopoverBody: View {
 final class SHModelEffortDraft: ObservableObject {
     @Published var pickedModelId: String?
     @Published var effort: String?
+    /// Remembers the user's most recent non-nil thinking effort during a popover session so
+    /// switching past a non-thinking model and back restores their choice.
+    var preferredEffort: String?
+}
+
+// MARK: - Attachment Popover & Recent Photo Library Strip
+
+enum SHRecentPhotosAccessState: Equatable {
+    case authorized
+    case notDetermined
+    case denied
+}
+
+struct SHAttachRecentPhoto: Identifiable {
+    let id: String
+    #if canImport(UIKit)
+    let image: UIImage?
+    #endif
+}
+
+@MainActor
+final class SHRecentPhotosLoader: ObservableObject {
+    static let maxCount = 3
+
+    @Published private(set) var accessState: SHRecentPhotosAccessState = .notDetermined
+    @Published private(set) var items: [SHAttachRecentPhoto] = []
+
+    #if canImport(Photos)
+    private var assetsById: [String: PHAsset] = [:]
+    #endif
+    #if canImport(UIKit)
+    private var thumbnailsById: [String: UIImage] = [:]
+    private var degradedThumbnailIds: Set<String> = []
+    #endif
+
+    /// Builds a clean `.jpg` attachment filename from a PhotoKit asset's original filename.
+    nonisolated static func jpegFilename(from originalFilename: String?) -> String {
+        guard let raw = originalFilename?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return "recent-photo.jpg"
+        }
+        let stem = (raw as NSString).deletingPathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
+        return stem.isEmpty ? "recent-photo.jpg" : "\(stem).jpg"
+    }
+
+    func refreshStatusOnly() {
+        #if canImport(Photos)
+        switch PHPhotoLibrary.authorizationStatus(for: .readWrite) {
+        case .authorized, .limited:
+            accessState = .authorized
+        case .notDetermined:
+            accessState = .notDetermined
+        case .denied, .restricted:
+            accessState = .denied
+        @unknown default:
+            accessState = .denied
+        }
+        #else
+        accessState = .denied
+        #endif
+    }
+
+    func refreshIfAuthorized() {
+        refreshStatusOnly()
+        guard accessState == .authorized else {
+            items = []
+            return
+        }
+        loadRecentAssets()
+    }
+
+    func requestAccessAndReload() {
+        #if canImport(Photos)
+        Task { @MainActor [weak self] in
+            let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+            guard let self else { return }
+            switch status {
+            case .authorized, .limited:
+                self.accessState = .authorized
+                self.loadRecentAssets()
+            case .notDetermined:
+                self.accessState = .notDetermined
+                self.items = []
+            case .denied, .restricted:
+                self.accessState = .denied
+                self.items = []
+            @unknown default:
+                self.accessState = .denied
+                self.items = []
+            }
+        }
+        #endif
+    }
+
+    private func loadRecentAssets() {
+        #if canImport(Photos) && canImport(UIKit)
+        let fetchOptions = PHFetchOptions()
+        fetchOptions.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+        fetchOptions.fetchLimit = Self.maxCount
+        let result = PHAsset.fetchAssets(with: .image, options: fetchOptions)
+
+        var fetchedAssets: [PHAsset] = []
+        fetchedAssets.reserveCapacity(min(result.count, Self.maxCount))
+        result.enumerateObjects { asset, _, stop in
+            fetchedAssets.append(asset)
+            if fetchedAssets.count >= Self.maxCount {
+                stop.pointee = true
+            }
+        }
+
+        let activeIds = Set(fetchedAssets.map(\.localIdentifier))
+        assetsById = Dictionary(uniqueKeysWithValues: fetchedAssets.map { ($0.localIdentifier, $0) })
+        thumbnailsById = thumbnailsById.filter { activeIds.contains($0.key) }
+        degradedThumbnailIds = degradedThumbnailIds.filter { activeIds.contains($0) }
+
+        items = fetchedAssets.map { asset in
+            SHAttachRecentPhoto(id: asset.localIdentifier, image: thumbnailsById[asset.localIdentifier])
+        }
+
+        let imgOptions = PHImageRequestOptions()
+        imgOptions.deliveryMode = .opportunistic
+        imgOptions.resizeMode = .fast
+        imgOptions.isNetworkAccessAllowed = true
+        let targetSize = CGSize(width: 240, height: 240)
+        let manager = PHImageManager.default()
+
+        for asset in fetchedAssets {
+            let assetId = asset.localIdentifier
+            if thumbnailsById[assetId] != nil && !degradedThumbnailIds.contains(assetId) {
+                continue
+            }
+            manager.requestImage(
+                for: asset,
+                targetSize: targetSize,
+                contentMode: .aspectFill,
+                options: imgOptions
+            ) { [weak self] image, info in
+                guard let image else { return }
+                let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                Task { @MainActor [weak self] in
+                    guard let self, self.assetsById[assetId] != nil else { return }
+                    self.thumbnailsById[assetId] = image
+                    if isDegraded {
+                        self.degradedThumbnailIds.insert(assetId)
+                    } else {
+                        self.degradedThumbnailIds.remove(assetId)
+                    }
+                    if let idx = self.items.firstIndex(where: { $0.id == assetId }) {
+                        self.items[idx] = SHAttachRecentPhoto(id: assetId, image: image)
+                    }
+                }
+            }
+        }
+        #endif
+    }
+
+    func loadFullJPEGData(for assetId: String) async -> (data: Data, filename: String)? {
+        #if canImport(Photos) && canImport(UIKit)
+        guard let asset = assetsById[assetId] else { return nil }
+        let originalName = PHAssetResource.assetResources(for: asset).first?.originalFilename
+        let filename = Self.jpegFilename(from: originalName)
+
+        let rawData: Data? = await withCheckedContinuation { continuation in
+            let once = OSAllocatedUnfairLock(initialState: false)
+            let options = PHImageRequestOptions()
+            options.deliveryMode = .highQualityFormat
+            options.version = .current
+            options.isNetworkAccessAllowed = true
+
+            PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, _, _, _ in
+                let shouldResume = once.withLock { resumed -> Bool in
+                    if resumed { return false }
+                    resumed = true
+                    return true
+                }
+                if shouldResume {
+                    continuation.resume(returning: data)
+                }
+            }
+        }
+        guard let rawData, !rawData.isEmpty else { return nil }
+        let jpeg = await Task.detached(priority: .userInitiated) {
+            ComposerView.downscaledJPEG(from: rawData, maxDimension: 1600, quality: 0.75) ?? rawData
+        }.value
+        return (jpeg, filename)
+        #else
+        return nil
+        #endif
+    }
+}
+
+/// Observes `SHRecentPhotosLoader` inside the presented popover so async thumbnail decodes
+/// and newly granted Photo Library access update the open popover immediately.
+private struct SHAttachPopoverContainer: View {
+    @ObservedObject var loader: SHRecentPhotosLoader
+    let onTapRecentPhoto: (String) -> Void
+    let onChoosePhotosAndVideos: () -> Void
+    let onChooseFiles: () -> Void
+    let onWillClose: () -> Void
+    let onDidClose: () -> Void
+
+    var body: some View {
+        SHAttachPopoverBody(
+            recentPhotos: loader.items,
+            photoAccessState: loader.accessState,
+            onRequestPhotoAccess: { loader.requestAccessAndReload() },
+            onTapRecentPhoto: onTapRecentPhoto,
+            onChoosePhotosAndVideos: onChoosePhotosAndVideos,
+            onChooseFiles: onChooseFiles,
+            onWillClose: onWillClose,
+            onDidClose: onDidClose
+        )
+    }
+}
+
+/// Compact Liquid Glass attachment popover anchored above the composer `+` button.
+/// Displays the 3 most recent Photo Library images/screenshots on top for one-tap attachment,
+/// followed by "Photos & Videos" above "Files".
+struct SHAttachPopoverBody: View {
+    let recentPhotos: [SHAttachRecentPhoto]
+    let photoAccessState: SHRecentPhotosAccessState
+    let onRequestPhotoAccess: () -> Void
+    let onTapRecentPhoto: (String) -> Void
+    let onChoosePhotosAndVideos: () -> Void
+    let onChooseFiles: () -> Void
+    let onWillClose: () -> Void
+    let onDidClose: () -> Void
+
+    static let popoverWidth: CGFloat = 244
+    private static let tileSize: CGFloat = 72
+    private static let tileGap: CGFloat = 6
+    private static let topOuterRadius: CGFloat = SHRadius.systemPopover - SHPopoverRowMetrics.sideInset
+    private static let tileInnerRadius: CGFloat = 10
+    private static let actionRowHeight: CGFloat = 44
+
+    private var showsPhotoStrip: Bool {
+        photoAccessState == .authorized && !recentPhotos.isEmpty
+    }
+
+    private var showsAccessPrompt: Bool {
+        photoAccessState == .notDetermined
+    }
+
+    private var hasTopSection: Bool {
+        showsPhotoStrip || showsAccessPrompt
+    }
+
+    private var totalHeight: CGFloat {
+        let topSectionHeight: CGFloat
+        if showsPhotoStrip {
+            // 8pt top + 72pt tiles + 8pt bottom + 1pt divider + 5pt gap
+            topSectionHeight = 8 + Self.tileSize + 8 + 1 + 5
+        } else if showsAccessPrompt {
+            // 8pt top + 44pt row + 8pt bottom + 1pt divider + 5pt gap
+            topSectionHeight = 8 + Self.actionRowHeight + 8 + 1 + 5
+        } else {
+            topSectionHeight = SHPopoverRowMetrics.bottomInset
+        }
+        // Two 44pt action rows with 2pt spacing + bottom inset
+        return topSectionHeight + Self.actionRowHeight * 2 + 2 + SHPopoverRowMetrics.bottomInset
+    }
+
+    var body: some View {
+        let visiblePhotos = Array(recentPhotos.prefix(SHRecentPhotosLoader.maxCount))
+        VStack(alignment: .leading, spacing: 0) {
+            if showsPhotoStrip {
+                HStack(spacing: Self.tileGap) {
+                    ForEach(Array(visiblePhotos.enumerated()), id: \.element.id) { index, photo in
+                        let isTopLeading = index == 0
+                        let isTopTrailing = index == SHRecentPhotosLoader.maxCount - 1
+                        let shape = UnevenRoundedRectangle(
+                            topLeadingRadius: isTopLeading ? Self.topOuterRadius : Self.tileInnerRadius,
+                            bottomLeadingRadius: Self.tileInnerRadius,
+                            bottomTrailingRadius: Self.tileInnerRadius,
+                            topTrailingRadius: isTopTrailing ? Self.topOuterRadius : Self.tileInnerRadius,
+                            style: .continuous
+                        )
+                        Button {
+                            onTapRecentPhoto(photo.id)
+                        } label: {
+                            ZStack {
+                                shape.fill(SHColor.surfaceCode)
+                                #if canImport(UIKit)
+                                if let uiImage = photo.image {
+                                    Image(uiImage: uiImage)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: Self.tileSize, height: Self.tileSize)
+                                        .clipped()
+                                } else {
+                                    Image(systemName: "photo")
+                                        .font(.system(size: 16, weight: .regular))
+                                        .foregroundStyle(SHColor.inkFaint)
+                                }
+                                #endif
+                            }
+                            .frame(width: Self.tileSize, height: Self.tileSize)
+                            .clipShape(shape)
+                            .overlay(
+                                shape.strokeBorder(Color.white.opacity(0.11), lineWidth: 0.75)
+                            )
+                            .contentShape(shape)
+                        }
+                        .buttonStyle(SHRecentPhotoTileButtonStyle())
+                        .accessibilityLabel("Attach recent photo \(index + 1)")
+                        .accessibilityIdentifier("composer.attach.recent.\(index)")
+                    }
+                    if visiblePhotos.count < SHRecentPhotosLoader.maxCount {
+                        Spacer(minLength: 0)
+                    }
+                }
+                .padding(.horizontal, SHPopoverRowMetrics.sideInset)
+                .padding(.top, 8)
+                .padding(.bottom, 8)
+
+                Rectangle()
+                    .fill(Color.white.opacity(0.09))
+                    .frame(height: 1)
+                    .padding(.horizontal, 12)
+                Color.clear.frame(height: 5)
+            } else if showsAccessPrompt {
+                let promptShape = UnevenRoundedRectangle(
+                    topLeadingRadius: Self.topOuterRadius,
+                    bottomLeadingRadius: Self.tileInnerRadius,
+                    bottomTrailingRadius: Self.tileInnerRadius,
+                    topTrailingRadius: Self.topOuterRadius,
+                    style: .continuous
+                )
+                Button {
+                    onRequestPhotoAccess()
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "photo.stack")
+                            .font(.system(size: 14.5, weight: .medium))
+                            .foregroundStyle(SHColor.inkSecondary)
+                            .frame(width: 22, alignment: .center)
+                        Text("Recent Photos")
+                            .font(.system(size: 14.5, weight: .medium))
+                            .foregroundStyle(SHColor.inkPrimary)
+                            .lineLimit(1)
+                        Spacer(minLength: 6)
+                        Text("Allow")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(SHColor.inkMuted)
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(height: Self.actionRowHeight)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(promptShape.fill(Color.white.opacity(0.055)))
+                    .overlay(promptShape.strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75))
+                    .contentShape(promptShape)
+                }
+                .buttonStyle(SHRecentPhotoTileButtonStyle())
+                .accessibilityIdentifier("composer.attach.recent.allow")
+                .padding(.horizontal, SHPopoverRowMetrics.sideInset)
+                .padding(.top, 8)
+                .padding(.bottom, 8)
+
+                Rectangle()
+                    .fill(Color.white.opacity(0.09))
+                    .frame(height: 1)
+                    .padding(.horizontal, 12)
+                Color.clear.frame(height: 5)
+            } else {
+                Color.clear.frame(height: SHPopoverRowMetrics.bottomInset)
+            }
+
+            VStack(spacing: 2) {
+                Button {
+                    onChoosePhotosAndVideos()
+                } label: {
+                    actionRowLabel(title: "Photos & Videos", systemImage: "photo.on.rectangle.angled")
+                }
+                .buttonStyle(SHAttachPopoverRowStyle(isFirst: !hasTopSection, isLast: false))
+                .accessibilityIdentifier("composer.attach.photos")
+
+                Button {
+                    onChooseFiles()
+                } label: {
+                    actionRowLabel(title: "Files", systemImage: "folder")
+                }
+                .buttonStyle(SHAttachPopoverRowStyle(isFirst: false, isLast: true))
+                .accessibilityIdentifier("composer.attach.files")
+            }
+            .padding(.horizontal, SHPopoverRowMetrics.sideInset)
+            .padding(.bottom, SHPopoverRowMetrics.bottomInset)
+        }
+        .frame(width: Self.popoverWidth, height: totalHeight, alignment: .top)
+        .clipped()
+        .animation(.spring(response: 0.30, dampingFraction: 0.86), value: photoAccessState)
+        .animation(.spring(response: 0.30, dampingFraction: 0.86), value: visiblePhotos.count)
+        .background(
+            SHPopoverLifecycleHook(
+                preferredSize: CGSize(width: Self.popoverWidth, height: totalHeight),
+                onWillDisappear: onWillClose,
+                onDidDisappear: onDidClose
+            )
+        )
+    }
+
+    private func actionRowLabel(title: String, systemImage: String) -> some View {
+        HStack(spacing: 11) {
+            Image(systemName: systemImage)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(SHColor.inkSecondary)
+                .frame(width: 22, alignment: .center)
+            Text(title)
+                .font(.system(size: 15, weight: .regular))
+                .foregroundStyle(SHColor.inkPrimary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+        }
+        .padding(.horizontal, 12)
+        .frame(height: Self.actionRowHeight)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+}
+
+private struct SHAttachPopoverRowStyle: ButtonStyle {
+    var isFirst: Bool
+    var isLast: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background {
+                if configuration.isPressed {
+                    SHPopoverRowHighlight(isFirst: isFirst, isLast: isLast)
+                }
+            }
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+private struct SHRecentPhotoTileButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.95 : 1.0)
+            .opacity(configuration.isPressed ? 0.84 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
 }
 
 #if canImport(UIKit)
-/// Calls `action` when the hosting view controller is about to disappear, which for a popover is
-/// the start of its dismissal rather than the end.
-private struct SHWillDisappearHook: UIViewControllerRepresentable {
-    let action: () -> Void
+/// Hooks into the popover hosting controller's lifecycle and keeps its `preferredContentSize`
+/// synchronized when dynamic content (like the Thinking slider or recent photos strip) appears
+/// or disappears while the popover is open.
+private struct SHPopoverLifecycleHook: UIViewControllerRepresentable {
+    let preferredSize: CGSize
+    let onWillDisappear: () -> Void
+    let onDidDisappear: (() -> Void)?
 
-    func makeUIViewController(context: Context) -> Controller { Controller(action: action) }
-    func updateUIViewController(_ controller: Controller, context: Context) { controller.action = action }
+    func makeUIViewController(context: Context) -> Controller {
+        Controller(preferredSize: preferredSize, onWillDisappear: onWillDisappear, onDidDisappear: onDidDisappear)
+    }
+
+    func updateUIViewController(_ controller: Controller, context: Context) {
+        controller.onWillDisappear = onWillDisappear
+        controller.onDidDisappear = onDidDisappear
+        controller.updatePreferredSize(preferredSize)
+    }
 
     final class Controller: UIViewController {
-        var action: () -> Void
-        init(action: @escaping () -> Void) {
-            self.action = action
+        var preferredSize: CGSize
+        var onWillDisappear: () -> Void
+        var onDidDisappear: (() -> Void)?
+
+        init(
+            preferredSize: CGSize,
+            onWillDisappear: @escaping () -> Void,
+            onDidDisappear: (() -> Void)?
+        ) {
+            self.preferredSize = preferredSize
+            self.onWillDisappear = onWillDisappear
+            self.onDidDisappear = onDidDisappear
             super.init(nibName: nil, bundle: nil)
         }
+
         @available(*, unavailable)
         required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            syncParentPreferredSize()
+        }
+
+        func updatePreferredSize(_ size: CGSize) {
+            preferredSize = size
+            syncParentPreferredSize()
+        }
+
+        private func syncParentPreferredSize() {
+            var target = parent
+            while let next = target?.parent,
+                  target?.popoverPresentationController == nil,
+                  target?.presentingViewController == nil {
+                target = next
+            }
+            guard let host = target, host.preferredContentSize != preferredSize else { return }
+            host.preferredContentSize = preferredSize
+        }
+
         override func viewWillDisappear(_ animated: Bool) {
             super.viewWillDisappear(animated)
-            action()
+            onWillDisappear()
+        }
+
+        override func viewDidDisappear(_ animated: Bool) {
+            super.viewDidDisappear(animated)
+            onDidDisappear?()
         }
     }
 }
 #else
-private struct SHWillDisappearHook: View {
-    let action: () -> Void
+private struct SHPopoverLifecycleHook: View {
+    let preferredSize: CGSize
+    let onWillDisappear: () -> Void
+    let onDidDisappear: (() -> Void)?
     var body: some View { Color.clear }
 }
 #endif
@@ -2492,18 +3187,20 @@ enum SHPopoverRowMetrics {
     static var outerRadius: CGFloat { SHRadius.systemPopover - (sideInset + bottomInset) / 2 }
 }
 
-/// The selected row's highlight. The last row's bottom corners follow the popover's curve; a
-/// 44pt row can't be uniformly that round, so its top corners stay small.
+/// The selected row's highlight. Top/bottom edge rows follow the popover's concentric curve while
+/// interior corners stay compact.
 private struct SHPopoverRowHighlight: View {
+    var isFirst: Bool = false
     var isLast: Bool
 
     var body: some View {
+        let top = isFirst ? SHPopoverRowMetrics.outerRadius : SHPopoverRowMetrics.innerRadius
         let bottom = isLast ? SHPopoverRowMetrics.outerRadius : SHPopoverRowMetrics.innerRadius
         UnevenRoundedRectangle(
-            topLeadingRadius: SHPopoverRowMetrics.innerRadius,
+            topLeadingRadius: top,
             bottomLeadingRadius: bottom,
             bottomTrailingRadius: bottom,
-            topTrailingRadius: SHPopoverRowMetrics.innerRadius,
+            topTrailingRadius: top,
             style: .continuous
         )
         .fill(Color.white.opacity(0.07))

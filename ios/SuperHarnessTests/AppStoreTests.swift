@@ -1561,6 +1561,143 @@ final class AppStoreTests: XCTestCase {
             ),
             .modelAndEffort(modelId: "gemini-4-carbon", effort: "low")
         )
+
+        // Switching from a thinking model to a non-thinking model commits nil effort
+        XCTAssertEqual(
+            SHModelEffortMenu.resolveCommit(
+                initialModelId: "alpha-think",
+                pickedModelId: "fast-free",
+                initialEffort: "xhigh",
+                draftEffort: nil
+            ),
+            .modelAndEffort(modelId: "fast-free", effort: nil)
+        )
+
+        // Switching from a non-thinking model to a thinking model commits the new draft effort
+        XCTAssertEqual(
+            SHModelEffortMenu.resolveCommit(
+                initialModelId: "fast-free",
+                pickedModelId: "alpha-think",
+                initialEffort: nil,
+                draftEffort: "low"
+            ),
+            .modelAndEffort(modelId: "alpha-think", effort: "low")
+        )
+    }
+
+    func testModelEffortMenuReactsPerModelToThinkingLevelsAndDraftEffort() {
+        let models: [SHModelEffortMenu.ModelItem] = [
+            .init(
+                id: "alpha-think",
+                label: "Alpha Think",
+                isSelected: true,
+                efforts: ["low", "medium", "high", "xhigh"],
+                defaultEffort: "xhigh"
+            ),
+            .init(
+                id: "fast-free",
+                label: "Fast (free)",
+                isSelected: false,
+                efforts: [],
+                defaultEffort: nil
+            ),
+            .init(
+                id: "beta-balanced",
+                label: "Beta Balanced",
+                isSelected: false,
+                efforts: ["low", "medium", "high"],
+                defaultEffort: "medium"
+            ),
+            .init(
+                id: "legacy-fallback",
+                label: "Legacy Fallback",
+                isSelected: false
+            ),
+        ]
+        let fallback: [SHModelEffortMenu.EffortItem] = [
+            .init(level: "low", isSelected: false),
+            .init(level: "high", isSelected: true),
+        ]
+
+        // Switching to a model with no thinking levels hides the slider and clears effort
+        XCTAssertEqual(
+            SHModelEffortMenu.resolvedEfforts(for: "fast-free", in: models, fallbackEfforts: fallback),
+            []
+        )
+        XCTAssertNil(
+            SHModelEffortMenu.resolvedDraftEffort(
+                for: "fast-free",
+                in: models,
+                fallbackEfforts: fallback,
+                preferredEffort: "xhigh"
+            )
+        )
+
+        // Switching back to the 4-level model restores the preferred effort
+        XCTAssertEqual(
+            SHModelEffortMenu.resolvedEfforts(for: "alpha-think", in: models, fallbackEfforts: fallback),
+            ["low", "medium", "high", "xhigh"]
+        )
+        XCTAssertEqual(
+            SHModelEffortMenu.resolvedDraftEffort(
+                for: "alpha-think",
+                in: models,
+                fallbackEfforts: fallback,
+                preferredEffort: "xhigh"
+            ),
+            "xhigh"
+        )
+
+        // Switching to a 3-level model when preferredEffort ("xhigh") isn't offered uses that model's default
+        XCTAssertEqual(
+            SHModelEffortMenu.resolvedEfforts(for: "beta-balanced", in: models, fallbackEfforts: fallback),
+            ["low", "medium", "high"]
+        )
+        XCTAssertEqual(
+            SHModelEffortMenu.resolvedDraftEffort(
+                for: "beta-balanced",
+                in: models,
+                fallbackEfforts: fallback,
+                preferredEffort: "xhigh"
+            ),
+            "medium"
+        )
+
+        // Switching to a 3-level model when preferredEffort ("low") IS offered preserves it
+        XCTAssertEqual(
+            SHModelEffortMenu.resolvedDraftEffort(
+                for: "beta-balanced",
+                in: models,
+                fallbackEfforts: fallback,
+                preferredEffort: "low"
+            ),
+            "low"
+        )
+
+        // Starting from a non-thinking model (preferredEffort == nil) and picking a thinking model picks its default
+        XCTAssertEqual(
+            SHModelEffortMenu.resolvedDraftEffort(
+                for: "alpha-think",
+                in: models,
+                fallbackEfforts: fallback,
+                preferredEffort: nil
+            ),
+            "xhigh"
+        )
+
+        // A ModelItem without explicit per-model efforts falls back to the menu's top-level efforts
+        XCTAssertEqual(
+            SHModelEffortMenu.resolvedEfforts(for: "legacy-fallback", in: models, fallbackEfforts: fallback),
+            ["low", "high"]
+        )
+    }
+
+    func testRecentPhotosLoaderNormalizesFilenamesToJPEG() {
+        XCTAssertEqual(SHRecentPhotosLoader.jpegFilename(from: "IMG_4821.PNG"), "IMG_4821.jpg")
+        XCTAssertEqual(SHRecentPhotosLoader.jpegFilename(from: "IMG_0012.HEIC"), "IMG_0012.jpg")
+        XCTAssertEqual(SHRecentPhotosLoader.jpegFilename(from: "Screenshot"), "Screenshot.jpg")
+        XCTAssertEqual(SHRecentPhotosLoader.jpegFilename(from: nil), "recent-photo.jpg")
+        XCTAssertEqual(SHRecentPhotosLoader.jpegFilename(from: "   "), "recent-photo.jpg")
     }
 
     func testCommitSessionModelProtectsAgainstStalePollsAndClearsOnServerEcho() async {

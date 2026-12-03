@@ -437,6 +437,7 @@ public struct SessionDetailView: View {
                 availableModels: availableModels,
                 reasoningLevels: availableReasoningLevels,
                 harnessDefaultEffort: HarnessGroup(rawValue: currentSession.harnessGroup.rawValue).flatMap { store.catalog?.defaultReasoning(for: $0) },
+                allowExtremeReasoning: store.allowExtremeReasoning,
                 isSending: false,
                 isStreaming: isStreaming,
                 isAgentBusy: isBusy,
