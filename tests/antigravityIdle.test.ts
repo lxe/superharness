@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { isAntigravityTranscriptTerminal } from '../src/main/adapters/antigravityAdapter';
 
 describe('isAntigravityTranscriptTerminal', () => {
@@ -133,5 +133,92 @@ describe('isAntigravityTranscriptTerminal', () => {
     expect(isAntigravityTranscriptTerminal(trDaemon, now - 10_000, now)).toBe(true);
 
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe('an Antigravity turn that stopped at an error', () => {
+  function varint(value: number): Buffer {
+    const bytes: number[] = [];
+    let v = value;
+    while (v > 0x7f) {
+      bytes.push((v & 0x7f) | 0x80);
+      v = Math.floor(v / 128);
+    }
+    bytes.push(v);
+    return Buffer.from(bytes);
+  }
+
+  function lenField(field: number, payload: Buffer): Buffer {
+    return Buffer.concat([varint((field << 3) | 2), varint(payload.length), payload]);
+  }
+
+  it('is not working, even with a foreground command still listed, until a newer step lands', async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-agy-error-'));
+    const previousHome = process.env.HOME;
+    process.env.HOME = home;
+    try {
+      vi.resetModules();
+      const adapter = await import('../src/main/adapters/antigravityAdapter');
+      const { DatabaseSync } = await import('node:sqlite');
+
+      const id = 'conv-error';
+      const convDir = path.join(home, '.gemini', 'antigravity', 'conversations');
+      const logsDir = path.join(home, '.gemini', 'antigravity', 'brain', id, '.system_generated', 'logs');
+      fs.mkdirSync(convDir, { recursive: true });
+      fs.mkdirSync(logsDir, { recursive: true });
+      const taskLog = path.join(logsDir, 'task-3.log');
+      fs.writeFileSync(taskLog, 'building\n');
+      const tr = path.join(logsDir, 'transcript.jsonl');
+      fs.writeFileSync(
+        tr,
+        [
+          JSON.stringify({ step_index: 1, type: 'USER_INPUT', status: 'DONE', content: 'run the tests' }),
+          JSON.stringify({
+            step_index: 2,
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            content: 'Running the tests.',
+            tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm test', IsDaemon: 'false' } }],
+          }),
+          JSON.stringify({
+            step_index: 3,
+            type: 'GENERIC',
+            status: 'RUNNING',
+            content: `Tool is running as a background task with task id: ${id}/task-3\nTask logs are available at: file://${taskLog}`,
+          }),
+        ].join('\n') + '\n'
+      );
+
+      // Without the error the thread is working: fresh transcript, command in flight.
+      const before = await adapter.loadAntigravityTranscript(id, tr, 40);
+      expect(before.liveActivity?.isWorking).toBe(true);
+      expect(await adapter.antigravityTurnEndedInError(id, tr)).toBe(false);
+
+      const dbPath = path.join(convDir, `${id}.db`);
+      const db = new DatabaseSync(dbPath);
+      db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)');
+      const message = 'API error (attempt 7): UNAVAILABLE (code 503): No capacity available';
+      const payload = lenField(24, lenField(3, lenField(1, Buffer.from(message, 'utf8'))));
+      db.prepare('INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)').run(4, 17, payload);
+
+      const after = await adapter.loadAntigravityTranscript(id, tr, 40);
+      const last = after.messages[after.messages.length - 1];
+      expect(last.id).toBe('agy-error-4');
+      expect(adapter.transcriptEndsInAntigravityError(after)).toBe(true);
+      expect(after.liveActivity?.isWorking).toBe(false);
+      expect(after.liveActivity?.runningTasks).toBeUndefined();
+      expect(await adapter.antigravityTurnEndedInError(id, tr)).toBe(true);
+
+      // A retry or a new message writes a newer step, and the thread can work again.
+      db.prepare('INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)').run(5, 1, Buffer.from([]));
+      db.close();
+      fs.utimesSync(dbPath, new Date(), new Date(Date.now() + 2000));
+      expect(await adapter.antigravityTurnEndedInError(id, tr)).toBe(false);
+      const retried = await adapter.loadAntigravityTranscript(id, tr, 40);
+      expect(retried.liveActivity?.isWorking).toBe(true);
+    } finally {
+      process.env.HOME = previousHome;
+      fs.rmSync(home, { recursive: true, force: true });
+    }
   });
 });

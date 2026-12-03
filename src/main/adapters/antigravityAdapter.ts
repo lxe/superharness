@@ -488,12 +488,35 @@ function resolveAntigravityConversationDbPath(
   return undefined;
 }
 
+/** `size:mtime` of a file, or `0` when it is missing. */
+function statKey(filePath: string): string {
+  try {
+    const st = fs.statSync(filePath);
+    return `${st.size}:${Math.floor(st.mtimeMs)}`;
+  } catch {
+    return '0';
+  }
+}
+
+const trailingErrorCache = new Map<string, { key: string; message: UnifiedMessage | null }>();
+
+/**
+ * The conversation's newest step when that step is an error (`ERROR_MESSAGE`), as a notice
+ * message; null otherwise. Antigravity writes this step when it gives up on a turn (for
+ * example after its API retries run out) and then waits for the user, so a conversation
+ * whose newest step is an error is not working. The step exists only in the SQLite
+ * conversation database, never in `transcript.jsonl`.
+ */
 async function readTrailingAntigravityErrorMessage(
   nativeId: string,
   transcriptPath?: string
 ): Promise<UnifiedMessage | null> {
   const dbPath = resolveAntigravityConversationDbPath(nativeId, transcriptPath);
   if (!dbPath) return null;
+  // The database runs in WAL mode, so new steps can land in `-wal` before the main file changes.
+  const key = `${statKey(dbPath)}|${statKey(`${dbPath}-wal`)}`;
+  const cached = trailingErrorCache.get(dbPath);
+  if (cached && cached.key === key) return cached.message;
   const rows = await querySqliteReadOnly<{
     idx: number;
     step_type: number;
@@ -506,21 +529,40 @@ async function readTrailingAntigravityErrorMessage(
      LIMIT 1`
   );
   const last = rows[0];
-  if (!last || Number(last.step_type) !== 17 || !last.payload_hex) return null;
-  const decoded = extractAntigravityErrorStep(last.payload_hex);
-  if (!decoded) return null;
-  return {
-    id: `agy-error-${last.idx}`,
-    role: 'system',
-    timestamp: decoded.timestampMs || Date.now(),
-    blocks: [
-      {
-        type: 'notice',
-        title: 'Antigravity error',
-        detail: decoded.message,
-      },
-    ],
-  };
+  let message: UnifiedMessage | null = null;
+  if (last && Number(last.step_type) === 17 && last.payload_hex) {
+    const decoded = extractAntigravityErrorStep(last.payload_hex);
+    if (decoded) {
+      message = {
+        id: `agy-error-${last.idx}`,
+        role: 'system',
+        timestamp: decoded.timestampMs || Date.now(),
+        blocks: [
+          {
+            type: 'notice',
+            title: 'Antigravity error',
+            detail: decoded.message,
+          },
+        ],
+      };
+    }
+  }
+  if (trailingErrorCache.size > 400) trailingErrorCache.clear();
+  trailingErrorCache.set(dbPath, { key, message });
+  return message;
+}
+
+/** True when the conversation's newest step is an error, which ends the turn. */
+export async function antigravityTurnEndedInError(
+  nativeId: string,
+  transcriptPath?: string
+): Promise<boolean> {
+  return (await readTrailingAntigravityErrorMessage(nativeId, transcriptPath).catch(() => null)) !== null;
+}
+
+/** True when a loaded transcript ends with the error notice `loadAntigravityTranscript` appends. */
+export function transcriptEndsInAntigravityError(res: SessionTranscriptResult): boolean {
+  return Boolean(res.messages[res.messages.length - 1]?.id.startsWith('agy-error-'));
 }
 
 export function extractSubagentMessageHeader(content: string): {
@@ -1676,11 +1718,15 @@ export async function loadAntigravityTranscript(
       res.sourceMtimeMs = trailingError.timestamp;
     }
     if (res.liveActivity) {
+      // The turn stopped at the error, so nothing will collect a foreground command it left
+      // running. Listing that command would keep the thread looking busy; daemons stay listed.
+      const daemons = res.liveActivity.runningTasks?.filter((t) => t.isDaemon);
       res.liveActivity = {
         ...res.liveActivity,
         isWorking: false,
         focus: undefined,
         steps: undefined,
+        runningTasks: daemons && daemons.length > 0 ? daemons : undefined,
       };
     }
   }
@@ -1766,6 +1812,15 @@ export function createAntigravityDriver(): HarnessDriver {
           }
         }
       }
+      // A turn that stopped at an error is over even while the hub or the summaries database
+      // still reports it as running. Leaving it "running" would hold queued messages forever.
+      await Promise.all(
+        local.sessions
+          .filter((s) => s.status === 'running')
+          .map(async (s) => {
+            if (await antigravityTurnEndedInError(s.nativeId, s.transcriptPath)) s.status = 'idle';
+          })
+      );
       const localIds = new Set(local.sessions.map((s) => s.id));
       const extra = remoteSessions.filter((s) => !localIds.has(s.id));
       if (extra.length === 0) return local;
@@ -1809,7 +1864,8 @@ export function createAntigravityDriver(): HarnessDriver {
       if (session.originApp !== 'antigravity-cli' && lsClient.isHubAvailable()) {
         ensureLsSubscription(session.nativeId);
         const status = lsClient.getObservedStatus(session.nativeId);
-        if (status) {
+        // The hub can keep reporting RUNNING after a turn stops at an error; the error wins.
+        if (status && !transcriptEndsInAntigravityError(res)) {
           const hasActiveNonDaemonTask = Boolean(
             res.liveActivity?.runningTasks?.some((t) => !t.isDaemon)
           );
