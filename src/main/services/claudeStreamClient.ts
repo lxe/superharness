@@ -338,11 +338,29 @@ interface WarmClaudeWorker {
  *    when the user changes model / effort / permission mode
  *  - Clean mid-turn abort & idle cleanup
  */
+export interface ClaudeStreamPoolOptions {
+  /**
+   * Returns true when the worker PID still owns running background commands or subagents.
+   * While true, idle timeouts and non-fatal recycles defer closing the worker so live
+   * background tasks are never terminated before completing.
+   */
+  hasBackgroundWork?: (worker: { pid?: number; transcriptPath?: string }) => boolean;
+  idleTimeoutMs?: number;
+}
+
 export class ClaudeStreamPool {
   private workers = new Map<string, WarmClaudeWorker>(); // shSessionId -> worker
   private onActivity: ((shSessionId: string) => void) | null = null;
+  private readonly hasBackgroundWork?: ClaudeStreamPoolOptions['hasBackgroundWork'];
+  private readonly idleTimeoutMs: number;
 
-  constructor(private readonly parseStreamLine: ClaudeStreamLineHandler) {}
+  constructor(
+    private readonly parseStreamLine: ClaudeStreamLineHandler,
+    opts?: ClaudeStreamPoolOptions
+  ) {
+    this.hasBackgroundWork = opts?.hasBackgroundWork;
+    this.idleTimeoutMs = opts?.idleTimeoutMs ?? WORKER_IDLE_TIMEOUT_MS;
+  }
 
   setActivitySink(sink: ((shSessionId: string) => void) | null): void {
     this.onActivity = sink;
@@ -398,10 +416,20 @@ export class ClaudeStreamPool {
   private scheduleIdleClose(worker: WarmClaudeWorker): void {
     if (worker.idleTimer) clearTimeout(worker.idleTimer);
     worker.idleTimer = setTimeout(() => {
-      if (!worker.activeTurn) {
-        this.closeWorker(worker.shSessionId);
+      if (worker.activeTurn) return;
+      if (
+        this.hasBackgroundWork?.({
+          pid: worker.proc.pid,
+          transcriptPath: worker.transcriptPath,
+        })
+      ) {
+        // Keep the warm worker alive while a background command or subagent is still
+        // running so it is not terminated with SIGTERM before reporting completion.
+        this.scheduleIdleClose(worker);
+        return;
       }
-    }, WORKER_IDLE_TIMEOUT_MS);
+      this.closeWorker(worker.shSessionId);
+    }, this.idleTimeoutMs);
   }
 
   private closeWorker(shSessionId: string): void {
@@ -717,10 +745,17 @@ export class ClaudeStreamPool {
         currentMtime > worker.lastTranscriptMtimeMs + 500;
       const dead = worker.proc.killed || !worker.proc.stdin?.writable;
 
+      const hasBgWork = Boolean(
+        this.hasBackgroundWork?.({
+          pid: worker.proc.pid,
+          transcriptPath: worker.transcriptPath || opts.transcriptPath,
+        })
+      );
+
       if (dead) {
         this.closeWorker(opts.shSessionId);
         worker = undefined;
-      } else if (externallyUpdated) {
+      } else if (externallyUpdated && !hasBgWork) {
         this.closeWorker(opts.shSessionId);
         worker = undefined;
       } else if (worker.configKey !== configKey) {
@@ -728,11 +763,11 @@ export class ClaudeStreamPool {
         // (set_model / set_permission_mode) instead of a respawn; an effort
         // change still recycles (no wire subtype for it).
         if ((worker.reasoningEffort || '') !== (opts.reasoningEffort || '')) {
-          if (!worker.activeTurn) {
+          if (!worker.activeTurn && !hasBgWork) {
             this.closeWorker(opts.shSessionId);
             worker = undefined;
           }
-          // Busy: keep the worker; the new effort applies after recycle.
+          // Busy or running background tasks: keep the worker; the new effort applies after recycle.
         } else {
           if ((worker.model || '') !== (opts.model || '') && opts.model?.trim()) {
             this.writeControl(worker, { subtype: 'set_model', model: opts.model.trim() });

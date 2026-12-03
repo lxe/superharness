@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { toolCallFocus } from './toolFocus';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -253,6 +253,144 @@ interface ClaudeActivityResult {
   activeTool?: string;
   /** Background commands or agents launched in the tail that have not reported back yet. */
   backgroundTasks?: number;
+  /** Uncompleted background task metadata scanned incrementally from the transcript. */
+  backgroundTaskItems?: Array<RunningTaskItem & { launchedAt: number }>;
+}
+
+export interface LiveClaudeChildTask {
+  id: string;
+  logPath: string;
+  pid?: number;
+}
+
+const CLAUDE_TASK_OUTPUT_RE = /(?:^|\/)tasks\/([A-Za-z0-9_-]+)\.output(?:\s*\(deleted\))?$/;
+const LSOF_OPEN_TASK_CACHE_TTL_MS = 1500;
+const lsofOpenTaskCache = new Map<string, { ts: number; items: LiveClaudeChildTask[] }>();
+
+export function parseClaudeTaskOutputPath(target: string): { id: string; logPath: string } | null {
+  const trimmed = target.trim();
+  const m = trimmed.match(CLAUDE_TASK_OUTPUT_RE);
+  if (!m) return null;
+  return {
+    id: m[1],
+    logPath: trimmed.replace(/\s*\(deleted\)$/, ''),
+  };
+}
+
+/**
+ * Checks OS process file descriptors to find background Bash tasks that are genuinely
+ * still running under a live Claude PID (`fd/1` or `fd/2` pointing to `.../tasks/<id>.output`).
+ *
+ * Claude Code v2.1+ (especially `sdk-cli`) flips `~/.claude/sessions/<pid>.json` back to
+ * `"status": "idle"` as soon as an interactive turn finishes even while a `run_in_background`
+ * shell child is still alive and polling. Probing child stdout/stderr FDs distinguishes real
+ * running background commands from long-lived MCP/LSP children (which never hold task `.output`
+ * files open) and from dead ghost tasks whose completion notice never reached the JSONL.
+ */
+export function inspectClaudeLiveChildTasks(
+  pid?: number,
+  candidateLogPaths?: Iterable<string>,
+  procRoot = '/proc'
+): LiveClaudeChildTask[] {
+  if (!pid || !Number.isFinite(pid) || pid <= 0) return [];
+  const pidInt = Math.floor(pid);
+
+  // Linux (or injected test procRoot): pure synchronous /proc scan, zero subprocesses.
+  if (process.platform === 'linux' || procRoot !== '/proc') {
+    const taskDir = path.join(procRoot, String(pidInt), 'task');
+    let tids: string[];
+    try {
+      tids = fs.readdirSync(taskDir);
+    } catch {
+      return [];
+    }
+    const childPids = new Set<number>();
+    for (const tid of tids) {
+      try {
+        const raw = fs.readFileSync(path.join(taskDir, tid, 'children'), 'utf8').trim();
+        if (!raw) continue;
+        for (const tok of raw.split(/\s+/)) {
+          const cpid = Number(tok);
+          if (Number.isInteger(cpid) && cpid > 0) childPids.add(cpid);
+        }
+      } catch {
+        // thread exited mid-scan
+      }
+    }
+    if (childPids.size === 0) return [];
+
+    const byId = new Map<string, LiveClaudeChildTask>();
+    for (const cpid of childPids) {
+      for (const fd of ['1', '2']) {
+        let target: string;
+        try {
+          target = fs.readlinkSync(path.join(procRoot, String(cpid), 'fd', fd));
+        } catch {
+          continue;
+        }
+        const parsed = parseClaudeTaskOutputPath(target);
+        if (parsed && !byId.has(parsed.id)) {
+          byId.set(parsed.id, { id: parsed.id, logPath: parsed.logPath, pid: cpid });
+          break;
+        }
+      }
+    }
+    return Array.from(byId.values());
+  }
+
+  // macOS fallback: only invoke `lsof` when the JSONL actually has uncompleted background tasks
+  // with existing `.output` files on disk, cached briefly to keep polling cheap.
+  if (process.platform === 'darwin' && candidateLogPaths) {
+    const existing: string[] = [];
+    for (const p of candidateLogPaths) {
+      if (!p || !CLAUDE_TASK_OUTPUT_RE.test(p)) continue;
+      try {
+        if (fs.existsSync(p)) existing.push(p);
+      } catch {
+        // ignore
+      }
+    }
+    if (existing.length === 0) return [];
+    existing.sort();
+    const cacheKey = existing.join('\0');
+    const now = Date.now();
+    const cached = lsofOpenTaskCache.get(cacheKey);
+    if (cached && now - cached.ts < LSOF_OPEN_TASK_CACHE_TTL_MS) {
+      return cached.items;
+    }
+    let out = '';
+    try {
+      out = execFileSync('lsof', ['-F', 'pn', '--', ...existing], {
+        encoding: 'utf8',
+        timeout: 500,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+    } catch (err) {
+      // lsof exits with code 1 when no process holds any of the files open.
+      const stdout = (err as { stdout?: string | Buffer })?.stdout;
+      out = typeof stdout === 'string' ? stdout : Buffer.isBuffer(stdout) ? stdout.toString('utf8') : '';
+    }
+    const byId = new Map<string, LiveClaudeChildTask>();
+    let currentPid: number | undefined;
+    for (const line of out.split('\n')) {
+      if (!line) continue;
+      if (line[0] === 'p') {
+        const n = Number(line.slice(1));
+        currentPid = Number.isInteger(n) && n > 0 ? n : undefined;
+      } else if (line[0] === 'n') {
+        const parsed = parseClaudeTaskOutputPath(line.slice(1));
+        if (parsed && !byId.has(parsed.id)) {
+          byId.set(parsed.id, { id: parsed.id, logPath: parsed.logPath, pid: currentPid });
+        }
+      }
+    }
+    const items = Array.from(byId.values());
+    if (lsofOpenTaskCache.size > 128) lsofOpenTaskCache.clear();
+    lsofOpenTaskCache.set(cacheKey, { ts: now, items });
+    return items;
+  }
+
+  return [];
 }
 
 const CLAUDE_BG_TASK_MAX_AGE_MS = 20 * 60 * 1000;
@@ -492,6 +630,10 @@ interface ClaudeBgScanState {
   byToolUseId: Map<string, string>;
   /** tool_use ids started with run_in_background: only their results count as launches. */
   backgroundToolUseIds: Set<string>;
+  /** Metadata captured from run_in_background tool_use blocks, keyed by tool_use id. */
+  toolMetaByUseId: Map<string, { summary: string; command?: string }>;
+  /** Active uncompleted task metadata keyed by task id (survives tail-window scroll-off). */
+  tasks: Map<string, RunningTaskItem & { launchedAt: number }>;
   /** TaskStop calls (tool_use id -> the task they stop); a successful result ends the task. */
   stopToolUseIds: Map<string, string>;
 }
@@ -511,7 +653,11 @@ function stoppedTaskId(name: string, input: Record<string, unknown> | undefined)
   return typeof id === 'string' && id.trim() ? id.trim() : undefined;
 }
 
-export function countClaudeBackgroundTasks(file: string, st: fs.Stats, now = Date.now()): number {
+function scanClaudeBackgroundTasks(
+  file: string,
+  st: fs.Stats,
+  now = Date.now()
+): { count: number; items: Array<RunningTaskItem & { launchedAt: number }> } {
   let state = claudeBgScanByFile.get(file);
   if (!state || st.size < state.offset) {
     state = {
@@ -520,6 +666,8 @@ export function countClaudeBackgroundTasks(file: string, st: fs.Stats, now = Dat
       launchedAt: new Map(),
       byToolUseId: new Map(),
       backgroundToolUseIds: new Set(),
+      toolMetaByUseId: new Map(),
+      tasks: new Map(),
       stopToolUseIds: new Map(),
     };
     claudeBgScanByFile.set(file, state);
@@ -570,10 +718,24 @@ export function countClaudeBackgroundTasks(file: string, st: fs.Stats, now = Dat
         for (const item of content) {
           const b = item as Record<string, unknown>;
           const input = b?.input as Record<string, unknown> | undefined;
+          const name = String(b?.name ?? '');
           if (b?.type === 'tool_use' && typeof b.id === 'string' && input?.run_in_background === true) {
             state.backgroundToolUseIds.add(b.id);
+            const rawSummary =
+              (typeof input.description === 'string' && input.description.trim()) ||
+              (name === 'Bash' && typeof input.command === 'string' && input.command.trim()) ||
+              (typeof input.subagent_type === 'string' && input.subagent_type.trim()) ||
+              name ||
+              'Background task';
+            state.toolMetaByUseId.set(b.id, {
+              summary: cleanTextPreview(rawSummary, 90),
+              command:
+                name === 'Bash' && typeof input.command === 'string'
+                  ? cleanTextPreview(input.command, 140)
+                  : undefined,
+            });
           }
-          const stopped = b?.type === 'tool_use' && typeof b.id === 'string' ? stoppedTaskId(String(b.name ?? ''), input) : undefined;
+          const stopped = b?.type === 'tool_use' && typeof b.id === 'string' ? stoppedTaskId(name, input) : undefined;
           if (stopped) state.stopToolUseIds.set(b.id as string, stopped);
         }
         continue;
@@ -590,6 +752,7 @@ export function countClaudeBackgroundTasks(file: string, st: fs.Stats, now = Dat
           const stoppedId = state.stopToolUseIds.get(b.tool_use_id);
           if (stoppedId && !b.is_error) {
             state.launchedAt.delete(stoppedId);
+            state.tasks.delete(stoppedId);
             continue;
           }
           if (!state.backgroundToolUseIds.has(b.tool_use_id) || b.is_error) continue;
@@ -606,17 +769,35 @@ export function countClaudeBackgroundTasks(file: string, st: fs.Stats, now = Dat
               : undefined);
           if (!id) continue;
           const ts = Date.parse(String(obj.timestamp ?? ''));
-          state.launchedAt.set(id, Number.isFinite(ts) ? ts : st.mtimeMs);
+          const launchedAt = Number.isFinite(ts) ? ts : st.mtimeMs;
+          const outPathMatch = resultText.match(
+            /Output is being written to:\s*([^\s,;]+?)(?:\.(?:\s|$)|$)/i
+          );
+          const meta = state.toolMetaByUseId.get(b.tool_use_id);
+          state.launchedAt.set(id, launchedAt);
+          state.tasks.set(id, {
+            id,
+            summary: meta?.summary || `Background task ${id}`,
+            command: meta?.command,
+            logPath: outPathMatch?.[1],
+            launchedAt,
+          });
           state.byToolUseId.set(b.tool_use_id, id);
         }
       }
       // Task notifications arrive as user text (a message or a queued prompt).
       for (const text of texts) {
         if (!/<task-notification\b/i.test(text)) continue;
-        for (const m of text.matchAll(/<task-id>\s*([A-Za-z0-9_-]+)\s*<\/task-id>/g)) state.launchedAt.delete(m[1]);
+        for (const m of text.matchAll(/<task-id>\s*([A-Za-z0-9_-]+)\s*<\/task-id>/g)) {
+          state.launchedAt.delete(m[1]);
+          state.tasks.delete(m[1]);
+        }
         for (const m of text.matchAll(/<tool-use-id>\s*([A-Za-z0-9_-]+)\s*<\/tool-use-id>/g)) {
           const tid = state.byToolUseId.get(m[1]);
-          if (tid) state.launchedAt.delete(tid);
+          if (tid) {
+            state.launchedAt.delete(tid);
+            state.tasks.delete(tid);
+          }
         }
       }
     }
@@ -626,7 +807,11 @@ export function countClaudeBackgroundTasks(file: string, st: fs.Stats, now = Dat
   for (const launchedAt of state.launchedAt.values()) {
     if (now - Math.max(launchedAt, st.mtimeMs) <= CLAUDE_BG_TASK_MAX_AGE_MS) count++;
   }
-  return count;
+  return { count, items: Array.from(state.tasks.values()) };
+}
+
+export function countClaudeBackgroundTasks(file: string, st: fs.Stats, now = Date.now()): number {
+  return scanClaudeBackgroundTasks(file, st, now).count;
 }
 
 export function inspectClaudeTranscriptActivity(
@@ -644,9 +829,11 @@ export function inspectClaudeTranscriptActivity(
   const lastMessageMs = readLastClaudeMessageMs(transcriptPath, st);
   const ageMs = Date.now() - st.mtimeMs;
   const msgAgeMs = lastMessageMs > 0 ? Math.max(0, Date.now() - lastMessageMs) : ageMs;
-  const backgroundTasks = isLivePid ? countClaudeBackgroundTasks(transcriptPath, st) : 0;
+  const bgScan = isLivePid ? scanClaudeBackgroundTasks(transcriptPath, st) : null;
+  const backgroundTasks = bgScan?.count ?? 0;
+  const backgroundTaskItems = bgScan && bgScan.items.length > 0 ? bgScan.items : undefined;
   if (ageMs > 15 * 60 * 1000 || msgAgeMs > 15 * 60 * 1000) {
-    return { working: false, mtimeMs: st.mtimeMs, lastMessageMs, backgroundTasks };
+    return { working: false, mtimeMs: st.mtimeMs, lastMessageMs, backgroundTasks, backgroundTaskItems };
   }
 
   try {
@@ -771,9 +958,9 @@ export function inspectClaudeTranscriptActivity(
       ((hasPendingTool && msgAgeMs < maxToolAge) ||
         (turnState === 'working' && msgAgeMs < maxIdleAge));
 
-    return { working, awaitingInput, mtimeMs: st.mtimeMs, lastMessageMs, activeTool, backgroundTasks };
+    return { working, awaitingInput, mtimeMs: st.mtimeMs, lastMessageMs, activeTool, backgroundTasks, backgroundTaskItems };
   } catch {
-    return { working: false, mtimeMs: st.mtimeMs, lastMessageMs, backgroundTasks };
+    return { working: false, mtimeMs: st.mtimeMs, lastMessageMs, backgroundTasks, backgroundTaskItems };
   }
 }
 
@@ -1146,15 +1333,36 @@ export async function detectClaude(
           : undefined;
         const activity = inspectClaudeTranscriptActivity(transcriptPath, true);
         const bgSubagents = inspectClaudeBackgroundSubagents(transcriptPath);
-        // Claude reports "busy" while a turn or any background command or agent runs, and
-        // "idle" once nothing does; a task Claude no longer counts is over, even if its
-        // completion notice never reached the transcript.
+        const liveChildTasks = inspectClaudeLiveChildTasks(
+          Number(data.pid),
+          activity.backgroundTaskItems?.map((t) => t.logPath).filter((p): p is string => Boolean(p))
+        );
+        // Claude Code v2.1+ (especially sdk-cli) flips `~/.claude/sessions/<pid>.json` back to
+        // "idle" as soon as an interactive turn finishes even while a `run_in_background` bash
+        // child still holds `tasks/<id>.output` open. Always count OS-verified live child tasks
+        // and unfinished background subagents on disk; only drop unverified JSONL tasks on idle.
         const claudeBusy =
           data.status === 'running' || data.status === 'busy' || busySessionIds.has(data.sessionId);
         const claudeIdle = data.status === 'idle' && !busySessionIds.has(data.sessionId);
+        // Only corroborate child `.output` FDs that belong to known `run_in_background` launches,
+        // since foreground Bash commands also redirect stdout/stderr to `tasks/<id>.output`.
+        const knownBgIds = new Set((activity.backgroundTaskItems ?? []).map((t) => t.id));
+        const bgTaskIds = new Set<string>();
+        for (const sub of bgSubagents.active) bgTaskIds.add(sub.id);
+        for (const live of liveChildTasks) {
+          if (knownBgIds.has(live.id)) bgTaskIds.add(live.id);
+        }
+        if (!claudeIdle) {
+          const nowMs = Date.now();
+          for (const item of activity.backgroundTaskItems ?? []) {
+            if (nowMs - Math.max(item.launchedAt, activity.mtimeMs) <= CLAUDE_BG_TASK_MAX_AGE_MS) {
+              bgTaskIds.add(item.id);
+            }
+          }
+        }
         // Background commands and agents keep going after the turn ends: busy with only those
         // left is not the chat working; the list marks it with a clock from this count.
-        const backgroundTasks = claudeIdle ? 0 : bgSubagents.active.length + (activity.backgroundTasks ?? 0);
+        const backgroundTasks = bgTaskIds.size;
         const isRunning = !activity.awaitingInput && (activity.working || (claudeBusy && backgroundTasks === 0));
         const updatedAt =
           (activity.lastMessageMs ?? 0) > 0
@@ -1576,6 +1784,8 @@ export function parseClaudeJsonlLines(
     pidStatus?: 'busy' | 'idle' | null;
     diskRunningSubagents?: RunningTaskItem[];
     finishedSubagentIds?: Set<string>;
+    liveChildTasks?: LiveClaudeChildTask[];
+    backgroundTaskItems?: Array<RunningTaskItem & { launchedAt: number }>;
   }
 ): SessionTranscriptResult {
   const messages: UnifiedMessage[] = [];
@@ -2177,11 +2387,17 @@ export function parseClaudeJsonlLines(
   const activeTool = Array.from(pendingToolNames.values()).pop() || tailActivity.activeTool;
 
   // Merge active background subagents discovered on disk with background Bash/Agent tasks
-  // parsed from the JSONL window, filtering out any that finished on disk or via task-notification.
+  // parsed from the JSONL window and OS-verified live child processes holding `tasks/<id>.output`,
+  // filtering out any that finished on disk or via task-notification.
   const nowMs = Date.now();
   const mergedTasks: RunningTaskItem[] = [];
   const seenTaskIds = new Set<string>();
   const finishedOnDisk = meta?.finishedSubagentIds;
+  const liveChildById = new Map<string, LiveClaudeChildTask>();
+  for (const lt of meta?.liveChildTasks ?? []) liveChildById.set(lt.id, lt);
+  const bgScanById = new Map<string, RunningTaskItem>();
+  for (const item of meta?.backgroundTaskItems ?? []) bgScanById.set(item.id, item);
+
   if (meta?.isLive !== false && meta?.diskRunningSubagents?.length) {
     for (const task of meta.diskRunningSubagents) {
       if (completedTaskIds.has(task.id) || seenTaskIds.has(task.id)) continue;
@@ -2189,19 +2405,42 @@ export function parseClaudeJsonlLines(
       mergedTasks.push(task);
     }
   }
-  if (meta?.isLive !== false && meta?.pidStatus !== 'idle' && jsonlBgTasks.size > 0) {
+  if (meta?.isLive !== false && jsonlBgTasks.size > 0) {
     for (const task of jsonlBgTasks.values()) {
       if (completedTaskIds.has(task.id) || finishedOnDisk?.has(task.id) || seenTaskIds.has(task.id)) {
         continue;
       }
-      const freshest = Math.max(task.launchedAt, sourceMtimeMs);
-      if (nowMs - freshest > CLAUDE_BG_TASK_MAX_AGE_MS) continue;
+      const liveChild = liveChildById.get(task.id);
+      if (!liveChild) {
+        if (meta?.pidStatus === 'idle') continue;
+        const freshest = Math.max(task.launchedAt, sourceMtimeMs);
+        if (nowMs - freshest > CLAUDE_BG_TASK_MAX_AGE_MS) continue;
+      }
       seenTaskIds.add(task.id);
       mergedTasks.push({
         id: task.id,
         summary: task.summary,
         command: task.command,
-        logPath: task.logPath,
+        logPath: task.logPath ?? liveChild?.logPath,
+      });
+    }
+  }
+  // Surface any OS-verified live background bash child whose launch predated the JSONL tail
+  // window, provided our incremental transcript scan confirms it was launched in the background
+  // (foreground Bash commands also write stdout/stderr to `tasks/<id>.output`).
+  if (meta?.isLive !== false && liveChildById.size > 0 && bgScanById.size > 0) {
+    for (const live of liveChildById.values()) {
+      if (completedTaskIds.has(live.id) || finishedOnDisk?.has(live.id) || seenTaskIds.has(live.id)) {
+        continue;
+      }
+      const scanned = bgScanById.get(live.id);
+      if (!scanned) continue;
+      seenTaskIds.add(live.id);
+      mergedTasks.push({
+        id: live.id,
+        summary: scanned.summary,
+        command: scanned.command,
+        logPath: scanned.logPath || live.logPath,
       });
     }
   }
@@ -2296,6 +2535,12 @@ export async function loadClaudeTranscript(
   const subagentScan = isLive
     ? inspectClaudeBackgroundSubagents(resolved)
     : { active: [], finishedIds: new Set<string>() };
+  const liveChildTasks = isLive
+    ? inspectClaudeLiveChildTasks(
+        opts?.pid,
+        tailActivity.backgroundTaskItems?.map((t) => t.logPath).filter((p): p is string => Boolean(p))
+      )
+    : [];
   const initialBytes = Math.max(768 * 1024, limit * 24 * 1024);
 
   const outcome = readProgressiveJsonlTail(
@@ -2310,6 +2555,8 @@ export async function loadClaudeTranscript(
         pidStatus,
         diskRunningSubagents: subagentScan.active,
         finishedSubagentIds: subagentScan.finishedIds,
+        liveChildTasks,
+        backgroundTaskItems: tailActivity.backgroundTaskItems,
       }),
     (parsed) => parsed.messages.length >= limit,
     { initialBytes }
@@ -2812,10 +3059,29 @@ async function waitForClaudeRelaunch(nativeId: string, oldPid: number | undefine
   return false;
 }
 
+export function hasLiveClaudeBackgroundWork(pid?: number, transcriptPath?: string): boolean {
+  if (!pid || !Number.isFinite(pid) || pid <= 0) return false;
+  const bgSubagents = inspectClaudeBackgroundSubagents(transcriptPath);
+  if (bgSubagents.active.length > 0) return true;
+  const activity = inspectClaudeTranscriptActivity(transcriptPath, true);
+  const bgItems = activity.backgroundTaskItems ?? [];
+  if (bgItems.length === 0) return false;
+  const knownBgIds = new Set(bgItems.map((t) => t.id));
+  const liveChildTasks = inspectClaudeLiveChildTasks(
+    pid,
+    bgItems.map((t) => t.logPath).filter((p): p is string => Boolean(p))
+  );
+  return liveChildTasks.some((t) => knownBgIds.has(t.id));
+}
+
 export function createClaudeDriver(): HarnessDriver {
   const remote = new RemoteClaudeMirror();
-  const streamPool = new ClaudeStreamPool((sid, rid, line, gotAny, emit) =>
-    parseClaudeStreamLine(sid, rid, line, gotAny, emit, true)
+  const streamPool = new ClaudeStreamPool(
+    (sid, rid, line, gotAny, emit) => parseClaudeStreamLine(sid, rid, line, gotAny, emit, true),
+    {
+      hasBackgroundWork: ({ pid, transcriptPath }) =>
+        hasLiveClaudeBackgroundWork(pid, transcriptPath),
+    }
   );
 
   const startClaudeSession = async (
@@ -3072,6 +3338,13 @@ export function createClaudeDriver(): HarnessDriver {
         ? computeFileFingerprint(path.join(CLAUDE_SESSIONS_DIR, `${session.pid}.json`))
         : '';
       const subFp = computeClaudeSubagentsFingerprint(resolved);
+      const liveTasksFp =
+        session.isLive && session.pid
+          ? inspectClaudeLiveChildTasks(session.pid)
+              .map((t) => `${t.id}:${t.pid ?? ''}`)
+              .sort()
+              .join(',')
+          : '';
       let tmuxQuestionFp = '';
       if (session.isLive && session.tmuxTarget) {
         const pane = await captureLocalClaudeTmuxPane(session.tmuxTarget);
@@ -3079,7 +3352,7 @@ export function createClaudeDriver(): HarnessDriver {
         if (parsed) tmuxQuestionFp = parsed.signature;
       }
       const streamQuestionFp = streamPool.getPendingQuestion(session.id)?.requestId ?? '';
-      return `${mainFp}|${pidFp}|${subFp}|${tmuxQuestionFp}|${streamQuestionFp}`;
+      return `${mainFp}|${pidFp}|${subFp}|${liveTasksFp}|${tmuxQuestionFp}|${streamQuestionFp}`;
     },
 
     async loadTranscript(session, limit) {

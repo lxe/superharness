@@ -11,9 +11,11 @@ import {
 import {
   createClaudeDriver,
   inspectClaudeBackgroundSubagents,
+  inspectClaudeLiveChildTasks,
   loadClaudeTranscript,
   parseClaudeJsonlLines,
   parseClaudeStreamLine,
+  parseClaudeTaskOutputPath,
   readClaudeSessionPidStatus,
   resolveClaudeDispatchGuard,
 } from '../src/main/adapters/claudeAdapter';
@@ -1680,7 +1682,7 @@ describe('Claude background tasks and live PID working state', () => {
     expect(afterBashDone.liveActivity?.isWorking).toBe(false);
     expect(afterBashDone.liveActivity?.runningTasks?.map((t) => t.id)).toEqual(['af3ca8e1']);
 
-    // When the live PID flips to idle, JSONL background tasks are cleared and isWorking becomes false
+    // When the live PID flips to idle with no OS-live child tasks, JSONL background tasks are cleared
     const whenIdle = parseClaudeJsonlLines(lines, 'claude:bg-test', now - 7_900, 40, {
       tailActivity: { working: false, mtimeMs: now - 7_900 },
       isLive: true,
@@ -1688,6 +1690,55 @@ describe('Claude background tasks and live PID working state', () => {
     });
     expect(whenIdle.liveActivity?.isWorking).toBe(false);
     expect(whenIdle.liveActivity?.runningTasks).toBeUndefined();
+
+    // When Claude Code reports pidStatus='idle' after an interim turn while a background Bash
+    // child still holds tasks/<id>.output open, the OS-verified task stays visible (even past 20m).
+    const whenIdleWithLiveChild = parseClaudeJsonlLines(lines, 'claude:bg-test', now - 45 * 60_000, 40, {
+      tailActivity: { working: false, mtimeMs: now - 45 * 60_000 },
+      isLive: true,
+      pidStatus: 'idle',
+      liveChildTasks: [{ id: 'bgcmd99', logPath: '/tmp/claude-1000/proj/sess/tasks/bgcmd99.output', pid: 4242 }],
+    });
+    expect(whenIdleWithLiveChild.liveActivity?.isWorking).toBe(false);
+    expect(whenIdleWithLiveChild.liveActivity?.runningTasks).toEqual([
+      {
+        id: 'bgcmd99',
+        summary: 'Run test suite',
+        command: 'npm test',
+        logPath: '/tmp/bgcmd99.output',
+      },
+    ]);
+
+    // An OS-verified live child whose launch scrolled past the JSONL tail window still renders
+    // when corroborated by our incremental transcript scan, while a foreground Bash command
+    // (which also writes to tasks/<id>.output without run_in_background) is NOT misclassified.
+    const scrolledOff = parseClaudeJsonlLines([lines[2], lines[3]], 'claude:bg-test', now - 30 * 60_000, 40, {
+      tailActivity: { working: false, mtimeMs: now - 30 * 60_000 },
+      isLive: true,
+      pidStatus: 'idle',
+      liveChildTasks: [
+        { id: 'bgolder1', logPath: '/tmp/claude-1000/proj/sess/tasks/bgolder1.output', pid: 4243 },
+        { id: 'fgcmd1', logPath: '/tmp/claude-1000/proj/sess/tasks/fgcmd1.output', pid: 4244 },
+      ],
+      backgroundTaskItems: [
+        {
+          id: 'bgolder1',
+          summary: 'Wait for eval run',
+          command: 'until test -e done; do sleep 30; done',
+          logPath: '/tmp/claude-1000/proj/sess/tasks/bgolder1.output',
+          launchedAt: now - 35 * 60_000,
+        },
+      ],
+    });
+    expect(scrolledOff.liveActivity?.isWorking).toBe(false);
+    expect(scrolledOff.liveActivity?.runningTasks).toEqual([
+      {
+        id: 'bgolder1',
+        summary: 'Wait for eval run',
+        command: 'until test -e done; do sleep 30; done',
+        logPath: '/tmp/claude-1000/proj/sess/tasks/bgolder1.output',
+      },
+    ]);
 
     // Even with no background tasks, a live PID reporting busy keeps liveActivity.isWorking = true
     const busyOnly = parseClaudeJsonlLines(
@@ -1725,6 +1776,36 @@ describe('Claude background tasks and live PID working state', () => {
       JSON.stringify({ pid: 99999999, status: 'busy' })
     );
     expect(readClaudeSessionPidStatus(99999999, sessDir)).toBeNull();
+  });
+
+  it('detects live Claude background bash children via /proc FDs and ignores MCP/LSP children', () => {
+    expect(parseClaudeTaskOutputPath('/tmp/claude-1000/-home-dev/sess-1/tasks/b8vpr7cjy.output')).toEqual({
+      id: 'b8vpr7cjy',
+      logPath: '/tmp/claude-1000/-home-dev/sess-1/tasks/b8vpr7cjy.output',
+    });
+    expect(parseClaudeTaskOutputPath('/tmp/claude-1000/p/s/tasks/b123.output (deleted)')).toEqual({
+      id: 'b123',
+      logPath: '/tmp/claude-1000/p/s/tasks/b123.output',
+    });
+    expect(parseClaudeTaskOutputPath('pipe:[123456]')).toBeNull();
+    expect(parseClaudeTaskOutputPath('/dev/null')).toBeNull();
+
+    const fakeProc = path.join(tmpDir, 'fake-proc-claude');
+    // Parent Claude PID 5000 has two children: 5001 (background bash task) and 5002 (MCP server)
+    fs.mkdirSync(path.join(fakeProc, '5000', 'task', '5000'), { recursive: true });
+    fs.writeFileSync(path.join(fakeProc, '5000', 'task', '5000', 'children'), '5001 5002\n');
+
+    fs.mkdirSync(path.join(fakeProc, '5001', 'fd'), { recursive: true });
+    const taskLog = '/tmp/claude-1000/-home-dev/sess-1/tasks/bgchild77.output';
+    fs.symlinkSync(taskLog, path.join(fakeProc, '5001', 'fd', '1'));
+    fs.symlinkSync(taskLog, path.join(fakeProc, '5001', 'fd', '2'));
+
+    fs.mkdirSync(path.join(fakeProc, '5002', 'fd'), { recursive: true });
+    fs.symlinkSync('/dev/null', path.join(fakeProc, '5002', 'fd', '1'));
+    fs.symlinkSync('pipe:[99999]', path.join(fakeProc, '5002', 'fd', '2'));
+
+    const detected = inspectClaudeLiveChildTasks(5000, undefined, fakeProc);
+    expect(detected).toEqual([{ id: 'bgchild77', logPath: taskLog, pid: 5001 }]);
   });
 
   it('clears Antigravity one-shot schedule timers on sender SYSTEM_MESSAGE without dropping active commands', async () => {

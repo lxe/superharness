@@ -8,6 +8,7 @@ import {
   buildClaudeControlResponse,
   buildClaudeStreamUserMessage,
   buildClaudeStreamWorkerArgs,
+  ClaudeStreamPool,
   parseClaudeControlAskQuestion,
 } from '../src/main/services/claudeStreamClient';
 import {
@@ -247,5 +248,56 @@ describe('parseClaudeStreamLine partial streaming', () => {
     });
     expect(parseClaudeStreamLine('claude:s', 'r1', line, false, (ev) => events.push(ev))).toBe(false);
     expect(events).toEqual([]);
+  });
+});
+
+describe('ClaudeStreamPool background task protection', () => {
+  it('defers idle worker close while background tasks are running, then closes once they finish', async () => {
+    let bgRunning = true;
+    let killed = false;
+    const pool = new ClaudeStreamPool(() => false, {
+      idleTimeoutMs: 40,
+      hasBackgroundWork: () => bgRunning,
+    });
+    const fakeWorker = {
+      shSessionId: 'claude:bg-keepalive',
+      nativeSessionId: 'bg-keepalive',
+      configKey: '||',
+      lastTranscriptMtimeMs: 0,
+      proc: {
+        pid: 12345,
+        killed: false,
+        stdin: { writable: true, end: () => {} },
+        kill: () => {
+          killed = true;
+          return true;
+        },
+      },
+      stdoutBuf: '',
+      stderrTail: '',
+      activeTurn: null,
+      lastTurnCallbacks: null,
+      pendingQuestion: null,
+      queuedTurns: [],
+      controlSeq: 0,
+      abortTimer: null,
+      idleTimer: null,
+    };
+    // Access internal worker map & scheduleIdleClose to verify timer deferral deterministically.
+    const internal = pool as unknown as {
+      workers: Map<string, unknown>;
+      scheduleIdleClose: (w: unknown) => void;
+    };
+    internal.workers.set('claude:bg-keepalive', fakeWorker);
+    internal.scheduleIdleClose(fakeWorker);
+
+    await new Promise((r) => setTimeout(r, 110));
+    expect(killed).toBe(false);
+    expect(pool.hasWorker('claude:bg-keepalive')).toBe(true);
+
+    bgRunning = false;
+    await new Promise((r) => setTimeout(r, 90));
+    expect(killed).toBe(true);
+    expect(pool.hasWorker('claude:bg-keepalive')).toBe(false);
   });
 });
