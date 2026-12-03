@@ -712,7 +712,7 @@ async function notifyTaskCompleted(
       })),
       sess?.updatedAt ?? Date.now()
     );
-    if (plainReplyCheck.needsReply && sess?.status === 'idle') {
+    if (plainReplyCheck.needsReply && sess?.status !== 'waiting_input') {
       void refreshAndBroadcast();
     }
   }
@@ -1186,11 +1186,15 @@ const liveSync = new LiveSyncService(
       broadcastActivityIfChanged();
     }
     const lastMsgForPush = transcript.messages[transcript.messages.length - 1];
+    // Only native harness question tool calls trigger mid-turn push notifications here;
+    // synthesized plain-text questions (`inferred: true`) are notified once via `notifyTaskCompleted`.
     const hasOpenQuestion = Boolean(
-      lastMsgForPush?.blocks.some((b) => b.type === 'question' && !b.answered)
+      lastMsgForPush?.blocks.some((b) => b.type === 'question' && !b.answered && !b.inferred)
     );
     if (hasOpenQuestion) {
-      const qBlock = lastMsgForPush?.blocks.find((b) => b.type === 'question' && !b.answered);
+      const qBlock = lastMsgForPush?.blocks.find(
+        (b) => b.type === 'question' && !b.answered && !b.inferred
+      );
       const qText =
         qBlock && qBlock.type === 'question' && qBlock.questions?.[0]?.question
           ? qBlock.questions[0].question.slice(0, 160)

@@ -1,6 +1,8 @@
 import { readLastUserText } from '../utils/lastUserText';
 import {
+  PLAIN_TEXT_WAITING_RECENCY_MS,
   detectPlainTextNeedsReply,
+  extractSyntheticPlainTextQuestion,
   resolvePlainTextWaitingStatus,
   type PlainTextWaitingRecord,
   type SummaryStatusHint,
@@ -410,9 +412,13 @@ export class HarnessRegistry {
     // (Claude --fork-session or /branch, Codex, Muse, Pi) come from the driver.
     const forkedFrom = this.store.getState().overrides[sessionId]?.forkedFrom ?? target.forkedFrom;
     if (forkedFrom) {
-      return this.withHeldQueuedMessages(
-        sessionId,
-        await this.withForkMarker(target, driver, limit, forkedFrom)
+      const forked = await this.withForkMarker(target, driver, limit, forkedFrom);
+      if (!forked.liveActivity?.isWorking && forked.messages.length > 0) {
+        this.noteTranscriptForWaitingCheck(sessionId, forked.messages, target.updatedAt);
+      }
+      return this.withSyntheticPlainTextQuestion(
+        target,
+        this.withHeldQueuedMessages(sessionId, forked)
       );
     }
     // Drivers' live activity pushes (daemon or LS streams, remote polls) change what a load returns
@@ -424,7 +430,55 @@ export class HarnessRegistry {
     if (!loaded.liveActivity?.isWorking && loaded.messages.length > 0) {
       this.noteTranscriptForWaitingCheck(sessionId, loaded.messages, target.updatedAt);
     }
-    return this.withHeldQueuedMessages(sessionId, loaded);
+    return this.withSyntheticPlainTextQuestion(
+      target,
+      this.withHeldQueuedMessages(sessionId, loaded)
+    );
+  }
+
+  /**
+   * Appends a non-destructive synthesized `question` block on the fly when a recent finished
+   * plain-text assistant turn asks an unambiguous Yes/No or labeled choice question, so both
+   * Desktop (`InteractiveQuestionCard`) and iOS (`QuestionBlockView`) surface one-tap quick replies
+   * without mutating cached or on-disk transcripts.
+   */
+  private withSyntheticPlainTextQuestion(
+    session: UnifiedSession,
+    result: SessionTranscriptResult
+  ): SessionTranscriptResult {
+    if (session.id.startsWith('master:')) return result;
+    if (result.liveActivity?.isWorking) return result;
+    if (result.messages.length === 0) return result;
+    const latestTs = Math.max(
+      session.updatedAt || 0,
+      result.messages[result.messages.length - 1]?.timestamp || 0
+    );
+    if (latestTs > 0 && Date.now() - latestTs > PLAIN_TEXT_WAITING_RECENCY_MS) {
+      return result;
+    }
+    const synthetic = extractSyntheticPlainTextQuestion(result.messages);
+    if (!synthetic) return result;
+
+    let targetIdx = -1;
+    for (let i = result.messages.length - 1; i >= 0; i--) {
+      const r = result.messages[i].role;
+      if (r === 'user' || r === 'assistant') {
+        targetIdx = r === 'assistant' ? i : -1;
+        break;
+      }
+    }
+    if (targetIdx < 0) return result;
+
+    const targetMsg = result.messages[targetIdx];
+    const nextMessages = result.messages.slice();
+    nextMessages[targetIdx] = {
+      ...targetMsg,
+      blocks: [...targetMsg.blocks, synthetic],
+    };
+    return {
+      ...result,
+      messages: nextMessages,
+    };
   }
 
   private withHeldQueuedMessages(

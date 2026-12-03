@@ -291,6 +291,8 @@ export type UnifiedBlock =
         answer?: string;
       }>;
       answered?: boolean;
+      /** True when synthesized by Superharness from a finished plain-text turn (not a native harness tool call). */
+      inferred?: boolean;
     }
   | {
       type: 'notice';

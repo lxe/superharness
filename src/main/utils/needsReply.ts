@@ -6,6 +6,8 @@ export interface PlainTextReplyDetection {
   questionPreview?: string;
 }
 
+export type SynthesizedQuestionBlock = Extract<UnifiedBlock, { type: 'question' }>;
+
 export interface PlainTextWaitingRecord {
   updatedAt: number;
   waiting: boolean;
@@ -44,6 +46,180 @@ const EXPLICIT_BLOCKING_PROMPT =
 
 const SHORT_FOLLOWUP_AFTER_QUESTION =
   /\b(?:let me know|reply|confirm|tell me|your call|i(?:'ll| will) (?:wait|hold off|proceed|do|archive|apply|push|run|update|remove|keep)|otherwise\b|if you(?:'d| would)? rather|just say)\b/i;
+
+const BINARY_CONFIRM_OPENER =
+  /^(?:(?:so|now|okay|ok|alright|well|then|next)[,:]?\s+)?(?:(?:please\s+)?confirm[:,]?\s+|(?:do you )?want(?: me)? to|would you like(?: me)? to|should (?:i|we)|shall (?:i|we)|can (?:i|we)|may (?:i|we)|are you (?:ready|okay|ok|good|fine) (?:for me to|with|to)|ready (?:for me )?to|go ahead and|proceed with|sound good\??$|looks? good\??$|does that (?:look|sound|work) (?:good|ok|okay|right)\b)/i;
+
+const OPEN_WH_OPENER = /^(?:(?:so|now|okay|ok|alright|well|then|next)[,:]?\s+)?(?:what|which|who|where|when|why|how)\b/i;
+
+const EXPLICIT_CHOICE_PROMPT =
+  /\b(?:which (?:one|option|approach|path|direction|variant|way|fix|version|model|setup|strategy)?|prefer|pick|choose|go with|option\s*[a-d1-4]|like best|would you rather|either\b)/i;
+
+/** Formats prose for human-readable question display: strips code fences/citations but preserves inline code text cleanly. */
+function formatProseForDisplay(raw: string): string {
+  return raw
+    .replace(/<oai-mem-citation>[\s\S]*?<\/oai-mem-citation>/gi, ' ')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/\[([^\]]+)\]\((?:https?:\/\/|file:\/\/)[^)]+\)/g, '$1')
+    .replace(/`([^`\n]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1');
+}
+
+function cleanOptionLabel(raw: string): string {
+  const boldLead = raw.match(/^\*\*([^*]{2,72})\*\*/);
+  const candidate = boldLead ? boldLead[1] : raw;
+  const cleaned = candidate
+    .replace(/`([^`\n]+)`/g, '$1')
+    .replace(/\[([^\]]+)\]\((?:https?:\/\/|file:\/\/)[^)]+\)/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+  // Trim trailing explanation after em-dash, en-dash, or colon when label is long
+  const head = cleaned.split(/\s+[—–-]\s+|:\s+/)[0]?.trim() ?? cleaned;
+  const label = (cleaned.length > 64 && head.length >= 3 ? head : cleaned).replace(/[:.,;]+$/, '').trim();
+  return label;
+}
+
+/**
+ * Extracts 2–4 concise labeled choices immediately preceding a choice-asking final question
+ * (numbered `1.`/`2.`, lettered `A)`/`B)`, or bold bulleted `- **Option**`).
+ */
+function extractPrecedingChoiceOptions(rawText: string): string[] | null {
+  const lines = rawText
+    .replace(/<oai-mem-citation>[\s\S]*?<\/oai-mem-citation>/gi, '')
+    .replace(/```[\s\S]*?```/g, '')
+    .replace(/\r\n?/g, '\n')
+    .split('\n');
+
+  // Drop trailing blank lines and the final question paragraph itself
+  let end = lines.length - 1;
+  while (end >= 0 && !lines[end].trim()) end -= 1;
+  while (end >= 0 && lines[end].trim() && !/^\s*(?:[-*+]|\d+[.)]|[A-Da-d][.)])\s+/.test(lines[end])) {
+    end -= 1;
+  }
+  while (end >= 0 && !lines[end].trim()) end -= 1;
+  if (end < 1) return null;
+
+  type ListKind = 'num' | 'alpha' | 'bold-bullet';
+  const matchItem = (line: string): { kind: ListKind; raw: string } | null => {
+    const trimmed = line.trim();
+    const num = trimmed.match(/^(?:\*\*)?(?:Option\s+)?(\d+)[.)](?:\*\*)?\s+(.+)$/i);
+    if (num) return { kind: 'num', raw: num[2] };
+    const alpha = trimmed.match(/^(?:\*\*)?(?:Option\s+)?([A-Da-d])[.)](?:\*\*)?\s+(.+)$/);
+    if (alpha) return { kind: 'alpha', raw: alpha[2] };
+    const boldBullet = trimmed.match(/^[-*+]\s+(\*\*[^*]{2,72}\*\*.*)$/);
+    if (boldBullet) return { kind: 'bold-bullet', raw: boldBullet[1] };
+    return null;
+  };
+
+  // Scan upward over the contiguous list block right above the final question
+  const collected: Array<{ kind: ListKind; raw: string }> = [];
+  let expectedKind: ListKind | null = null;
+  for (let i = end; i >= 0; i--) {
+    const line = lines[i];
+    if (!line.trim()) {
+      if (collected.length > 0) continue;
+      break;
+    }
+    // Allow indented sub-bullets / continuation lines inside a list item
+    if (/^\s{2,}/.test(line) && collected.length > 0) continue;
+    const item = matchItem(line);
+    if (!item) {
+      if (collected.length > 0) break;
+      return null;
+    }
+    if (!expectedKind) expectedKind = item.kind;
+    if (item.kind !== expectedKind) break;
+    collected.unshift(item);
+    if (collected.length > 4) return null;
+  }
+
+  if (collected.length < 2 || collected.length > 4) return null;
+  const labels = collected.map((c) => cleanOptionLabel(c.raw));
+  if (labels.some((l) => l.length < 2 || l.length > 80)) return null;
+  if (new Set(labels.map((l) => l.toLowerCase())).size !== labels.length) return null;
+  return labels;
+}
+
+/**
+ * Conservatively synthesizes a standard `UnifiedBlock` of `type: 'question'` from a finished
+ * plain-text assistant turn when the options are unambiguous:
+ *  1. Binary Yes / No confirmation questions (e.g. "Want me to implement those 3 fixes now and push?"),
+ *     strictly excluding "A or B" and open WH-questions.
+ *  2. Explicit 2–4 item labeled option lists directly followed by a choice-asking question.
+ *
+ * Returns `null` for open-ended questions, streaming turns, or turns that already carry a native
+ * harness `question` block so false positives never degrade the conversation UX.
+ */
+export function extractSyntheticPlainTextQuestion(
+  messages: ReadonlyArray<Pick<UnifiedMessage, 'role' | 'blocks' | 'streaming'>>
+): SynthesizedQuestionBlock | null {
+  if (!messages || messages.length === 0) return null;
+  const last = [...messages].reverse().find((m) => m.role === 'user' || m.role === 'assistant');
+  if (!last || last.role !== 'assistant' || last.streaming) return null;
+  // Never synthesize when the harness already emitted a structured question block (answered or unanswered).
+  if (last.blocks.some((b) => b.type === 'question')) return null;
+
+  const detected = detectPlainTextNeedsReply(messages);
+  if (!detected.needsReply) return null;
+
+  const rawText = last.blocks
+    .filter(
+      (b): b is Extract<UnifiedBlock, { type: 'text' }> =>
+        b.type === 'text' && typeof b.text === 'string' && !isInjectedText(b.text)
+    )
+    .map((b) => b.text)
+    .join('\n\n')
+    .trim();
+  if (!rawText) return null;
+
+  const displayProse = formatProseForDisplay(rawText).trim();
+  const displaySentences = splitSentences(displayProse);
+  if (displaySentences.length === 0) return null;
+
+  const lastDisplay = displaySentences[displaySentences.length - 1]!;
+  const questionSentence = endsWithQuestionMark(lastDisplay)
+    ? lastDisplay
+    : displaySentences.length >= 2 && endsWithQuestionMark(displaySentences[displaySentences.length - 2]!)
+      ? displaySentences[displaySentences.length - 2]!
+      : lastDisplay;
+
+  const question = questionSentence.trim().slice(0, 220);
+  if (question.length < 6) return null;
+
+  // Rule 1: Explicit choice prompt paired with 2–4 preceding labeled options.
+  if (EXPLICIT_CHOICE_PROMPT.test(question)) {
+    const options = extractPrecedingChoiceOptions(rawText);
+    if (options) {
+      return {
+        type: 'question',
+        questions: [{ question, options }],
+        answered: false,
+        inferred: true,
+      };
+    }
+  }
+
+  // Rule 2: Unambiguous binary Yes / No confirmation question (strictly no WH-openers and no A-or-B alternatives).
+  const hasAlternativeOr = /\bor\b/i.test(question) && !/\b(?:yes\s+or\s+no|or\s+not)\b/i.test(question);
+  if (
+    endsWithQuestionMark(question) &&
+    !OPEN_WH_OPENER.test(question) &&
+    !hasAlternativeOr &&
+    !EXPLICIT_CHOICE_PROMPT.test(question) &&
+    BINARY_CONFIRM_OPENER.test(question)
+  ) {
+    return {
+      type: 'question',
+      questions: [{ question, options: ['Yes', 'No'] }],
+      answered: false,
+      inferred: true,
+    };
+  }
+
+  return null;
+}
 
 /** Strips fenced code, inline code, XML citation tags, and URLs so non-prose never looks like a question. */
 export function stripNonProseForQuestionCheck(raw: string): string {
