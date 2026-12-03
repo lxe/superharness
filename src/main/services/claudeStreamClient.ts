@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import type { ImageAttachment, StreamEvent, UnifiedBlock } from '../../shared/types';
@@ -315,6 +316,8 @@ interface WarmClaudeWorker {
   stdoutBuf: string;
   stderrTail: string;
   activeTurn: ActiveTurnState | null;
+  /** Most recent turn callbacks, used to attach if a late mid-turn steer starts a follow-up turn. */
+  lastTurnCallbacks: { onEvent: (ev: StreamEvent) => void; onComplete: () => void } | null;
   /** Held `AskUserQuestion` control_request awaiting the user's answer. */
   pendingQuestion: PendingClaudeStreamQuestion | null;
   /** User frames submitted while busy; the CLI queues them natively in order. */
@@ -458,6 +461,7 @@ export class ClaudeStreamPool {
       stdoutBuf: '',
       stderrTail: '',
       activeTurn: null,
+      lastTurnCallbacks: null,
       pendingQuestion: null,
       queuedTurns: [],
       controlSeq: 0,
@@ -524,8 +528,31 @@ export class ClaudeStreamPool {
         return;
       }
 
-      const turn = worker.activeTurn;
-      if (!turn) return;
+      let turn = worker.activeTurn;
+      if (!turn) {
+        // If a mid-turn steer arrived on stdin right as the previous turn emitted `result`,
+        // Claude CLI immediately begins a follow-up turn. Re-attach callbacks so it streams cleanly.
+        if (
+          worker.lastTurnCallbacks &&
+          (obj?.type === 'stream_event' || obj?.type === 'assistant')
+        ) {
+          if (worker.idleTimer) {
+            clearTimeout(worker.idleTimer);
+            worker.idleTimer = null;
+          }
+          const followRunId = crypto.randomBytes(6).toString('hex');
+          turn = {
+            runId: followRunId,
+            gotAnyDelta: false,
+            onEvent: worker.lastTurnCallbacks.onEvent,
+            onComplete: worker.lastTurnCallbacks.onComplete,
+          };
+          worker.activeTurn = turn;
+          turn.onEvent({ sessionId: worker.shSessionId, runId: followRunId, kind: 'start' });
+        } else {
+          return;
+        }
+      }
 
       const emitted = this.parseStreamLine(
         worker.shSessionId,
@@ -670,9 +697,11 @@ export class ClaudeStreamPool {
     permissionMode?: string;
     transcriptPath?: string;
     runId: string;
+    /** When true (default), a message sent while busy is written directly to stdin so Claude CLI injects it mid-turn. */
+    steer?: boolean;
     onEvent: (ev: StreamEvent) => void;
     onComplete: () => void;
-  }): Promise<void> {
+  }): Promise<'started' | 'steered' | 'queued'> {
     const bin = await whichBinary('claude');
     if (!bin) throw new Error('claude binary not found in PATH');
 
@@ -751,12 +780,24 @@ export class ClaudeStreamPool {
       onComplete: opts.onComplete,
     };
     const payload = buildClaudeStreamUserMessage(opts.prompt, opts.attachments);
+    worker.lastTurnCallbacks = { onEvent: opts.onEvent, onComplete: opts.onComplete };
 
-    // Busy worker: submit into the native input queue (the CLI runs user
-    // frames in FIFO order) instead of throwing.
     if (worker.activeTurn) {
+      if (opts.steer !== false) {
+        // Live mid-turn steer: `claude --input-format stream-json` reads stdin concurrently
+        // and injects the user message at the next tool boundary without interrupting the turn.
+        try {
+          worker.proc.stdin!.write(`${JSON.stringify(payload)}\n`);
+        } catch (err) {
+          this.closeWorker(opts.shSessionId);
+          throw err;
+        }
+        this.onActivity?.(opts.shSessionId);
+        return 'steered';
+      }
+      // Explicit non-steer send while busy: queue to run after the active turn ends.
       worker.queuedTurns.push({ turn, payload });
-      return;
+      return 'queued';
     }
 
     worker.activeTurn = turn;
@@ -768,6 +809,7 @@ export class ClaudeStreamPool {
       this.closeWorker(opts.shSessionId);
       throw err;
     }
+    return 'started';
   }
 
   abort(shSessionId: string, emitStream: (ev: StreamEvent) => void): boolean {

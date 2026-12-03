@@ -61,9 +61,58 @@ describe('a steer never stops a running turn', () => {
     expect(calls[1].force).toBe(false);
   });
 
+  it('keeps a held message queued when session.status is idle (e.g. background task) while an external owner still blocks', async () => {
+    const state = { s: session('idle') };
+    let externalBusy = true;
+    const delivered: string[] = [];
+    const driver = {
+      sendMessage: vi.fn(async (_s: UnifiedSession, prompt: string) => {
+        if (externalBusy) {
+          return { ok: false, holdUntilIdle: true, error: 'external process busy' } as SendMessageResult;
+        }
+        delivered.push(prompt);
+        return { ok: true } as SendMessageResult;
+      }),
+    };
+    const registry = {
+      getSession: () => state.s,
+      getDriver: () => driver,
+      discover: async () => ({}),
+    } as never;
+    const d = new HarnessDispatcher(registry, {} as never, () => {}, () => {});
+
+    const res = await d.sendToSession('muse:a', 'any findings?', undefined, { force: true });
+    expect(res.ok).toBe(true);
+    expect(res.queued).toBe(true);
+    expect(d.getHeldMessages('muse:a')).toHaveLength(1);
+
+    // Even after multiple idle flush checks while external owner is still busy, the message must NOT disappear.
+    await d.flushHeld();
+    await d.flushHeld();
+    await d.flushHeld();
+    await d.flushHeld();
+    expect(delivered).toEqual([]);
+    expect(d.getHeldMessages('muse:a').map((m) => m.text)).toEqual(['any findings?']);
+
+    // Once the external owner finishes, the next two idle checks deliver the held message cleanly.
+    externalBusy = false;
+    await d.flushHeld();
+    await d.flushHeld();
+    expect(delivered).toEqual(['any findings?']);
+    expect(d.getHeldMessages('muse:a')).toEqual([]);
+  });
+
   it('no adapter interrupts a turn to deliver a steer', () => {
     const src = (f: string) => fs.readFileSync(path.join(__dirname, '..', 'src', 'main', f), 'utf8');
     expect(src('adapters/claudeAdapter.ts')).not.toContain('opts?.force && streamPool.hasActiveTurn(session.id)');
+    // Claude dispatch block must always return holdUntilIdle: true (even on force: false flush retries).
+    expect(src('adapters/claudeAdapter.ts')).toMatch(
+      /if \(decision\.action === 'block'\) \{[\s\S]{0,400}return \{ ok: false, holdUntilIdle: true, error: decision\.reason \};/
+    );
+    // Claude stream-json mid-turn steer writes directly to stdin instead of buffering in queuedTurns.
+    expect(src('services/claudeStreamClient.ts')).toMatch(
+      /if \(worker\.activeTurn\) \{[\s\S]{0,400}if \(opts\.steer !== false\) \{[\s\S]{0,400}worker\.proc\.stdin!\.write/
+    );
     expect(src('adapters/codexAdapter.ts')).not.toMatch(/steerTurn[\s\S]{0,200}interruptTurn/);
     expect(src('adapters/museAdapter.ts')).not.toMatch(/steerTurn[\s\S]{0,300}interruptSession/);
     // A steer Muse accepts but drops because the turn already ended is resent as a new turn.

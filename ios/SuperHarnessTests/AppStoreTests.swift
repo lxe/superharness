@@ -1725,6 +1725,10 @@ final class AppStoreTests: XCTestCase {
         XCTAssertEqual(emptyAuthorized.height, denied.height)
     }
 
+    func testQueuedMessagesTrayMatchesComposerSquircleRadius() {
+        XCTAssertEqual(QueuedMessagesTrayView.cornerRadius, SHRadius.panel)
+    }
+
     func testCommitSessionModelProtectsAgainstStalePollsAndClearsOnServerEcho() async {
         let suite = "sh.tests.modelreconcile.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!

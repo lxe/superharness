@@ -3443,11 +3443,11 @@ export function createClaudeDriver(): HarnessDriver {
         return sendViaTmux(decision.tmuxTarget);
       }
       if (decision.action === 'block') {
-        // Another Claude (the Desktop app or a terminal) is running this chat. A plain send is
-        // refused; a steer is held until that turn ends, never forced into a second process.
-        return opts?.force
-          ? { ok: false, holdUntilIdle: true, error: decision.reason }
-          : { ok: false, error: decision.reason };
+        // Another Claude (the Desktop app or an external/orphaned CLI process) is still busy
+        // on this chat. Always signal `holdUntilIdle` (including on `flushHeld` retries with
+        // `force: false`) so queued messages stay held until that process finishes instead of
+        // spawning a second worker or silently dropping from the queue.
+        return { ok: false, holdUntilIdle: true, error: decision.reason };
       }
       // Nothing owns this chat right now, but it last ran in tmux (e.g. before a reboot):
       // bring it back in tmux rather than answering through a headless worker.
@@ -3461,8 +3461,9 @@ export function createClaudeDriver(): HarnessDriver {
           return reviveInTmux(rec);
         }
       }
-      // A steer never stops the running turn. The background CLI cannot take a message
-      // mid-turn, so sendTurn holds it in the worker's queue and sends it when the turn ends.
+      // A steer never stops the running turn. On a live `stream-json` worker, `sendTurn`
+      // writes the steer frame directly to stdin so Claude CLI injects it at the next tool
+      // boundary; non-forced sends while busy queue cleanly until the turn finishes.
 
       const cwd = fs.existsSync(session.cwd) ? session.cwd : os.homedir();
       const runId = crypto.randomBytes(6).toString('hex');
@@ -3471,7 +3472,7 @@ export function createClaudeDriver(): HarnessDriver {
       // Primary path: persistent bidirectional `claude --input-format stream-json --output-format stream-json`
       // worker pool (same wire protocol Claude Desktop uses, with native base64 multimodal image blocks).
       try {
-        await streamPool.sendTurn({
+        const outcome = await streamPool.sendTurn({
           shSessionId: session.id,
           nativeSessionId: session.nativeId,
           cwd,
@@ -3483,18 +3484,27 @@ export function createClaudeDriver(): HarnessDriver {
           transcriptPath:
             session.transcriptPath || resolveClaudeTranscriptPath(session.nativeId, session.cwd),
           runId,
+          steer: opts?.force !== false,
           onEvent: ctx.emitStream,
           onComplete: () => {
             ctx.triggerRefresh(500);
             ctx.triggerRefresh(1800);
           },
         });
+        if (outcome === 'steered') {
+          ctx.triggerRefresh(600);
+          ctx.triggerRefresh(1800);
+        }
+        const imgSuffix = hasImages
+          ? `${attachments!.length} image${attachments!.length === 1 ? '' : 's'}`
+          : '';
+        const viaDetail = [outcome === 'steered' ? 'live steer' : '', imgSuffix]
+          .filter(Boolean)
+          .join(', ');
         return {
           ok: true,
           runId,
-          dispatchedVia: hasImages
-            ? `Claude stream-json (${attachments!.length} image${attachments!.length === 1 ? '' : 's'})`
-            : 'Claude stream-json',
+          dispatchedVia: viaDetail ? `Claude stream-json (${viaDetail})` : 'Claude stream-json',
         };
       } catch (err) {
         return {

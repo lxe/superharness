@@ -49,6 +49,9 @@ public struct QueuedMessagesTrayView: View {
         return "Held in \(harnessLabel) queue"
     }
 
+    /// Matches the composer box (`SHComposerSurface`) continuous squircle corner radius.
+    public static let cornerRadius: CGFloat = SHRadius.panel
+
     public static func isEditable(_ item: QueuedMessageItem) -> Bool {
         item.source.lowercased() == "super-harness"
     }
@@ -93,7 +96,7 @@ public struct QueuedMessagesTrayView: View {
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(SHColor.inkFaint)
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 16)
                 .padding(.vertical, 10)
                 .contentShape(Rectangle())
             }
@@ -116,9 +119,9 @@ public struct QueuedMessagesTrayView: View {
             }
         }
         .background(SHColor.surfaceSubtle)
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
                 .stroke(Color.white.opacity(0.06), lineWidth: 0.5)
         )
         .accessibilityElement(children: .contain)
@@ -222,7 +225,7 @@ public struct QueuedMessagesTrayView: View {
                 .opacity(isPending ? 0.4 : 1.0)
             }
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 16)
         .padding(.vertical, 9)
     }
 
