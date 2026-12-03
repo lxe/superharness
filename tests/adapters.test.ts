@@ -1726,4 +1726,81 @@ describe('Claude background tasks and live PID working state', () => {
     );
     expect(readClaudeSessionPidStatus(99999999, sessDir)).toBeNull();
   });
+
+  it('clears Antigravity one-shot schedule timers on sender SYSTEM_MESSAGE without dropping active commands', async () => {
+    const { parseAntigravityJsonlLines } = await import('../src/main/adapters/antigravityAdapter');
+    const now = Date.now();
+    const t0 = new Date(now - 35_000).toISOString();
+    const t1 = new Date(now - 5_000).toISOString();
+    const t2 = new Date(now - 3_000).toISOString();
+
+    const baseLines = [
+      JSON.stringify({
+        step_index: 1,
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: t0,
+        content: '<USER_REQUEST>\nWait 30 seconds.\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: t0,
+        tool_calls: [
+          { name: 'schedule', args: { DurationSeconds: '30', Prompt: '"30s up"' } },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: t0,
+        content:
+          'Tool is running as a background task with task id: conv-1/task-3\nTask Description: Timer: 30s, Prompt: 30s up',
+      }),
+      JSON.stringify({
+        step_index: 4,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: t0,
+        content: 'Waiting 30 seconds.',
+        tool_calls: [],
+      }),
+    ];
+
+    // While waiting for the timer, it is active and keeps isWorking = true.
+    const whileWaiting = parseAntigravityJsonlLines(baseLines, 'antigravity:conv-1', now);
+    expect(whileWaiting.liveActivity?.isWorking).toBe(true);
+    expect(whileWaiting.liveActivity?.runningTasks?.map((t) => t.id)).toEqual(['conv-1/task-3']);
+
+    // Once the one-shot timer fires with `sender=conv-1/task-3` and the turn finishes, it must clear.
+    const afterFired = parseAntigravityJsonlLines(
+      [
+        ...baseLines,
+        JSON.stringify({
+          step_index: 5,
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          created_at: t1,
+          content:
+            '<SYSTEM_MESSAGE>\n[Message] timestamp=' +
+            t1 +
+            ' sender=conv-1/task-3 priority=MESSAGE_PRIORITY_HIGH content=30s up\n</SYSTEM_MESSAGE>',
+        }),
+        JSON.stringify({
+          step_index: 6,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: t2,
+          content: '30 seconds are up!',
+          tool_calls: [],
+        }),
+      ],
+      'antigravity:conv-1',
+      now
+    );
+    expect(afterFired.liveActivity?.runningTasks).toBeUndefined();
+    expect(afterFired.liveActivity?.isWorking).toBe(false);
+  });
 });

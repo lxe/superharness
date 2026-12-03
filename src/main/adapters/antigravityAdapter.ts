@@ -117,8 +117,11 @@ export function inspectAntigravityTail(
       // Track non-daemon background tasks in the tail so a text-only interim reply
       // ("Waiting for results.") while a background command is actively running is NOT
       // misclassified as terminal/idle.
-      const pendingBgIsDaemon: boolean[] = [];
-      const activeTailTasks = new Map<string, { logPath?: string; isDaemon: boolean }>();
+      const pendingBgMeta: Array<{ isDaemon: boolean; isOneShotTimer: boolean }> = [];
+      const activeTailTasks = new Map<
+        string,
+        { logPath?: string; isDaemon: boolean; isOneShotTimer: boolean }
+      >();
 
       for (let i = 0; i < lines.length; i++) {
         const trimmed = lines[i].trim();
@@ -135,11 +138,12 @@ export function inspectAntigravityTail(
             if (idx >= 0) {
               const section = obj.content.slice(idx);
               const re =
-                /"taskId":\s*"([^"]+)"[\s\S]*?"logUri":\s*"file:\/\/([^"]*)"[\s\S]*?"isDaemon":\s*(true|false)/g;
+                /"taskId":\s*"([^"]+)"[\s\S]*?"description":\s*"([^"]*)"[\s\S]*?"logUri":\s*"file:\/\/([^"]*)"[\s\S]*?"isDaemon":\s*(true|false)/g;
               for (const m of section.matchAll(re)) {
                 activeTailTasks.set(m[1], {
-                  logPath: m[2] || undefined,
-                  isDaemon: m[3] === 'true',
+                  logPath: m[3] || undefined,
+                  isDaemon: m[4] === 'true',
+                  isOneShotTimer: /^\s*Timer:/i.test(m[2] || ''),
                 });
               }
             }
@@ -149,12 +153,19 @@ export function inspectAntigravityTail(
             )) {
               activeTailTasks.delete(m[1]);
             }
+            // One-shot `schedule(DurationSeconds)` timers fire with `sender=<taskId>` and no
+            // separate "Task id ... finished" notice — remove them as soon as they trigger.
+            for (const m of obj.content.matchAll(/sender=([a-zA-Z0-9_-]+\/task-\d+)/g)) {
+              if (activeTailTasks.get(m[1])?.isOneShotTimer) {
+                activeTailTasks.delete(m[1]);
+              }
+            }
           } else if (stepType === 'PLANNER_RESPONSE') {
             if (typeof obj.model === 'string' && obj.model.trim()) {
               lastModel = obj.model.trim();
             }
             const toolCalls = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
-            pendingBgIsDaemon.length = 0;
+            pendingBgMeta.length = 0;
             let calledAskQuestion = false;
             for (const tc of toolCalls) {
               if (!tc || typeof tc !== 'object') continue;
@@ -167,7 +178,14 @@ export function inspectAntigravityTail(
                 const tid = String(argsObj.TaskId ?? '').replace(/^"|"$/g, '');
                 if (tid) activeTailTasks.delete(tid);
               } else if (name === 'run_command' || name === 'schedule') {
-                pendingBgIsDaemon.push(String(argsObj.IsDaemon) === 'true');
+                const isOneShotTimer =
+                  name === 'schedule' &&
+                  argsObj.DurationSeconds !== undefined &&
+                  !argsObj.CronExpression;
+                pendingBgMeta.push({
+                  isDaemon: String(argsObj.IsDaemon) === 'true',
+                  isOneShotTimer,
+                });
               }
             }
             awaitingQuestion = calledAskQuestion;
@@ -183,9 +201,13 @@ export function inspectAntigravityTail(
               );
               if (taskMatch) {
                 const logMatch = obj.content.match(/Task logs are available at:\s*file:\/\/([^\s\n]+)/);
+                const meta = pendingBgMeta.shift();
                 activeTailTasks.set(taskMatch[1], {
                   logPath: logMatch?.[1],
-                  isDaemon: pendingBgIsDaemon.shift() ?? false,
+                  isDaemon: meta?.isDaemon ?? false,
+                  isOneShotTimer:
+                    meta?.isOneShotTimer === true ||
+                    /Task Description:\s*Timer:/i.test(obj.content),
                 });
               }
             }
@@ -980,7 +1002,13 @@ export function parseAntigravityJsonlLines(
   const pendingOutputBlocks: Array<Extract<UnifiedBlock, { type: 'command' | 'tool_call' }>> = [];
   let pendingQuestionBlock: Extract<UnifiedBlock, { type: 'question' }> | null = null;
   const runningTasks = new Map<string, RunningTaskItem>();
-  let pendingBgCmdMeta: Array<{ summary: string; command?: string; isDaemon: boolean }> = [];
+  const oneShotTimerIds = new Set<string>();
+  let pendingBgCmdMeta: Array<{
+    summary: string;
+    command?: string;
+    isDaemon: boolean;
+    isOneShotTimer: boolean;
+  }> = [];
 
   const applyAntigravityQuestionAnswers = (
     qBlock: Extract<UnifiedBlock, { type: 'question' }>,
@@ -1059,6 +1087,7 @@ export function parseAntigravityJsonlLines(
     // Resetting the active task map here avoids ghost tasks from pre-compaction turns.
     if (stepType === 'CHECKPOINT' && typeof obj.content === 'string') {
       runningTasks.clear();
+      oneShotTimerIds.clear();
       const idx = obj.content.indexOf('# Running Background Tasks');
       if (idx >= 0) {
         const section = obj.content.slice(idx);
@@ -1072,6 +1101,9 @@ export function parseAntigravityJsonlLines(
             logPath: m[4] || undefined,
             isDaemon: m[5] === 'true',
           });
+          if (/^\s*Timer:/i.test(m[3] || '')) {
+            oneShotTimerIds.add(m[1]);
+          }
         }
       }
       continue;
@@ -1082,6 +1114,16 @@ export function parseAntigravityJsonlLines(
         /Task id "([^"]+)"\s+(?:finished|was canceled|canceled|cancelled|failed|stopped|completed|exited)/gi
       )) {
         runningTasks.delete(m[1]);
+        oneShotTimerIds.delete(m[1]);
+      }
+      // One-shot `schedule(DurationSeconds)` timers fire with `sender=<taskId>` and no
+      // separate "Task id ... finished" notice — remove them once triggered so they never
+      // leave `isWorking` stuck true and block queued messages from flushing.
+      for (const m of obj.content.matchAll(/sender=([a-zA-Z0-9_-]+\/task-\d+)/g)) {
+        if (oneShotTimerIds.has(m[1])) {
+          runningTasks.delete(m[1]);
+          oneShotTimerIds.delete(m[1]);
+        }
       }
       continue;
     }
@@ -1161,6 +1203,9 @@ export function parseAntigravityJsonlLines(
             logPath: logMatch?.[1],
             isDaemon: metaInfo?.isDaemon ?? false,
           });
+          if (metaInfo?.isOneShotTimer || /Task Description:\s*Timer:/i.test(obj.content)) {
+            oneShotTimerIds.add(taskId);
+          }
         }
       }
 
@@ -1204,7 +1249,10 @@ export function parseAntigravityJsonlLines(
 
         if (name === 'manage_task' && String(argsObj.Action ?? '').replace(/^"|"$/g, '') === 'kill') {
           const tid = String(argsObj.TaskId ?? '').replace(/^"|"$/g, '');
-          if (tid) runningTasks.delete(tid);
+          if (tid) {
+            runningTasks.delete(tid);
+            oneShotTimerIds.delete(tid);
+          }
         }
 
         if (name === 'run_command' || name === 'schedule') {
@@ -1215,10 +1263,15 @@ export function parseAntigravityJsonlLines(
             typeof argsObj.CommandLine === 'string'
               ? argsObj.CommandLine.replace(/^"|"$/g, '')
               : undefined;
+          const isOneShotTimer =
+            name === 'schedule' &&
+            argsObj.DurationSeconds !== undefined &&
+            !argsObj.CronExpression;
           pendingBgCmdMeta.push({
             summary: rawSummary,
             command: rawCmd,
             isDaemon: String(argsObj.IsDaemon) === 'true',
+            isOneShotTimer,
           });
         }
 
