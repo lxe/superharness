@@ -2740,6 +2740,30 @@ final class AppStoreTests: XCTestCase {
         store.stopEventStream()
     }
 
+    func testSandboxURIsResolveForInlineImagesAndFilePreviewLinks() {
+        // Inline Markdown images with OpenAI/Codex sandbox: scheme
+        XCTAssertEqual(
+            SHMarkdownMediaResolver.resolve("sandbox:/tmp/cards/01-summary.png"),
+            .localPath("/tmp/cards/01-summary.png")
+        )
+        XCTAssertEqual(
+            SHMarkdownMediaResolver.resolve("sandbox:///tmp/cards/02%20fox.png"),
+            .localPath("/tmp/cards/02 fox.png")
+        )
+
+        // Clickable file & download links with sandbox: scheme
+        let pngTarget = FilePreviewTarget.parse(from: URL(string: "sandbox:/tmp/cards/01-summary.png")!)
+        XCTAssertEqual(pngTarget?.path, "/tmp/cards/01-summary.png")
+
+        let zipTarget = FilePreviewTarget.parse(from: URL(string: "sandbox:/tmp/cards/all.zip")!)
+        XCTAssertEqual(zipTarget?.path, "/tmp/cards/all.zip")
+
+        let doubleSlashTarget = FilePreviewTarget.parse(from: URL(string: "sandbox://tmp/cards/notes.md#L10-L20")!)
+        XCTAssertEqual(doubleSlashTarget?.path, "/tmp/cards/notes.md")
+        XCTAssertEqual(doubleSlashTarget?.startLine, 10)
+        XCTAssertEqual(doubleSlashTarget?.endLine, 20)
+    }
+
     func testComposerStopButtonPolicyDebouncesReturnToSendWithoutFlashing() {
         let t0 = Date(timeIntervalSince1970: 1_000)
 

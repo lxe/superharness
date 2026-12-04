@@ -2683,11 +2683,20 @@ public struct FilePreviewTarget: Identifiable, Sendable, Equatable, Hashable {
         self.endLine = endLine
     }
 
-    /// Parses a `file://` URL (supporting `#L123`, `#L123-L145`, `#123-145`, and `:123` suffixes).
+    /// Parses a `file://` or OpenAI/Codex `sandbox:` URL (supporting `#L123`, `#L123-L145`, `#123-145`, and `:123` suffixes).
     public static func parse(from url: URL) -> FilePreviewTarget? {
-        guard url.scheme?.lowercased() == "file" else { return nil }
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "file" || scheme == "sandbox" else {
+            return nil
+        }
         var rawPath = url.path
+        if scheme == "sandbox", let host = url.host, !host.isEmpty {
+            rawPath = "/\(host)\(rawPath)"
+        }
         if rawPath.isEmpty { return nil }
+        if !rawPath.hasPrefix("/") {
+            rawPath = "/\(rawPath)"
+        }
 
         var startLine: Int? = nil
         var endLine: Int? = nil

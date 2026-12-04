@@ -3422,6 +3422,10 @@ public final class AppStore {
         try await client.fetchFilePreview(path: path, startLine: startLine, endLine: endLine)
     }
 
+    public func downloadHostFile(path: String) async throws -> Data {
+        try await client.downloadFile(path: path)
+    }
+
     /// Where the system player streams a host video from, with the auth header it needs.
     public func mediaStreamRequest(path: String) -> (url: URL, headers: [String: String])? {
         client.mediaStreamRequest(path: path)

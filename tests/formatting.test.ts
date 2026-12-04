@@ -135,4 +135,15 @@ No completion record was found for them in the previous session.
       resolveSessionLink('muse://session/01a21669-b977-70b3-87cd-7614665f0529', sessions)?.id
     ).toBe('muse:01a21669-b977-70b3-87cd-7614665f0529');
   });
+
+  it('resolves OpenAI/Codex sandbox: image URIs and local paths cleanly', async () => {
+    const { resolveMarkdownImageSrc } = await import('../src/renderer/utils/format');
+    const { normalizeLocalFilePath } = await import('../src/main/services/controlServer');
+
+    expect(resolveMarkdownImageSrc('sandbox:/tmp/cards/01.png').localPath).toBe('/tmp/cards/01.png');
+    expect(resolveMarkdownImageSrc('sandbox:///tmp/cards/02%20final.png').localPath).toBe('/tmp/cards/02 final.png');
+    expect(normalizeLocalFilePath('sandbox:/tmp/cards/archive.zip')).toBe('/tmp/cards/archive.zip');
+    expect(normalizeLocalFilePath('sandbox:///tmp/cards/archive.zip')).toBe('/tmp/cards/archive.zip');
+    expect(normalizeLocalFilePath('file:///tmp/cards/01.png')).toBe('/tmp/cards/01.png');
+  });
 });

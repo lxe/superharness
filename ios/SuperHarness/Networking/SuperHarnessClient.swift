@@ -134,6 +134,8 @@ public protocol SuperHarnessClientProtocol: Sendable {
     func postSyncMetrics(_ payload: ClientSyncMetricsPayload) async
     /// Reads a host file or directory preview (`GET /api/files/preview`).
     func fetchFilePreview(path: String, startLine: Int?, endLine: Int?) async throws -> FilePreviewData
+    /// Downloads raw bytes of a host file (`GET /api/files/download`) for saving/sharing on iOS.
+    func downloadFile(path: String) async throws -> Data
 }
 
 public extension SuperHarnessClientProtocol {
@@ -181,6 +183,9 @@ public extension SuperHarnessClientProtocol {
             kind: "binary",
             error: "File preview is unavailable on this connection."
         )
+    }
+    func downloadFile(path: String) async throws -> Data {
+        throw SuperHarnessAPIError.notFound("/api/files/download")
     }
     func fetchMedia(path: String, maxWidth: Int?) async throws -> Data {
         try await fetchMedia(path: path)
@@ -597,6 +602,34 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
               let url = makeURL(path: "/api/media", queryItems: [URLQueryItem(name: "path", value: path), URLQueryItem(name: "raw", value: "1")])
         else { return nil }
         return (url, token.isEmpty ? [:] : ["Authorization": "Bearer \(token)"])
+    }
+
+    public func downloadFile(path: String) async throws -> Data {
+        guard let url = makeURL(path: "/api/files/download", queryItems: [URLQueryItem(name: "path", value: path)]) else {
+            throw SuperHarnessAPIError.invalidURL(path)
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 90
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        if !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        let (data, response) = try await fetchDataWithTransientRetry(for: req, retryAllowed: true)
+        guard let http = response as? HTTPURLResponse else {
+            throw SuperHarnessAPIError.httpError(0, "Invalid HTTP response")
+        }
+        switch http.statusCode {
+        case 200..<300:
+            return data
+        case 401:
+            throw SuperHarnessAPIError.unauthorized
+        case 404:
+            throw SuperHarnessAPIError.notFound("/api/files/download")
+        default:
+            let message = String(data: data, encoding: .utf8) ?? "Download failed"
+            throw SuperHarnessAPIError.httpError(http.statusCode, message)
+        }
     }
 
     public func postClientLog(_ line: String) async {

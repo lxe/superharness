@@ -52,6 +52,18 @@ export function resolveMarkdownImageSrc(
     }
     return { src: mediaUrlForPath(stripped), localPath: stripped };
   }
+  if (/^sandbox:/i.test(trimmed)) {
+    let stripped = trimmed.replace(/^sandbox:\/{0,2}/i, '');
+    try {
+      stripped = decodeURIComponent(stripped);
+    } catch {
+      // keep raw
+    }
+    if (stripped && !stripped.startsWith('/') && !stripped.startsWith('~/')) {
+      stripped = `/${stripped}`;
+    }
+    return { src: mediaUrlForPath(stripped), localPath: stripped };
+  }
   let decoded = trimmed;
   try {
     decoded = decodeURIComponent(trimmed);
@@ -378,6 +390,16 @@ function decodeEmbedFilePath(src: string): string | null {
     } catch {
       return null;
     }
+  }
+  if (/^sandbox:/i.test(trimmed)) {
+    let stripped = trimmed.replace(/^sandbox:\/{0,2}/i, '');
+    try {
+      stripped = decodeURIComponent(stripped);
+    } catch {
+      // keep raw
+    }
+    if (stripped && !stripped.startsWith('/')) stripped = `/${stripped}`;
+    return stripped || null;
   }
   if (trimmed.startsWith('/')) return trimmed;
   return null;

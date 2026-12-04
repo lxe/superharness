@@ -2810,6 +2810,18 @@ public enum SHMarkdownMediaResolver {
             let decoded = stripped.removingPercentEncoding ?? stripped
             return decoded.isEmpty ? nil : .localPath(decoded)
         }
+        if lower.hasPrefix("sandbox:") {
+            var stripped = String(trimmed.dropFirst("sandbox:".count))
+            if stripped.hasPrefix("//") {
+                stripped = String(stripped.dropFirst(2))
+            }
+            let decoded = stripped.removingPercentEncoding ?? stripped
+            guard !decoded.isEmpty else { return nil }
+            if decoded.hasPrefix("/") || decoded.hasPrefix("~/") {
+                return .localPath(decoded)
+            }
+            return .localPath("/\(decoded)")
+        }
         let decoded = trimmed.removingPercentEncoding ?? trimmed
         if decoded.hasPrefix("/") || decoded.hasPrefix("~/") {
             return .localPath(decoded)

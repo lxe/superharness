@@ -388,6 +388,40 @@ export function slimStateForBootstrap<T extends { settings?: SuperHarnessSetting
 /** Settings a phone may not change through POST /api/settings. */
 const HOST_ONLY_SETTING_KEYS = ['mobileApi', 'dictation', 'localHelper'] as const;
 
+/**
+ * Normalizes a local file path coming from `/api/media`, `/api/files/preview`, or
+ * `/api/files/download`, stripping `file://`, `sandbox://`, or `sandbox:` URI prefixes
+ * (used by Codex / OpenAI models) and expanding leading `~/`.
+ */
+export function normalizeLocalFilePath(rawPath: string): string {
+  let s = (rawPath || '').trim();
+  if (!s) return '';
+  if (/^file:\/\//i.test(s)) {
+    s = s.replace(/^file:\/\//i, '');
+    try {
+      s = decodeURIComponent(s);
+    } catch {
+      // keep raw
+    }
+  } else if (/^sandbox:/i.test(s)) {
+    s = s.replace(/^sandbox:\/{0,2}/i, '');
+    try {
+      s = decodeURIComponent(s);
+    } catch {
+      // keep raw
+    }
+    if (s && !s.startsWith('/') && !s.startsWith('~/')) {
+      s = `/${s}`;
+    }
+  }
+  if (s.startsWith('~/')) {
+    return path.join(os.homedir(), s.slice(2));
+  }
+  return s;
+}
+
+const MAX_FILE_DOWNLOAD_BYTES = 200 * 1024 * 1024;
+
 const MEDIA_MIME_TYPES: Record<string, string> = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
@@ -1467,9 +1501,7 @@ export class ControlServer {
 
         if (req.method === 'GET' && url.pathname === '/api/media') {
           const rawPath = url.searchParams.get('path') || '';
-          const expanded = rawPath.startsWith('~/')
-            ? path.join(os.homedir(), rawPath.slice(2))
-            : rawPath;
+          const expanded = normalizeLocalFilePath(rawPath);
           let filePath = expanded;
           if (filePath && !fs.existsSync(filePath)) {
             const base = path.basename(filePath);
@@ -2076,7 +2108,7 @@ export class ControlServer {
             sendJson({ error: 'File preview endpoint not configured' }, 404);
             return;
           }
-          const filePath = url.searchParams.get('path') || '';
+          const filePath = normalizeLocalFilePath(url.searchParams.get('path') || '');
           const startLine = url.searchParams.get('startLine')
             ? Number(url.searchParams.get('startLine'))
             : undefined;
@@ -2085,6 +2117,56 @@ export class ControlServer {
             : undefined;
           const preview = await this.hooks.readFilePreview(filePath, startLine, endLine);
           sendJson(preview);
+          return;
+        }
+
+        if (req.method === 'GET' && url.pathname === '/api/files/download') {
+          const filePath = normalizeLocalFilePath(url.searchParams.get('path') || '');
+          if (!filePath || !fs.existsSync(filePath)) {
+            res.statusCode = 404;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ error: 'File not found' }));
+            return;
+          }
+          let stat: fs.Stats;
+          try {
+            stat = fs.statSync(filePath);
+          } catch {
+            res.statusCode = 404;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ error: 'File not found' }));
+            return;
+          }
+          if (!stat.isFile()) {
+            res.statusCode = 400;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ error: 'Path is not a file' }));
+            return;
+          }
+          if (stat.size > MAX_FILE_DOWNLOAD_BYTES) {
+            res.statusCode = 413;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ error: 'File exceeds download size limit (200 MB)' }));
+            return;
+          }
+          const ext = path.extname(filePath).toLowerCase();
+          const mime =
+            MEDIA_MIME_TYPES[ext] ||
+            (ext === '.zip'
+              ? 'application/zip'
+              : ext === '.pdf'
+                ? 'application/pdf'
+                : ext === '.json'
+                  ? 'application/json'
+                  : 'application/octet-stream');
+          const safeName = path.basename(filePath).replace(/["\r\n\\]/g, '_');
+          res.writeHead(200, {
+            'Content-Type': mime,
+            'Content-Length': String(stat.size),
+            'Content-Disposition': `attachment; filename="${safeName}"`,
+            'Cache-Control': 'no-store',
+          });
+          fs.createReadStream(filePath).pipe(res);
           return;
         }
 

@@ -249,10 +249,18 @@ export const CollapsedTraceGroup: React.FC<TraceGroupProps> = React.memo(({ bloc
 function parseFileLinkHref(
   href: string
 ): { filePath: string; startLine?: number; endLine?: number } | null {
-  if (!href.startsWith('file://')) return null;
+  const isFile = href.startsWith('file://');
+  const isSandbox = /^sandbox:/i.test(href);
+  if (!isFile && !isSandbox) return null;
   try {
     const u = new URL(href);
-    const filePath = decodeURIComponent(u.pathname);
+    let filePath = decodeURIComponent(u.pathname);
+    if (isSandbox && u.hostname) {
+      filePath = `/${decodeURIComponent(u.hostname)}${filePath}`;
+    }
+    if (!filePath.startsWith('/')) {
+      filePath = `/${filePath}`;
+    }
     let startLine: number | undefined;
     let endLine: number | undefined;
     const hash = u.hash.replace(/^#/, '');

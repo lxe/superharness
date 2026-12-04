@@ -421,6 +421,9 @@ private struct FilePreviewSheet: View {
     @State private var wrapLines: Bool = false
     @State private var copiedFeedback: String? = nil
     @State private var inlineLightboxPayload: LightboxPayload? = nil
+    @State private var isDownloadingFile: Bool = false
+    @State private var downloadError: String? = nil
+    @State private var shareFileURL: URL? = nil
 
     private var activeTarget: FilePreviewTarget {
         navStack.last ?? initialTarget
@@ -468,6 +471,14 @@ private struct FilePreviewSheet: View {
                     }
 
                     Menu {
+                        if preview?.isDirectory != true {
+                            Button {
+                                Task { await downloadAndShareActiveFile() }
+                            } label: {
+                                Label("Download & Share", systemImage: "square.and.arrow.up")
+                            }
+                            .disabled(isDownloadingFile)
+                        }
                         Button {
                             copyWithFeedback(activeTarget.path, label: "Path copied")
                         } label: {
@@ -508,6 +519,15 @@ private struct FilePreviewSheet: View {
         .fullScreenCover(item: $inlineLightboxPayload) { payload in
             ImageLightboxView(payload: payload) { path in
                 await store.loadMediaData(path: path)
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { shareFileURL != nil },
+            set: { if !$0 { shareFileURL = nil } }
+        )) {
+            if let url = shareFileURL {
+                SHFileShareSheet(url: url)
+                    .ignoresSafeArea()
             }
         }
     }
@@ -619,16 +639,43 @@ private struct FilePreviewSheet: View {
                     highlightEnd: activeTarget.endLine ?? preview.endLine
                 )
             default:
-                VStack(spacing: 12) {
-                    Image(systemName: "doc.fill")
-                        .font(.system(size: 32))
+                VStack(spacing: 14) {
+                    Image(systemName: activeTarget.fileName.lowercased().hasSuffix(".zip") ? "doc.zipper" : "doc.fill")
+                        .font(.system(size: 34))
                         .foregroundStyle(SHColor.inkMuted)
                     Text(preview.name)
                         .font(SHTypography.label.weight(.semibold))
                         .foregroundStyle(SHColor.inkPrimary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
                     Text("Binary file (\(ByteCountFormatter.string(fromByteCount: Int64(preview.sizeBytes), countStyle: .file)))")
                         .font(SHTypography.caption)
                         .foregroundStyle(SHColor.inkMuted)
+                    Button {
+                        Task { await downloadAndShareActiveFile() }
+                    } label: {
+                        HStack(spacing: 8) {
+                            if isDownloadingFile {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "arrow.down.circle.fill")
+                            }
+                            Text(isDownloadingFile ? "Downloading…" : "Download & Share")
+                                .font(SHTypography.label.weight(.semibold))
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isDownloadingFile)
+                    if let downloadError {
+                        Text(downloadError)
+                            .font(SHTypography.caption)
+                            .foregroundStyle(SHColor.statusDanger)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 24)
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -810,7 +857,48 @@ private struct FilePreviewSheet: View {
             if copiedFeedback == label { copiedFeedback = nil }
         }
     }
+
+    private func downloadAndShareActiveFile() async {
+        guard !isDownloadingFile else { return }
+        isDownloadingFile = true
+        downloadError = nil
+        defer { isDownloadingFile = false }
+        let target = activeTarget
+        do {
+            let data: Data
+            do {
+                data = try await store.downloadHostFile(path: target.path)
+            } catch {
+                if preview?.kind == "image", let existingImage = imageData {
+                    data = existingImage
+                } else {
+                    throw error
+                }
+            }
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("sh-downloads", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let safeName = target.fileName.isEmpty ? "download" : target.fileName
+            let outURL = dir.appendingPathComponent(safeName)
+            try data.write(to: outURL, options: .atomic)
+            shareFileURL = outURL
+        } catch {
+            downloadError = error.localizedDescription
+        }
+    }
 }
+
+#if canImport(UIKit)
+private struct SHFileShareSheet: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+#endif
 
 /// Deterministic layout sizing for `FilePreviewSheet` so 2D unwrapped scrolling stays flush-left
 /// and strictly bounded to the widest line in the file instead of drifting horizontally as rows load.
