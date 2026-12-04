@@ -11,7 +11,7 @@ import type { HarnessRegistry } from '../src/main/adapters/registry';
 import type { ConfigStore } from '../src/main/store/configStore';
 import type { HarnessDispatcher } from '../src/main/services/dispatcher';
 
-function makeFixtureServer() {
+function makeFixtureServer(activeWorkingSessionIds: string[] = []) {
   const sampleHarness: HarnessDetection = {
     id: 'codex',
     name: 'OpenAI Codex',
@@ -166,6 +166,7 @@ function makeFixtureServer() {
         previewDataUrl: dataUrl,
       })),
       watchSession,
+      getActiveWorkingSessionIds: () => activeWorkingSessionIds,
     }
   );
 
@@ -178,6 +179,14 @@ describe('ControlServer mobile API gateway', () => {
   afterEach(() => {
     activeServer?.close();
     activeServer = null;
+  });
+
+  it('supplies the live working-state overlay to the host inventory without needing an HTTP listener', async () => {
+    const { server, sampleSession } = makeFixtureServer(['codex:t1']);
+    const inventory = await server.readSessionInventory();
+    expect(inventory.sessions).toEqual([{ ...sampleSession, status: 'running' }]);
+    expect(inventory.activeWorkingSessionIds).toEqual(['codex:t1']);
+    expect(sampleSession.status).toBe('idle');
   });
 
   it('serves authenticated bootstrap, sessions, usage, catalog, abort, archive, and attachments on mobile listener', async () => {

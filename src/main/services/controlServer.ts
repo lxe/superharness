@@ -497,6 +497,20 @@ export class ControlServer {
     private readonly hooks: ControlServerHooks = {}
   ) {}
 
+  /** Host-side inventory used by both the authenticated sessions API and Master Orchestrator. */
+  async readSessionInventory() {
+    const { harnesses, sessions: rawSessions } = await this.registry.discover();
+    const activeSet = new Set(this.hooks.getActiveWorkingSessionIds?.() ?? []);
+    const sessions = rawSessions.map((s) =>
+      !s.id.startsWith('master:') && activeSet.has(s.id) ? { ...s, status: 'running' as const } : s
+    );
+    const activeWorkingSessionIds = Array.from(new Set([
+      ...activeSet,
+      ...sessions.filter((s) => !s.id.startsWith('master:') && s.status === 'running').map((s) => s.id),
+    ])).sort();
+    return { harnesses, sessions, activeWorkingSessionIds };
+  }
+
   /** Mobile clients only receive session-scoped transcripts for the session they explicitly watch. */
   private shouldDeliver(res: http.ServerResponse, item: { event: string; sessionId?: string }): boolean {
     if (!item.sessionId || !SESSION_SCOPED_EVENTS.has(item.event)) return true;
@@ -1648,19 +1662,7 @@ export class ControlServer {
         }
 
         if (req.method === 'GET' && url.pathname === '/api/sessions') {
-          const { harnesses, sessions: rawSessions } = await this.registry.discover();
-          const activeSet = new Set(this.hooks.getActiveWorkingSessionIds?.() ?? []);
-          const sessions = rawSessions.map((s) =>
-            !s.id.startsWith('master:') && activeSet.has(s.id) ? { ...s, status: 'running' as const } : s
-          );
-          const activeWorkingSessionIds = Array.from(
-            new Set([
-              ...activeSet,
-              ...sessions
-                .filter((s) => !s.id.startsWith('master:') && s.status === 'running')
-                .map((s) => s.id),
-            ])
-          ).sort();
+          const { harnesses, sessions, activeWorkingSessionIds } = await this.readSessionInventory();
           const q = (url.searchParams.get('q') || '').toLowerCase();
           const harness = url.searchParams.get('harness') || '';
           const folderId = url.searchParams.get('folderId') || '';
