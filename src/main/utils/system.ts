@@ -10,12 +10,42 @@ const execFileAsync = promisify(execFile);
 const binCache = new Map<string, string>();
 
 /**
+ * `npm run` puts every ancestor's `node_modules/.bin` (and npm's node-gyp-bin) at the front of
+ * PATH. When Superharness is started that way (`npm run dev`, `restart:build`), a stray package
+ * in a parent folder, such as an old `@openai/codex` in `~/node_modules`, shadows the user's real
+ * CLI: harness updates and sessions then run the wrong binary. Outside `npm run` PATH is kept.
+ */
+export function withoutNpmRunScriptPath(
+  pathValue: string,
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  if (!env.npm_lifecycle_event) return pathValue;
+  const entries = pathValue.split(path.delimiter).filter(Boolean);
+  const kept: string[] = [];
+  const seen = new Set<string>();
+  for (const dir of entries) {
+    const normalized = dir.replace(/[\\/]+$/, '');
+    if (/[\\/]node_modules[\\/]\.bin$/.test(normalized)) continue;
+    if (/[\\/]@npmcli[\\/]run-script[\\/]lib[\\/]node-gyp-bin$/.test(normalized)) continue;
+    if (seen.has(dir)) continue;
+    seen.add(dir);
+    kept.push(dir);
+  }
+  return kept.join(path.delimiter);
+}
+
+/**
  * macOS/Linux GUI-launched packaged apps often inherit a minimal PATH
  * (`/usr/bin:/bin`). Append common user & Homebrew bin directories so
  * bundled adapters can discover claude, codex, agy, muse, pi, tmux, and node.
  */
 export function ensureRichPath(): void {
   if (process.platform === 'win32') return;
+  const cleaned = withoutNpmRunScriptPath(process.env.PATH || '');
+  if (cleaned !== (process.env.PATH || '')) {
+    process.env.PATH = cleaned;
+    binCache.clear();
+  }
   const home = os.homedir();
   const extras = [
     path.join(home, '.gemini', 'antigravity', 'bin'),
