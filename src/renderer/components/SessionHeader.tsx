@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import type { OrganizeAction, SessionFolder, UnifiedSession } from '../../shared/types';
 import {
+  Badge,
   Button,
   IconButton,
   Input,
@@ -130,14 +131,16 @@ export const SessionHeader: React.FC<SessionHeaderProps> = React.memo(
               <HarnessLogo harness={session.harness} size={15} />
               <h1 className="text-label font-medium text-ink-primary truncate">{session.title}</h1>
               {session.status === 'waiting_input' && (
-                <span
+                <Badge
+                  tone="warning"
+                  size="sm"
                   data-waiting-input-pill="true"
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-micro font-medium bg-amber-500/12 text-amber-300 ring-1 ring-inset ring-amber-400/25 shrink-0"
+                  icon={<HelpCircle className="w-3 h-3" />}
+                  className="rounded-full gap-1 px-2 ring-1 ring-inset ring-amber-400/25 shrink-0 translate-y-[1px]"
                   title="This thread is waiting for your input"
                 >
-                  <HelpCircle className="w-3 h-3 shrink-0" />
                   Needs input
-                </span>
+                </Badge>
               )}
             </div>
           )}
