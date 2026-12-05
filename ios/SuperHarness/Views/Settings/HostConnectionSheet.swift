@@ -51,7 +51,7 @@ public struct HostConnectionSheet: View {
         }
         var summary: String {
             switch self {
-            case .connections: return "Paired machines"
+            case .connections: return "Paired machines, voice dictation"
             case .harnesses: return "Enable harnesses, updates, thinking effort"
             case .appearance: return "Chat and list text size, spacing, previews"
             case .general: return "Notifications, demo mode, developer"
@@ -74,6 +74,9 @@ public struct HostConnectionSheet: View {
             switch category {
             case .connections:
                 machinesSection
+                if store.connectionMode == .live && !store.machines.isEmpty {
+                    dictationSection
+                }
             case .harnesses:
                 harnessSection
                 reasoningSection
@@ -342,6 +345,85 @@ public struct HostConnectionSheet: View {
             }
         }
         return (fallbackAddress, SHColor.inkMuted)
+    }
+
+    // MARK: - Voice Dictation
+
+    private var dictationSection: some View {
+        let statusInfo = dictationDetailInfo
+        return section("Voice Dictation") {
+            Menu {
+                Button {
+                    Task { await store.setDictationMachine(nil) }
+                } label: {
+                    let activeSuffix = store.activeMachine.map { " (\($0.displayName))" } ?? ""
+                    if store.dictationMachineId == nil {
+                        Label("Active Machine\(activeSuffix)", systemImage: "checkmark")
+                    } else {
+                        Text("Active Machine\(activeSuffix)")
+                    }
+                }
+                Divider()
+                ForEach(store.machines) { machine in
+                    Button {
+                        Task { await store.setDictationMachine(machine.id) }
+                    } label: {
+                        if store.dictationMachineId == machine.id {
+                            Label(machine.displayName, systemImage: "checkmark")
+                        } else {
+                            Text(machine.displayName)
+                        }
+                    }
+                }
+            } label: {
+                row(
+                    icon: "mic",
+                    title: "Dictation Machine",
+                    detail: statusInfo.text,
+                    detailColor: statusInfo.tint
+                ) {
+                    HStack(spacing: 4) {
+                        if store.isCheckingDictation {
+                            SHActivityPulse(tint: SHColor.inkSecondary, size: 14)
+                        } else {
+                            Text(store.dictationMachineSelectionLabel)
+                                .font(SHTypography.caption.weight(.medium))
+                                .foregroundStyle(SHColor.inkSecondary)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(SHColor.inkFaint)
+                        }
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("settings.dictationMachine")
+            .task(id: "\(store.activeMachineId)|\(store.dictationMachineId ?? "")") {
+                if store.dictationStatus == nil && !store.isCheckingDictation {
+                    await store.refreshDictationStatus()
+                }
+            }
+        }
+    }
+
+    private var dictationDetailInfo: (text: String, tint: Color) {
+        if store.isCheckingDictation {
+            return ("Checking…", SHColor.inkMuted)
+        }
+        if let reason = store.dictationUnavailableReason {
+            return (reason, SHColor.statusWarning)
+        }
+        let targetName = store.dictationTargetMachine?.displayName ?? "desktop"
+        if let status = store.dictationStatus, status.configured, status.healthy {
+            let model = status.model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let suffix = model.isEmpty ? "" : " · \(model)"
+            return ("Ready on \(targetName)\(suffix)", SHColor.statusSuccess)
+        }
+        if store.isUsingDedicatedDictationMachine {
+            return ("Always routes voice dictation to \(targetName)", SHColor.inkMuted)
+        }
+        return ("Follows the active machine", SHColor.inkMuted)
     }
 
     // MARK: - Chat Appearance

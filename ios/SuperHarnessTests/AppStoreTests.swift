@@ -3448,6 +3448,101 @@ final class AppStoreTests: XCTestCase {
             XCTAssertFalse(store.queuedMessages(for: mockBusyId).contains(where: { $0.id == firstHostQueueId }))
         }
     }
+
+    func testDictationMachineSelectionRoutesAcrossPairedMachinesPersistsAndClearsOnUnpair() async throws {
+        let suite = "sh.test.dictationhost.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let machineA = PairedMachine(id: "host-gpu", name: "GPU Host", urlString: "http://100.64.0.10:47890")
+        let machineB = PairedMachine(id: "host-laptop", name: "Laptop", urlString: "http://100.64.0.11:47890")
+        let keychain = InMemoryKeychainStore()
+        try keychain.saveToken("tok-a", for: machineA.tokenAccount)
+        try keychain.saveToken("tok-b", for: machineB.tokenAccount)
+        try keychain.saveToken("tok-b", for: "desktop-control-server")
+
+        defaults.set(true, forKey: "sh.didLaunch")
+        defaults.set(ConnectionMode.live.rawValue, forKey: "sh.connectionMode")
+        defaults.set(machineB.urlString, forKey: "sh.hostURL")
+        defaults.set(PairedMachines.encode([machineA, machineB]), forKey: "sh.machines")
+        defaults.set(machineB.id, forKey: "sh.activeMachineId")
+
+        let clientA = MachineCacheSpyClient(
+            sessions: [],
+            harnesses: [],
+            folders: [],
+            transcripts: [:],
+            mediaByPath: [:],
+            dictation: DictationStatusResponse(ok: true, configured: true, healthy: true, model: "large-v3-turbo"),
+            dictationReply: "transcribed on GPU Host"
+        )
+        let clientB = MachineCacheSpyClient(
+            sessions: [],
+            harnesses: [],
+            folders: [],
+            transcripts: [:],
+            mediaByPath: [:],
+            dictation: DictationStatusResponse(ok: true, configured: false, healthy: false),
+            dictationReply: "transcribed on Laptop"
+        )
+        let factory: @MainActor (PairedMachine, String) -> SuperHarnessClientProtocol = { machine, _ in
+            machine.id == machineA.id ? clientA : clientB
+        }
+
+        let store = AppStore(
+            keychain: keychain,
+            defaults: defaults,
+            environment: [:],
+            pairingService: MockPairingService(),
+            clientFactory: factory
+        )
+        defer { store.stopEventStream() }
+
+        // 1. Default ("Active Machine"): dictation targets active machine B (unconfigured).
+        await store.bootstrap()
+        await store.refreshDictationStatus()
+        XCTAssertNil(store.dictationMachineId)
+        XCTAssertEqual(store.dictationMachineSelectionLabel, "Active Machine")
+        XCTAssertEqual(store.dictationUnavailableReason, AppStore.dictationSetupMessage)
+
+        let fromDefault = try await store.transcribeDictation(wavData: Data([1, 2, 3]))
+        XCTAssertEqual(fromDefault, "transcribed on Laptop")
+
+        // 2. Pin dictation to machine A while machine B stays active.
+        await store.setDictationMachine(machineA.id)
+        XCTAssertEqual(store.dictationMachineId, machineA.id)
+        XCTAssertTrue(store.isUsingDedicatedDictationMachine)
+        XCTAssertEqual(store.dictationMachineSelectionLabel, "GPU Host")
+        XCTAssertNil(store.dictationUnavailableReason)
+        XCTAssertEqual(store.dictationStatus?.model, "large-v3-turbo")
+
+        let fromPinned = try await store.transcribeDictation(wavData: Data([4, 5, 6]))
+        XCTAssertEqual(fromPinned, "transcribed on GPU Host")
+        let aTranscribes = await clientA.transcribeCount
+        let bTranscribes = await clientB.transcribeCount
+        XCTAssertEqual(aTranscribes, 1)
+        XCTAssertEqual(bTranscribes, 1)
+
+        // 3. Selection persists across AppStore relaunch.
+        let relaunched = AppStore(
+            keychain: keychain,
+            defaults: defaults,
+            environment: [:],
+            pairingService: MockPairingService(),
+            clientFactory: factory
+        )
+        defer { relaunched.stopEventStream() }
+        XCTAssertEqual(relaunched.dictationMachineId, machineA.id)
+        XCTAssertTrue(relaunched.isUsingDedicatedDictationMachine)
+        let afterRelaunch = try await relaunched.transcribeDictation(wavData: Data([7, 8]))
+        XCTAssertEqual(afterRelaunch, "transcribed on GPU Host")
+
+        // 4. Unpairing the pinned dictation machine falls back cleanly to Active Machine.
+        await relaunched.unpairMachine(machineA.id)
+        XCTAssertNil(relaunched.dictationMachineId)
+        XCTAssertFalse(relaunched.isUsingDedicatedDictationMachine)
+        XCTAssertEqual(relaunched.dictationMachineSelectionLabel, "Active Machine")
+    }
 }
 
 private actor MachineCacheSpyClient: SuperHarnessClientProtocol {
@@ -3458,10 +3553,12 @@ private actor MachineCacheSpyClient: SuperHarnessClientProtocol {
     private let transcripts: [String: SessionTranscriptResult]
     private let mediaByPath: [String: Data]
     private let dictation: DictationStatusResponse?
+    private let dictationReply: String
 
     private(set) var recordedLiteFlags: [Bool] = []
     private(set) var transcriptFetchCount: [String: Int] = [:]
     private(set) var mediaFetchCount: Int = 0
+    private(set) var transcribeCount: Int = 0
 
     private var shouldPauseBootstrap = false
     private var pausedBootstrapContinuation: CheckedContinuation<Void, Never>?
@@ -3473,7 +3570,8 @@ private actor MachineCacheSpyClient: SuperHarnessClientProtocol {
         folders: [SessionFolder],
         transcripts: [String: SessionTranscriptResult],
         mediaByPath: [String: Data],
-        dictation: DictationStatusResponse?
+        dictation: DictationStatusResponse?,
+        dictationReply: String = ""
     ) {
         self.sessions = sessions
         self.harnesses = harnesses
@@ -3481,6 +3579,7 @@ private actor MachineCacheSpyClient: SuperHarnessClientProtocol {
         self.transcripts = transcripts
         self.mediaByPath = mediaByPath
         self.dictation = dictation
+        self.dictationReply = dictationReply
     }
 
     func pauseNextBootstrap() {
@@ -3546,7 +3645,10 @@ private actor MachineCacheSpyClient: SuperHarnessClientProtocol {
         return mediaByPath[path] ?? Data()
     }
     func fetchDictationStatus() async -> DictationStatusResponse? { dictation }
-    func transcribeAudio(wavData: Data) async throws -> String { "" }
+    func transcribeAudio(wavData: Data) async throws -> String {
+        transcribeCount += 1
+        return dictationReply
+    }
     func sendMessage(sessionId: String, message: String, attachments: [ImageAttachment]) async throws -> SendMessageResult {
         try await base.sendMessage(sessionId: sessionId, message: message, attachments: attachments)
     }

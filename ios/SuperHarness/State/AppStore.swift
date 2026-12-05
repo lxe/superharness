@@ -250,6 +250,7 @@ public final class AppStore {
         static let pairedHostId = "sh.pairedHostId"
         static let machines = "sh.machines"
         static let activeMachineId = "sh.activeMachineId"
+        static let dictationMachineId = "sh.dictationMachineId"
         static let deviceId = "sh.deviceId"
         static let didLaunch = "sh.didLaunch"
         static let pushEnabled = "sh.pushEnabled"
@@ -424,14 +425,67 @@ public final class AppStore {
     /// Debug: pairing was done against the stand-in desktop, so the app loads demo data after it.
     @ObservationIgnored private let usesMockPairing: Bool
 
+    /// Optional paired machine ID selected in Settings to route voice dictation through.
+    /// `nil` (default) follows whichever machine is currently active.
+    public var dictationMachineId: String? = nil {
+        didSet {
+            if let id = dictationMachineId, !id.isEmpty {
+                defaults.set(id, forKey: StorageKey.dictationMachineId)
+            } else {
+                defaults.removeObject(forKey: StorageKey.dictationMachineId)
+            }
+        }
+    }
+    @ObservationIgnored private var dictationClientCache: (machineId: String, client: any SuperHarnessClientProtocol)?
+    @ObservationIgnored private var dictationTailcatProxy: (any TailcatProxyProtocol)?
+    @ObservationIgnored private var dictationConfigGeneration: UInt64 = 0
+
+    /// The machine voice dictation currently targets (`dictationMachineId` if pinned and paired,
+    /// otherwise the currently active machine).
+    public var dictationTargetMachine: PairedMachine? {
+        if let id = dictationMachineId, let pinned = machines.first(where: { $0.id == id }) {
+            return pinned
+        }
+        return activeMachine
+    }
+
+    /// True when dictation is pinned to a different paired machine than the currently active one.
+    public var isUsingDedicatedDictationMachine: Bool {
+        guard connectionMode == .live,
+              let id = dictationMachineId,
+              !id.isEmpty,
+              id != activeMachineId else {
+            return false
+        }
+        return machines.contains(where: { $0.id == id })
+    }
+
+    /// Label shown in Settings for the current dictation routing selection.
+    public var dictationMachineSelectionLabel: String {
+        if let id = dictationMachineId, let pinned = machines.first(where: { $0.id == id }) {
+            return pinned.displayName
+        }
+        return "Active Machine"
+    }
+
     /// Why dictation cannot be used right now, or nil when it can. The host proxies dictation
-    /// to the server configured on the desktop; the phone has no dictation settings of its own.
+    /// to the server configured on the target desktop machine.
     public var dictationUnavailableReason: String? {
         guard let status = dictationStatus else { return nil }
-        if !status.configured { return Self.dictationSetupMessage }
+        let targetName: String? = isUsingDedicatedDictationMachine ? dictationTargetMachine?.displayName : nil
+        if !status.configured {
+            if let targetName, !targetName.isEmpty {
+                return "Set up dictation in Superharness on \(targetName)"
+            }
+            return Self.dictationSetupMessage
+        }
         if !status.healthy {
             let detail = status.error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return detail.isEmpty ? "Dictation isn't ready on your desktop. Check Settings → Dictation." : detail
+            if !detail.isEmpty { return detail }
+            if let targetName, !targetName.isEmpty {
+                return "Dictation isn't ready on \(targetName). Check Settings → Dictation."
+            }
+            return "Dictation isn't ready on your desktop. Check Settings → Dictation."
         }
         return nil
     }
@@ -756,6 +810,11 @@ public final class AppStore {
         #endif
         self.machines = loadedMachines
         self.activeMachineId = loadedActiveId
+        if let savedDictationId = defaults.string(forKey: StorageKey.dictationMachineId),
+           !savedDictationId.isEmpty,
+           loadedMachines.contains(where: { $0.id == savedDictationId }) {
+            self.dictationMachineId = savedDictationId
+        }
         if defaults.object(forKey: StorageKey.pushEnabled) != nil {
             self.pushNotificationsEnabled = defaults.bool(forKey: StorageKey.pushEnabled)
         }
@@ -989,7 +1048,7 @@ public final class AppStore {
             settings: settings,
             usage: usage,
             catalog: catalog,
-            dictationStatus: dictationStatus,
+            dictationStatus: isUsingDedicatedDictationMachine ? machineCacheById[machineId]?.dictationStatus : dictationStatus,
             harnessUpdateJobs: harnessUpdateJobs,
             transcriptsBySessionId: keptTranscripts,
             transcriptLimitsBySessionId: keptLimits,
@@ -1020,7 +1079,9 @@ public final class AppStore {
             settings = cached.settings
             usage = cached.usage
             catalog = cached.catalog
-            dictationStatus = cached.dictationStatus
+            if !isUsingDedicatedDictationMachine {
+                dictationStatus = cached.dictationStatus
+            }
             harnessUpdateJobs = cached.harnessUpdateJobs
             transcriptsBySessionId = scrubStale
                 ? Self.scrubStaleTranscripts(cached.transcriptsBySessionId)
@@ -1520,6 +1581,16 @@ public final class AppStore {
             stopTailscaleUpgradeMonitor()
             networkPathDebounceTask?.cancel()
             networkPathDebounceTask = nil
+            if dictationTailcatProxy != nil {
+                // Tear down auxiliary dictation Tailcat proxy on background so a stale loopback
+                // port is never reused on wake; it will re-open automatically when needed.
+                let oldProxy = dictationTailcatProxy
+                dictationTailcatProxy = nil
+                dictationClientCache = nil
+                if let oldProxy {
+                    Task { await oldProxy.stop() }
+                }
+            }
             freezeList()
         case .inactive:
             break
@@ -5263,16 +5334,173 @@ public final class AppStore {
 
     // MARK: - YapYap Voice Dictation
 
+    /// Selects which paired machine voice dictation routes through (`nil` follows the active machine).
+    public func setDictationMachine(_ machineId: String?) async {
+        let normalized: String? = {
+            guard let id = machineId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !id.isEmpty,
+                  machines.contains(where: { $0.id == id }) else {
+                return nil
+            }
+            return id
+        }()
+        let changed = dictationMachineId != normalized
+        dictationMachineId = normalized
+        dictationConfigGeneration &+= 1
+        if changed {
+            await teardownDedicatedDictationClient()
+            dictationStatus = nil
+        }
+        await refreshDictationStatus()
+    }
+
+    private func teardownDedicatedDictationClient() async {
+        dictationClientCache = nil
+        if let oldProxy = dictationTailcatProxy {
+            dictationTailcatProxy = nil
+            await oldProxy.stop()
+        }
+    }
+
+    private func clearDedicatedDictationClientSync() {
+        dictationClientCache = nil
+        if let oldProxy = dictationTailcatProxy {
+            dictationTailcatProxy = nil
+            Task { await oldProxy.stop() }
+        }
+    }
+
+    /// Resolves the client that handles voice dictation — either the active machine's client
+    /// (default) or a warm client targeting the dedicated machine pinned in Settings.
+    private func resolveDictationClient(forceReconnect: Bool = false) async -> any SuperHarnessClientProtocol {
+        guard isUsingDedicatedDictationMachine,
+              let targetId = dictationMachineId,
+              let machine = machines.first(where: { $0.id == targetId }) else {
+            return client
+        }
+        let token = keychain.loadToken(for: machine.tokenAccount) ?? ""
+        if !forceReconnect, let cached = dictationClientCache, cached.machineId == machine.id {
+            return cached.client
+        }
+        if let factory = clientFactory {
+            let built = factory(machine, token)
+            dictationClientCache = (machineId: machine.id, client: built)
+            return built
+        }
+        guard !token.isEmpty else { return client }
+
+        let configGen = dictationConfigGeneration
+        let expectedId = machine.id.hasPrefix("legacy-") ? "" : machine.id
+        let tailscaleCandidates = Self.tailscaleCandidateURLs(for: machine)
+
+        // 1. Prefer direct Tailscale when reachable (fast, low-jitter uploads).
+        if !tailscaleCandidates.isEmpty {
+            let probeService = transportProbeService ?? HTTPPairingService(infoTimeout: 3.5)
+            if let hit = try? await PairingFlow.firstReachable(
+                tailscaleCandidates,
+                expectedHostId: expectedId,
+                service: probeService
+            ) {
+                guard dictationConfigGeneration == configGen else { return client }
+                if let oldProxy = dictationTailcatProxy {
+                    dictationTailcatProxy = nil
+                    await oldProxy.stop()
+                    guard dictationConfigGeneration == configGen else { return client }
+                }
+                let built = liveClientBuilder?(hit.url, token, .tailscale)
+                    ?? LiveSuperHarnessClient(baseURL: hit.url, token: token, transport: .tailscale)
+                dictationClientCache = (machineId: machine.id, client: built)
+                return built
+            }
+            guard dictationConfigGeneration == configGen else { return client }
+        }
+
+        // 2. Fall back to Tailcat when away from home without direct Tailscale.
+        if let tcAddr = machine.tailcatAddress, !tcAddr.isEmpty {
+            let port = UInt16(clamping: machine.remotePort ?? PairingLink.defaultPort)
+            let proxy: any TailcatProxyProtocol
+            let reused: Bool
+            if !forceReconnect,
+               let existing = dictationTailcatProxy,
+               existing.tailcatAddress == tcAddr,
+               existing.remotePort == port {
+                proxy = existing
+                reused = true
+            } else {
+                if let oldProxy = dictationTailcatProxy {
+                    dictationTailcatProxy = nil
+                    await oldProxy.stop()
+                    guard dictationConfigGeneration == configGen else { return client }
+                }
+                proxy = makeTailcatProxy(address: tcAddr, port: port)
+                dictationTailcatProxy = proxy
+                reused = false
+            }
+            let proxyURL: URL? = reused
+                ? (try? await proxy.ensureReady(forceRecreateListener: false))
+                : (try? await proxy.ensureReady(forceRecreateListener: forceReconnect))
+            guard dictationConfigGeneration == configGen else {
+                if dictationTailcatProxy === proxy { dictationTailcatProxy = nil }
+                await proxy.stop()
+                return client
+            }
+            if let proxyURL {
+                let built = liveClientBuilder?(proxyURL, token, .tailcat)
+                    ?? LiveSuperHarnessClient(baseURL: proxyURL, token: token, transport: .tailcat)
+                dictationClientCache = (machineId: machine.id, client: built)
+                return built
+            }
+        }
+
+        // 3. Direct non-loopback fallback URL (LAN or legacy address).
+        if let url = Self.allCandidateURLs(for: machine).first(where: { !MobileTransport.isLoopbackHost($0.host ?? "") }) {
+            let resolved = MobileTransport.classify(url: url)
+            let built = liveClientBuilder?(url, token, resolved)
+                ?? LiveSuperHarnessClient(baseURL: url, token: token, transport: resolved)
+            dictationClientCache = (machineId: machine.id, client: built)
+            return built
+        }
+
+        return client
+    }
+
+    /// Synchronous best-effort dictation client for live AAC streaming on mic tap.
+    /// Returns the warm resolved dedicated client when ready (or `clientFactory` in tests),
+    /// and `nil` only when a dedicated machine hasn't been probed yet (in which case
+    /// `DictationController` seamlessly falls back to buffered `transcribeDictation` while
+    /// `prewarmDictation()` probes Tailscale / Tailcat without poisoning the cache).
+    private func synchronousDictationClient() -> (any SuperHarnessClientProtocol)? {
+        guard isUsingDedicatedDictationMachine,
+              let targetId = dictationMachineId,
+              let machine = machines.first(where: { $0.id == targetId }) else {
+            return client
+        }
+        if let cached = dictationClientCache, cached.machineId == machine.id {
+            return cached.client
+        }
+        if let factory = clientFactory {
+            let token = keychain.loadToken(for: machine.tokenAccount) ?? ""
+            let built = factory(machine, token)
+            dictationClientCache = (machineId: machine.id, client: built)
+            return built
+        }
+        return nil
+    }
+
     public func refreshDictationStatus() async {
-        let generation = machineSwitchGeneration
+        let machineGen = machineSwitchGeneration
+        let dictGen = dictationConfigGeneration
+        let dedicated = isUsingDedicatedDictationMachine
         isCheckingDictation = true
         defer {
-            if machineSwitchGeneration == generation {
+            if dictationConfigGeneration == dictGen && (dedicated || machineSwitchGeneration == machineGen) {
                 isCheckingDictation = false
             }
         }
-        let status = await client.fetchDictationStatus()
-        guard machineSwitchGeneration == generation else { return }
+        let targetClient = await resolveDictationClient()
+        guard dictationConfigGeneration == dictGen && (dedicated || machineSwitchGeneration == machineGen) else { return }
+        let status = await targetClient.fetchDictationStatus()
+        guard dictationConfigGeneration == dictGen && (dedicated || machineSwitchGeneration == machineGen) else { return }
         dictationStatus = status
     }
 
@@ -5280,8 +5508,13 @@ public final class AppStore {
     /// (and the host → dictation server one) during recording, so the audio upload after "stop"
     /// does not also pay for connection setup.
     public func prewarmDictation() async {
-        let generation = machineSwitchGeneration
-        if let status = await client.fetchDictationStatus(), machineSwitchGeneration == generation {
+        let machineGen = machineSwitchGeneration
+        let dictGen = dictationConfigGeneration
+        let dedicated = isUsingDedicatedDictationMachine
+        let targetClient = await resolveDictationClient()
+        if let status = await targetClient.fetchDictationStatus(),
+           dictationConfigGeneration == dictGen,
+           (dedicated || machineSwitchGeneration == machineGen) {
             dictationStatus = status
         }
     }
@@ -5290,14 +5523,27 @@ public final class AppStore {
         wavData: Data,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> String {
-        try await client.transcribeAudio(wavData: wavData, onProgress: onProgress)
+        let targetClient = await resolveDictationClient()
+        do {
+            return try await targetClient.transcribeAudio(wavData: wavData, onProgress: onProgress)
+        } catch {
+            // If a dedicated dictation machine's cached direct URL failed (e.g. Tailscale dropped),
+            // renegotiate transport once (e.g. to Tailcat) so the user doesn't lose their recording.
+            guard isUsingDedicatedDictationMachine, !Task.isCancelled else { throw error }
+            let retryClient = await resolveDictationClient(forceReconnect: true)
+            return try await retryClient.transcribeAudio(wavData: wavData, onProgress: onProgress)
+        }
     }
 
     public func startStreamingDictationUpload(
         contentType: String,
         onBytesUploaded: @escaping @Sendable (Int64) -> Void
     ) -> (any DictationUploadStream)? {
-        client.startStreamingDictationUpload(contentType: contentType, onBytesUploaded: onBytesUploaded)
+        guard let targetClient = synchronousDictationClient() else { return nil }
+        return targetClient.startStreamingDictationUpload(
+            contentType: contentType,
+            onBytesUploaded: onBytesUploaded
+        )
     }
 
     public func startSession(_ request: StartSessionRequest) async -> String? {
@@ -6076,7 +6322,9 @@ public final class AppStore {
         settings = SuperHarnessSettings()
         usage = nil
         catalog = nil
-        dictationStatus = nil
+        if !isUsingDedicatedDictationMachine {
+            dictationStatus = nil
+        }
         harnessUpdateJobs = [:]
         transcriptsBySessionId.removeAll()
         transcriptLimitsBySessionId.removeAll()
@@ -6111,6 +6359,12 @@ public final class AppStore {
         guard usesMockMachines || !token.isEmpty else {
             // Its token is gone, so it cannot be used: drop the entry.
             machines.removeAll { $0.id == id }
+            if dictationMachineId == id {
+                dictationMachineId = nil
+                dictationConfigGeneration &+= 1
+                await teardownDedicatedDictationClient()
+                dictationStatus = nil
+            }
             persistMachines()
             purgeMachineCache(for: id)
             return
@@ -6122,6 +6376,10 @@ public final class AppStore {
         }
 
         activeMachineId = id
+        if dictationMachineId == id {
+            // Now active == pinned dictation host; drop the auxiliary client/tunnel so we share `self.client`.
+            await teardownDedicatedDictationClient()
+        }
         persistMachines()
         pairedHostName = machine.name
         pairedHostId = machine.id.hasPrefix("legacy-") ? "" : machine.id
@@ -6172,6 +6430,12 @@ public final class AppStore {
         } else {
             keychain.deleteToken(for: machine.tokenAccount)
             machines.removeAll { $0.id == id }
+            if dictationMachineId == id {
+                dictationMachineId = nil
+                dictationConfigGeneration &+= 1
+                await teardownDedicatedDictationClient()
+                dictationStatus = nil
+            }
             persistMachines()
             purgeMachineCache(for: id)
         }
@@ -6185,6 +6449,12 @@ public final class AppStore {
             let removedId = active.id
             keychain.deleteToken(for: active.tokenAccount)
             machines.removeAll { $0.id == removedId }
+            if dictationMachineId == removedId {
+                dictationMachineId = nil
+                dictationConfigGeneration &+= 1
+                clearDedicatedDictationClientSync()
+                dictationStatus = nil
+            }
             persistMachines()
             purgeMachineCache(for: removedId)
             if let next = machines.first {
@@ -6198,6 +6468,11 @@ public final class AppStore {
         machineSwitchGeneration &+= 1
         let previousActiveId = activeMachineId
         activeMachineId = ""
+        if dictationMachineId != nil {
+            dictationMachineId = nil
+            dictationConfigGeneration &+= 1
+        }
+        clearDedicatedDictationClientSync()
         persistMachines()
         purgeMachineCache(for: previousActiveId)
         machineCacheById.removeAll()
