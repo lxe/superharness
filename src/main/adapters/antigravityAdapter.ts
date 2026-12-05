@@ -2162,16 +2162,16 @@ export function createAntigravityDriver(): HarnessDriver {
       return null;
     },
 
-    abort(sessionId: string, emitStream: (ev: StreamEvent) => void): boolean {
+    async abort(sessionId: string, emitStream: (ev: StreamEvent) => void): Promise<boolean> {
       if (!sessionId.startsWith('antigravity:')) return false;
       if (remote.isRemote(sessionId)) {
         return remote.abort(sessionId, emitStream);
       }
       const nativeId = sessionId.slice('antigravity:'.length);
       if (lsClient.isHubAvailable()) {
-        void lsClient.cancelInvocation(nativeId).catch(() => {});
+        await lsClient.cancelInvocation(nativeId).catch(() => {});
       }
-      void acpPool.cancel(nativeId);
+      await acpPool.cancel(nativeId);
       emitStream({ sessionId, runId: 'abort', kind: 'done' });
       return true;
     },

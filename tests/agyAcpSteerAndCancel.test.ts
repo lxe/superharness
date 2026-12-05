@@ -1,0 +1,271 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { AgentTurnActiveError, AgyAcpPool } from '../src/main/services/agyAcpClient';
+import type { StreamEvent } from '../src/shared/types';
+
+function writeMockAcpServer(mode: 'normal' | 'ignore-cancel'): { scriptPath: string; logPath: string; cleanup: () => void } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-mock-acp-'));
+  const scriptPath = path.join(dir, 'mock-acp.mjs');
+  const logPath = path.join(dir, 'events.jsonl');
+  const source = `
+import fs from 'node:fs';
+import readline from 'node:readline';
+
+const MODE = ${JSON.stringify(mode)};
+const LOG = ${JSON.stringify(logPath)};
+const log = (obj) => fs.appendFileSync(LOG, JSON.stringify(obj) + '\\n');
+const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
+
+// sessionId -> { rpcId, timer }
+const inflight = new Map();
+
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  log({ method: msg.method, id: msg.id, params: msg.params });
+
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+    return;
+  }
+  if (msg.method === 'session/resume') {
+    send({ id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === 'session/prompt') {
+    const sid = msg.params.sessionId;
+    const prev = inflight.get(sid);
+    if (prev) {
+      // Exact real agy acp behavior: live mid-turn steer immediately hands off the
+      // superseded prompt with end_turn while keeping the turn running for the new rpcId.
+      clearTimeout(prev.timer);
+      send({ id: prev.rpcId, result: { stopReason: 'end_turn' } });
+    }
+    const text = (msg.params.prompt || []).map((b) => b.text || '').join(' ');
+    const delayMs = text.includes('FINISH_FAST') ? 60 : 5000;
+    const timer = setTimeout(() => {
+      if (inflight.get(sid)?.rpcId !== msg.id) return;
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'REPLY:' + text } },
+        },
+      });
+      inflight.delete(sid);
+      send({ id: msg.id, result: { stopReason: 'end_turn' } });
+    }, delayMs);
+    inflight.set(sid, { rpcId: msg.id, timer });
+    return;
+  }
+  if (msg.method === 'session/cancel') {
+    const sid = msg.params.sessionId;
+    if (MODE === 'ignore-cancel') {
+      // Simulate wedged agy acp that ignores session/cancel completely
+      return;
+    }
+    const cur = inflight.get(sid);
+    if (cur) {
+      clearTimeout(cur.timer);
+      inflight.delete(sid);
+      send({ id: cur.rpcId, result: { stopReason: 'cancelled' } });
+    }
+  }
+});
+`;
+  fs.writeFileSync(scriptPath, source);
+  return {
+    scriptPath,
+    logPath,
+    cleanup: () => fs.rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
+const cleanups: Array<() => void> = [];
+afterEach(() => {
+  while (cleanups.length > 0) cleanups.pop()?.();
+});
+
+describe('AgyAcpPool live mid-turn steering and reliable Stop/cancel', () => {
+  it('steers a live agy acp turn directly on force=true without cancelling or emitting a premature done', async () => {
+    const mock = writeMockAcpServer('normal');
+    cleanups.push(mock.cleanup);
+    const pool = new AgyAcpPool({
+      spawnCommand: () => ({ bin: process.execPath, args: [mock.scriptPath] }),
+      cancelAckMs: 250,
+    });
+    cleanups.push(() => pool.closeAll());
+
+    const events: StreamEvent[] = [];
+    let completions = 0;
+
+    // 1. Start a long-running turn
+    await pool.sendPrompt(
+      'antigravity-app',
+      'antigravity:sess-1',
+      'sess-1',
+      '/tmp',
+      'LONG_TURN',
+      undefined,
+      'run-1',
+      (ev) => events.push(ev),
+      () => { completions += 1; },
+      undefined,
+      true
+    );
+    expect(pool.activeTurnCount()).toBe(1);
+
+    // 2. Non-forced (queued follow-up) still holds until idle
+    await expect(
+      pool.sendPrompt(
+        'antigravity-app',
+        'antigravity:sess-1',
+        'sess-1',
+        '/tmp',
+        'QUEUED_FOLLOWUP',
+        undefined,
+        'run-q',
+        () => {},
+        () => {},
+        undefined,
+        false
+      )
+    ).rejects.toBeInstanceOf(AgentTurnActiveError);
+
+    // 3. Forced steer injects directly into the live turn without cancelling
+    await pool.sendPrompt(
+      'antigravity-app',
+      'antigravity:sess-1',
+      'sess-1',
+      '/tmp',
+      'STEER FINISH_FAST',
+      undefined,
+      'run-2',
+      (ev) => events.push(ev),
+      () => { completions += 1; },
+      undefined,
+      true
+    );
+    expect(pool.activeTurnCount()).toBe(1);
+
+    // Wait for steered turn to finish cleanly
+    await new Promise((r) => setTimeout(r, 200));
+    expect(pool.activeTurnCount()).toBe(0);
+    expect(completions).toBe(1);
+
+    // Verify zero `session/cancel` was sent and exactly one `done` fired (for run-2)
+    const rpcLog = fs
+      .readFileSync(mock.logPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { method: string });
+    expect(rpcLog.some((m) => m.method === 'session/cancel')).toBe(false);
+    expect(rpcLog.filter((m) => m.method === 'session/prompt')).toHaveLength(2);
+    expect(events.filter((e) => e.kind === 'done')).toEqual([
+      { sessionId: 'antigravity:sess-1', runId: 'run-2', kind: 'done' },
+    ]);
+    expect(events.some((e) => e.kind === 'delta' && e.text?.includes('STEER FINISH_FAST'))).toBe(true);
+  });
+
+  it('acknowledges session/cancel cleanly and still forwards repeat Stop taps when untracked', async () => {
+    const mock = writeMockAcpServer('normal');
+    cleanups.push(mock.cleanup);
+    const pool = new AgyAcpPool({
+      spawnCommand: () => ({ bin: process.execPath, args: [mock.scriptPath] }),
+      cancelAckMs: 250,
+    });
+    cleanups.push(() => pool.closeAll());
+
+    const events: StreamEvent[] = [];
+    await pool.sendPrompt(
+      'antigravity-app',
+      'antigravity:sess-2',
+      'sess-2',
+      '/tmp',
+      'LONG_TURN',
+      undefined,
+      'run-1',
+      (ev) => events.push(ev),
+      () => {},
+      undefined,
+      true
+    );
+
+    const t0 = Date.now();
+    const ok1 = await pool.cancel('sess-2');
+    const elapsed = Date.now() - t0;
+    expect(ok1).toBe(true);
+    // Should resolve promptly on `stopReason: "cancelled"` instead of always hitting the timeout
+    expect(elapsed).toBeLessThan(200);
+    expect(pool.activeTurnCount()).toBe(0);
+    expect(events.some((e) => e.kind === 'done')).toBe(true);
+
+    // Repeat Stop tap when no longer in activeRuns must still send `session/cancel`
+    const ok2 = await pool.cancel('sess-2');
+    expect(ok2).toBe(true);
+    const rpcLog = fs
+      .readFileSync(mock.logPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { method: string });
+    expect(rpcLog.filter((m) => m.method === 'session/cancel')).toHaveLength(2);
+  });
+
+  it('recycles a wedged agy acp worker when session/cancel is ignored so the next prompt starts clean', async () => {
+    const mock = writeMockAcpServer('ignore-cancel');
+    cleanups.push(mock.cleanup);
+    const pool = new AgyAcpPool({
+      spawnCommand: () => ({ bin: process.execPath, args: [mock.scriptPath] }),
+      cancelAckMs: 120,
+    });
+    cleanups.push(() => pool.closeAll());
+
+    await pool.sendPrompt(
+      'antigravity-app',
+      'antigravity:sess-3',
+      'sess-3',
+      '/tmp',
+      'LONG_TURN',
+      undefined,
+      'run-1',
+      () => {},
+      () => {},
+      undefined,
+      true
+    );
+
+    // Cancel times out after 120ms and recycles the wedged child process
+    const cancelled = await pool.cancel('sess-3');
+    expect(cancelled).toBe(true);
+    expect(pool.activeTurnCount()).toBe(0);
+
+    // Next prompt spawns a fresh worker (a second `initialize` RPC is logged) and succeeds
+    const events: StreamEvent[] = [];
+    await pool.sendPrompt(
+      'antigravity-app',
+      'antigravity:sess-3',
+      'sess-3',
+      '/tmp',
+      'FINISH_FAST',
+      undefined,
+      'run-2',
+      (ev) => events.push(ev),
+      () => {},
+      undefined,
+      true
+    );
+    await new Promise((r) => setTimeout(r, 150));
+    expect(pool.activeTurnCount()).toBe(0);
+    expect(events.some((e) => e.kind === 'delta' && e.text?.includes('FINISH_FAST'))).toBe(true);
+
+    const rpcLog = fs
+      .readFileSync(mock.logPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { method: string });
+    expect(rpcLog.filter((m) => m.method === 'initialize')).toHaveLength(2);
+  });
+});

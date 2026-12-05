@@ -11,6 +11,8 @@ const EXTERNAL_TURN_FRESHNESS_MS = 35_000;
 const ACP_WATCHDOG_INTERVAL_MS = 5_000;
 const ACP_POST_DONE_QUIET_MS = 12_000;
 const ACP_SEND_REAP_QUIET_MS = 4_000;
+const ACP_CANCEL_ACK_MS = 2_500;
+const ACP_ORPHAN_CANCEL_WAIT_MS = 1_200;
 
 function inspectLastTranscriptStep(
   transcriptPath: string
@@ -155,6 +157,14 @@ interface ActivePromptRun {
 /** The conversation is mid-turn; the message should be held until the turn ends. */
 export class AgentTurnActiveError extends Error {}
 
+export interface AgyAcpPoolOptions {
+  isTerminalCheck?: AntigravityTerminalCheck;
+  /** Optional custom spawn command for deterministic testing. */
+  spawnCommand?: (appDataDir: AppDataDirName) => { bin: string; args: string[] };
+  /** Override cancel acknowledgement timeout (ms). */
+  cancelAckMs?: number;
+}
+
 class AcpConnection {
   private proc: ChildProcess | null = null;
   private initialized = false;
@@ -168,11 +178,18 @@ class AcpConnection {
   private watchdogTimer: NodeJS.Timeout | null = null;
   private stdoutBuf = '';
   private stderrTail = '';
+  private readonly isTerminalCheck?: AntigravityTerminalCheck;
+  private readonly spawnCommand?: (appDataDir: AppDataDirName) => { bin: string; args: string[] };
+  private readonly cancelAckMs: number;
 
   constructor(
     private readonly appDataDir: AppDataDirName,
-    private readonly isTerminalCheck?: AntigravityTerminalCheck
-  ) {}
+    opts?: AgyAcpPoolOptions
+  ) {
+    this.isTerminalCheck = opts?.isTerminalCheck;
+    this.spawnCommand = opts?.spawnCommand;
+    this.cancelAckMs = opts?.cancelAckMs ?? ACP_CANCEL_ACK_MS;
+  }
 
   private ensureWatchdog(): void {
     if (this.watchdogTimer || this.activeRuns.size === 0) return;
@@ -272,17 +289,21 @@ class AcpConnection {
     if (this.initPromise) return this.initPromise;
 
     this.initPromise = (async () => {
-      const bin = await whichBinary('agy');
-      if (!bin) throw new Error('agy binary not found in PATH');
+      let bin: string;
+      let args: string[];
+      if (this.spawnCommand) {
+        ({ bin, args } = this.spawnCommand(this.appDataDir));
+      } else {
+        const resolved = await whichBinary('agy');
+        if (!resolved) throw new Error('agy binary not found in PATH');
+        bin = resolved;
+        args = ['acp', '--app-data-dir', this.appDataDir];
+      }
 
-      const child = spawn(
-        bin,
-        ['acp', '--app-data-dir', this.appDataDir],
-        {
-          env: { ...process.env },
-          stdio: ['pipe', 'pipe', 'pipe'],
-        }
-      );
+      const child = spawn(bin, args, {
+        env: { ...process.env },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
       this.proc = child;
       this.initialized = false;
       this.resumedSessions.clear();
@@ -490,30 +511,39 @@ class AcpConnection {
     model?: string,
     force = false
   ): Promise<void> {
-    // A running turn is never cancelled to make room for a message (a steer never stops a
-    // turn): the caller holds the message and sends it when the turn ends.
-    // First, self-heal if a prior `session/prompt` already completed on disk without an RPC reply.
-    void force;
+    // Self-heal if a prior `session/prompt` already completed on disk without an RPC reply.
     if (this.activeRuns.has(nativeSessionId)) {
       this.reapRunIfCompletedOnDisk(nativeSessionId, ACP_SEND_REAP_QUIET_MS);
     }
-    if (this.activeRuns.has(nativeSessionId)) {
+
+    // `agy acp` supports live mid-turn steering: sending a new `session/prompt` while one is
+    // already running injects the steer into the active turn without cancelling in-flight tools
+    // (the superseded `session/prompt` RPC returns `stopReason: "end_turn"` and hands off to the
+    // new prompt). Only non-forced sends (queued follow-ups) wait for the turn to end.
+    const existingRun = this.activeRuns.get(nativeSessionId);
+    if (existingRun && !force) {
       throw new AgentTurnActiveError(
         'This Antigravity conversation is mid-turn in Superharness; the message is held until it ends.'
       );
     }
+    const isLiveSteer = Boolean(existingRun && force);
 
     const transcriptPath = this.getTranscriptPath(nativeSessionId);
-    if (isExternalAntigravityTurnActive(transcriptPath)) {
-      throw new AgentTurnActiveError(
-        'Antigravity Desktop is mid-turn on this conversation; the message is held until it ends so the conversation does not fork.'
-      );
+    if (!isLiveSteer) {
+      if (isExternalAntigravityTurnActive(transcriptPath)) {
+        throw new AgentTurnActiveError(
+          'Antigravity Desktop is mid-turn on this conversation; the message is held until it ends so the conversation does not fork.'
+        );
+      }
     }
 
     const currentMtime = this.getTranscriptMtime(nativeSessionId);
     const prevMtime = this.lastTranscriptMtime.get(nativeSessionId) ?? 0;
     const externallyUpdated =
-      this.resumedSessions.has(nativeSessionId) && prevMtime > 0 && currentMtime > prevMtime + 500;
+      !isLiveSteer &&
+      this.resumedSessions.has(nativeSessionId) &&
+      prevMtime > 0 &&
+      currentMtime > prevMtime + 500;
 
     // If Antigravity Desktop or CLI updated this conversation externally since our last ACP turn,
     // drop cached session state (and recycle the ACP worker when idle) so we re-load fresh disk state.
@@ -631,27 +661,83 @@ class AcpConnection {
 
   async cancel(nativeSessionId: string): Promise<boolean> {
     const run = this.activeRuns.get(nativeSessionId);
-    if (!run) return false;
-    this.activeRuns.delete(nativeSessionId);
-    if (run.rpcId !== undefined) this.pending.delete(run.rpcId);
-    if (this.activeRuns.size === 0) this.stopWatchdog();
-    try {
-      this.sendJson({
-        method: 'session/cancel',
-        params: { sessionId: nativeSessionId },
-      });
+    if (run) {
+      this.activeRuns.delete(nativeSessionId);
+      this.resumedSessions.delete(nativeSessionId);
+      if (this.activeRuns.size === 0) this.stopWatchdog();
+      let settled = false;
+      const trackedPromise = run.promptPromise
+        ? run.promptPromise.then(
+            () => {
+              settled = true;
+            },
+            () => {
+              settled = true;
+            }
+          )
+        : null;
+      try {
+        // Keep `run.rpcId` in `this.pending` while awaiting `session/cancel` so `agy acp`'s
+        // `stopReason: "cancelled"` reply resolves `run.promptPromise` immediately (~50ms).
+        this.sendJson({
+          method: 'session/cancel',
+          params: { sessionId: nativeSessionId },
+        });
+        if (trackedPromise) {
+          await Promise.race([
+            trackedPromise,
+            new Promise<void>((r) => setTimeout(r, this.cancelAckMs)),
+          ]);
+        }
+      } catch {
+        // Ignore write error if worker already exited
+      }
+      if (!settled) {
+        if (run.rpcId !== undefined) this.pending.delete(run.rpcId);
+        // If `agy acp` ignored `session/cancel`, recycle the wedged worker when no other
+        // session is actively running on it so the turn genuinely stops.
+        if (this.activeRuns.size === 0) {
+          console.warn(
+            `[agyAcp] session/cancel timed out for ${run.shSessionId}; recycling wedged agy acp worker`
+          );
+          this.close();
+        }
+      }
       run.onEvent({ sessionId: run.shSessionId, runId: run.runId, kind: 'done' });
       run.onComplete();
-      if (run.promptPromise) {
-        await Promise.race([
-          run.promptPromise.catch(() => {}),
-          new Promise<void>((r) => setTimeout(r, 800)),
-        ]);
+      return true;
+    }
+
+    // Even when `nativeSessionId` is not tracked in `activeRuns` (e.g. a repeat Stop tap or an
+    // untracked turn still running in our `agy acp` child), still send `session/cancel` and
+    // escalate to recycling the worker if the transcript stays actively running.
+    if (this.proc && !this.proc.killed && this.initialized) {
+      this.resumedSessions.delete(nativeSessionId);
+      try {
+        this.sendJson({
+          method: 'session/cancel',
+          params: { sessionId: nativeSessionId },
+        });
+      } catch {
+        // ignore if stdin already closed
+      }
+      if (this.activeRuns.size === 0) {
+        const waitMs = Math.min(this.cancelAckMs, ACP_ORPHAN_CANCEL_WAIT_MS);
+        await new Promise<void>((r) => setTimeout(r, waitMs));
+        if (
+          this.activeRuns.size === 0 &&
+          isExternalAntigravityTurnActive(this.getTranscriptPath(nativeSessionId))
+        ) {
+          console.warn(
+            `[agyAcp] untracked session ${nativeSessionId} still running after session/cancel; recycling agy acp worker`
+          );
+          this.close();
+        }
       }
       return true;
-    } catch {
-      return false;
     }
+
+    return false;
   }
 
   close(): void {
@@ -679,13 +765,17 @@ class AcpConnection {
 
 export class AgyAcpPool {
   private connections = new Map<AppDataDirName, AcpConnection>();
+  private readonly opts: AgyAcpPoolOptions;
 
-  constructor(private readonly isTerminalCheck?: AntigravityTerminalCheck) {}
+  constructor(optsOrCheck?: AntigravityTerminalCheck | AgyAcpPoolOptions) {
+    this.opts =
+      typeof optsOrCheck === 'function' ? { isTerminalCheck: optsOrCheck } : (optsOrCheck ?? {});
+  }
 
   private getConn(dir: AppDataDirName): AcpConnection {
     let conn = this.connections.get(dir);
     if (!conn) {
-      conn = new AcpConnection(dir, this.isTerminalCheck);
+      conn = new AcpConnection(dir, this.opts);
       this.connections.set(dir, conn);
     }
     return conn;
