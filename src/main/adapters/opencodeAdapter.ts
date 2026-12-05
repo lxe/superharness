@@ -24,7 +24,7 @@ import {
   type OpencodeEvent,
 } from '../services/opencodeClient';
 import { querySqliteReadOnly } from '../utils/sqlite';
-import { cleanTextPreview, getBinaryVersion, projectNameFromCwd, type ProcessRow } from '../utils/system';
+import { cleanTextPreview, getBinaryVersionCached, projectNameFromCwd, type ProcessRow } from '../utils/system';
 import { cleanUserPreview, isInjectedText } from '../utils/lastUserText';
 import { resultsFor } from './sessionConfig';
 import { createUniqueIdGenerator, type DispatchContext, type HarnessDriver, type HarnessWatchSpec } from './types';
@@ -627,7 +627,7 @@ export function createOpencodeDriver(client = new OpencodeServerClient()): Harne
 
     async detect(processes: ProcessRow[], maxSessions: number, showArchived: boolean) {
       const bin = await resolveOpencodeBinary();
-      if (cachedVersion === undefined) cachedVersion = await getBinaryVersion(bin);
+      cachedVersion = await getBinaryVersionCached(bin);
       const procs = processes.filter((p) => p.comm === 'opencode' || /(?:^|\/)opencode(?:\s|$)/.test(p.args));
       let up = true;
       let sessions: UnifiedSession[] = [];
@@ -925,6 +925,17 @@ export function createOpencodeDriver(client = new OpencodeServerClient()): Harne
       } catch {
         return null;
       }
+    },
+
+    activeHostTurns() {
+      return running.size;
+    },
+
+    async restartHosts() {
+      if (running.size > 0) return [];
+      if (!(await client.isUp())) return [];
+      const ok = await client.restartService();
+      return ok ? ['the OpenCode server'] : [];
     },
 
     shutdown() {

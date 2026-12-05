@@ -143,7 +143,9 @@ export async function getBinaryVersionCached(
   try {
     const real = fs.realpathSync(binPath);
     const st = fs.statSync(real);
-    key = `${real}:${st.size}:${Math.floor(st.mtimeMs)}`;
+    // Include inode + ctimeMs so reproducible binaries with a fixed mtime (e.g. OpenCode's
+    // 1985-10-26 tarball timestamp) still bust the cache immediately when replaced on disk.
+    key = `${real}:${st.ino}:${st.size}:${Math.floor(st.mtimeMs)}:${Math.floor(st.ctimeMs)}`;
     for (const extra of alsoWatch) {
       if (!extra) continue;
       try {

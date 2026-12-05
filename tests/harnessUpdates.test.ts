@@ -15,6 +15,7 @@ import {
   type HarnessUpdateServiceOptions,
   type UpdaterIO,
 } from '../src/main/services/harnessUpdates';
+import { getBinaryVersionCached } from '../src/main/utils/system';
 
 function detection(id: HarnessGroup, version: string): HarnessDetection {
   return {
@@ -372,5 +373,37 @@ describe('HarnessUpdateService.start', () => {
     expect(fetches).toBe(1);
     expect(second.svc.infoFor(dets[0]!)?.latest).toBe('1.6.1');
     second.svc.stop();
+  });
+});
+
+describe('OpenCode version refresh after upgrade', () => {
+  it('uses getBinaryVersionCached in opencodeAdapter so post-upgrade versions are detected immediately', () => {
+    const src = fs.readFileSync(
+      path.join(__dirname, '..', 'src', 'main', 'adapters', 'opencodeAdapter.ts'),
+      'utf8'
+    );
+    expect(src).toContain('getBinaryVersionCached(bin)');
+    expect(src).not.toContain('if (cachedVersion === undefined) cachedVersion = await getBinaryVersion(bin)');
+  });
+
+  it('invalidates getBinaryVersionCached even when an upgraded binary keeps a fixed mtime', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-fixed-mtime-'));
+    const bin = path.join(dir, 'fake-opencode');
+    const fixedTime = new Date('1985-10-26T08:15:00Z');
+    try {
+      fs.writeFileSync(bin, '#!/bin/sh\necho "opencode v2.4.4"\n', { mode: 0o755 });
+      fs.utimesSync(bin, fixedTime, fixedTime);
+      expect(await getBinaryVersionCached(bin)).toBe('opencode v2.4.4');
+
+      // Atomically swap in a new binary of identical byte length and identical fixed 1985 mtime
+      const tmp = `${bin}.new`;
+      fs.writeFileSync(tmp, '#!/bin/sh\necho "opencode v2.4.5"\n', { mode: 0o755 });
+      fs.utimesSync(tmp, fixedTime, fixedTime);
+      fs.renameSync(tmp, bin);
+
+      expect(await getBinaryVersionCached(bin)).toBe('opencode v2.4.5');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

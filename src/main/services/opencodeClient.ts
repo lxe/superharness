@@ -174,6 +174,26 @@ export class OpencodeServerClient {
     return false;
   }
 
+  /** Restarts the OpenCode background service onto a newly upgraded binary and reconnects SSE. */
+  async restartService(): Promise<boolean> {
+    const bin = await resolveOpencodeBinary();
+    if (!bin) return false;
+    this.close();
+    try {
+      await execFileAsync(bin, ['service', 'restart'], { timeout: 20_000 });
+    } catch {
+      return false;
+    }
+    for (let i = 0; i < 20; i++) {
+      if (await this.isUp()) {
+        this.connectEvents();
+        return true;
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    return false;
+  }
+
   /** Follows `/api/event`; reconnects every few seconds while the server is down. */
   setEventListener(fn: ((ev: OpencodeEvent) => void) | null): void {
     this.listener = fn;
