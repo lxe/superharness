@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { describeBrokenMarkdownImage } from '../src/renderer/utils/format';
+import { describeBrokenMarkdownImage, renderMarkdownHtml } from '../src/renderer/utils/format';
 import {
   filterSidebarSessions,
   matchesActivityWindow,
@@ -131,5 +131,24 @@ describe('sidebar activity window filter', () => {
 
     expect(matchesActivityWindow(oldIdle, 14, [], now)).toBe(true);
     expect(matchesActivityWindow(oldIdle, null, [], now)).toBe(true);
+  });
+});
+
+describe('renderMarkdownHtml strikethrough handling', () => {
+  it('does not treat single tildes like ~2s and `root@ferrite:~#` as strikethrough', () => {
+    const input =
+      'The pre-flight VM booted straight to the `zsh` prompt in ~2s with JBD2 active (`jbd2 journal enabled (data=ordered)`). ' +
+      "My prompt regex just didn't strip the ANSI color codes in `root@ferrite:~#`, so I'm re-running the check with live `ferrite-kexec`.";
+    const html = renderMarkdownHtml(input);
+    expect(html).not.toContain('<del>');
+    expect(html).toContain('~2s');
+    expect(html).toContain('<code>root@ferrite:~#</code>');
+    expect(html).toContain('<code>ferrite-kexec</code>');
+  });
+
+  it('still renders standard double-tilde ~~strikethrough~~', () => {
+    const html = renderMarkdownHtml('Dropped from ~400ms to ~120ms (~~old path~~).');
+    expect(html).toContain('~400ms to ~120ms');
+    expect(html).toContain('<del>old path</del>');
   });
 });

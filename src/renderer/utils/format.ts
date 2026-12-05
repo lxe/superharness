@@ -91,6 +91,23 @@ let activeMarkdownBaseDir: string | undefined;
 const markdownParser = new Marked({
   breaks: true,
   gfm: true,
+  tokenizer: {
+    // Require standard double-tilde `~~...~~` for strikethrough. GFM's single-tilde
+    // `~...~` rule treats coding prose like `~2s ... ~/path` or `~2s ... `root@host:~#``
+    // as a giant strikethrough span and breaks inline backticks inside it.
+    del(src: string) {
+      const cap = /^~~(?=\S)(?!~)([\s\S]*?\S)~~(?!~)/.exec(src);
+      if (cap) {
+        return {
+          type: 'del',
+          raw: cap[0],
+          text: cap[1],
+          tokens: this.lexer.inlineTokens(cap[1]),
+        };
+      }
+      return undefined;
+    },
+  },
   renderer: {
     code({ text, lang }: Tokens.Code): string {
       const rawLang = (lang || '').trim().split(/\s+/)[0] || '';
