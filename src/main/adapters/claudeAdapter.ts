@@ -43,6 +43,15 @@ import {
   resolveClaudeQuestionAnswers,
 } from './claudeQuestionTui';
 import {
+  TRUST_PROMPT_TAG,
+  buildTrustPromptSession,
+  buildTrustPromptTranscript,
+  listLocalClaudeTrustPanes,
+  parseClaudeTrustPrompt,
+  trustChoiceFromAnswer,
+  trustKeySequence,
+} from './claudeTrustPrompt';
+import {
   CLAUDE_EFFORTS,
   CLAUDE_PERMISSION_MODES,
   invalid,
@@ -3338,6 +3347,27 @@ export function createClaudeDriver(): HarnessDriver {
             }
           })
       );
+      // A Claude parked on the folder trust prompt has written no session file or transcript
+      // yet; show it as a chat waiting on that question, replacing any pending-start
+      // placeholder for the same tmux session.
+      try {
+        const registeredPids = new Set(
+          local.sessions.map((s) => s.pid).filter((p): p is number => typeof p === 'number')
+        );
+        const trustPanes = await listLocalClaudeTrustPanes(registeredPids, (t) =>
+          captureLocalClaudeTmuxPane(t)
+        );
+        for (const p of trustPanes) {
+          local.sessions = local.sessions.filter(
+            (s) => !(s.pid == null && s.tmuxSessionName === p.tmuxSessionName)
+          );
+          local.sessions.unshift(
+            buildTrustPromptSession(p, projectNameFromCwd(p.prompt.folder || p.paneCwd))
+          );
+        }
+      } catch {
+        // Non-fatal: trust-prompt discovery never blocks the normal session list.
+      }
       for (const s of local.sessions) {
         if (s.status !== 'archived' && streamPool.getPendingQuestion(s.id)) {
           s.status = 'waiting_input';
@@ -3365,6 +3395,10 @@ export function createClaudeDriver(): HarnessDriver {
     async getTranscriptFingerprint(session) {
       const remoteFp = remote.fingerprint(session.id);
       if (remoteFp) return remoteFp;
+      if (session.tags?.includes(TRUST_PROMPT_TAG) && session.tmuxTarget) {
+        const prompt = parseClaudeTrustPrompt(await captureLocalClaudeTmuxPane(session.tmuxTarget));
+        return `trust|${prompt?.signature ?? 'gone'}`;
+      }
       const resolved =
         session.transcriptPath || resolveClaudeTranscriptPath(session.nativeId, session.cwd);
       const mainFp = computeFileFingerprint(resolved);
@@ -3401,6 +3435,11 @@ export function createClaudeDriver(): HarnessDriver {
       if (remote.isRemote(session.id)) {
         const res = await remote.loadTranscript(session.id, limit);
         if (res) return res;
+      }
+      if (session.tags?.includes(TRUST_PROMPT_TAG) && session.tmuxTarget) {
+        const prompt = parseClaudeTrustPrompt(await captureLocalClaudeTmuxPane(session.tmuxTarget));
+        if (prompt) return buildTrustPromptTranscript(session.id, prompt);
+        return { sessionId: session.id, messages: [], totalCount: 0, hasMore: false, sourceMtimeMs: 0 };
       }
       const resolved =
         session.transcriptPath || resolveClaudeTranscriptPath(session.nativeId, session.cwd);
@@ -3594,6 +3633,31 @@ export function createClaudeDriver(): HarnessDriver {
     ): Promise<SendMessageResult> {
       if (remote.isRemote(session.id)) {
         return remote.sendMessage(session.id, prompt, attachments);
+      }
+      // Claude parked on the folder trust prompt: the only thing it accepts is Yes or No.
+      if (session.tmuxTarget && (session.tags?.includes(TRUST_PROMPT_TAG) || !session.transcriptPath)) {
+        const target = session.tmuxTarget;
+        const trust = parseClaudeTrustPrompt(await captureLocalClaudeTmuxPane(target, { fresh: true }));
+        if (trust) {
+          const choice = trustChoiceFromAnswer(prompt);
+          if (!choice) {
+            return {
+              ok: false,
+              error: 'Claude is waiting for an answer to "Do you trust this folder?". Answer "Yes, I trust this folder" or "No, exit".',
+            };
+          }
+          for (const key of trustKeySequence(trust, choice)) {
+            await execFileAsync('tmux', ['send-keys', '-t', target, key], { timeout: 4000 });
+            await new Promise((r) => setTimeout(r, 120));
+          }
+          invalidateLocalClaudeTmuxPaneCache(target);
+          ctx.triggerRefresh(800);
+          ctx.triggerRefresh(2500);
+          return { ok: true, dispatchedVia: `tmux folder trust prompt → ${target}` };
+        }
+        if (session.tags?.includes(TRUST_PROMPT_TAG)) {
+          return { ok: false, error: 'The folder trust prompt is no longer showing; the chat will refresh.' };
+        }
       }
       // If our stream-json worker is currently paused on a live AskUserQuestion `can_use_tool`
       // control_request, answer it directly so Claude resumes with the user's selected choices.
