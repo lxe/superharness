@@ -14,6 +14,12 @@ const COPY_BTN_ICONS =
   '<svg class="sh-code-copy-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>' +
   '<svg class="sh-code-check-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>';
 
+const IMAGE_OFF_ICON_SVG =
+  '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="2" x2="22" y1="2" y2="22"/><path d="M10.41 10.41a2 2 0 1 1-2.83-2.83"/><line x1="13.5" x2="6" y1="13.5" y2="21"/><line x1="18" x2="21" y1="12" y2="15"/><path d="M3.59 3.59A1.99 1.99 0 0 0 3 5v14a2 2 0 0 0 2 2h14c.55 0 1.052-.22 1.41-.59"/><path d="M21 15V5a2 2 0 0 0-2-2H9"/></svg>';
+
+const RETRY_ICON_SVG =
+  '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>';
+
 function normalizePosixPath(input: string): string {
   const isAbs = input.startsWith('/');
   const parts = input.split('/');
@@ -161,6 +167,194 @@ const markdownParser = new Marked({
 
 const copyResetTimers = new WeakMap<HTMLElement, number>();
 let markdownCopyInstalled = false;
+let markdownImageFallbackInstalled = false;
+
+export interface BrokenMarkdownImageMeta {
+  title: string;
+  status: string;
+  filename?: string;
+  tooltip: string;
+}
+
+/**
+ * Derives non-duplicated title, status, and optional filename metadata for a
+ * markdown `<img>` that failed to load on desktop.
+ */
+export function describeBrokenMarkdownImage(opts: {
+  alt?: string;
+  name?: string;
+  localPath?: string;
+  src?: string;
+}): BrokenMarkdownImageMeta {
+  const alt = (opts.alt || '').trim();
+  const name = (opts.name || '').trim();
+  const localPath = (opts.localPath || '').trim();
+  const src = (opts.src || '').trim();
+
+  let filename = '';
+  if (localPath) {
+    filename = localPath.split(/[\\/]/).pop() || '';
+  } else if (src && !/^data:/i.test(src)) {
+    try {
+      const parsed = new URL(src, 'http://localhost');
+      const pathParam = parsed.searchParams.get('path');
+      const raw = pathParam || parsed.pathname;
+      const base = decodeURIComponent(raw).split(/[\\/]/).pop() || '';
+      if (base && base !== 'media' && base !== 'local') filename = base;
+    } catch {
+      // ignore unparseable src
+    }
+  }
+
+  const primary = alt || (name && name !== 'Image' ? name : '') || filename || 'Image unavailable';
+  const showFilename =
+    Boolean(filename) && filename.toLowerCase() !== primary.toLowerCase();
+
+  return {
+    title: primary,
+    status: primary === 'Image unavailable' ? 'Could not be loaded' : 'Image unavailable',
+    filename: showFilename ? filename : undefined,
+    tooltip: localPath || src || primary,
+  };
+}
+
+function withCacheBust(rawSrc: string): string {
+  if (!rawSrc || /^(?:data:|blob:)/i.test(rawSrc)) return rawSrc;
+  const sep = rawSrc.includes('?') ? '&' : '?';
+  return `${rawSrc}${sep}_sh_retry=${Date.now()}`;
+}
+
+function renderBrokenImageFallbackElement(img: HTMLImageElement): HTMLElement {
+  const meta = describeBrokenMarkdownImage({
+    alt: img.getAttribute('alt') || '',
+    name: img.dataset.shPreviewName || '',
+    localPath: img.dataset.shPreviewPath || '',
+    src: img.dataset.shOrigSrc || img.getAttribute('src') || '',
+  });
+
+  const card = document.createElement('div');
+  card.className = 'sh-md-img-fallback';
+  card.setAttribute('role', 'status');
+  card.title = meta.tooltip;
+
+  const iconWrap = document.createElement('span');
+  iconWrap.className = 'sh-md-img-fallback-icon';
+  iconWrap.innerHTML = IMAGE_OFF_ICON_SVG;
+
+  const body = document.createElement('div');
+  body.className = 'sh-md-img-fallback-body';
+
+  const titleEl = document.createElement('div');
+  titleEl.className = 'sh-md-img-fallback-title';
+  titleEl.textContent = meta.title;
+
+  const metaEl = document.createElement('div');
+  metaEl.className = 'sh-md-img-fallback-meta';
+
+  const statusSpan = document.createElement('span');
+  statusSpan.textContent = meta.status;
+  metaEl.appendChild(statusSpan);
+
+  if (meta.filename) {
+    const sep = document.createElement('span');
+    sep.className = 'sh-md-img-fallback-sep';
+    sep.setAttribute('aria-hidden', 'true');
+    sep.textContent = '·';
+    const fileSpan = document.createElement('span');
+    fileSpan.className = 'sh-md-img-fallback-file';
+    fileSpan.textContent = meta.filename;
+    metaEl.appendChild(sep);
+    metaEl.appendChild(fileSpan);
+  }
+
+  body.appendChild(titleEl);
+  body.appendChild(metaEl);
+
+  const retryBtn = document.createElement('button');
+  retryBtn.type = 'button';
+  retryBtn.className = 'sh-md-img-retry';
+  retryBtn.dataset.shRetryImg = 'true';
+  retryBtn.setAttribute('aria-label', 'Retry loading image');
+  retryBtn.title = 'Retry loading image';
+  retryBtn.innerHTML = `${RETRY_ICON_SVG}<span class="sh-cap-center">Retry</span>`;
+
+  card.appendChild(iconWrap);
+  card.appendChild(body);
+  card.appendChild(retryBtn);
+  return card;
+}
+
+/**
+ * Installs delegated capture-phase error/load listeners and Retry handling for
+ * `.sh-md-img` elements rendered via `renderMarkdownHtml`, replacing Chromium's
+ * native broken-image icon with a calm Superharness degraded surface.
+ */
+export function installMarkdownImageFallback(): void {
+  if (markdownImageFallbackInstalled || typeof document === 'undefined') return;
+  markdownImageFallbackInstalled = true;
+
+  document.addEventListener(
+    'error',
+    (e: Event) => {
+      const target = e.target;
+      if (!(target instanceof HTMLImageElement) || !target.classList.contains('sh-md-img')) return;
+      if (!target.dataset.shOrigSrc) {
+        target.dataset.shOrigSrc = target.getAttribute('src') || '';
+      }
+      target.dataset.shBroken = 'true';
+      const figure = target.closest('.sh-md-figure') as HTMLElement | null;
+      if (figure) {
+        figure.dataset.imageBroken = 'true';
+        const existing = figure.querySelector('.sh-md-img-fallback');
+        if (existing) existing.remove();
+        figure.appendChild(renderBrokenImageFallbackElement(target));
+      } else {
+        const next = target.nextElementSibling;
+        if (next && next.classList.contains('sh-md-img-fallback')) next.remove();
+        target.insertAdjacentElement('afterend', renderBrokenImageFallbackElement(target));
+      }
+    },
+    true
+  );
+
+  document.addEventListener(
+    'load',
+    (e: Event) => {
+      const target = e.target;
+      if (!(target instanceof HTMLImageElement) || !target.classList.contains('sh-md-img')) return;
+      if (target.dataset.shBroken !== 'true') return;
+      delete target.dataset.shBroken;
+      const figure = target.closest('.sh-md-figure') as HTMLElement | null;
+      if (figure) {
+        delete figure.dataset.imageBroken;
+        figure.querySelector('.sh-md-img-fallback')?.remove();
+      } else {
+        const next = target.nextElementSibling;
+        if (next && next.classList.contains('sh-md-img-fallback')) next.remove();
+      }
+    },
+    true
+  );
+
+  document.addEventListener('click', (e: MouseEvent) => {
+    const btn = (e.target as HTMLElement | null)?.closest?.<HTMLButtonElement>('[data-sh-retry-img]');
+    if (!btn) return;
+    const fallback = btn.closest('.sh-md-img-fallback');
+    const figure = btn.closest('.sh-md-figure') as HTMLElement | null;
+    const img =
+      (figure?.querySelector('img.sh-md-img') as HTMLImageElement | null) ||
+      (fallback?.previousElementSibling instanceof HTMLImageElement &&
+      fallback.previousElementSibling.classList.contains('sh-md-img')
+        ? fallback.previousElementSibling
+        : null);
+    if (!img) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const orig = img.dataset.shOrigSrc || img.getAttribute('src') || '';
+    if (!orig) return;
+    img.src = withCacheBust(orig);
+  });
+}
 
 /**
  * Installs a single delegated click handler for `.sh-code-copy` buttons rendered inside

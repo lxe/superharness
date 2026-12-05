@@ -8,6 +8,8 @@ import {
   FileText,
   Folder,
   FolderOpen,
+  ImageOff,
+  RotateCw,
   Terminal,
   X,
 } from 'lucide-react';
@@ -45,6 +47,8 @@ export const FilePreviewDrawer: React.FC<Props> = ({
   const [loading, setLoading] = useState(true);
   const [mdMode, setMdMode] = useState<'rendered' | 'source'>('rendered');
   const [copied, setCopied] = useState(false);
+  const [imageBroken, setImageBroken] = useState(false);
+  const [imageRetryNonce, setImageRetryNonce] = useState(0);
   const [lightbox, setLightbox] = useState<{ images: PreviewImageItem[]; index: number } | null>(
     null
   );
@@ -54,6 +58,8 @@ export const FilePreviewDrawer: React.FC<Props> = ({
     let active = true;
     setLoading(true);
     setMdMode('rendered');
+    setImageBroken(false);
+    setImageRetryNonce(0);
     void window.superHarness
       .readFilePreview(target.path, target.startLine, target.endLine)
       .then((res) => {
@@ -102,12 +108,14 @@ export const FilePreviewDrawer: React.FC<Props> = ({
 
   const handleMarkdownClick = (e: React.MouseEvent<HTMLDivElement>) => {
     const el = e.target as HTMLElement | null;
-    const imgEl = el?.closest?.<HTMLImageElement>('img[data-sh-preview-src]');
+    const imgEl = el?.closest?.<HTMLImageElement>('img[data-sh-preview-src]:not([data-sh-broken="true"])');
     if (imgEl) {
       e.preventDefault();
       e.stopPropagation();
       const allImgs = Array.from(
-        e.currentTarget.querySelectorAll<HTMLImageElement>('img[data-sh-preview-src]')
+        e.currentTarget.querySelectorAll<HTMLImageElement>(
+          'img[data-sh-preview-src]:not([data-sh-broken="true"])'
+        )
       );
       const images: PreviewImageItem[] = allImgs.map((node) => ({
         src: node.dataset.shPreviewSrc || node.src,
@@ -249,17 +257,49 @@ export const FilePreviewDrawer: React.FC<Props> = ({
           <div className="p-5 text-caption text-status-danger font-mono">{data.error}</div>
         ) : data?.kind === 'image' ? (
           <div className="p-5 flex items-center justify-center min-h-[260px]">
-            <img
-              src={mediaUrlForPath(data.path)}
-              alt={data.name}
-              onClick={() =>
-                setLightbox({
-                  images: [{ src: mediaUrlForPath(data.path), name: data.name, path: data.path }],
-                  index: 0,
-                })
-              }
-              className="max-w-full max-h-[75vh] rounded-xl border border-line-subtle object-contain bg-black/30 cursor-zoom-in"
-            />
+            {imageBroken ? (
+              <div className="flex flex-col items-center justify-center gap-3 text-center max-w-sm rounded-[var(--radius-xl)] border border-dashed border-line-subtle bg-surface-subtle px-6 py-7">
+                <span className="w-11 h-11 rounded-[var(--radius-lg)] bg-surface-code shadow-[inset_0_0_0_1px_var(--sh-line-hairline)] flex items-center justify-center text-ink-muted">
+                  <ImageOff className="w-5 h-5" />
+                </span>
+                <div className="space-y-1 min-w-0 max-w-full">
+                  <div className="text-label font-medium text-ink-secondary truncate">
+                    {data.name || 'Image unavailable'}
+                  </div>
+                  <div className="text-caption text-ink-faint">
+                    This image could not be loaded.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setImageBroken(false);
+                    setImageRetryNonce((n) => n + 1);
+                  }}
+                  className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[var(--radius-md)] border border-line-subtle bg-surface-raised/60 hover:bg-surface-raised text-caption font-medium text-ink-secondary hover:text-ink-primary transition-colors cursor-pointer"
+                >
+                  <RotateCw className="w-3.5 h-3.5" />
+                  <span className="sh-cap-center">Retry</span>
+                </button>
+              </div>
+            ) : (
+              <img
+                src={
+                  imageRetryNonce > 0
+                    ? `${mediaUrlForPath(data.path)}&_sh_retry=${imageRetryNonce}`
+                    : mediaUrlForPath(data.path)
+                }
+                alt={data.name}
+                onError={() => setImageBroken(true)}
+                onClick={() =>
+                  setLightbox({
+                    images: [{ src: mediaUrlForPath(data.path), name: data.name, path: data.path }],
+                    index: 0,
+                  })
+                }
+                className="max-w-full max-h-[75vh] rounded-xl border border-line-subtle object-contain bg-black/30 cursor-zoom-in"
+              />
+            )}
           </div>
         ) : data?.kind === 'directory' ? (
           <div className="p-2.5 space-y-0.5">

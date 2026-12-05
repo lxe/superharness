@@ -286,6 +286,63 @@ public enum SidebarGroupBy: String, Codable, CaseIterable, Identifiable, Sendabl
     }
 }
 
+public enum ActivityWindowFilter: String, Codable, CaseIterable, Identifiable, Sendable, Hashable {
+    case oneDay = "1d"
+    case oneWeek = "7d"
+    case twoWeeks = "14d"
+    case oneMonth = "30d"
+    case anyTime = "all"
+
+    public var id: String { rawValue }
+
+    public var days: Int? {
+        switch self {
+        case .oneDay: return 1
+        case .oneWeek: return 7
+        case .twoWeeks: return 14
+        case .oneMonth: return 30
+        case .anyTime: return nil
+        }
+    }
+
+    public var label: String {
+        switch self {
+        case .oneDay: return "1 Day"
+        case .oneWeek: return "1 Week"
+        case .twoWeeks: return "2 Weeks"
+        case .oneMonth: return "1 Month"
+        case .anyTime: return "Any Time"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .oneDay: return "1d"
+        case .oneWeek: return "1w"
+        case .twoWeeks: return "2w"
+        case .oneMonth: return "1m"
+        case .anyTime: return "All"
+        }
+    }
+
+    /// Returns whether a session should remain visible under this activity window.
+    /// Pinned, actively running, and input-waiting conversations always stay visible.
+    public func matches(
+        _ session: UnifiedSession,
+        children: [UnifiedSession] = [],
+        nowMs: Double = Date().timeIntervalSince1970 * 1000
+    ) -> Bool {
+        guard let days else { return true }
+        if session.pinnedToTop || session.pinned { return true }
+        if session.status == .running || session.status == .waitingInput { return true }
+        let cutoff = nowMs - Double(days) * 86_400_000
+        if session.updatedAt >= cutoff { return true }
+        return children.contains { child in
+            child.status == .running || child.status == .waitingInput || child.updatedAt >= cutoff
+        }
+    }
+}
+
 public enum OriginApp: String, Codable, Sendable, Hashable {
     case antigravityApp = "antigravity-app"
     case antigravityCli = "antigravity-cli"

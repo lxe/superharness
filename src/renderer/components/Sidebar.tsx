@@ -50,6 +50,7 @@ function formatLastSeen(ts: number): string {
   return rel === 'now' ? 'just now' : `${rel} ago`;
 }
 import {
+  ACTIVITY_WINDOW_STOPS,
   applyManualGroupOrder,
   buildChildSessionsMap,
   canDropSessionIntoSection,
@@ -59,11 +60,13 @@ import {
   getGlobalPinnedSessions,
   groupSessionsForSidebar,
   isSingleHarnessFilter,
+  parseActivityWindowDays,
   shouldExpandChildThreads,
   SIDEBAR_SORT_OPTIONS,
   sortSidebarGroups,
   moveHarness,
   normalizeHarnessOrder,
+  type ActivityWindowDays,
   type SidebarSortBy,
   type DragSectionTarget,
   type SidebarFilterTab,
@@ -548,6 +551,13 @@ export const Sidebar: React.FC<Props> = React.memo(({
     }
     return 'all';
   });
+  const [maxInactiveDays, setMaxInactiveDays] = useState<ActivityWindowDays>(() => {
+    try {
+      return parseActivityWindowDays(localStorage.getItem('sh:sidebarMaxInactiveDays'));
+    } catch {
+      return null;
+    }
+  });
 
   // The gauge bar shows only harnesses that can be used here: installed on this machine and
   // enabled in Settings (a disabled harness is reported as not installed). A harness that is
@@ -620,6 +630,18 @@ export const Sidebar: React.FC<Props> = React.memo(({
       // ignore
     }
   }, [filter]);
+
+  useEffect(() => {
+    try {
+      if (maxInactiveDays === null) {
+        localStorage.removeItem('sh:sidebarMaxInactiveDays');
+      } else {
+        localStorage.setItem('sh:sidebarMaxInactiveDays', String(maxInactiveDays));
+      }
+    } catch {
+      // ignore
+    }
+  }, [maxInactiveDays]);
   const [newFolderName, setNewFolderName] = useState('');
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const [harnessCtxMenu, setHarnessCtxMenu] = useState<{
@@ -1028,8 +1050,15 @@ export const Sidebar: React.FC<Props> = React.memo(({
   );
 
   const filtered = useMemo(
-    () => filterSidebarSessions(stabilizedWorkerSessions, filter, query, childrenByParentId),
-    [stabilizedWorkerSessions, filter, query, childrenByParentId]
+    () =>
+      filterSidebarSessions(
+        stabilizedWorkerSessions,
+        filter,
+        query,
+        childrenByParentId,
+        maxInactiveDays
+      ),
+    [stabilizedWorkerSessions, filter, query, childrenByParentId, maxInactiveDays, minuteTick]
   );
 
   const sectionOrderContextKey = `${groupBy}|${filter}`;
@@ -1936,7 +1965,7 @@ export const Sidebar: React.FC<Props> = React.memo(({
           <span ref={filterTriggerRef} className="flex items-center">
             <IconButton
               label="Group & Filter"
-              active={showFilterMenu || filter !== 'all'}
+              active={showFilterMenu || filter !== 'all' || maxInactiveDays !== null}
               onClick={() => setShowFilterMenu((v) => !v)}
             >
               <ListFilter className="w-4 h-4" strokeWidth={1.75} />
@@ -1992,6 +2021,69 @@ export const Sidebar: React.FC<Props> = React.memo(({
                   {lbl}
                 </MenuItem>
               ))}
+
+              <MenuDivider />
+              {(() => {
+                const activeStopIdx = Math.max(
+                  0,
+                  ACTIVITY_WINDOW_STOPS.findIndex((s) => s.days === maxInactiveDays)
+                );
+                const activeStop =
+                  ACTIVITY_WINDOW_STOPS[activeStopIdx] ??
+                  ACTIVITY_WINDOW_STOPS[ACTIVITY_WINDOW_STOPS.length - 1];
+                const pct = (activeStopIdx / (ACTIVITY_WINDOW_STOPS.length - 1)) * 100;
+                return (
+                  <div className="px-2.5 pt-1 pb-2">
+                    <div className="flex items-center justify-between gap-2 mb-2">
+                      <span className="text-[11px] font-medium uppercase tracking-wider text-ink-faint">
+                        Active within
+                      </span>
+                      <span
+                        className={`text-micro font-medium tabular-nums ${
+                          maxInactiveDays !== null ? 'text-ink-primary' : 'text-ink-muted'
+                        }`}
+                      >
+                        {activeStop.label}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={ACTIVITY_WINDOW_STOPS.length - 1}
+                      step={1}
+                      value={activeStopIdx}
+                      aria-label="Hide conversations inactive longer than"
+                      aria-valuetext={activeStop.label}
+                      onChange={(e) => {
+                        const idx = Number(e.target.value);
+                        const stop = ACTIVITY_WINDOW_STOPS[idx];
+                        if (stop) setMaxInactiveDays(stop.days);
+                      }}
+                      style={{ ['--sh-slider-pct' as string]: `${pct}%` }}
+                      className="sh-filter-slider w-full"
+                    />
+                    <div className="mt-1.5 flex items-center justify-between gap-0.5">
+                      {ACTIVITY_WINDOW_STOPS.map((stop, idx) => {
+                        const selected = idx === activeStopIdx;
+                        return (
+                          <button
+                            key={stop.shortLabel}
+                            type="button"
+                            onClick={() => setMaxInactiveDays(stop.days)}
+                            className={`px-1 py-0.5 rounded text-[10.5px] tabular-nums transition-colors cursor-pointer ${
+                              selected
+                                ? 'text-ink-primary font-semibold bg-white/[0.08]'
+                                : 'text-ink-faint hover:text-ink-secondary'
+                            }`}
+                          >
+                            {stop.shortLabel}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
 
               <MenuDivider />
               <MenuSectionLabel>Filter</MenuSectionLabel>

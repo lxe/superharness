@@ -243,6 +243,7 @@ public final class AppStore {
         static let connectionMode = "sh.connectionMode"
         static let hostURL = "sh.hostURL"
         static let groupBy = "sh.sidebarGroupBy"
+        static let activityWindowFilter = "sh.sidebarActivityWindow"
         static let tokenAccount = "desktop-control-server"
         static let dictationURL = "sh.dictationURL"
         static let dictationTokenAccount = "yapyap-dictation-token"
@@ -555,6 +556,9 @@ public final class AppStore {
     public var groupBy: SidebarGroupBy = .native {
         didSet { defaults.set(groupBy.rawValue, forKey: StorageKey.groupBy) }
     }
+    public var activityWindowFilter: ActivityWindowFilter = .anyTime {
+        didSet { defaults.set(activityWindowFilter.rawValue, forKey: StorageKey.activityWindowFilter) }
+    }
     public var showArchived: Bool = false
     public var showHidden: Bool = false
 
@@ -848,6 +852,10 @@ public final class AppStore {
         if let rawGroup = defaults.string(forKey: StorageKey.groupBy),
            let group = SidebarGroupBy(rawValue: rawGroup) {
             self.groupBy = group
+        }
+        if let rawWindow = defaults.string(forKey: StorageKey.activityWindowFilter),
+           let window = ActivityWindowFilter(rawValue: rawWindow) {
+            self.activityWindowFilter = window
         }
 
         if let injected = client {
@@ -3002,13 +3010,18 @@ public final class AppStore {
 
     public var filteredNonMasterSessions: [UnifiedSession] {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let childrenMap = q.isEmpty ? [:] : childSessionsByParentId
+        let needsChildren = !q.isEmpty || activityWindowFilter != .anyTime
+        let childrenMap = needsChildren ? childSessionsByParentId : [:]
+        let nowMs = Date().timeIntervalSince1970 * 1000
         return sessions.filter { s in
             if s.isMaster { return false }
             if s.isSubagent { return false }
             if !showHidden && s.hidden { return false }
             if !showArchived && s.status == .archived { return false }
             if let filter = selectedHarnessFilter, s.harness.harnessGroup != filter {
+                return false
+            }
+            if !activityWindowFilter.matches(s, children: childrenMap[s.id] ?? [], nowMs: nowMs) {
                 return false
             }
             if !q.isEmpty {

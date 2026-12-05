@@ -300,11 +300,53 @@ function sessionMatchesSearchQuery(s: UnifiedSession, q: string): boolean {
   return hay.includes(q);
 }
 
+export type ActivityWindowDays = 1 | 7 | 14 | 30 | null;
+
+export const ACTIVITY_WINDOW_STOPS: ReadonlyArray<{
+  days: ActivityWindowDays;
+  label: string;
+  shortLabel: string;
+}> = [
+  { days: 1, label: '1 day', shortLabel: '1d' },
+  { days: 7, label: '1 week', shortLabel: '1w' },
+  { days: 14, label: '2 weeks', shortLabel: '2w' },
+  { days: 30, label: '1 month', shortLabel: '1m' },
+  { days: null, label: 'Any time', shortLabel: 'All' },
+];
+
+export function parseActivityWindowDays(raw: string | null | undefined): ActivityWindowDays {
+  if (raw === '1') return 1;
+  if (raw === '7') return 7;
+  if (raw === '14') return 14;
+  if (raw === '30') return 30;
+  return null;
+}
+
+const MS_PER_DAY = 86_400_000;
+
+export function matchesActivityWindow(
+  s: UnifiedSession,
+  maxInactiveDays: ActivityWindowDays,
+  children: readonly UnifiedSession[] = [],
+  nowMs: number = Date.now()
+): boolean {
+  if (maxInactiveDays === null) return true;
+  if (s.pinnedToTop || s.pinned) return true;
+  if (s.status === 'running' || s.status === 'waiting_input') return true;
+  const cutoff = nowMs - maxInactiveDays * MS_PER_DAY;
+  if ((s.updatedAt || 0) >= cutoff) return true;
+  return children.some(
+    (c) => c.status === 'running' || c.status === 'waiting_input' || (c.updatedAt || 0) >= cutoff
+  );
+}
+
 export function filterSidebarSessions(
   workerSessions: UnifiedSession[],
   filter: SidebarFilterTab,
   query: string,
-  childrenByParentId?: Map<string, UnifiedSession[]>
+  childrenByParentId?: Map<string, UnifiedSession[]>,
+  maxInactiveDays: ActivityWindowDays = null,
+  nowMs: number = Date.now()
 ): UnifiedSession[] {
   const q = query.trim().toLowerCase();
   return workerSessions.filter((s) => {
@@ -318,6 +360,7 @@ export function filterSidebarSessions(
     if (filter === 'pi' && s.harnessGroup !== 'pi') return false;
     if (filter === 'opencode' && s.harnessGroup !== 'opencode') return false;
     if (filter === 'grok' && s.harnessGroup !== 'grok') return false;
+    if (!matchesActivityWindow(s, maxInactiveDays, children, nowMs)) return false;
     if (q) {
       if (!sessionMatchesSearchQuery(s, q) && !children.some((c) => sessionMatchesSearchQuery(c, q))) {
         return false;

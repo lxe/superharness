@@ -1278,4 +1278,49 @@ final class UnifiedModelsTests: XCTestCase {
         let dataUrl = "data:image/png;base64," + pngBytes.base64EncodedString()
         XCTAssertEqual(DataURLImageDecoder.decodeData(dataUrl), pngBytes)
     }
+
+    @MainActor func testActivityWindowFilterHidesStaleIdleSessionsAndPersists() {
+        let nowMs = 1_800_000_000_000.0
+        let dayMs = 86_400_000.0
+
+        let recent = UnifiedSession(
+            id: "codex:recent", nativeId: "recent", harness: .codex, title: "Recent",
+            cwd: "/tmp", projectName: "tmp", status: .idle, updatedAt: nowMs - 2 * dayMs
+        )
+        let oldIdle = UnifiedSession(
+            id: "codex:old", nativeId: "old", harness: .codex, title: "Old Idle",
+            cwd: "/tmp", projectName: "tmp", status: .idle, updatedAt: nowMs - 10 * dayMs
+        )
+        let oldPinned = UnifiedSession(
+            id: "codex:pinned", nativeId: "pinned", harness: .codex, title: "Old Pinned",
+            cwd: "/tmp", projectName: "tmp", status: .idle, updatedAt: nowMs - 45 * dayMs,
+            pinnedToTop: true
+        )
+        let oldRunning = UnifiedSession(
+            id: "codex:running", nativeId: "running", harness: .codex, title: "Old Running",
+            cwd: "/tmp", projectName: "tmp", status: .running, updatedAt: nowMs - 20 * dayMs
+        )
+        let oldWaiting = UnifiedSession(
+            id: "codex:waiting", nativeId: "waiting", harness: .codex, title: "Old Waiting",
+            cwd: "/tmp", projectName: "tmp", status: .waitingInput, updatedAt: nowMs - 20 * dayMs
+        )
+
+        XCTAssertTrue(ActivityWindowFilter.oneWeek.matches(recent, nowMs: nowMs))
+        XCTAssertFalse(ActivityWindowFilter.oneWeek.matches(oldIdle, nowMs: nowMs))
+        XCTAssertTrue(ActivityWindowFilter.twoWeeks.matches(oldIdle, nowMs: nowMs))
+        XCTAssertTrue(ActivityWindowFilter.oneDay.matches(oldPinned, nowMs: nowMs))
+        XCTAssertTrue(ActivityWindowFilter.oneDay.matches(oldRunning, nowMs: nowMs))
+        XCTAssertTrue(ActivityWindowFilter.oneDay.matches(oldWaiting, nowMs: nowMs))
+        XCTAssertTrue(ActivityWindowFilter.anyTime.matches(oldIdle, nowMs: nowMs))
+
+        let suite = UserDefaults(suiteName: "ActivityWindow.\(UUID().uuidString)")!
+        let store = AppStore(client: MockSuperHarnessClient(), keychain: InMemoryKeychainStore(), defaults: suite, environment: [:])
+        defer { store.stopEventStream() }
+        XCTAssertEqual(store.activityWindowFilter, .anyTime)
+        store.activityWindowFilter = .twoWeeks
+
+        let reopened = AppStore(client: MockSuperHarnessClient(), keychain: InMemoryKeychainStore(), defaults: suite, environment: [:])
+        defer { reopened.stopEventStream() }
+        XCTAssertEqual(reopened.activityWindowFilter, .twoWeeks)
+    }
 }

@@ -373,6 +373,26 @@ public struct SessionListView: View {
                         }
                     }
                     Section("Visibility") {
+                        Menu {
+                            ForEach(ActivityWindowFilter.allCases) { window in
+                                Button {
+                                    store.activityWindowFilter = window
+                                } label: {
+                                    if store.activityWindowFilter == window {
+                                        Label(window.label, systemImage: "checkmark")
+                                    } else {
+                                        Text(window.label)
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label(
+                                store.activityWindowFilter == .anyTime
+                                    ? "Active Within: Any Time"
+                                    : "Active Within: \(store.activityWindowFilter.label)",
+                                systemImage: "clock"
+                            )
+                        }
                         Toggle("Show Archived", isOn: $store.showArchived)
                         Toggle("Show Hidden", isOn: $store.showHidden)
                     }
@@ -384,8 +404,16 @@ public struct SessionListView: View {
                         }
                     }
                 } label: {
-                    Image(systemName: "line.3.horizontal.decrease.circle")
-                        .foregroundStyle(SHColor.inkSecondary)
+                    Image(
+                        systemName: store.activityWindowFilter == .anyTime
+                            ? "line.3.horizontal.decrease.circle"
+                            : "line.3.horizontal.decrease.circle.fill"
+                    )
+                    .foregroundStyle(
+                        store.activityWindowFilter == .anyTime
+                            ? SHColor.inkSecondary
+                            : SHColor.inkPrimary
+                    )
                 }
                 .accessibilityLabel("Grouping and Filters")
 

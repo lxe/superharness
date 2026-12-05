@@ -608,9 +608,28 @@ export const CoalescedBlockView: React.FC<Props> = React.memo(
     const src = block.dataUrl || mediaUrlForPath(block.path);
     if (imageBroken) {
       return (
-        <div className="my-1.5 inline-flex items-center gap-2 rounded-xl border border-line-hairline bg-surface-subtle/60 px-3 py-2 text-caption text-ink-faint">
-          <ImageOff className="w-3.5 h-3.5 shrink-0" />
-          <span className="truncate max-w-[260px]">{block.name || 'Image unavailable'}</span>
+        <div
+          title={block.path || block.name || 'Image unavailable'}
+          className="my-1.5 flex items-center gap-3 w-full max-w-[420px] rounded-[var(--radius-lg)] border border-dashed border-line-subtle bg-surface-subtle px-3.5 py-2.5"
+        >
+          <span className="w-9 h-9 rounded-[var(--radius-md)] bg-surface-code shadow-[inset_0_0_0_1px_var(--sh-line-hairline)] flex items-center justify-center text-ink-muted shrink-0">
+            <ImageOff className="w-4 h-4" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="text-caption font-medium text-ink-secondary truncate">
+              {block.name || 'Image unavailable'}
+            </div>
+            <div className="text-micro text-ink-faint">
+              {block.name ? 'Image unavailable' : 'Could not be loaded'}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setImageBroken(false)}
+            className="inline-flex items-center gap-1 h-7 px-2.5 rounded-[var(--radius-sm)] border border-line-hairline text-micro font-medium text-ink-muted hover:text-ink-primary hover:bg-surface-raised hover:border-line-subtle transition-colors cursor-pointer shrink-0"
+          >
+            <span className="sh-cap-center">Retry</span>
+          </button>
         </div>
       );
     }
@@ -1044,12 +1063,12 @@ export const UserMessageView: React.FC<UserMessageViewProps> = React.memo(
               return (
                 <div
                   key={thumbKey}
-                  title={img.name ? `${img.name} (file moved or removed)` : 'Image unavailable'}
-                  className="w-[72px] h-[72px] rounded-xl border border-line-hairline bg-surface-subtle/60 flex flex-col items-center justify-center gap-1 px-1.5 text-ink-faint shrink-0"
+                  title={img.name ? `${img.name} — image unavailable` : 'Image unavailable'}
+                  className="w-[72px] h-[72px] rounded-xl border border-dashed border-line-subtle bg-surface-subtle flex flex-col items-center justify-center gap-1 px-1.5 text-ink-muted shrink-0"
                 >
                   <ImageOff className="w-4 h-4 shrink-0" />
-                  <span className="text-[10px] leading-tight truncate max-w-full">
-                    {img.name || 'Missing'}
+                  <span className="text-[10px] leading-tight text-ink-faint truncate max-w-full">
+                    {img.name || 'Unavailable'}
                   </span>
                 </div>
               );

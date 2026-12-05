@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ChevronLeft, ChevronRight, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, ImageOff, X } from 'lucide-react';
 
 export interface PreviewImageItem {
   src: string;
@@ -27,6 +27,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
   const [index, setIndex] = useState(
     Math.max(0, Math.min(initialIndex, Math.max(0, images.length - 1)))
   );
+  const [brokenSrcs, setBrokenSrcs] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     setIndex(Math.max(0, Math.min(initialIndex, Math.max(0, images.length - 1))));
@@ -105,12 +106,34 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
           </button>
         )}
 
-        <img
-          src={current.src}
-          alt={current.name || 'Preview'}
-          onClick={(e) => e.stopPropagation()}
-          className="max-w-full max-h-[78vh] rounded-xl border border-line-subtle bg-black/50 object-contain shadow-2xl select-none"
-        />
+        {brokenSrcs[current.src] ? (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="flex flex-col items-center justify-center gap-3 text-center max-w-md rounded-[var(--radius-xl)] border border-dashed border-line-subtle bg-surface-subtle/95 px-8 py-9 shadow-2xl"
+          >
+            <span className="w-12 h-12 rounded-[var(--radius-lg)] bg-surface-code shadow-[inset_0_0_0_1px_var(--sh-line-hairline)] flex items-center justify-center text-ink-muted">
+              <ImageOff className="w-5 h-5" />
+            </span>
+            <div className="space-y-1 min-w-0 max-w-full">
+              <div className="text-label font-medium text-ink-secondary truncate">
+                {current.name || 'Image unavailable'}
+              </div>
+              <div className="text-caption text-ink-faint">
+                This image could not be loaded.
+              </div>
+            </div>
+          </div>
+        ) : (
+          <img
+            src={current.src}
+            alt={current.name || 'Preview'}
+            onError={() =>
+              setBrokenSrcs((prev) => (prev[current.src] ? prev : { ...prev, [current.src]: true }))
+            }
+            onClick={(e) => e.stopPropagation()}
+            className="max-w-full max-h-[78vh] rounded-xl border border-line-subtle bg-black/50 object-contain shadow-2xl select-none"
+          />
+        )}
 
         {images.length > 1 && (
           <button
@@ -145,11 +168,20 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
                   : 'border-line-subtle opacity-55 hover:opacity-90'
               }`}
             >
-              <img
-                src={img.src}
-                alt={img.name || `Image ${i + 1}`}
-                className="w-full h-full object-cover"
-              />
+              {brokenSrcs[img.src] ? (
+                <div className="w-full h-full bg-surface-subtle flex items-center justify-center text-ink-faint">
+                  <ImageOff className="w-4 h-4" />
+                </div>
+              ) : (
+                <img
+                  src={img.src}
+                  alt={img.name || `Image ${i + 1}`}
+                  onError={() =>
+                    setBrokenSrcs((prev) => (prev[img.src] ? prev : { ...prev, [img.src]: true }))
+                  }
+                  className="w-full h-full object-cover"
+                />
+              )}
             </button>
           ))}
         </div>
