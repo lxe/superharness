@@ -405,18 +405,40 @@ export class HarnessDispatcher {
       const [item] = this.held.splice(index, 1);
       this.onHeldChanged?.(sessionId);
       if (action === 'remove') return { ok: true };
+      const driver = this.registry.getDriver(session.harnessGroup);
+      if (!driver) {
+        this.held.splice(Math.min(index, this.held.length), 0, item);
+        this.ensureHoldTimer();
+        this.onHeldChanged?.(sessionId);
+        return { ok: false, error: `No driver registered for ${session.harnessGroup}` };
+      }
       try {
-        const result = await this.sendToSession(sessionId, item.prompt, item.attachments, { force: true });
-        if (result.ok) return result;
-        this.held.push(item);
+        const result = await driver.sendMessage(
+          session,
+          item.prompt,
+          item.attachments,
+          this.createContext(),
+          { force: true }
+        );
+        if (result.ok && !result.queued) {
+          this.onHeldDispatched?.(sessionId);
+          this.triggerRefresh();
+          return result;
+        }
+        // Harness still cannot accept a mid-turn send (e.g. holdUntilIdle): restore at its
+        // original queue position instead of silently appending to the bottom of the queue.
+        this.held.splice(Math.min(index, this.held.length), 0, item);
         this.ensureHoldTimer();
         this.onHeldChanged?.(sessionId);
-        return result;
+        return {
+          ok: false,
+          error: result.error || 'Wait for the current turn to finish before sending.',
+        };
       } catch (err) {
-        this.held.push(item);
+        this.held.splice(Math.min(index, this.held.length), 0, item);
         this.ensureHoldTimer();
         this.onHeldChanged?.(sessionId);
-        return { ok: false, error: String(err) };
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
     }
 

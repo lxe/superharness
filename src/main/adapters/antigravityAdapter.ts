@@ -1800,7 +1800,7 @@ export async function loadAntigravityTranscript(
  * integration (discovery, brain transcripts, ACP persistent pool, remote-control).
  */
 export function createAntigravityDriver(): HarnessDriver {
-  const acpPool = new AgyAcpPool();
+  const acpPool = new AgyAcpPool(isAntigravityTranscriptTerminal);
   const lsClient = new AntigravityLsClient();
   const remote = new RemoteAntigravityMirror();
   let activitySink: ((sessionId: string) => void) | null = null;

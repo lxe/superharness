@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { isAntigravityTranscriptTerminal } from '../src/main/adapters/antigravityAdapter';
+import { isAntigravityTranscriptCompletedSince } from '../src/main/services/agyAcpClient';
 
 describe('isAntigravityTranscriptTerminal', () => {
   it('returns true for a completed text-only PLANNER_RESPONSE older than 4s (clears stuck CASCADE_RUN_STATUS_RUNNING)', () => {
@@ -219,6 +220,41 @@ describe('an Antigravity turn that stopped at an error', () => {
     } finally {
       process.env.HOME = previousHome;
       fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('isAntigravityTranscriptCompletedSince (ACP hung-prompt recovery)', () => {
+  it('reaps only after transcript mtime advances past pre-turn mtime, writes terminal DONE, and stays quiet', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-agy-acp-reap-'));
+    const tr = path.join(dir, 'transcript.jsonl');
+    const t0 = Date.now() - 30_000;
+    const writeStep = (obj: Record<string, unknown>, mtimeMs: number) => {
+      fs.writeFileSync(tr, JSON.stringify(obj) + '\n');
+      const d = new Date(mtimeMs);
+      fs.utimesSync(tr, d, d);
+    };
+
+    try {
+      // Pre-turn DONE step at t0: MUST NOT trigger reaping when previousMtimeMs === t0
+      writeStep({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [] }, t0);
+      expect(isAntigravityTranscriptCompletedSince(tr, t0, 4_000, Date.now(), isAntigravityTranscriptTerminal)).toBe(false);
+
+      // New turn actively running tool calls after t0: MUST NOT reap
+      const t1 = t0 + 5_000;
+      writeStep(
+        { step_index: 2, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command' }] },
+        t1
+      );
+      expect(isAntigravityTranscriptCompletedSince(tr, t0, 4_000, t1 + 20_000, isAntigravityTranscriptTerminal)).toBe(false);
+
+      // New turn finishes with terminal DONE at t2: too fresh at +1s, reaps cleanly at +5s
+      const t2 = t0 + 10_000;
+      writeStep({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [] }, t2);
+      expect(isAntigravityTranscriptCompletedSince(tr, t0, 4_000, t2 + 1_000, isAntigravityTranscriptTerminal)).toBe(false);
+      expect(isAntigravityTranscriptCompletedSince(tr, t0, 4_000, t2 + 5_000, isAntigravityTranscriptTerminal)).toBe(true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

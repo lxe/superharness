@@ -447,7 +447,7 @@ export class HarnessRegistry {
     result: SessionTranscriptResult
   ): SessionTranscriptResult {
     if (session.id.startsWith('master:')) return result;
-    if (result.liveActivity?.isWorking) return result;
+    if (session.status === 'running' || result.liveActivity?.isWorking) return result;
     if (result.messages.length === 0) return result;
     const latestTs = Math.max(
       session.updatedAt || 0,

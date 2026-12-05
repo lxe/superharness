@@ -27,6 +27,27 @@ describe('a steer never stops a running turn', () => {
     expect(driver.sendMessage).toHaveBeenCalledTimes(1);
   });
 
+  it('manageQueuedMessage send restores original queue order and returns an error instead of silently re-queuing at the bottom when harness still holds', async () => {
+    const state = { s: session('running') };
+    const driver = {
+      sendMessage: vi.fn(async () => ({
+        ok: false,
+        holdUntilIdle: true,
+        error: 'mid-turn cannot accept yet',
+      })),
+    };
+    const d = new HarnessDispatcher({ getSession: () => state.s, getDriver: () => driver } as never, {} as never, () => {}, () => {});
+    const q1 = await d.sendToSession('muse:a', 'first held', undefined, { force: true });
+    const q2 = await d.sendToSession('muse:a', 'second held', undefined, { force: true });
+    expect(d.getHeldMessages('muse:a').map((m) => m.id)).toEqual([q1.runId, q2.runId]);
+
+    const res = await d.manageQueuedMessage('muse:a', q1.runId!, 'send');
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('mid-turn');
+    // Original queue order preserved (q1 stays FIRST, not appended after q2!)
+    expect(d.getHeldMessages('muse:a').map((m) => m.id)).toEqual([q1.runId, q2.runId]);
+  });
+
   it('holds a message the harness cannot take mid-turn and sends it once the turn ends', async () => {
     const state = { s: session('running') };
     const calls: Array<{ force?: boolean }> = [];

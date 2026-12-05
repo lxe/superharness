@@ -53,7 +53,7 @@ const BINARY_CONFIRM_OPENER =
 const OPEN_WH_OPENER = /^(?:(?:so|now|okay|ok|alright|well|then|next)[,:]?\s+)?(?:what|which|who|where|when|why|how)\b/i;
 
 const EXPLICIT_CHOICE_PROMPT =
-  /\b(?:which (?:one|option|approach|path|direction|variant|way|fix|version|model|setup|strategy)?|prefer|pick|choose|go with|option\s*[a-d1-4]|like best|would you rather|either\b)/i;
+  /\b(?:which\s+(?:one|option|approach|path|direction|variant|way|fix|version|model|setup|strategy)\b|which\b|prefer\b|pick\b|choose\b|go with\b|option\s*[a-d1-4]\b|like best\b|would you rather\b|either\b)/i;
 
 /** Formats prose for human-readable question display: strips code fences/citations but preserves inline code text cleanly. */
 function formatProseForDisplay(raw: string): string {

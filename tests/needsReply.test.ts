@@ -368,6 +368,16 @@ describe('extractSyntheticPlainTextQuestion', () => {
       ])
     ).toBeNull();
 
+    // Word "optionally" must NOT false-match "option a" and scrape unrelated preceding bullets while dropping an inline "or ..." choice
+    const optionallyPrompt = [
+      '**Biggest Next Opportunity Still on the Table**',
+      '- **DFlash2 candidate_selector Markov walk** (quantized to INT4/INT8)',
+      '- **DFlash2 CUDA graph capture** (~85 host launches/step -> 1 graph replay)',
+      '',
+      'Want me to wire up the DFlash2 `candidate_selector` (loading optionally from `~/ai/qwen4/Qwen4-35B-A3B-Dflash2` in INT4/INT8) next, or commit and release these gains as `v0.1.1` first?',
+    ].join('\n');
+    expect(extractSyntheticPlainTextQuestion([msg('assistant', optionallyPrompt)])).toBeNull();
+
     // Open-ended WH questions stay badge/push-only without a card
     expect(extractSyntheticPlainTextQuestion([msg('assistant', 'What hostname should I use for your March box?')])).toBeNull();
     expect(extractSyntheticPlainTextQuestion([msg('assistant', 'What 5-digit ZIP code should I enter?')])).toBeNull();

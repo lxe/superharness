@@ -8,24 +8,18 @@ import { whichBinary } from '../utils/system';
 type AppDataDirName = 'antigravity' | 'antigravity-cli';
 
 const EXTERNAL_TURN_FRESHNESS_MS = 35_000;
+const ACP_WATCHDOG_INTERVAL_MS = 5_000;
+const ACP_POST_DONE_QUIET_MS = 12_000;
+const ACP_SEND_REAP_QUIET_MS = 4_000;
 
-/**
- * Inspects the tail of an Antigravity `transcript.jsonl` file to determine whether
- * an external Antigravity Desktop/CLI process is actively executing a turn right now.
- * Prevents `agy acp` from starting an overlapping parallel turn that would fork
- * conversation state on disk.
- */
-export function isExternalAntigravityTurnActive(
-  transcriptPath: string,
-  nowMs: number = Date.now()
-): boolean {
+function inspectLastTranscriptStep(
+  transcriptPath: string
+): { mtimeMs: number; stepType: string; status: string; toolCallCount: number } | null {
   try {
-    if (!fs.existsSync(transcriptPath)) return false;
+    if (!fs.existsSync(transcriptPath)) return null;
     const st = fs.statSync(transcriptPath);
-    if (nowMs - st.mtimeMs >= EXTERNAL_TURN_FRESHNESS_MS) return false;
-
     const readBytes = Math.min(st.size, 65_536);
-    if (readBytes <= 0) return false;
+    if (readBytes <= 0) return null;
 
     const fd = fs.openSync(transcriptPath, 'r');
     let tailText = '';
@@ -50,21 +44,84 @@ export function isExternalAntigravityTurnActive(
       const stepType = typeof obj.type === 'string' ? obj.type : '';
       const status = typeof obj.status === 'string' ? obj.status : '';
       if (!stepType && !status) continue;
-
-      if (status === 'RUNNING') return true;
-      if (stepType === 'GENERIC' || stepType === 'SYSTEM_MESSAGE' || stepType === 'USER_INPUT') {
-        return true;
-      }
-      if (stepType === 'PLANNER_RESPONSE') {
-        return Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0;
-      }
-      // Any other completed terminal step (e.g. final text-only PLANNER_RESPONSE or DONE)
-      return false;
+      const toolCallCount = Array.isArray(obj.tool_calls) ? obj.tool_calls.length : 0;
+      return { mtimeMs: st.mtimeMs, stepType, status, toolCallCount };
     }
-    return false;
+    return null;
   } catch {
+    return null;
+  }
+}
+
+/**
+ * Inspects the tail of an Antigravity `transcript.jsonl` file to determine whether
+ * an external Antigravity Desktop/CLI process is actively executing a turn right now.
+ * Prevents `agy acp` from starting an overlapping parallel turn that would fork
+ * conversation state on disk.
+ */
+export function isExternalAntigravityTurnActive(
+  transcriptPath: string,
+  nowMs: number = Date.now()
+): boolean {
+  const last = inspectLastTranscriptStep(transcriptPath);
+  if (!last) return false;
+  if (nowMs - last.mtimeMs >= EXTERNAL_TURN_FRESHNESS_MS) return false;
+  if (last.status === 'RUNNING') return true;
+  if (
+    last.stepType === 'GENERIC' ||
+    last.stepType === 'SYSTEM_MESSAGE' ||
+    last.stepType === 'USER_INPUT'
+  ) {
+    return true;
+  }
+  if (last.stepType === 'PLANNER_RESPONSE') {
+    return last.toolCallCount > 0;
+  }
+  // Any other completed terminal step (e.g. final text-only PLANNER_RESPONSE or DONE)
+  return false;
+}
+
+/**
+ * Returns true when an Antigravity `transcript.jsonl` file has already written a
+ * terminal completed step (e.g. final text-only `PLANNER_RESPONSE` with `status: 'DONE'`)
+ * since `sinceMs` and has been quiet for at least `quietMs`. Used to recover from
+ * `agy acp` occasionally dropping the final JSON-RPC response for `session/prompt`
+ * after the turn finishes on disk.
+ */
+export type AntigravityTerminalCheck = (
+  transcriptPath: string,
+  mtimeMs: number,
+  nowMs: number
+) => boolean;
+
+export function isAntigravityTranscriptCompletedSince(
+  transcriptPath: string,
+  previousMtimeMs: number,
+  quietMs: number = ACP_POST_DONE_QUIET_MS,
+  nowMs: number = Date.now(),
+  isTerminalCheck?: AntigravityTerminalCheck
+): boolean {
+  const last = inspectLastTranscriptStep(transcriptPath);
+  if (!last) return false;
+  // File must have strictly advanced beyond its pre-turn mtime so a slow-starting
+  // new prompt can never mistake the prior turn's terminal DONE step for its own.
+  if (last.mtimeMs <= previousMtimeMs) return false;
+  if (nowMs - last.mtimeMs < quietMs) return false;
+  if (isTerminalCheck) {
+    return isTerminalCheck(transcriptPath, last.mtimeMs, nowMs);
+  }
+  if (last.status === 'RUNNING') return false;
+  if (
+    last.stepType === 'GENERIC' ||
+    last.stepType === 'SYSTEM_MESSAGE' ||
+    last.stepType === 'USER_INPUT'
+  ) {
     return false;
   }
+  if (last.stepType === 'PLANNER_RESPONSE') {
+    return last.toolCallCount === 0 && (last.status === 'DONE' || last.status === 'COMPLETED' || !last.status);
+  }
+  return last.status === 'DONE' || last.status === 'CANCELLED' || last.status === 'ERROR';
 }
 
 interface PendingRpc {
@@ -76,7 +133,12 @@ interface ActivePromptRun {
   shSessionId: string;
   nativeSessionId: string;
   runId: string;
+  startedAt: number;
+  initialMtimeMs: number;
+  lastUpdateAt: number;
+  rpcId?: number;
   onEvent: (ev: StreamEvent) => void;
+  onComplete: () => void;
   promptPromise?: Promise<unknown>;
 }
 
@@ -103,10 +165,85 @@ class AcpConnection {
   private lastAppliedModel = new Map<string, string>();
   private lastTranscriptMtime = new Map<string, number>();
   private activeRuns = new Map<string, ActivePromptRun>(); // nativeSessionId -> run
+  private watchdogTimer: NodeJS.Timeout | null = null;
   private stdoutBuf = '';
   private stderrTail = '';
 
-  constructor(private readonly appDataDir: AppDataDirName) {}
+  constructor(
+    private readonly appDataDir: AppDataDirName,
+    private readonly isTerminalCheck?: AntigravityTerminalCheck
+  ) {}
+
+  private ensureWatchdog(): void {
+    if (this.watchdogTimer || this.activeRuns.size === 0) return;
+    this.watchdogTimer = setInterval(() => {
+      for (const nativeSid of Array.from(this.activeRuns.keys())) {
+        this.reapRunIfCompletedOnDisk(nativeSid, ACP_POST_DONE_QUIET_MS);
+      }
+      if (this.activeRuns.size === 0) this.stopWatchdog();
+    }, ACP_WATCHDOG_INTERVAL_MS);
+    this.watchdogTimer.unref?.();
+  }
+
+  private stopWatchdog(): void {
+    if (!this.watchdogTimer) return;
+    clearInterval(this.watchdogTimer);
+    this.watchdogTimer = null;
+  }
+
+  /**
+   * Self-heals when `agy acp` writes a terminal DONE step to `transcript.jsonl`
+   * but drops/leaks the JSON-RPC response for `session/prompt`, leaving the session
+   * wedged in `activeRuns` (`Working` forever and holding every subsequent message).
+   */
+  private reapRunIfCompletedOnDisk(
+    nativeSessionId: string,
+    quietMs: number,
+    nowMs: number = Date.now()
+  ): boolean {
+    const run = this.activeRuns.get(nativeSessionId);
+    if (!run) return false;
+    if (nowMs - run.lastUpdateAt < quietMs) return false;
+    const transcriptPath = this.getTranscriptPath(nativeSessionId);
+    if (
+      !isAntigravityTranscriptCompletedSince(
+        transcriptPath,
+        run.initialMtimeMs,
+        quietMs,
+        nowMs,
+        this.isTerminalCheck
+      )
+    ) {
+      return false;
+    }
+
+    console.warn(
+      `[agyAcp] reaping stale completed run session=${run.shSessionId} runId=${run.runId} (transcript DONE on disk, quiet ${Math.round((nowMs - run.lastUpdateAt) / 1000)}s)`
+    );
+    this.activeRuns.delete(nativeSessionId);
+    if (run.rpcId !== undefined) this.pending.delete(run.rpcId);
+    this.resumedSessions.delete(nativeSessionId);
+    this.lastTranscriptMtime.set(nativeSessionId, this.getTranscriptMtime(nativeSessionId));
+
+    try {
+      this.sendJson({
+        method: 'session/cancel',
+        params: { sessionId: nativeSessionId },
+      });
+    } catch {
+      // ignore if child already gone
+    }
+
+    // Recycle the wedged `agy acp` process when no other sessions are mid-turn on it so
+    // the next prompt starts on a clean connection instead of hitting stale server state.
+    if (this.activeRuns.size === 0) {
+      this.close();
+    }
+
+    run.onEvent({ sessionId: run.shSessionId, runId: run.runId, kind: 'done' });
+    run.onComplete();
+    return true;
+  }
 
   private getTranscriptPath(nativeSessionId: string): string {
     return path.join(
@@ -181,8 +318,10 @@ class AcpConnection {
         for (const run of this.activeRuns.values()) {
           run.onEvent({ sessionId: run.shSessionId, runId: run.runId, kind: 'error', error: err.message });
           run.onEvent({ sessionId: run.shSessionId, runId: run.runId, kind: 'done' });
+          run.onComplete();
         }
         this.activeRuns.clear();
+        this.stopWatchdog();
       });
 
       await this.request('initialize', {
@@ -206,9 +345,12 @@ class AcpConnection {
     this.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...obj })}\n`);
   }
 
-  private request(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
-    return new Promise((resolve, reject) => {
-      const id = this.nextId++;
+  private requestWithId(
+    method: string,
+    params: Record<string, unknown>
+  ): { id: number; promise: Promise<Record<string, unknown>> } {
+    const id = this.nextId++;
+    const promise = new Promise<Record<string, unknown>>((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
       try {
         this.sendJson({ id, method, params });
@@ -217,6 +359,11 @@ class AcpConnection {
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
+    return { id, promise };
+  }
+
+  private request(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.requestWithId(method, params).promise;
   }
 
   private handleLine(line: string): void {
@@ -269,6 +416,7 @@ class AcpConnection {
       const nativeSid = String(params.sessionId || '');
       const run = this.activeRuns.get(nativeSid);
       if (!run) return;
+      run.lastUpdateAt = Date.now();
       const update = (params.update ?? {}) as Record<string, unknown>;
       const kind = String(update.sessionUpdate || '');
 
@@ -344,7 +492,11 @@ class AcpConnection {
   ): Promise<void> {
     // A running turn is never cancelled to make room for a message (a steer never stops a
     // turn): the caller holds the message and sends it when the turn ends.
+    // First, self-heal if a prior `session/prompt` already completed on disk without an RPC reply.
     void force;
+    if (this.activeRuns.has(nativeSessionId)) {
+      this.reapRunIfCompletedOnDisk(nativeSessionId, ACP_SEND_REAP_QUIET_MS);
+    }
     if (this.activeRuns.has(nativeSessionId)) {
       throw new AgentTurnActiveError(
         'This Antigravity conversation is mid-turn in Superharness; the message is held until it ends.'
@@ -432,20 +584,28 @@ class AcpConnection {
       promptBlocks.push({ type: 'text', text: 'Inspect the attached image(s).' });
     }
 
+    const now = Date.now();
     const activeRun: ActivePromptRun = {
       shSessionId,
       nativeSessionId,
       runId,
+      startedAt: now,
+      initialMtimeMs: this.getTranscriptMtime(nativeSessionId),
+      lastUpdateAt: now,
       onEvent,
+      onComplete,
     };
     this.activeRuns.set(nativeSessionId, activeRun);
+    this.ensureWatchdog();
     onEvent({ sessionId: shSessionId, runId, kind: 'start' });
 
     // Run turn asynchronously so IPC `sendMessage` returns immediately while updates stream live
-    const promptPromise = this.request('session/prompt', {
+    const rpc = this.requestWithId('session/prompt', {
       sessionId: nativeSessionId,
       prompt: promptBlocks,
-    })
+    });
+    activeRun.rpcId = rpc.id;
+    const promptPromise = rpc.promise
       .catch((err) => {
         if (this.activeRuns.get(nativeSessionId)?.runId !== runId) return;
         // Drop cached resume flag in case session needs fresh resume next time
@@ -461,6 +621,7 @@ class AcpConnection {
         this.lastTranscriptMtime.set(nativeSessionId, this.getTranscriptMtime(nativeSessionId));
         if (this.activeRuns.get(nativeSessionId)?.runId === runId) {
           this.activeRuns.delete(nativeSessionId);
+          if (this.activeRuns.size === 0) this.stopWatchdog();
           onEvent({ sessionId: shSessionId, runId, kind: 'done' });
           onComplete();
         }
@@ -472,12 +633,15 @@ class AcpConnection {
     const run = this.activeRuns.get(nativeSessionId);
     if (!run) return false;
     this.activeRuns.delete(nativeSessionId);
+    if (run.rpcId !== undefined) this.pending.delete(run.rpcId);
+    if (this.activeRuns.size === 0) this.stopWatchdog();
     try {
       this.sendJson({
         method: 'session/cancel',
         params: { sessionId: nativeSessionId },
       });
       run.onEvent({ sessionId: run.shSessionId, runId: run.runId, kind: 'done' });
+      run.onComplete();
       if (run.promptPromise) {
         await Promise.race([
           run.promptPromise.catch(() => {}),
@@ -491,6 +655,7 @@ class AcpConnection {
   }
 
   close(): void {
+    this.stopWatchdog();
     const oldProc = this.proc;
     this.proc = null;
     this.initialized = false;
@@ -498,6 +663,7 @@ class AcpConnection {
     this.resumedSessions.clear();
     this.lastAppliedModel.clear();
     this.activeRuns.clear();
+    this.pending.clear();
     if (oldProc) {
       try {
         oldProc.stdout?.removeAllListeners();
@@ -514,10 +680,12 @@ class AcpConnection {
 export class AgyAcpPool {
   private connections = new Map<AppDataDirName, AcpConnection>();
 
+  constructor(private readonly isTerminalCheck?: AntigravityTerminalCheck) {}
+
   private getConn(dir: AppDataDirName): AcpConnection {
     let conn = this.connections.get(dir);
     if (!conn) {
-      conn = new AcpConnection(dir);
+      conn = new AcpConnection(dir, this.isTerminalCheck);
       this.connections.set(dir, conn);
     }
     return conn;
