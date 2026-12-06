@@ -25,6 +25,7 @@ function resolveDaemonScriptPath(): string | null {
   const candidates = [
     path.join(__dirname, 'agyAcpDaemon.js'),
     path.resolve(__dirname, '../../../dist/main/main/services/agyAcpDaemon.js'),
+    path.join(__dirname, 'agyAcpDaemon.ts'),
   ];
   for (const c of candidates) {
     try {
@@ -413,6 +414,7 @@ class AcpConnection {
     const runnerBin = nodeBin || process.execPath;
     const usingElectron = !nodeBin;
     const daemonArgs = [
+      ...(daemonScript.endsWith('.ts') ? ['--experimental-strip-types'] : []),
       daemonScript,
       '--socket',
       this.socketPath,

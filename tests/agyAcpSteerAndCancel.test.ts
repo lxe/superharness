@@ -350,6 +350,8 @@ rl.on('line', (line) => {
     cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
     const scriptPath = path.join(dir, 'mock-acp-persist.mjs');
     const logPath = path.join(dir, 'events.jsonl');
+    const permApprovedPath = path.join(dir, 'perm-approved.txt');
+    const releaseFinishPath = path.join(dir, 'release-finish.txt');
     const doneFlagPath = path.join(dir, 'turn-finished.txt');
     const sockPath = path.join(dir, 'agy-acp.sock');
 
@@ -359,6 +361,8 @@ rl.on('line', (line) => {
 import fs from 'node:fs';
 import readline from 'node:readline';
 const LOG = ${JSON.stringify(logPath)};
+const PERM = ${JSON.stringify(permApprovedPath)};
+const RELEASE = ${JSON.stringify(releaseFinishPath)};
 const DONE = ${JSON.stringify(doneFlagPath)};
 const log = (obj) => fs.appendFileSync(LOG, JSON.stringify(obj) + '\\n');
 const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
@@ -385,13 +389,16 @@ rl.on('line', (line) => {
         method: 'session/request_permission',
         params: { sessionId: msg.params.sessionId, options: [{ optionId: 'allow_once', kind: 'allow_once' }] },
       });
-    }, 180);
+    }, 100);
     return;
   }
   if (msg.id === 9001 && msg.result && pendingPrompt) {
     const p = pendingPrompt;
     pendingPrompt = null;
-    setTimeout(() => {
+    fs.writeFileSync(PERM, 'AUTO_APPROVED');
+    const poll = setInterval(() => {
+      if (!fs.existsSync(RELEASE)) return;
+      clearInterval(poll);
       fs.writeFileSync(DONE, 'FINISHED_CLEANLY');
       send({
         method: 'session/update',
@@ -401,7 +408,7 @@ rl.on('line', (line) => {
         },
       });
       send({ id: p.id, result: { stopReason: 'end_turn' } });
-    }, 180);
+    }, 20);
   }
 });
 `
@@ -443,15 +450,20 @@ rl.on('line', (line) => {
     // 2. Simulate Superharness Electron shutting down mid-turn (disconnects socket ONLY)
     pool1.disconnectAll();
 
-    // Wait briefly while ZERO clients are connected (permission request happens around 180ms)
-    await new Promise((r) => setTimeout(r, 220));
+    // Wait until the daemon auto-approves the mid-turn permission request with ZERO UI clients connected
+    const permDeadline = Date.now() + 4_000;
+    while (Date.now() < permDeadline && !fs.existsSync(permApprovedPath)) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(fs.existsSync(permApprovedPath)).toBe(true);
 
     // 3. Simulate restarted Superharness reconnecting passively to the surviving daemon
     await pool2.syncFromRunningDaemons();
     expect(pool2.hasActiveRun('sess-persist')).toBe(true);
 
-    // 4. Wait for the inherited turn to finish and notify pool2
-    const deadline = Date.now() + 2_000;
+    // 4. Release the turn to finish and notify pool2
+    fs.writeFileSync(releaseFinishPath, 'GO');
+    const deadline = Date.now() + 4_000;
     while (Date.now() < deadline && (pool2.hasActiveRun('sess-persist') || !fs.existsSync(doneFlagPath))) {
       await new Promise((r) => setTimeout(r, 30));
     }

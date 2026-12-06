@@ -96,8 +96,11 @@ export class AgyAcpDaemonHost {
   private activePrompts = new Map<string, ActiveSessionPrompt>();
   private resumedSessions = new Set<string>();
   private shuttingDown = false;
+  private readonly cfg: AgyAcpDaemonConfig;
 
-  constructor(private readonly cfg: AgyAcpDaemonConfig) {}
+  constructor(cfg: AgyAcpDaemonConfig) {
+    this.cfg = cfg;
+  }
 
   async start(): Promise<void> {
     const dir = path.dirname(this.cfg.socketPath);
@@ -574,7 +577,12 @@ function parseCliArgs(argv: string[]): AgyAcpDaemonConfig {
   return { socketPath, appDataDir, bin: resolvedBin, args: resolvedArgs };
 }
 
-if (require.main === module) {
+const isDirectMain =
+  typeof require !== 'undefined' && typeof module !== 'undefined'
+    ? require.main === module
+    : Boolean(process.argv[1] && /^agyAcpDaemon\.(?:ts|js|mjs|cjs)$/.test(path.basename(process.argv[1])));
+
+if (isDirectMain) {
   process.on('SIGHUP', () => {});
   process.on('SIGPIPE', () => {});
   const cfg = parseCliArgs(process.argv.slice(2));
