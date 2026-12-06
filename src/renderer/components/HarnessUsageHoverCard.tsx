@@ -233,11 +233,11 @@ const SpendTrendSection: React.FC<SpendChartProps> = ({
 
   return (
     <div className="rounded-xl bg-black/[0.16] shadow-[inset_0_1px_1px_rgba(0,0,0,0.22)] px-3.5 py-3 space-y-2.5">
-      <div className="flex items-baseline justify-between gap-2">
-        <span className="text-caption font-medium text-ink-secondary">
-          API-equivalent value <span className="text-ink-faint font-normal">(est.)</span>
+      <div className="flex items-baseline justify-between gap-2 min-w-0">
+        <span className="text-caption font-medium text-ink-secondary whitespace-nowrap shrink-0">
+          API value <span className="text-ink-faint font-normal">(est.)</span>
         </span>
-        <span className="text-micro tabular-nums text-ink-faint truncate">
+        <span className="text-micro tabular-nums text-ink-faint whitespace-nowrap truncate">
           {active
             ? `${hoverIdx === lastIdx ? 'Today' : active.dayLabel} · ${formatUsd(active.spendUsd)} · ${formatTokens(active.tokens)}`
             : `7d · ${formatTokens(tokens7d)} tokens`}

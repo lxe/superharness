@@ -374,24 +374,30 @@ public struct UsageSheetView: View {
         let activePoint = points.first(where: { $0.date == selectedDayDate })
 
         VStack(alignment: .leading, spacing: SHSpacing.sm) {
-            HStack(alignment: .firstTextBaseline) {
+            HStack(alignment: .firstTextBaseline, spacing: SHSpacing.sm) {
                 HStack(spacing: SHSpacing.xs) {
-                    Text("API-equivalent value")
+                    Text("API value")
                         .font(SHTypography.caption.weight(.medium))
                         .foregroundStyle(SHColor.inkSecondary)
                     Text("(est.)")
                         .font(SHTypography.micro)
                         .foregroundStyle(SHColor.inkFaint)
                 }
-                Spacer()
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: SHSpacing.xs)
                 if let activePoint {
                     Text("\(activePoint.date == lastDate ? "Today" : activePoint.dayLabel) · \(UsageMetrics.formatUsd(activePoint.spendUsd)) · \(UsageMetrics.formatTokens(activePoint.tokens))")
                         .font(SHTypography.micro.monospacedDigit())
                         .foregroundStyle(SHColor.inkSecondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 } else {
                     Text("7d · \(UsageMetrics.formatTokens(tokens7d)) tokens")
                         .font(SHTypography.micro.monospacedDigit())
                         .foregroundStyle(SHColor.inkFaint)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
             }
 
