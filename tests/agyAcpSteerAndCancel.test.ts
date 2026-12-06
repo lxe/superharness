@@ -480,4 +480,94 @@ rl.on('line', (line) => {
       .map((l) => JSON.parse(l) as { method: string });
     expect(rpcLog.filter((m) => m.method === 'initialize')).toHaveLength(1);
   });
+
+  it('forks an Antigravity session via ACP session/fork and reuses the forked session directly', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-mock-acp-fork-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const scriptPath = path.join(dir, 'mock-acp-fork.mjs');
+    const logPath = path.join(dir, 'events.jsonl');
+    const sockPath = path.join(dir, 'agy-acp-fork.sock');
+
+    fs.writeFileSync(
+      scriptPath,
+      `
+import fs from 'node:fs';
+import readline from 'node:readline';
+const LOG = ${JSON.stringify(logPath)};
+const log = (obj) => fs.appendFileSync(LOG, JSON.stringify(obj) + '\\n');
+const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  log({ method: msg.method, params: msg.params });
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } } });
+    return;
+  }
+  if (msg.method === 'session/fork') {
+    send({ id: msg.id, result: { sessionId: 'forked-' + msg.params.sessionId } });
+    return;
+  }
+  if (msg.method === 'session/set_model') {
+    send({ id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === 'session/prompt') {
+    send({
+      method: 'session/update',
+      params: {
+        sessionId: msg.params.sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'FORK_REPLY' } },
+      },
+    });
+    send({ id: msg.id, result: { stopReason: 'end_turn' } });
+  }
+});
+`
+    );
+
+    const pool = new AgyAcpPool({
+      daemonMode: true,
+      socketPath: () => sockPath,
+      spawnCommand: () => ({ bin: process.execPath, args: [scriptPath] }),
+    });
+    cleanups.push(() => pool.shutdownDaemons());
+
+    const forkId = await pool.forkSession('antigravity-app', 'orig-123', '/tmp', 'gemini-4-neon-high');
+    expect(forkId).toBe('forked-orig-123');
+
+    const events: StreamEvent[] = [];
+    let completed = false;
+    await pool.sendPrompt(
+      'antigravity-app',
+      `antigravity:${forkId}`,
+      forkId,
+      '/tmp',
+      'continue on fork',
+      undefined,
+      'run-fork-1',
+      (ev) => events.push(ev),
+      () => {
+        completed = true;
+      },
+      'gemini-4-neon-high'
+    );
+    const deadline = Date.now() + 2_000;
+    while (Date.now() < deadline && !completed) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(completed).toBe(true);
+    expect(events.some((e) => e.kind === 'delta' && e.text === 'FORK_REPLY')).toBe(true);
+
+    const rpcLog = fs
+      .readFileSync(logPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { method: string; params?: Record<string, unknown> });
+    expect(rpcLog.some((m) => m.method === 'session/fork' && m.params?.sessionId === 'orig-123')).toBe(true);
+    expect(rpcLog.some((m) => m.method === 'session/set_model' && m.params?.sessionId === 'forked-orig-123')).toBe(true);
+    // Forked session is already registered as resumed, so sending its first prompt needs no extra session/resume
+    expect(rpcLog.some((m) => m.method === 'session/resume')).toBe(false);
+  });
 });

@@ -335,7 +335,7 @@ export class AgyAcpDaemonHost {
 
       if (pending.method === 'session/resume' && pending.sessionId && !msg.error) {
         this.resumedSessions.add(pending.sessionId);
-      } else if (pending.method === 'session/new' && !msg.error) {
+      } else if ((pending.method === 'session/new' || pending.method === 'session/fork') && !msg.error) {
         const sid = String(((msg.result ?? {}) as Record<string, unknown>).sessionId || '');
         if (sid) this.resumedSessions.add(sid);
       } else if (pending.method === 'session/prompt' && pending.sessionId) {

@@ -941,10 +941,19 @@ function readTranscriptHeaderInfo(
   }
 }
 
+export interface AntigravityForkHint {
+  cwd: string;
+  model?: string;
+  title?: string;
+  preview?: string;
+  createdAt: number;
+}
+
 export interface DetectAntigravityRuntimeOptions {
   activeAcpNativeIds?: Set<string>;
   wasCancelledAfter?: (nativeId: string, mtimeMs: number) => boolean;
   hubAvailable?: boolean;
+  forkedHints?: ReadonlyMap<string, AntigravityForkHint>;
 }
 
 export async function detectAntigravity(
@@ -1018,6 +1027,7 @@ export async function detectAntigravity(
   const discovered: Array<{
     id: string;
     transcriptPath: string;
+    hasTranscript: boolean;
     mtime: number;
     ctime: number;
     originApp: 'antigravity-app' | 'antigravity-cli';
@@ -1041,19 +1051,44 @@ export async function detectAntigravity(
           'logs',
           'transcript.jsonl'
         );
-        if (!fs.existsSync(tr)) continue;
-        try {
-          const st = fs.statSync(tr);
-          seenIds.add(entry.name);
-          discovered.push({
-            id: entry.name,
-            transcriptPath: tr,
-            mtime: st.mtimeMs,
-            ctime: st.birthtimeMs || st.ctimeMs,
-            originApp,
-          });
-        } catch {
-          // ignore
+        if (fs.existsSync(tr)) {
+          try {
+            const st = fs.statSync(tr);
+            seenIds.add(entry.name);
+            discovered.push({
+              id: entry.name,
+              transcriptPath: tr,
+              hasTranscript: true,
+              mtime: st.mtimeMs,
+              ctime: st.birthtimeMs || st.ctimeMs,
+              originApp,
+            });
+          } catch {
+            // ignore
+          }
+          continue;
+        }
+        // Freshly forked conversations (`agy acp` `session/fork`) create `brain/<id>/` and
+        // `conversations/<id>.db` immediately, then write `transcript.jsonl` on the first turn.
+        // Surface them right away so the fork opens immediately with its parent's history.
+        const convDb = path.join(baseDir, 'conversations', `${entry.name}.db`);
+        if (fs.existsSync(convDb)) {
+          try {
+            const st = fs.statSync(convDb);
+            if (st.size > 0) {
+              seenIds.add(entry.name);
+              discovered.push({
+                id: entry.name,
+                transcriptPath: tr,
+                hasTranscript: false,
+                mtime: st.mtimeMs,
+                ctime: st.birthtimeMs || st.ctimeMs,
+                originApp,
+              });
+            }
+          } catch {
+            // ignore
+          }
         }
       }
     } catch {
@@ -1066,7 +1101,10 @@ export async function detectAntigravity(
   const sessions: UnifiedSession[] = [];
   for (const d of discovered.slice(0, maxSessions)) {
     const summary = summaryMap.get(d.id);
-    const header = readTranscriptHeaderInfo(d.transcriptPath, d.mtime);
+    const forkHint = runtimeOpts?.forkedHints?.get(d.id);
+    const header = d.hasTranscript
+      ? readTranscriptHeaderInfo(d.transcriptPath, d.mtime)
+      : { isSubagent: false as const };
     const rawMeta = extractAntigravityRawSummaryMeta(summary?.raw_summary_hex);
     const rawParentId =
       summary?.parent_conversation_id ||
@@ -1081,7 +1119,11 @@ export async function detectAntigravity(
       ? `antigravity:${rawParentId}`
       : undefined;
 
-    const cwd = extractCwdFromWorkspaceUris(summary?.workspace_uris ?? null);
+    const extractedCwd = extractCwdFromWorkspaceUris(summary?.workspace_uris ?? null);
+    const cwd =
+      extractedCwd !== os.homedir()
+        ? extractedCwd
+        : forkHint?.cwd || extractedCwd;
     const subagentFallbackTitle = isSubagent
       ? formatSubagentTypeFallback(summary?.agent_name || rawMeta.agentType)
       : undefined;
@@ -1090,25 +1132,34 @@ export async function detectAntigravity(
         summary?.title ||
           rawMeta.role ||
           header.title ||
+          forkHint?.title ||
           subagentFallbackTitle ||
           summary?.preview,
         90
       ) || `Antigravity ${d.id.slice(0, 8)}`;
     const preview =
-      cleanTextPreview(summary?.preview || header.preview, 140) || 'Antigravity conversation';
+      cleanTextPreview(summary?.preview || header.preview || forkHint?.preview, 140) ||
+      'Antigravity conversation';
     const acpActive = Boolean(runtimeOpts?.activeAcpNativeIds?.has(d.id));
     const cancelledAfter = !acpActive && Boolean(runtimeOpts?.wasCancelledAfter?.(d.id, d.mtime));
     const hasExternalEngine =
       d.originApp === 'antigravity-cli'
         ? externalCliRunning
         : desktopRunning || Boolean(runtimeOpts?.hubAvailable);
-    const tailState = inspectAntigravityTail(d.transcriptPath, d.mtime, Date.now(), {
-      trustUnresolvedTasks: acpActive,
-      suppressUnresolvedTasks: cancelledAfter,
-      taskLogMaxQuietMs: hasExternalEngine
-        ? EXTERNAL_ENGINE_BG_TASK_LOG_MAX_QUIET_MS
-        : DEFAULT_BG_TASK_LOG_MAX_QUIET_MS,
-    });
+    const tailState = d.hasTranscript
+      ? inspectAntigravityTail(d.transcriptPath, d.mtime, Date.now(), {
+          trustUnresolvedTasks: acpActive,
+          suppressUnresolvedTasks: cancelledAfter,
+          taskLogMaxQuietMs: hasExternalEngine
+            ? EXTERNAL_ENGINE_BG_TASK_LOG_MAX_QUIET_MS
+            : DEFAULT_BG_TASK_LOG_MAX_QUIET_MS,
+        })
+      : {
+          isTerminal: true,
+          hasActiveTail: false,
+          awaitingQuestion: false,
+          lastModel: forkHint?.model,
+        };
     const isWaitingInput = tailState.awaitingQuestion;
     const summaryRunning =
       summary?.status === 'CASCADE_RUN_STATUS_RUNNING' &&
@@ -1116,11 +1167,13 @@ export async function detectAntigravity(
     const isRunning =
       !cancelledAfter &&
       !isWaitingInput &&
-      !tailState.isTerminal &&
-      (acpActive ||
-        summaryRunning ||
-        tailState.hasActiveTail ||
-        (summary?.status !== 'CASCADE_RUN_STATUS_IDLE' && Date.now() - d.mtime < 20_000));
+      (d.hasTranscript
+        ? !tailState.isTerminal &&
+          (acpActive ||
+            summaryRunning ||
+            tailState.hasActiveTail ||
+            (summary?.status !== 'CASCADE_RUN_STATUS_IDLE' && Date.now() - d.mtime < 20_000))
+        : acpActive || summaryRunning);
     const isLive = Boolean(isRunning || isWaitingInput) || Date.now() - d.mtime < 10 * 60 * 1000;
 
     const hasWorkspaceProject = cwd !== os.homedir();
@@ -2115,6 +2168,7 @@ export function createAntigravityDriver(): HarnessDriver {
   let activitySink: ((sessionId: string) => void) | null = null;
   let lastDesktopRunning = false;
   let lastExternalCliRunning = false;
+  const forkedHints = new Map<string, AntigravityForkHint>();
 
   const ensureLsSubscription = (nativeId: string): void => {
     lsClient.subscribeAgentState(nativeId, () => {
@@ -2162,6 +2216,7 @@ export function createAntigravityDriver(): HarnessDriver {
           activeAcpNativeIds: acpPool.getActiveRunIds(),
           wasCancelledAfter: (nativeId, mtimeMs) => acpPool.wasCancelledAfter(nativeId, mtimeMs),
           hubAvailable,
+          forkedHints,
         }),
         remote.sessions().catch(() => [] as UnifiedSession[]),
       ]);
@@ -2492,6 +2547,45 @@ export function createAntigravityDriver(): HarnessDriver {
         return { ok: true, sessionId: shId };
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+
+    async forkSession(
+      session: UnifiedSession,
+      ctx: DispatchContext
+    ): Promise<{ ok: boolean; sessionId?: string; method?: string; error?: string }> {
+      if (remote.isRemote(session.id) || session.tags?.includes('remote-host')) {
+        return { ok: false, error: 'This Antigravity session runs on another machine; fork it there.' };
+      }
+      const cwd = session.cwd && fs.existsSync(session.cwd) ? session.cwd : os.homedir();
+      const originApp =
+        session.originApp === 'antigravity-cli' ? 'antigravity-cli' : 'antigravity-app';
+      try {
+        const forkNativeId = await acpPool.forkSession(
+          originApp,
+          session.nativeId,
+          cwd,
+          session.model
+        );
+        forkedHints.set(forkNativeId, {
+          cwd,
+          model: session.model,
+          title: `${session.title} (fork)`.slice(0, 120),
+          preview: session.preview,
+          createdAt: Date.now(),
+        });
+        ctx.triggerRefresh(0);
+        ctx.triggerRefresh(1200);
+        return {
+          ok: true,
+          sessionId: `antigravity:${forkNativeId}`,
+          method: 'Antigravity ACP session/fork',
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          error: `Antigravity could not fork: ${err instanceof Error ? err.message : String(err)}`,
+        };
       }
     },
 

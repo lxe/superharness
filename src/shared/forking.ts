@@ -1,7 +1,7 @@
 import type { UnifiedSession } from './types';
 
-/** Harnesses with a native fork Superharness can drive (Antigravity has none). */
-const FORKABLE = new Set(['claude', 'codex', 'muse', 'pi', 'opencode', 'grok']);
+/** Harnesses with a native fork Superharness can drive. */
+const FORKABLE = new Set(['claude', 'codex', 'antigravity', 'muse', 'pi', 'opencode', 'grok']);
 /** An ACP session whose agent advertised `session/fork` (set by the ACP driver). */
 const ACP_FORK_TAG = 'acp-fork';
 

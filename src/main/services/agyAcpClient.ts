@@ -821,6 +821,48 @@ class AcpConnection {
     return sid;
   }
 
+  async forkSession(nativeSessionId: string, cwd: string, model?: string): Promise<string> {
+    await this.ensureConnected();
+    const safeCwd = fs.existsSync(cwd) ? cwd : os.homedir();
+    const params = { sessionId: nativeSessionId, cwd: safeCwd, mcpServers: [] };
+    let res: Record<string, unknown>;
+    try {
+      res = await this.request('session/fork', params);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (
+        (/exited|not writable|closed|disconnected/i.test(msg) || this.isAuthRequiredError(msg)) &&
+        this.activeRunCount() === 0
+      ) {
+        this.recycle();
+        await this.ensureConnected();
+        try {
+          res = await this.request('session/fork', params);
+        } catch (retryErr) {
+          const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
+          if (this.isAuthRequiredError(retryMsg) && this.activeRunCount() === 0) {
+            this.recycle();
+          }
+          throw retryErr;
+        }
+      } else {
+        throw err;
+      }
+    }
+    const sid = String(res.sessionId || '');
+    if (!sid) throw new Error('ACP session/fork did not return a sessionId');
+    if (model) {
+      try {
+        await this.request('session/set_model', { sessionId: sid, modelId: model });
+        this.lastAppliedModel.set(sid, model);
+      } catch {
+        // Ignore if the ACP server doesn't expose session/set_model for this model
+      }
+    }
+    this.resumedSessions.add(sid);
+    return sid;
+  }
+
   activeRunCount(): number {
     return this.getActiveRunIds().length;
   }
@@ -1255,6 +1297,16 @@ export class AgyAcpPool {
   ): Promise<string> {
     const dir: AppDataDirName = originApp === 'antigravity-cli' ? 'antigravity-cli' : 'antigravity';
     return this.getConn(dir).createSession(cwd, model);
+  }
+
+  async forkSession(
+    originApp: 'antigravity-app' | 'antigravity-cli',
+    nativeSessionId: string,
+    cwd: string,
+    model?: string
+  ): Promise<string> {
+    const dir: AppDataDirName = originApp === 'antigravity-cli' ? 'antigravity-cli' : 'antigravity';
+    return this.getConn(dir).forkSession(nativeSessionId, cwd, model);
   }
 
   async cancel(nativeSessionId: string): Promise<boolean> {

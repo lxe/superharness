@@ -52,7 +52,10 @@ describe('forked threads', () => {
   it('only harnesses with a native fork, and only local top-level chats, can fork', () => {
     expect(canForkSession(session('claude:x'))).toBe(true);
     expect(canForkSession(session('pi:x'))).toBe(true);
-    expect(canForkSession(session('antigravity:x'))).toBe(false);
+    expect(canForkSession(session('antigravity:x'))).toBe(true);
+    expect(canForkSession({ ...session('antigravity:x'), tags: ['remote-host'] })).toBe(false);
+    expect(canForkSession({ ...session('antigravity:x'), isSubagent: true })).toBe(false);
+    expect(canForkSession(session('master:root'))).toBe(false);
     expect(canForkSession({ ...session('claude:x'), tags: ['remote-host'] })).toBe(false);
     expect(canForkSession({ ...session('claude:x'), isSubagent: true })).toBe(false);
   });
