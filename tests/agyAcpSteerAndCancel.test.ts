@@ -344,4 +344,128 @@ rl.on('line', (line) => {
       .map((l) => JSON.parse(l) as { isFirstSpawn: boolean; method: string });
     expect(rpcLog.filter((m) => m.method === 'initialize')).toHaveLength(2);
   });
+
+  it('keeps an in-flight Antigravity turn alive across Superharness disconnect/reconnect via detached agyAcpDaemon', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-mock-acp-daemon-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const scriptPath = path.join(dir, 'mock-acp-persist.mjs');
+    const logPath = path.join(dir, 'events.jsonl');
+    const doneFlagPath = path.join(dir, 'turn-finished.txt');
+    const sockPath = path.join(dir, 'agy-acp.sock');
+
+    fs.writeFileSync(
+      scriptPath,
+      `
+import fs from 'node:fs';
+import readline from 'node:readline';
+const LOG = ${JSON.stringify(logPath)};
+const DONE = ${JSON.stringify(doneFlagPath)};
+const log = (obj) => fs.appendFileSync(LOG, JSON.stringify(obj) + '\\n');
+const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
+const rl = readline.createInterface({ input: process.stdin });
+let pendingPrompt = null;
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  log({ method: msg.method || 'response', id: msg.id, result: msg.result ? true : false });
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+    return;
+  }
+  if (msg.method === 'session/resume') {
+    send({ id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === 'session/prompt') {
+    pendingPrompt = { id: msg.id, sid: msg.params.sessionId };
+    // Ask for tool permission mid-turn (must be auto-approved by daemon even with 0 UI clients!)
+    setTimeout(() => {
+      send({
+        id: 9001,
+        method: 'session/request_permission',
+        params: { sessionId: msg.params.sessionId, options: [{ optionId: 'allow_once', kind: 'allow_once' }] },
+      });
+    }, 180);
+    return;
+  }
+  if (msg.id === 9001 && msg.result && pendingPrompt) {
+    const p = pendingPrompt;
+    pendingPrompt = null;
+    setTimeout(() => {
+      fs.writeFileSync(DONE, 'FINISHED_CLEANLY');
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: p.sid,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'SURVIVED_RESTART' } },
+        },
+      });
+      send({ id: p.id, result: { stopReason: 'end_turn' } });
+    }, 180);
+  }
+});
+`
+    );
+
+    const pool1 = new AgyAcpPool({
+      daemonMode: true,
+      socketPath: () => sockPath,
+      spawnCommand: () => ({ bin: process.execPath, args: [scriptPath] }),
+    });
+    const externalNotified: string[] = [];
+    const pool2 = new AgyAcpPool({
+      daemonMode: true,
+      socketPath: () => sockPath,
+      spawnCommand: () => ({ bin: process.execPath, args: [scriptPath] }),
+      onExternalActivity: (sid) => externalNotified.push(sid),
+    });
+    cleanups.push(() => {
+      pool1.disconnectAll();
+      pool2.shutdownDaemons();
+    });
+
+    // 1. Start a turn in pool1
+    await pool1.sendPrompt(
+      'antigravity-app',
+      'antigravity:sess-persist',
+      'sess-persist',
+      '/tmp',
+      'run long task',
+      undefined,
+      'run-p1',
+      () => {},
+      () => {},
+      undefined,
+      true
+    );
+    expect(pool1.hasActiveRun('sess-persist')).toBe(true);
+
+    // 2. Simulate Superharness Electron shutting down mid-turn (disconnects socket ONLY)
+    pool1.disconnectAll();
+
+    // Wait briefly while ZERO clients are connected (permission request happens around 180ms)
+    await new Promise((r) => setTimeout(r, 220));
+
+    // 3. Simulate restarted Superharness reconnecting passively to the surviving daemon
+    await pool2.syncFromRunningDaemons();
+    expect(pool2.hasActiveRun('sess-persist')).toBe(true);
+
+    // 4. Wait for the inherited turn to finish and notify pool2
+    const deadline = Date.now() + 2_000;
+    while (Date.now() < deadline && (pool2.hasActiveRun('sess-persist') || !fs.existsSync(doneFlagPath))) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+
+    expect(fs.readFileSync(doneFlagPath, 'utf8')).toBe('FINISHED_CLEANLY');
+    expect(pool2.hasActiveRun('sess-persist')).toBe(false);
+    expect(externalNotified).toContain('sess-persist');
+
+    // Verify `agy acp` was initialized ONCE and NEVER died across the restart!
+    const rpcLog = fs
+      .readFileSync(logPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { method: string });
+    expect(rpcLog.filter((m) => m.method === 'initialize')).toHaveLength(1);
+  });
 });

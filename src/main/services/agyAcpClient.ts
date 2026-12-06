@@ -1,9 +1,11 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import type { ImageAttachment, StreamEvent } from '../../shared/types';
 import { whichBinary } from '../utils/system';
+import { AGY_ACP_DAEMON_VERSION } from './agyAcpDaemon';
 
 type AppDataDirName = 'antigravity' | 'antigravity-cli';
 
@@ -13,6 +15,52 @@ const ACP_POST_DONE_QUIET_MS = 60_000;
 const ACP_SEND_REAP_QUIET_MS = 4_000;
 const ACP_CANCEL_ACK_MS = 2_500;
 const ACP_ORPHAN_CANCEL_WAIT_MS = 1_200;
+const DAEMON_CONNECT_TIMEOUT_MS = 5_000;
+
+function defaultDaemonSocketPath(appDataDir: AppDataDirName): string {
+  return path.join(os.homedir(), '.config', 'super-harness', 'run', `agy-acp-${appDataDir}.sock`);
+}
+
+function resolveDaemonScriptPath(): string | null {
+  const candidates = [
+    path.join(__dirname, 'agyAcpDaemon.js'),
+    path.resolve(__dirname, '../../../dist/main/main/services/agyAcpDaemon.js'),
+  ];
+  for (const c of candidates) {
+    try {
+      if (fs.existsSync(c)) return c;
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+function connectUnixSocket(socketPath: string, timeoutMs = 1_500): Promise<net.Socket> {
+  return new Promise((resolve, reject) => {
+    const sock = net.createConnection(socketPath);
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      reject(new Error(`Timed out connecting to agyAcpDaemon at ${socketPath}`));
+    }, timeoutMs);
+    sock.once('connect', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(sock);
+    });
+    sock.once('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sock.destroy();
+      reject(err);
+    });
+  });
+}
 
 function inspectLastTranscriptStep(
   transcriptPath: string
@@ -163,10 +211,22 @@ export interface AgyAcpPoolOptions {
   spawnCommand?: (appDataDir: AppDataDirName) => { bin: string; args: string[] };
   /** Override cancel acknowledgement timeout (ms). */
   cancelAckMs?: number;
+  /**
+   * Run `agy acp` inside a detached Unix-socket daemon so restarting Superharness never
+   * kills active Antigravity turns or background tasks. Defaults to `true` in production
+   * (when `spawnCommand` is not provided) and `false` when a custom test `spawnCommand`
+   * is passed unless explicitly set to `true`.
+   */
+  daemonMode?: boolean;
+  /** Custom Unix-socket path generator (primarily for tests). */
+  socketPath?: (appDataDir: AppDataDirName) => string;
+  /** Callback invoked when an inherited daemon session updates or completes after restart. */
+  onExternalActivity?: (nativeSessionId: string) => void;
 }
 
 class AcpConnection {
   private proc: ChildProcess | null = null;
+  private socket: net.Socket | null = null;
   private initialized = false;
   private initPromise: Promise<void> | null = null;
   private nextId = 1;
@@ -176,12 +236,19 @@ class AcpConnection {
   private lastTranscriptMtime = new Map<string, number>();
   private lastCancelledAt = new Map<string, number>();
   private activeRuns = new Map<string, ActivePromptRun>(); // nativeSessionId -> run
+  /** Sessions already mid-turn inside a surviving detached daemon from before Electron restarted. */
+  private inheritedActiveSessions = new Set<string>();
+  private inheritedNotifyAt = new Map<string, number>();
+  private probeInFlight = false;
   private watchdogTimer: NodeJS.Timeout | null = null;
   private stdoutBuf = '';
   private stderrTail = '';
   private readonly isTerminalCheck?: AntigravityTerminalCheck;
   private readonly spawnCommand?: (appDataDir: AppDataDirName) => { bin: string; args: string[] };
   private readonly cancelAckMs: number;
+  private readonly useDaemon: boolean;
+  private readonly socketPath: string;
+  private onExternalActivity?: (nativeSessionId: string) => void;
 
   constructor(
     private readonly appDataDir: AppDataDirName,
@@ -190,6 +257,18 @@ class AcpConnection {
     this.isTerminalCheck = opts?.isTerminalCheck;
     this.spawnCommand = opts?.spawnCommand;
     this.cancelAckMs = opts?.cancelAckMs ?? ACP_CANCEL_ACK_MS;
+    this.useDaemon = opts?.daemonMode ?? !opts?.spawnCommand;
+    this.socketPath = opts?.socketPath ? opts.socketPath(appDataDir) : defaultDaemonSocketPath(appDataDir);
+    this.onExternalActivity = opts?.onExternalActivity;
+  }
+
+  setOnExternalActivity(fn: ((nativeSessionId: string) => void) | undefined): void {
+    this.onExternalActivity = fn;
+  }
+
+  private isTransportAlive(): boolean {
+    if (this.socket) return !this.socket.destroyed && this.socket.writable;
+    return Boolean(this.proc && !this.proc.killed);
   }
 
   private ensureWatchdog(): void {
@@ -254,8 +333,8 @@ class AcpConnection {
 
     // Recycle the wedged `agy acp` process when no other sessions are mid-turn on it so
     // the next prompt starts on a clean connection instead of hitting stale server state.
-    if (this.activeRuns.size === 0) {
-      this.close();
+    if (this.activeRunCount() === 0) {
+      this.recycle();
     }
 
     run.onEvent({ sessionId: run.shSessionId, runId: run.runId, kind: 'done' });
@@ -285,8 +364,177 @@ class AcpConnection {
     }
   }
 
+  private attachDaemonSocket(sock: net.Socket): void {
+    this.socket = sock;
+    this.proc = null;
+    this.initialized = false;
+    this.resumedSessions.clear();
+    this.stdoutBuf = '';
+    this.stderrTail = '';
+
+    sock.on('data', (chunk: Buffer) => {
+      if (this.socket !== sock) return;
+      this.stdoutBuf += chunk.toString('utf8');
+      const lines = this.stdoutBuf.split('\n');
+      this.stdoutBuf = lines.pop() ?? '';
+      for (const line of lines) this.handleLine(line);
+    });
+
+    const handleDisconnect = (reason: string) => {
+      if (this.socket !== sock) return;
+      this.socket = null;
+      this.initialized = false;
+      this.initPromise = null;
+      this.resumedSessions.clear();
+      this.lastAppliedModel.clear();
+      this.inheritedActiveSessions.clear();
+      const err = new Error(reason);
+      for (const p of this.pending.values()) p.reject(err);
+      this.pending.clear();
+      for (const run of this.activeRuns.values()) {
+        run.onEvent({ sessionId: run.shSessionId, runId: run.runId, kind: 'error', error: err.message });
+        run.onEvent({ sessionId: run.shSessionId, runId: run.runId, kind: 'done' });
+        run.onComplete();
+      }
+      this.activeRuns.clear();
+      this.stopWatchdog();
+    };
+
+    sock.on('close', () => handleDisconnect(`Antigravity ACP daemon (${this.appDataDir}) disconnected`));
+    sock.on('error', (err) =>
+      handleDisconnect(`Antigravity ACP daemon (${this.appDataDir}) socket error: ${err.message}`)
+    );
+  }
+
+  private async spawnDetachedDaemon(daemonScript: string, bin: string, args: string[]): Promise<void> {
+    const dir = path.dirname(this.socketPath);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const nodeBin = await whichBinary('node');
+    const runnerBin = nodeBin || process.execPath;
+    const usingElectron = !nodeBin;
+    const daemonArgs = [
+      daemonScript,
+      '--socket',
+      this.socketPath,
+      '--app-data-dir',
+      this.appDataDir,
+      '--bin',
+      bin,
+      '--args-json',
+      JSON.stringify(args),
+    ];
+    const child = spawn(runnerBin, daemonArgs, {
+      detached: true,
+      stdio: 'ignore',
+      env: {
+        ...process.env,
+        ...(usingElectron ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
+      },
+    });
+    child.unref();
+  }
+
+  private async connectOrSpawnDaemon(bin: string, args: string[], daemonScript: string): Promise<void> {
+    let sock: net.Socket | null = null;
+    try {
+      sock = await connectUnixSocket(this.socketPath, 600);
+    } catch {
+      await this.spawnDetachedDaemon(daemonScript, bin, args);
+      const deadline = Date.now() + DAEMON_CONNECT_TIMEOUT_MS;
+      let lastErr: unknown;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 40));
+        try {
+          sock = await connectUnixSocket(this.socketPath, 500);
+          break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      if (!sock) {
+        throw lastErr instanceof Error
+          ? lastErr
+          : new Error(`Failed to connect to agyAcpDaemon at ${this.socketPath}`);
+      }
+    }
+
+    this.attachDaemonSocket(sock);
+
+    // Sync daemon version and any sessions already mid-turn from before Electron restarted.
+    try {
+      const status = await this.request('sh/status', {});
+      const version = Number(status.version ?? 0);
+      const activeIds = Array.isArray(status.activeSessionIds)
+        ? status.activeSessionIds.map(String).filter(Boolean)
+        : [];
+      if (version !== AGY_ACP_DAEMON_VERSION && activeIds.length === 0) {
+        // Safely upgrade an idle daemon from an older Superharness version.
+        await this.request('sh/shutdown', {}).catch(() => {});
+        this.disconnect();
+        await new Promise((r) => setTimeout(r, 80));
+        await this.spawnDetachedDaemon(daemonScript, bin, args);
+        const deadline = Date.now() + DAEMON_CONNECT_TIMEOUT_MS;
+        let freshSock: net.Socket | null = null;
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 40));
+          try {
+            freshSock = await connectUnixSocket(this.socketPath, 500);
+            break;
+          } catch {
+            // wait
+          }
+        }
+        if (!freshSock) throw new Error('Failed to reconnect after upgrading agyAcpDaemon');
+        this.attachDaemonSocket(freshSock);
+      } else {
+        this.inheritedActiveSessions = new Set(activeIds);
+      }
+    } catch {
+      // Non-fatal; continue with initialize
+    }
+
+    await this.request('initialize', {
+      protocolVersion: 1,
+      clientCapabilities: {},
+    });
+    this.initialized = true;
+  }
+
+  /**
+   * Reconnects passively to an already-running detached daemon after a Superharness restart
+   * without spawning a new daemon when none is running yet. Hydrates `inheritedActiveSessions`
+   * so in-flight turns & background tasks continue showing live state immediately after restart.
+   */
+  async probeExistingDaemon(): Promise<void> {
+    if (!this.useDaemon || this.isTransportAlive() || this.initPromise || this.probeInFlight) return;
+    if (!fs.existsSync(this.socketPath)) return;
+    this.probeInFlight = true;
+    try {
+      const sock = await connectUnixSocket(this.socketPath, 500);
+      this.attachDaemonSocket(sock);
+      const status = await this.request('sh/status', {});
+      const activeIds = Array.isArray(status.activeSessionIds)
+        ? status.activeSessionIds.map(String).filter(Boolean)
+        : [];
+      this.inheritedActiveSessions = new Set(activeIds);
+      if (status.initialized) {
+        this.initialized = true;
+      } else {
+        await this.request('initialize', { protocolVersion: 1, clientCapabilities: {} });
+        this.initialized = true;
+      }
+      for (const sid of activeIds) {
+        this.onExternalActivity?.(sid);
+      }
+    } catch {
+      this.disconnect();
+    } finally {
+      this.probeInFlight = false;
+    }
+  }
+
   private async ensureConnected(): Promise<void> {
-    if (this.proc && this.initialized && !this.proc.killed) return;
+    if (this.isTransportAlive() && this.initialized) return;
     if (this.initPromise) return this.initPromise;
 
     this.initPromise = (async () => {
@@ -301,11 +549,18 @@ class AcpConnection {
         args = ['acp', '--app-data-dir', this.appDataDir];
       }
 
+      const daemonScript = this.useDaemon ? resolveDaemonScriptPath() : null;
+      if (this.useDaemon && daemonScript) {
+        await this.connectOrSpawnDaemon(bin, args, daemonScript);
+        return;
+      }
+
       const child = spawn(bin, args, {
         env: { ...process.env },
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       this.proc = child;
+      this.socket = null;
       this.initialized = false;
       this.resumedSessions.clear();
       this.stdoutBuf = '';
@@ -361,10 +616,18 @@ class AcpConnection {
   }
 
   private sendJson(obj: Record<string, unknown>): void {
+    const line = `${JSON.stringify({ jsonrpc: '2.0', ...obj })}\n`;
+    if (this.socket) {
+      if (this.socket.destroyed || !this.socket.writable) {
+        throw new Error('Antigravity ACP daemon socket not writable');
+      }
+      this.socket.write(line);
+      return;
+    }
     if (!this.proc?.stdin?.writable) {
       throw new Error('Antigravity ACP stdin not writable');
     }
-    this.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...obj })}\n`);
+    this.proc.stdin.write(line);
   }
 
   private requestWithId(
@@ -432,12 +695,48 @@ class AcpConnection {
       return;
     }
 
-    // 3. Server -> Client live streaming session updates
+    // 3. Daemon lifecycle notifications for sessions inherited across a Superharness restart
+    if (msg.method === 'sh/prompt_completed') {
+      const params = (msg.params ?? {}) as Record<string, unknown>;
+      const sid = String(params.sessionId || '');
+      if (sid) {
+        this.inheritedActiveSessions.delete(sid);
+        this.inheritedNotifyAt.delete(sid);
+        this.onExternalActivity?.(sid);
+      }
+      return;
+    }
+
+    if (msg.method === 'sh/upstream_exited') {
+      const params = (msg.params ?? {}) as Record<string, unknown>;
+      const sids = Array.isArray(params.sessionIds) ? params.sessionIds.map(String) : [];
+      const toNotify = new Set<string>([...this.inheritedActiveSessions, ...sids]);
+      this.inheritedActiveSessions.clear();
+      this.inheritedNotifyAt.clear();
+      this.resumedSessions.clear();
+      this.lastAppliedModel.clear();
+      for (const sid of toNotify) {
+        if (sid) this.onExternalActivity?.(sid);
+      }
+      return;
+    }
+
+    // 4. Server -> Client live streaming session updates
     if (msg.method === 'session/update') {
       const params = (msg.params ?? {}) as Record<string, unknown>;
       const nativeSid = String(params.sessionId || '');
       const run = this.activeRuns.get(nativeSid);
-      if (!run) return;
+      if (!run) {
+        if (nativeSid && this.inheritedActiveSessions.has(nativeSid)) {
+          const now = Date.now();
+          const last = this.inheritedNotifyAt.get(nativeSid) ?? 0;
+          if (now - last > 500) {
+            this.inheritedNotifyAt.set(nativeSid, now);
+            this.onExternalActivity?.(nativeSid);
+          }
+        }
+        return;
+      }
       run.lastUpdateAt = Date.now();
       const update = (params.update ?? {}) as Record<string, unknown>;
       const kind = String(update.sessionUpdate || '');
@@ -490,15 +789,15 @@ class AcpConnection {
       res = await this.request('session/new', { cwd: safeCwd, mcpServers: [] });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if ((/exited|not writable|closed/i.test(msg) || this.isAuthRequiredError(msg)) && this.activeRuns.size === 0) {
-        this.close();
+      if ((/exited|not writable|closed|disconnected/i.test(msg) || this.isAuthRequiredError(msg)) && this.activeRunCount() === 0) {
+        this.recycle();
         await this.ensureConnected();
         try {
           res = await this.request('session/new', { cwd: safeCwd, mcpServers: [] });
         } catch (retryErr) {
           const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
-          if (this.isAuthRequiredError(retryMsg) && this.activeRuns.size === 0) {
-            this.close();
+          if (this.isAuthRequiredError(retryMsg) && this.activeRunCount() === 0) {
+            this.recycle();
           }
           throw retryErr;
         }
@@ -521,15 +820,17 @@ class AcpConnection {
   }
 
   activeRunCount(): number {
-    return this.activeRuns.size;
+    return this.getActiveRunIds().length;
   }
 
   hasActiveRun(nativeSessionId: string): boolean {
-    return this.activeRuns.has(nativeSessionId);
+    return this.activeRuns.has(nativeSessionId) || this.inheritedActiveSessions.has(nativeSessionId);
   }
 
   getActiveRunIds(): string[] {
-    return Array.from(this.activeRuns.keys());
+    if (this.inheritedActiveSessions.size === 0) return Array.from(this.activeRuns.keys());
+    const merged = new Set<string>([...this.activeRuns.keys(), ...this.inheritedActiveSessions]);
+    return Array.from(merged);
   }
 
   getCancelledAt(nativeSessionId: string): number {
@@ -566,12 +867,13 @@ class AcpConnection {
     // (the superseded `session/prompt` RPC returns `stopReason: "end_turn"` and hands off to the
     // new prompt). Only non-forced sends (queued follow-ups) wait for the turn to end.
     const existingRun = this.activeRuns.get(nativeSessionId);
-    if (existingRun && !force) {
+    const hasInheritedRun = this.inheritedActiveSessions.has(nativeSessionId);
+    if ((existingRun || hasInheritedRun) && !force) {
       throw new AgentTurnActiveError(
         'This Antigravity conversation is mid-turn in Superharness; the message is held until it ends.'
       );
     }
-    const isLiveSteer = Boolean(existingRun && force);
+    const isLiveSteer = Boolean((existingRun || hasInheritedRun) && force);
 
     const transcriptPath = this.getTranscriptPath(nativeSessionId);
     if (!isLiveSteer) {
@@ -593,8 +895,8 @@ class AcpConnection {
     // If Antigravity Desktop or CLI updated this conversation externally since our last ACP turn,
     // drop cached session state (and recycle the ACP worker when idle) so we re-load fresh disk state.
     if (externallyUpdated) {
-      if (this.activeRuns.size === 0) {
-        this.close();
+      if (this.activeRunCount() === 0) {
+        this.recycle();
       } else {
         this.resumedSessions.delete(nativeSessionId);
       }
@@ -612,10 +914,10 @@ class AcpConnection {
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        if (/exited|not writable|closed/i.test(msg) || (this.isAuthRequiredError(msg) && this.activeRuns.size === 0)) {
+        if (/exited|not writable|closed|disconnected/i.test(msg) || (this.isAuthRequiredError(msg) && this.activeRunCount() === 0)) {
           // Idle ACP worker exited or booted before the keyring unlocked (silent sign-in failed) —
           // recycle once cleanly and retry so it re-reads credentials instead of staying stuck forever.
-          this.close();
+          this.recycle();
           await this.ensureConnected();
           try {
             await this.request('session/resume', {
@@ -625,9 +927,9 @@ class AcpConnection {
             });
           } catch (retryErr) {
             const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
-            if (this.isAuthRequiredError(retryMsg) && this.activeRuns.size === 0) {
+            if (this.isAuthRequiredError(retryMsg) && this.activeRunCount() === 0) {
               // Don't leave an unauthenticated worker pinned in memory; next send spawns fresh.
-              this.close();
+              this.recycle();
             }
             throw retryErr;
           }
@@ -637,6 +939,8 @@ class AcpConnection {
       }
       this.resumedSessions.add(nativeSessionId);
     }
+
+    this.inheritedActiveSessions.delete(nativeSessionId);
 
     if (model && this.lastAppliedModel.get(nativeSessionId) !== model) {
       try {
@@ -716,6 +1020,8 @@ class AcpConnection {
   }
 
   async cancel(nativeSessionId: string): Promise<boolean> {
+    this.inheritedActiveSessions.delete(nativeSessionId);
+    this.inheritedNotifyAt.delete(nativeSessionId);
     const run = this.activeRuns.get(nativeSessionId);
     if (run) {
       this.lastCancelledAt.set(nativeSessionId, Date.now());
@@ -753,11 +1059,11 @@ class AcpConnection {
         if (run.rpcId !== undefined) this.pending.delete(run.rpcId);
         // If `agy acp` ignored `session/cancel`, recycle the wedged worker when no other
         // session is actively running on it so the turn genuinely stops.
-        if (this.activeRuns.size === 0) {
+        if (this.activeRunCount() === 0) {
           console.warn(
             `[agyAcp] session/cancel timed out for ${run.shSessionId}; recycling wedged agy acp worker`
           );
-          this.close();
+          this.recycle();
         }
       }
       run.onEvent({ sessionId: run.shSessionId, runId: run.runId, kind: 'done' });
@@ -765,10 +1071,10 @@ class AcpConnection {
       return true;
     }
 
-    // Even when `nativeSessionId` is not tracked in `activeRuns` (e.g. a repeat Stop tap or an
-    // untracked turn still running in our `agy acp` child), still send `session/cancel` and
-    // escalate to recycling the worker if the transcript stays actively running.
-    if (this.proc && !this.proc.killed && this.initialized) {
+    // Even when `nativeSessionId` is not tracked in `activeRuns` (e.g. a repeat Stop tap, an
+    // inherited turn from before restart, or an untracked turn still running in `agy acp`),
+    // still send `session/cancel` and escalate to recycling the worker if it stays running.
+    if (this.isTransportAlive() && this.initialized) {
       this.lastCancelledAt.set(nativeSessionId, Date.now());
       this.resumedSessions.delete(nativeSessionId);
       try {
@@ -777,19 +1083,19 @@ class AcpConnection {
           params: { sessionId: nativeSessionId },
         });
       } catch {
-        // ignore if stdin already closed
+        // ignore if transport already closed
       }
-      if (this.activeRuns.size === 0) {
+      if (this.activeRunCount() === 0) {
         const waitMs = Math.min(this.cancelAckMs, ACP_ORPHAN_CANCEL_WAIT_MS);
         await new Promise<void>((r) => setTimeout(r, waitMs));
         if (
-          this.activeRuns.size === 0 &&
+          this.activeRunCount() === 0 &&
           isExternalAntigravityTurnActive(this.getTranscriptPath(nativeSessionId))
         ) {
           console.warn(
             `[agyAcp] untracked session ${nativeSessionId} still running after session/cancel; recycling agy acp worker`
           );
-          this.close();
+          this.recycle();
         }
       }
       return true;
@@ -799,17 +1105,35 @@ class AcpConnection {
     return false;
   }
 
-  close(): void {
+  /**
+   * Disconnects from the persistent detached daemon WITHOUT stopping `agy acp` or any
+   * running turns / background tasks (used when Superharness Electron restarts or quits).
+   * In direct non-daemon mode (unit tests), closes the direct child process.
+   */
+  disconnect(): void {
     this.stopWatchdog();
-    const oldProc = this.proc;
-    this.proc = null;
     this.initialized = false;
     this.initPromise = null;
     this.resumedSessions.clear();
     this.lastAppliedModel.clear();
     this.activeRuns.clear();
+    this.inheritedActiveSessions.clear();
+    this.inheritedNotifyAt.clear();
     this.pending.clear();
-    if (oldProc) {
+    if (this.socket) {
+      const oldSock = this.socket;
+      this.socket = null;
+      try {
+        oldSock.removeAllListeners();
+        oldSock.destroy();
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    if (this.proc) {
+      const oldProc = this.proc;
+      this.proc = null;
       try {
         oldProc.stdout?.removeAllListeners();
         oldProc.stderr?.removeAllListeners();
@@ -820,24 +1144,78 @@ class AcpConnection {
       }
     }
   }
+
+  /**
+   * Recycles the underlying `agy acp` worker process (used on wedged cancel timeout,
+   * auth_required recovery, or post-upgrade host restart when idle).
+   */
+  recycle(): void {
+    if (this.socket && !this.socket.destroyed && this.socket.writable) {
+      try {
+        this.sendJson({ method: 'sh/recycle', params: {} });
+      } catch {
+        // ignore write errors
+      }
+    }
+    this.disconnect();
+  }
+
+  /** Explicitly shuts down the detached daemon (used in test cleanup and daemon upgrades). */
+  shutdownDaemon(): void {
+    if (this.socket && !this.socket.destroyed && this.socket.writable) {
+      try {
+        this.sendJson({ method: 'sh/shutdown', params: {} });
+      } catch {
+        // ignore
+      }
+    }
+    this.disconnect();
+  }
+
+  close(): void {
+    this.recycle();
+  }
 }
 
 export class AgyAcpPool {
   private connections = new Map<AppDataDirName, AcpConnection>();
   private readonly opts: AgyAcpPoolOptions;
+  private onExternalActivity?: (nativeSessionId: string) => void;
 
   constructor(optsOrCheck?: AntigravityTerminalCheck | AgyAcpPoolOptions) {
     this.opts =
       typeof optsOrCheck === 'function' ? { isTerminalCheck: optsOrCheck } : (optsOrCheck ?? {});
+    this.onExternalActivity = this.opts.onExternalActivity;
+  }
+
+  setOnExternalActivity(fn: ((nativeSessionId: string) => void) | undefined): void {
+    this.onExternalActivity = fn;
+    for (const conn of this.connections.values()) {
+      conn.setOnExternalActivity(fn);
+    }
   }
 
   private getConn(dir: AppDataDirName): AcpConnection {
     let conn = this.connections.get(dir);
     if (!conn) {
-      conn = new AcpConnection(dir, this.opts);
+      conn = new AcpConnection(dir, {
+        ...this.opts,
+        onExternalActivity: this.onExternalActivity,
+      });
       this.connections.set(dir, conn);
     }
     return conn;
+  }
+
+  /**
+   * Reconnects passively to any already-running persistent `agy-acp` daemons so sessions
+   * that were mid-turn across a Superharness restart immediately appear live again.
+   */
+  async syncFromRunningDaemons(): Promise<void> {
+    await Promise.all([
+      this.getConn('antigravity').probeExistingDaemon(),
+      this.getConn('antigravity-cli').probeExistingDaemon(),
+    ]);
   }
 
   async sendPrompt(
@@ -885,6 +1263,15 @@ export class AgyAcpPool {
     return cancelled;
   }
 
+  /** Disconnects from persistent daemons without interrupting active sessions or background tasks. */
+  disconnectAll(): void {
+    for (const conn of this.connections.values()) {
+      conn.disconnect();
+    }
+    this.connections.clear();
+  }
+
+  /** Recycles/stops workers; in direct mode kills direct children, in daemon mode recycles inner workers. */
   closeAll(): void {
     for (const conn of this.connections.values()) {
       conn.close();
@@ -892,7 +1279,15 @@ export class AgyAcpPool {
     this.connections.clear();
   }
 
-  /** Prompts running over Superharness's own `agy acp` connections. */
+  /** Shuts down persistent daemons completely (for test cleanup). */
+  shutdownDaemons(): void {
+    for (const conn of this.connections.values()) {
+      conn.shutdownDaemon();
+    }
+    this.connections.clear();
+  }
+
+  /** Prompts running over Superharness's own `agy acp` connections (including inherited daemon runs). */
   activeTurnCount(): number {
     let n = 0;
     for (const conn of this.connections.values()) n += conn.activeRunCount();
@@ -929,12 +1324,12 @@ export class AgyAcpPool {
     return false;
   }
 
-  /** Closes idle connections (they reconnect on the next prompt); returns how many closed. */
+  /** Recycles idle workers (e.g. after an `agy` binary upgrade); returns how many were recycled. */
   closeIdle(): number {
     let n = 0;
     for (const [dir, conn] of Array.from(this.connections.entries())) {
       if (conn.activeRunCount() > 0) continue;
-      conn.close();
+      conn.recycle();
       this.connections.delete(dir);
       n++;
     }

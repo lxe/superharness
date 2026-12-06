@@ -2147,6 +2147,9 @@ export function createAntigravityDriver(): HarnessDriver {
     displayName: 'Google Antigravity',
 
     async detect(processes, maxSessions) {
+      // Reconnect passively to any surviving detached `agy-acp` daemon from before a
+      // Superharness restart so inherited active turns show up immediately on discovery.
+      await acpPool.syncFromRunningDaemons().catch(() => {});
       const hubAvailable = lsClient.isHubAvailable();
       lastExternalCliRunning = processes.some(
         (p) =>
@@ -2541,7 +2544,9 @@ export function createAntigravityDriver(): HarnessDriver {
     shutdown(): void {
       remote.stop();
       lsClient.closeAll();
-      acpPool.closeAll();
+      // Disconnect from the persistent `agy-acp` daemon WITHOUT killing `agy acp` so
+      // restarting Superharness never interrupts active Antigravity turns or background tasks.
+      acpPool.disconnectAll();
     },
 
     activeHostTurns(): number {
@@ -2556,6 +2561,9 @@ export function createAntigravityDriver(): HarnessDriver {
     setActivitySink(sink: ((sessionId: string) => void) | null): void {
       activitySink = sink;
       remote.setActivitySink(sink);
+      acpPool.setOnExternalActivity(
+        sink ? (nativeId) => sink(`antigravity:${nativeId}`) : undefined
+      );
     },
   };
 }
