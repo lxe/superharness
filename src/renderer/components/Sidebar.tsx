@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
+  ChevronDown,
   Columns2,
   CornerDownRight,
   FolderPlus,
@@ -61,6 +62,7 @@ import {
   groupSessionsForSidebar,
   isSingleHarnessFilter,
   parseActivityWindowDays,
+  partitionGroupsByActivityWindow,
   shouldExpandChildThreads,
   SIDEBAR_SORT_OPTIONS,
   sortSidebarGroups,
@@ -613,6 +615,11 @@ export const Sidebar: React.FC<Props> = React.memo(({
   });
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [childExpandedOverrides, setChildExpandedOverrides] = useState<Record<string, boolean>>({});
+  const [expandedOlderSections, setExpandedOlderSections] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    setExpandedOlderSections({});
+  }, [maxInactiveDays]);
 
   // Persist sidebar collapse state and active harness tab across restarts
   useEffect(() => {
@@ -1055,10 +1062,9 @@ export const Sidebar: React.FC<Props> = React.memo(({
         stabilizedWorkerSessions,
         filter,
         query,
-        childrenByParentId,
-        maxInactiveDays
+        childrenByParentId
       ),
-    [stabilizedWorkerSessions, filter, query, childrenByParentId, maxInactiveDays, minuteTick]
+    [stabilizedWorkerSessions, filter, query, childrenByParentId]
   );
 
   const sectionOrderContextKey = `${groupBy}|${filter}`;
@@ -1069,9 +1075,30 @@ export const Sidebar: React.FC<Props> = React.memo(({
     );
     // Custom folders use `folders` array order (persisted via reorder_folders); harness separators use harnessOrder
     const isHarnessView = sorted.some((g) => Boolean(g.harnessLogo));
-    if (groupBy === 'folders' || isHarnessView) return sorted;
-    return applyManualGroupOrder(sorted, sectionOrderMap[sectionOrderContextKey]);
-  }, [filtered, groupBy, folders, filter, harnessOrder, sortBy, sectionOrderMap, sectionOrderContextKey]);
+    const ordered =
+      groupBy === 'folders' || isHarnessView
+        ? sorted
+        : applyManualGroupOrder(sorted, sectionOrderMap[sectionOrderContextKey]);
+    return partitionGroupsByActivityWindow(
+      ordered,
+      maxInactiveDays,
+      childrenByParentId,
+      expandedOlderSections
+    );
+  }, [
+    filtered,
+    groupBy,
+    folders,
+    filter,
+    harnessOrder,
+    sortBy,
+    sectionOrderMap,
+    sectionOrderContextKey,
+    maxInactiveDays,
+    childrenByParentId,
+    expandedOlderSections,
+    minuteTick,
+  ]);
 
   const findInsertionSlot = (
     selector: string,
@@ -1582,7 +1609,12 @@ export const Sidebar: React.FC<Props> = React.memo(({
 
   // Flat list of currently visible session IDs in exact rendered top-to-bottom order (for Shift+Click range select)
   const visibleOrderedSessions = useMemo(() => {
-    const parents = flattenVisibleSessions(topGroups, collapsed, globalPinnedSessions);
+    const parents = flattenVisibleSessions(
+      topGroups,
+      collapsed,
+      globalPinnedSessions,
+      expandedOlderSections
+    );
     const out: UnifiedSession[] = [];
     for (const p of parents) {
       out.push(p);
@@ -1600,6 +1632,7 @@ export const Sidebar: React.FC<Props> = React.memo(({
     topGroups,
     collapsed,
     globalPinnedSessions,
+    expandedOlderSections,
     childrenByParentId,
     childExpandedOverrides,
     activeSessionId,
@@ -2555,6 +2588,47 @@ export const Sidebar: React.FC<Props> = React.memo(({
                                   {sec.items.map((s) =>
                                     renderSessionRow(s, { showLogo: false, showPin: Boolean(s.pinned) })
                                   )}
+                                  {sec.olderItems && sec.olderItems.length > 0 && (() => {
+                                    const isOlderExpanded = Boolean(expandedOlderSections[sec.id]);
+                                    return (
+                                      <>
+                                        {isOlderExpanded && (
+                                          <div className="space-y-0.5 opacity-80 hover:opacity-100 transition-opacity">
+                                            {sec.olderItems.map((s) =>
+                                              renderSessionRow(s, { showLogo: false, showPin: Boolean(s.pinned) })
+                                            )}
+                                          </div>
+                                        )}
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setExpandedOlderSections((prev) => ({
+                                              ...prev,
+                                              [sec.id]: !prev[sec.id],
+                                            }))
+                                          }
+                                          aria-expanded={isOlderExpanded}
+                                          className="group/older w-full h-7 px-2.5 mt-0.5 rounded-lg flex items-center gap-1.5 text-[11.5px] font-medium text-ink-faint hover:text-ink-secondary hover:bg-white/[0.03] transition-colors cursor-pointer select-none focus:outline-none focus-visible:shadow-none"
+                                        >
+                                          <ChevronDown
+                                            className={`w-3 h-3 shrink-0 opacity-75 group-hover/older:opacity-100 transition-transform duration-150 ${
+                                              isOlderExpanded ? 'rotate-180' : ''
+                                            }`}
+                                            strokeWidth={2}
+                                          />
+                                          <span className="tabular-nums shrink-0">
+                                            {isOlderExpanded
+                                              ? 'Hide older'
+                                              : `Show ${sec.olderItems.length} older`}
+                                          </span>
+                                          <span
+                                            aria-hidden="true"
+                                            className="flex-1 h-px ml-1 bg-line-hairline opacity-60 group-hover/older:opacity-100 transition-opacity"
+                                          />
+                                        </button>
+                                      </>
+                                    );
+                                  })()}
                                 </div>
                               )}
                             </div>
@@ -2568,6 +2642,50 @@ export const Sidebar: React.FC<Props> = React.memo(({
                               showPin: Boolean(s.pinned),
                             })
                           )}
+                          {grp.olderItems && grp.olderItems.length > 0 && (() => {
+                            const isOlderExpanded = Boolean(expandedOlderSections[grp.id]);
+                            return (
+                              <>
+                                {isOlderExpanded && (
+                                  <div className="space-y-0.5 opacity-80 hover:opacity-100 transition-opacity">
+                                    {grp.olderItems.map((s) =>
+                                      renderSessionRow(s, {
+                                        showLogo: !grp.harnessLogo && !isSingleHarnessFilter(filter),
+                                        showPin: Boolean(s.pinned),
+                                      })
+                                    )}
+                                  </div>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedOlderSections((prev) => ({
+                                      ...prev,
+                                      [grp.id]: !prev[grp.id],
+                                    }))
+                                  }
+                                  aria-expanded={isOlderExpanded}
+                                  className="group/older w-full h-7 px-2.5 mt-0.5 rounded-lg flex items-center gap-1.5 text-[11.5px] font-medium text-ink-faint hover:text-ink-secondary hover:bg-white/[0.03] transition-colors cursor-pointer select-none focus:outline-none focus-visible:shadow-none"
+                                >
+                                  <ChevronDown
+                                    className={`w-3 h-3 shrink-0 opacity-75 group-hover/older:opacity-100 transition-transform duration-150 ${
+                                      isOlderExpanded ? 'rotate-180' : ''
+                                    }`}
+                                    strokeWidth={2}
+                                  />
+                                  <span className="tabular-nums shrink-0">
+                                    {isOlderExpanded
+                                      ? 'Hide older'
+                                      : `Show ${grp.olderItems.length} older`}
+                                  </span>
+                                  <span
+                                    aria-hidden="true"
+                                    className="flex-1 h-px ml-1 bg-line-hairline opacity-60 group-hover/older:opacity-100 transition-opacity"
+                                  />
+                                </button>
+                              </>
+                            );
+                          })()}
                         </div>
                       )}
                     </div>

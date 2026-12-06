@@ -60,6 +60,8 @@ public struct SessionListSection: Identifiable, Sendable, Equatable {
     public let projectPath: String?
     public let isHeadless: Bool
     public let sessions: [UnifiedSession]
+    /// Conversations in this section hidden by the active recency filter (expandable inline).
+    public let olderSessions: [UnifiedSession]
 
     public init(
         id: String,
@@ -70,7 +72,8 @@ public struct SessionListSection: Identifiable, Sendable, Equatable {
         isProjectOrSectionGroup: Bool = false,
         projectPath: String? = nil,
         isHeadless: Bool = false,
-        sessions: [UnifiedSession]
+        sessions: [UnifiedSession],
+        olderSessions: [UnifiedSession] = []
     ) {
         self.id = id
         self.title = title
@@ -81,6 +84,7 @@ public struct SessionListSection: Identifiable, Sendable, Equatable {
         self.projectPath = projectPath
         self.isHeadless = isHeadless
         self.sessions = sessions
+        self.olderSessions = olderSessions
     }
 }
 
@@ -3008,20 +3012,17 @@ public final class AppStore {
         return sessions.first(where: { $0.id == parentId })
     }
 
-    public var filteredNonMasterSessions: [UnifiedSession] {
+    /// Non-master sessions filtered by visibility, harness, and search query — before
+    /// partitioning per section by `activityWindowFilter`.
+    private var baseFilteredNonMasterSessions: [UnifiedSession] {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let needsChildren = !q.isEmpty || activityWindowFilter != .anyTime
-        let childrenMap = needsChildren ? childSessionsByParentId : [:]
-        let nowMs = Date().timeIntervalSince1970 * 1000
+        let childrenMap = q.isEmpty ? [:] : childSessionsByParentId
         return sessions.filter { s in
             if s.isMaster { return false }
             if s.isSubagent { return false }
             if !showHidden && s.hidden { return false }
             if !showArchived && s.status == .archived { return false }
             if let filter = selectedHarnessFilter, s.harness.harnessGroup != filter {
-                return false
-            }
-            if !activityWindowFilter.matches(s, children: childrenMap[s.id] ?? [], nowMs: nowMs) {
                 return false
             }
             if !q.isEmpty {
@@ -3032,6 +3033,15 @@ public final class AppStore {
                 if !selfMatches && !childMatches { return false }
             }
             return true
+        }
+    }
+
+    public var filteredNonMasterSessions: [UnifiedSession] {
+        guard activityWindowFilter != .anyTime else { return baseFilteredNonMasterSessions }
+        let childrenMap = childSessionsByParentId
+        let nowMs = Date().timeIntervalSince1970 * 1000
+        return baseFilteredNonMasterSessions.filter { s in
+            activityWindowFilter.matches(s, children: childrenMap[s.id] ?? [], nowMs: nowMs)
         }
     }
 
@@ -3276,19 +3286,19 @@ public final class AppStore {
     }
 
     public var groupedSections: [SessionListSection] {
-        let regular = filteredNonMasterSessions.filter { !$0.pinnedToTop }
+        let regular = baseFilteredNonMasterSessions.filter { !$0.pinnedToTop }
         let sorted = regular.sorted { a, b in
             if a.pinned != b.pinned { return a.pinned }
             return a.updatedAt > b.updatedAt
         }
 
+        let rawSections: [SessionListSection]
         switch groupBy {
         case .recent:
-            guard !sorted.isEmpty else { return [] }
-            return [SessionListSection(id: "recent", title: "Recent", sessions: sorted)]
+            rawSections = sorted.isEmpty ? [] : [SessionListSection(id: "recent", title: "Recent", sessions: sorted)]
 
         case .harness:
-            return harnessOrder.compactMap { group in
+            rawSections = harnessOrder.compactMap { group in
                 let items = sorted.filter { $0.harness.harnessGroup == group }
                 guard !items.isEmpty else { return nil }
                 return SessionListSection(
@@ -3329,7 +3339,7 @@ public final class AppStore {
                 if lTime != rTime { return lTime > rTime }
                 return lhs.localizedCaseInsensitiveCompare(rhs) == .orderedAscending
             }
-            return orderedKeys.map { key in
+            rawSections = orderedKeys.map { key in
                 let items = (dict[key] ?? []).sorted { a, b in
                     if a.pinned != b.pinned { return a.pinned }
                     return a.updatedAt > b.updatedAt
@@ -3371,18 +3381,70 @@ public final class AppStore {
             if !unfiled.isEmpty {
                 result.append(SessionListSection(id: "folder-unfiled", title: "Unfiled", sessions: unfiled))
             }
-            return result
+            rawSections = result
 
         case .native:
             if let harnessFilter = selectedHarnessFilter {
-                return buildNativeSections(for: harnessFilter, items: regular, isAllView: false)
+                rawSections = buildNativeSections(for: harnessFilter, items: regular, isAllView: false)
             } else {
-                return harnessOrder.flatMap { group -> [SessionListSection] in
+                rawSections = harnessOrder.flatMap { group -> [SessionListSection] in
                     let items = regular.filter { $0.harness.harnessGroup == group }
                     guard !items.isEmpty else { return [] }
                     return buildNativeSections(for: group, items: items, isAllView: true)
                 }
             }
+        }
+
+        return partitionSectionsByActivityWindow(rawSections)
+    }
+
+    /// Splits each section's sessions into recent (`sessions`) and hidden older (`olderSessions`)
+    /// when `activityWindowFilter != .anyTime`. Completely stale sections stay hidden unless
+    /// every non-headless section in the view would otherwise have zero recent sessions.
+    public func partitionSectionsByActivityWindow(
+        _ sections: [SessionListSection],
+        nowMs: Double = Date().timeIntervalSince1970 * 1000
+    ) -> [SessionListSection] {
+        guard activityWindowFilter != .anyTime else { return sections }
+        let childrenMap = childSessionsByParentId
+        let showEmptyFolders =
+            groupBy == .folders &&
+            searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            selectedHarnessFilter == nil
+
+        let split: [SessionListSection] = sections.map { sec in
+            if sec.isHeadless { return sec }
+            var recent: [UnifiedSession] = []
+            var older: [UnifiedSession] = []
+            for s in sec.sessions {
+                if activityWindowFilter.matches(s, children: childrenMap[s.id] ?? [], nowMs: nowMs) {
+                    recent.append(s)
+                } else {
+                    older.append(s)
+                }
+            }
+            return SessionListSection(
+                id: sec.id,
+                title: sec.title,
+                harnessGroup: sec.harnessGroup,
+                accentHex: sec.accentHex,
+                folderId: sec.folderId,
+                isProjectOrSectionGroup: sec.isProjectOrSectionGroup,
+                projectPath: sec.projectPath,
+                isHeadless: sec.isHeadless,
+                sessions: recent,
+                olderSessions: older
+            )
+        }
+
+        let anyNonHeadlessRecent = split.contains { !$0.isHeadless && !$0.sessions.isEmpty }
+        if anyNonHeadlessRecent {
+            return split.filter { sec in
+                sec.isHeadless || !sec.sessions.isEmpty || (sec.folderId != nil && showEmptyFolders)
+            }
+        }
+        return split.filter { sec in
+            sec.isHeadless || !sec.sessions.isEmpty || !sec.olderSessions.isEmpty || (sec.folderId != nil && showEmptyFolders)
         }
     }
 

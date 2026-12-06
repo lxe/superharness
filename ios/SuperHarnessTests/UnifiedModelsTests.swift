@@ -1322,5 +1322,28 @@ final class UnifiedModelsTests: XCTestCase {
         let reopened = AppStore(client: MockSuperHarnessClient(), keychain: InMemoryKeychainStore(), defaults: suite, environment: [:])
         defer { reopened.stopEventStream() }
         XCTAssertEqual(reopened.activityWindowFilter, .twoWeeks)
+
+        // Per-section partitioning puts recent threads in `sessions` and stale ones in `olderSessions`.
+        reopened.activityWindowFilter = .oneWeek
+        let rawSections = [
+            SessionListSection(id: "project-alpha", title: "Alpha", sessions: [recent, oldIdle]),
+            SessionListSection(id: "project-beta", title: "Beta", sessions: [
+                UnifiedSession(
+                    id: "codex:beta-old", nativeId: "beta-old", harness: .codex, title: "Beta Old",
+                    cwd: "/tmp", projectName: "Beta", status: .idle, updatedAt: nowMs - 20 * dayMs
+                )
+            ]),
+        ]
+        let split = reopened.partitionSectionsByActivityWindow(rawSections, nowMs: nowMs)
+        XCTAssertEqual(split.map(\.id), ["project-alpha"])
+        XCTAssertEqual(split.first?.sessions.map(\.id), ["codex:recent"])
+        XCTAssertEqual(split.first?.olderSessions.map(\.id), ["codex:old"])
+
+        // When every section is older than the cutoff, sections stay available with `olderSessions` so the user can expand them.
+        reopened.activityWindowFilter = .oneDay
+        let allOlder = reopened.partitionSectionsByActivityWindow(rawSections, nowMs: nowMs)
+        XCTAssertEqual(allOlder.map(\.id), ["project-alpha", "project-beta"])
+        XCTAssertTrue(allOlder[0].sessions.isEmpty)
+        XCTAssertEqual(allOlder[0].olderSessions.map(\.id), ["codex:recent", "codex:old"])
     }
 }

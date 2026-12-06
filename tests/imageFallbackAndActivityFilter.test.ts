@@ -2,8 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { describeBrokenMarkdownImage, renderMarkdownHtml } from '../src/renderer/utils/format';
 import {
   filterSidebarSessions,
+  flattenVisibleSessions,
+  groupSessionsForSidebar,
   matchesActivityWindow,
   parseActivityWindowDays,
+  partitionGroupsByActivityWindow,
 } from '../src/renderer/utils/sidebarGrouping';
 import type { UnifiedSession } from '../src/shared/types';
 
@@ -131,6 +134,34 @@ describe('sidebar activity window filter', () => {
 
     expect(matchesActivityWindow(oldIdle, 14, [], now)).toBe(true);
     expect(matchesActivityWindow(oldIdle, null, [], now)).toBe(true);
+  });
+
+  it('partitions each section into recent items and expandable olderItems while keeping fallback sections when all are older', () => {
+    const recentA = makeSession({ id: 'codex:a1', projectName: 'Alpha', updatedAt: now - 2 * DAY });
+    const oldA = makeSession({ id: 'codex:a2', projectName: 'Alpha', updatedAt: now - 15 * DAY });
+    const oldB = makeSession({ id: 'codex:b1', projectName: 'Beta', updatedAt: now - 20 * DAY });
+
+    const groups = groupSessionsForSidebar([recentA, oldA, oldB], 'project', [], 'all');
+    const partitioned = partitionGroupsByActivityWindow(groups, 7, undefined, {}, now);
+    // Alpha stays visible with 1 recent + 1 older; completely stale Beta stays hidden while Alpha has recent work.
+    expect(partitioned).toHaveLength(1);
+    expect(partitioned[0].label).toBe('Alpha');
+    expect(partitioned[0].items?.map((s) => s.id)).toEqual(['codex:a1']);
+    expect(partitioned[0].olderItems?.map((s) => s.id)).toEqual(['codex:a2']);
+
+    // flattenVisibleSessions excludes olderItems until that section is expanded.
+    expect(flattenVisibleSessions(partitioned, {}, [], {}).map((s) => s.id)).toEqual(['codex:a1']);
+    expect(
+      flattenVisibleSessions(partitioned, {}, [], { [partitioned[0].id]: true }).map((s) => s.id)
+    ).toEqual(['codex:a1', 'codex:a2']);
+
+    // When every section only has older chats (e.g. 1-day cutoff), sections remain with items=[] + olderItems so they can be expanded.
+    const allOlder = partitionGroupsByActivityWindow(groups, 1, undefined, {}, now);
+    expect(allOlder).toHaveLength(2);
+    expect(allOlder[0].items).toEqual([]);
+    expect(allOlder[0].olderItems?.map((s) => s.id)).toEqual(['codex:a1', 'codex:a2']);
+    expect(allOlder[1].items).toEqual([]);
+    expect(allOlder[1].olderItems?.map((s) => s.id)).toEqual(['codex:b1']);
   });
 });
 

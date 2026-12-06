@@ -24,6 +24,8 @@ export interface SubSection {
   order: number;
   harnessGroup: HarnessGroup;
   items: UnifiedSession[];
+  /** Conversations in this section hidden by the active recency filter (expandable inline). */
+  olderItems?: UnifiedSession[];
 }
 
 export interface TopGroup {
@@ -43,6 +45,8 @@ export interface TopGroup {
   pinnedItems?: UnifiedSession[];
   sections?: SubSection[];
   items?: UnifiedSession[];
+  /** Conversations in this group hidden by the active recency filter (expandable inline). */
+  olderItems?: UnifiedSession[];
 }
 
 export interface DragSectionTarget {
@@ -615,13 +619,117 @@ export function projectGroupFor(
 }
 
 /**
+ * Partitions already-grouped (and sorted) sidebar sections into recent (`items`)
+ * and activity-hidden (`olderItems`) slices when `maxInactiveDays` is active.
+ *
+ * - Sections with at least one recent/pinned/active item stay visible and carry
+ *   their `olderItems` for per-section inline disclosure (`Show N older` / `Hide older`).
+ * - Completely stale sections stay hidden unless every non-headless section in
+ *   the view would otherwise be empty (or the user already expanded that section),
+ *   so the user is never stranded on a blank list when older chats exist.
+ */
+export function partitionGroupsByActivityWindow(
+  groups: TopGroup[],
+  maxInactiveDays: ActivityWindowDays,
+  childrenByParentId?: Map<string, UnifiedSession[]>,
+  expandedOlderSections?: Record<string, boolean>,
+  nowMs: number = Date.now()
+): TopGroup[] {
+  if (maxInactiveDays === null) return groups;
+
+  const splitList = (list: UnifiedSession[]): { recent: UnifiedSession[]; older: UnifiedSession[] } => {
+    const recent: UnifiedSession[] = [];
+    const older: UnifiedSession[] = [];
+    for (const s of list) {
+      const children = childrenByParentId?.get(s.id) ?? [];
+      if (matchesActivityWindow(s, maxInactiveDays, children, nowMs)) {
+        recent.push(s);
+      } else {
+        older.push(s);
+      }
+    }
+    return { recent, older };
+  };
+
+  const partitioned: Array<{ group: TopGroup; hasRecent: boolean; hasOlder: boolean; isExpanded: boolean }> =
+    groups.map((grp) => {
+      if (grp.headless) {
+        return { group: grp, hasRecent: (grp.items?.length ?? 0) > 0, hasOlder: false, isExpanded: false };
+      }
+      if (grp.sections) {
+        const mappedSections = grp.sections.map((sec) => {
+          const { recent, older } = splitList(sec.items);
+          return {
+            sec: {
+              ...sec,
+              items: recent,
+              olderItems: older.length > 0 ? older : undefined,
+            },
+            hasRecent: recent.length > 0,
+            hasOlder: older.length > 0,
+            isExpanded: Boolean(expandedOlderSections?.[sec.id]),
+          };
+        });
+        const anyRecentInSections = mappedSections.some((m) => m.hasRecent);
+        const keptSections = mappedSections
+          .filter((m) => m.hasRecent || m.isExpanded)
+          .map((m) => m.sec);
+        const allNonEmptySections = mappedSections
+          .filter((m) => m.hasRecent || m.hasOlder)
+          .map((m) => m.sec);
+        const hasPinned = (grp.pinnedItems?.length ?? 0) > 0;
+        const hasRecent = hasPinned || anyRecentInSections;
+        const hasOlder = mappedSections.some((m) => m.hasOlder);
+        const isExpanded = mappedSections.some((m) => m.isExpanded);
+        return {
+          group: {
+            ...grp,
+            sections: hasRecent || isExpanded ? keptSections : allNonEmptySections,
+          },
+          hasRecent,
+          hasOlder,
+          isExpanded,
+        };
+      }
+      const { recent, older } = splitList(grp.items ?? []);
+      const hasPinned = (grp.pinnedItems?.length ?? 0) > 0;
+      const isExpanded = Boolean(expandedOlderSections?.[grp.id]);
+      return {
+        group: {
+          ...grp,
+          items: recent,
+          olderItems: older.length > 0 ? older : undefined,
+        },
+        hasRecent: hasPinned || recent.length > 0,
+        hasOlder: older.length > 0,
+        isExpanded,
+      };
+    });
+
+  const anyVisibleNonHeadless = partitioned.some(
+    (p) => !p.group.headless && (p.hasRecent || p.isExpanded)
+  );
+  if (anyVisibleNonHeadless) {
+    return partitioned
+      .filter((p) => p.group.headless || p.hasRecent || p.isExpanded)
+      .map((p) => p.group);
+  }
+  // Every non-headless group only has older chats: keep them with `items: []` + `olderItems`
+  // so the user can expand older conversations right inside each section.
+  return partitioned
+    .filter((p) => p.group.headless || p.hasRecent || p.hasOlder)
+    .map((p) => p.group);
+}
+
+/**
  * Flattens currently expanded sidebar groups into exact rendered top-to-bottom
  * order (used for Shift+Click range multi-selection).
  */
 export function flattenVisibleSessions(
   topGroups: TopGroup[],
   collapsed: Record<string, boolean>,
-  globalPinned: UnifiedSession[] = []
+  globalPinned: UnifiedSession[] = [],
+  expandedOlderSections?: Record<string, boolean>
 ): UnifiedSession[] {
   const list: UnifiedSession[] = [...globalPinned];
   for (const grp of topGroups) {
@@ -633,9 +741,15 @@ export function flattenVisibleSessions(
       for (const sec of grp.sections) {
         if (collapsed[sec.id]) continue;
         list.push(...sec.items);
+        if (expandedOlderSections?.[sec.id] && sec.olderItems?.length) {
+          list.push(...sec.olderItems);
+        }
       }
     } else if (grp.items) {
       list.push(...grp.items);
+      if (expandedOlderSections?.[grp.id] && grp.olderItems?.length) {
+        list.push(...grp.olderItems);
+      }
     }
   }
   return list;

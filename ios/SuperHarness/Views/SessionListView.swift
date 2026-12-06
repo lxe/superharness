@@ -183,6 +183,7 @@ public struct SessionListView: View {
     @State private var isSearchActive: Bool = false
     @State private var isErrorDetailExpanded: Bool = false
     @State private var childExpandedOverrides: [String: Bool] = [:]
+    @State private var expandedOlderSectionIds: Set<String> = []
     @FocusState private var isSearchFieldFocused: Bool
 
     private var collapsedSectionIds: Set<String> {
@@ -284,6 +285,9 @@ public struct SessionListView: View {
             ManageFoldersSheet(store: store)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
+        }
+        .onChange(of: store.activityWindowFilter) { _, _ in
+            expandedOlderSectionIds.removeAll()
         }
         .toolbar {
             // Left: the Superharness mark in its own glass bubble. It opens Settings and is the
@@ -740,7 +744,7 @@ public struct SessionListView: View {
                             .listRowSeparator(.hidden)
 
                             if !isCollapsed {
-                                if section.sessions.isEmpty && section.folderId != nil {
+                                if section.sessions.isEmpty && section.olderSessions.isEmpty && section.folderId != nil {
                                     Text("No threads yet · Long-press any thread to move here")
                                         .font(SHTypography.micro)
                                         .foregroundStyle(SHColor.inkFaint)
@@ -757,6 +761,46 @@ public struct SessionListView: View {
                                 } else {
                                     ForEach(section.sessions) { session in
                                         sessionRowTree(session)
+                                    }
+                                    if !section.olderSessions.isEmpty {
+                                        let isShowingOlder = expandedOlderSectionIds.contains(section.id)
+                                        if isShowingOlder {
+                                            ForEach(section.olderSessions) { session in
+                                                sessionRowTree(session)
+                                                    .opacity(0.82)
+                                            }
+                                        }
+                                        Button {
+                                            withAnimation(.easeInOut(duration: 0.18)) {
+                                                if isShowingOlder {
+                                                    expandedOlderSectionIds.remove(section.id)
+                                                } else {
+                                                    expandedOlderSectionIds.insert(section.id)
+                                                }
+                                            }
+                                        } label: {
+                                            HStack(spacing: 6) {
+                                                Image(systemName: "chevron.down")
+                                                    .font(.system(size: 9.5, weight: .semibold))
+                                                    .foregroundStyle(SHColor.inkFaint)
+                                                    .rotationEffect(.degrees(isShowingOlder ? 180 : 0))
+                                                Text(isShowingOlder ? "Hide older" : "Show \(section.olderSessions.count) older")
+                                                    .font(.system(size: 12 * store.listTextSize.scale, weight: .medium))
+                                                    .monospacedDigit()
+                                                    .foregroundStyle(SHColor.inkFaint)
+                                                Rectangle()
+                                                    .fill(SHColor.lineHairline)
+                                                    .frame(height: 0.5)
+                                            }
+                                            .padding(.vertical, 7)
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityIdentifier("section.older.\(section.id)")
+                                        .accessibilityValue(isShowingOlder ? "expanded" : "collapsed")
+                                        .listRowInsets(EdgeInsets(top: 1, leading: 20, bottom: 4, trailing: 20))
+                                        .listRowBackground(Color.clear)
+                                        .listRowSeparator(.hidden)
                                     }
                                 }
                             }
