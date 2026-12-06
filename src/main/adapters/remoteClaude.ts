@@ -171,8 +171,76 @@ for f in glob.glob(home + '/.claude/sessions/*.json'):
         e.update(transcriptPath=tp, size=st.st_size, mtimeMs=st.st_mtime * 1000)
         with open(tp, 'rb') as fh:
             head = fh.read(65536).decode('utf8', 'replace')
-            fh.seek(max(0, st.st_size - 262144))
-            tail = fh.read().decode('utf8', 'replace')
+            tail_256 = b''
+            for win in (65536, 262144, 1048576, 4194304):
+                rlen = min(st.st_size, win)
+                off = st.st_size - rlen
+                fh.seek(off)
+                chunk = fh.read(rlen)
+                if win == 262144 or (win == 65536 and st.st_size <= 65536):
+                    tail_256 = chunk
+                lines = chunk.decode('utf8', 'replace').split('\n')
+                start_idx = 1 if off > 0 else 0
+                found_ts = False
+                for line in reversed(lines[start_idx:]):
+                    if '"user"' not in line and '"assistant"' not in line:
+                        continue
+                    try:
+                        o = json.loads(line)
+                    except Exception:
+                        continue
+                    t = o.get('type')
+                    if t not in ('user', 'assistant'):
+                        continue
+                    if o.get('isSidechain') or o.get('isMeta') or o.get('isCompactSummary'):
+                        continue
+                    m = o.get('message') or {}
+                    if t == 'assistant':
+                        if m.get('model') == '<synthetic>':
+                            continue
+                    else:
+                        origin = o.get('origin') or {}
+                        if isinstance(origin, dict) and origin.get('kind') == 'task-notification':
+                            continue
+                        c = m.get('content')
+                        txt = ''
+                        has_non_text = False
+                        if isinstance(c, str):
+                            txt = c.strip()
+                        elif isinstance(c, list):
+                            parts = []
+                            for b in c:
+                                if not isinstance(b, dict):
+                                    continue
+                                bt = b.get('type')
+                                if bt == 'text' and isinstance(b.get('text'), str):
+                                    parts.append(b['text'])
+                                elif bt in ('tool_result', 'image', 'document'):
+                                    has_non_text = True
+                            txt = '\n'.join(parts).strip()
+                        if not has_non_text:
+                            if not txt:
+                                continue
+                            low = txt.lower()
+                            if low.startswith('<task-notification') or low.startswith('<local-command-') or low.startswith('<command-name>') or low.startswith('<command-message>'):
+                                continue
+                    ts = o.get('timestamp')
+                    if isinstance(ts, str) and ts:
+                        try:
+                            e['lastMessageMs'] = int(datetime.fromisoformat(ts.replace('Z', '+00:00')).timestamp() * 1000)
+                            found_ts = True
+                            break
+                        except Exception:
+                            pass
+                    elif isinstance(ts, (int, float)) and ts > 0:
+                        e['lastMessageMs'] = int(ts if ts > 1e11 else ts * 1000)
+                        found_ts = True
+                        break
+                if found_ts or rlen >= st.st_size:
+                    break
+            if not tail_256:
+                fh.seek(max(0, st.st_size - 262144))
+                tail_256 = fh.read()
         for line in head.split('\n'):
             if '"user"' not in line and '"assistant"' not in line:
                 continue
@@ -185,28 +253,7 @@ for f in glob.glob(home + '/.claude/sessions/*.json'):
                 e['preview'] = m['content'][:200]
             if o.get('type') == 'assistant' and 'model' not in e and m.get('model'):
                 e['model'] = m['model']
-        tail_lines = tail.split('\n')
-        for line in reversed(tail_lines):
-            if '"user"' not in line and '"assistant"' not in line:
-                continue
-            try:
-                o = json.loads(line)
-            except Exception:
-                continue
-            if o.get('type') not in ('user', 'assistant'):
-                continue
-            if o.get('isSidechain') or o.get('isMeta') or o.get('isCompactSummary'):
-                continue
-            ts = o.get('timestamp')
-            if isinstance(ts, str) and ts:
-                try:
-                    e['lastMessageMs'] = int(datetime.fromisoformat(ts.replace('Z', '+00:00')).timestamp() * 1000)
-                    break
-                except Exception:
-                    pass
-            elif isinstance(ts, (int, float)) and ts > 0:
-                e['lastMessageMs'] = int(ts if ts > 1e11 else ts * 1000)
-                break
+        tail_lines = tail_256.decode('utf8', 'replace').split('\n')
         for line in tail_lines:
             if '"last-prompt"' in line:
                 try:

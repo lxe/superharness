@@ -44,6 +44,24 @@ public final class PushNotificationCoordinator: NSObject {
         return nil
     }
 
+    /// Suppresses foreground banner/sound/badge when the user is already actively viewing that
+    /// exact thread in the foreground app; otherwise presents notifications normally.
+    public nonisolated static func foregroundPresentationOptions(
+        incomingSessionId: String?,
+        activeForegroundSessionId: String?,
+        isAppActive: Bool
+    ) -> UNNotificationPresentationOptions {
+        if isAppActive,
+           let incoming = incomingSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !incoming.isEmpty,
+           let active = activeForegroundSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           incoming == active
+        {
+            return []
+        }
+        return [.banner, .sound, .badge]
+    }
+
     public func configure(store: AppStore) {
         self.store = store
         #if canImport(UIKit)
@@ -345,13 +363,30 @@ public final class NotificationCenterDelegateProxy: NSObject, UNUserNotification
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        let options: UNNotificationPresentationOptions = [.banner, .sound, .badge]
+        let content = notification.request.content
+        let sessionId = PushNotificationCoordinator.extractSessionId(
+            userInfo: content.userInfo,
+            threadIdentifier: content.threadIdentifier
+        )
+        let box = UncheckedSendableClosure(call: completionHandler)
+        let deliver: @MainActor () -> Void = {
+            let isAppActive = UIApplication.shared.applicationState == .active
+            let options = PushNotificationCoordinator.foregroundPresentationOptions(
+                incomingSessionId: sessionId,
+                activeForegroundSessionId: PushNotificationCoordinator.shared.store?.activeForegroundSessionId,
+                isAppActive: isAppActive
+            )
+            box.call(options)
+        }
         if Thread.isMainThread {
-            completionHandler(options)
+            MainActor.assumeIsolated {
+                deliver()
+            }
         } else {
-            let box = UncheckedSendableClosure(call: completionHandler)
             DispatchQueue.main.async {
-                box.call(options)
+                MainActor.assumeIsolated {
+                    deliver()
+                }
             }
         }
     }

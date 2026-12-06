@@ -541,10 +541,66 @@ function computeClaudeSubagentsFingerprint(transcriptPath?: string): string {
 const lastMsgTsCache = new Map<string, { size: number; mtimeMs: number; lastMessageMs: number }>();
 
 /**
+ * Returns true when a Claude JSONL record represents real user/assistant chat activity,
+ * excluding sidechains, meta/compaction notes, synthetic assistant placeholders
+ * (`model: "<synthetic>"`, e.g. "No response requested." written on idle session restore),
+ * local CLI slash commands (`/exit`, `/effort`, `<local-command-stdout>`), and
+ * un-replied `<task-notification>` records.
+ */
+export function isRealClaudeConversationRecord(obj: Record<string, unknown>): boolean {
+  if (obj.type !== 'user' && obj.type !== 'assistant') return false;
+  if (obj.isSidechain === true || obj.isMeta === true || obj.isCompactSummary === true) {
+    return false;
+  }
+  const msg =
+    obj.message && typeof obj.message === 'object'
+      ? (obj.message as Record<string, unknown>)
+      : undefined;
+  if (obj.type === 'assistant') {
+    if (msg?.model === '<synthetic>') return false;
+    return true;
+  }
+  const origin =
+    obj.origin && typeof obj.origin === 'object'
+      ? (obj.origin as Record<string, unknown>)
+      : undefined;
+  if (origin?.kind === 'task-notification') return false;
+  const content = msg?.content;
+  if (typeof content === 'string') {
+    const trimmed = content.trim();
+    if (!trimmed) return false;
+    if (/^<task-notification\b/i.test(trimmed)) return false;
+    if (isClaudeLocalCommandText(trimmed)) return false;
+    return true;
+  }
+  if (Array.isArray(content)) {
+    let hasNonTextRealBlock = false;
+    const texts: string[] = [];
+    for (const item of content) {
+      if (!item || typeof item !== 'object') continue;
+      const b = item as Record<string, unknown>;
+      if (b.type === 'text' && typeof b.text === 'string') {
+        texts.push(b.text);
+      } else if (b.type === 'tool_result' || b.type === 'image' || b.type === 'document') {
+        hasNonTextRealBlock = true;
+      }
+    }
+    if (hasNonTextRealBlock) return true;
+    const joined = texts.join('\n').trim();
+    if (!joined) return false;
+    if (/^<task-notification\b/i.test(joined)) return false;
+    if (isClaudeLocalCommandText(joined)) return false;
+    return true;
+  }
+  return true;
+}
+
+/**
  * Finds the timestamp (ms) of the newest real `user` or `assistant` conversation record
  * in a Claude `.jsonl` transcript, ignoring background housekeeping lines Claude appends
  * while idle (`permission-mode`, `session-owner`, `atis-latch`, `bridge-session`,
- * `cost-state`, `last-prompt`, etc.) that bump the file's mtime without real chat activity.
+ * `cost-state`, `last-prompt`, synthetic placeholders, local CLI commands, etc.)
+ * that bump the file's mtime without real chat activity.
  */
 export function readLastClaudeMessageMs(transcriptPath: string, preStat?: fs.Stats): number {
   let st: fs.Stats;
@@ -559,7 +615,7 @@ export function readLastClaudeMessageMs(transcriptPath: string, preStat?: fs.Sta
   }
 
   let found = 0;
-  const windows = [32 * 1024, 256 * 1024, 1024 * 1024, 4 * 1024 * 1024];
+  const windows = [32 * 1024, 256 * 1024, 1024 * 1024, 4 * 1024 * 1024, 16 * 1024 * 1024];
   let fd: number | null = null;
   try {
     fd = fs.openSync(transcriptPath, 'r');
@@ -581,10 +637,7 @@ export function readLastClaudeMessageMs(transcriptPath: string, preStat?: fs.Sta
         } catch {
           continue;
         }
-        if (obj.type !== 'user' && obj.type !== 'assistant') continue;
-        if (obj.isSidechain === true || obj.isMeta === true || obj.isCompactSummary === true) {
-          continue;
-        }
+        if (!isRealClaudeConversationRecord(obj)) continue;
         const ts = normalizeTimestamp(obj.timestamp as string | number | undefined);
         if (ts > 0) {
           found = ts;
@@ -882,6 +935,7 @@ export function inspectClaudeTranscriptActivity(
         }
       } else if (type === 'assistant') {
         const msg = obj.message as Record<string, unknown> | undefined;
+        if (msg?.model === '<synthetic>') continue;
         const stopReason = msg?.stop_reason;
         const content = msg?.content;
         let sawToolUse = false;

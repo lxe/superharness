@@ -64,7 +64,11 @@ import { ConfigStore } from './store/configStore';
 import { HarnessUpdateService } from './services/harnessUpdates';
 import { closeSqlitePool } from './utils/sqlite';
 import { detectPlainTextNeedsReply } from './utils/needsReply';
-import { notificationTextFromMarkdown } from './utils/notificationText';
+import {
+  extractLastAssistantReply,
+  notificationTextFromMarkdown,
+  type NotificationTranscriptLike,
+} from './utils/notificationText';
 import { ensureRichPath, whichBinary } from './utils/system';
 import { claudeTmuxRecords } from './adapters/claudeTmuxRevival';
 import { ACP_AGENTS_PATH, loadAcpAgents, resolveAcpCommand, saveAcpAgents, testAcpAgent } from './adapters/acpAdapter';
@@ -626,32 +630,11 @@ function getUnreadBadgeCount(ensureSessionId?: string): number {
   return count;
 }
 
-type NotificationTranscriptLike = {
-  messages?: Array<{
-    id?: string;
-    role: 'user' | 'assistant' | 'system';
-    timestamp?: number;
-    streaming?: boolean;
-    blocks: UnifiedBlock[];
-  }>;
-};
-
-function extractAssistantReply(transcript?: NotificationTranscriptLike): {
+function extractAssistantReply(transcript?: NotificationTranscriptLike<UnifiedBlock>): {
   messageId?: string;
   snippet: string;
 } {
-  const lastAssistant = transcript?.messages
-    ? [...transcript.messages].reverse().find((m) => m.role === 'assistant')
-    : undefined;
-  const raw =
-    lastAssistant?.blocks
-      .filter((b): b is { type: 'text'; text: string } => b.type === 'text' && typeof b.text === 'string')
-      .map((b) => b.text.trim())
-      .join('\n\n') ?? '';
-  return {
-    messageId: lastAssistant?.id,
-    snippet: notificationTextFromMarkdown(raw),
-  };
+  return extractLastAssistantReply(transcript);
 }
 
 function isDuplicateCompletion(
@@ -667,7 +650,7 @@ function isDuplicateCompletion(
 
 async function notifyTaskCompleted(
   sessionId: string,
-  transcript?: NotificationTranscriptLike
+  transcript?: NotificationTranscriptLike<UnifiedBlock>
 ): Promise<void> {
   if (!sessionId || sessionId.startsWith('master:')) return;
   const sess = registry.getSession(sessionId);

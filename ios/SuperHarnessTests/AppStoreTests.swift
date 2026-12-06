@@ -3580,6 +3580,74 @@ final class AppStoreTests: XCTestCase {
         let lastSentETag3 = await spy.lastIfNoneMatch
         XCTAssertEqual(lastSentETag3, "\"v2\"")
     }
+
+    func testForegroundPushSuppressedOnlyWhenActivelyViewingSameThread() async {
+        let suiteName = "sh.test.fgpush.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = AppStore(
+            client: MockSuperHarnessClient(),
+            keychain: InMemoryKeychainStore(),
+            defaults: defaults
+        )
+        await store.bootstrap()
+        guard let first = store.sessions.first(where: { $0.id != "master:root" }),
+              let second = store.sessions.first(where: { $0.id != "master:root" && $0.id != first.id }) else {
+            XCTFail("Expected at least two non-master mock sessions")
+            return
+        }
+
+        // Open `first` in foreground -> activeForegroundSessionId matches `first.id`
+        store.selectSession(first.id)
+        XCTAssertEqual(store.activeForegroundSessionId, first.id)
+
+        // Push for the currently viewed thread is completely suppressed
+        XCTAssertEqual(
+            PushNotificationCoordinator.foregroundPresentationOptions(
+                incomingSessionId: first.id,
+                activeForegroundSessionId: store.activeForegroundSessionId,
+                isAppActive: true
+            ),
+            []
+        )
+
+        // Push for a DIFFERENT thread still alerts normally
+        XCTAssertEqual(
+            PushNotificationCoordinator.foregroundPresentationOptions(
+                incomingSessionId: second.id,
+                activeForegroundSessionId: store.activeForegroundSessionId,
+                isAppActive: true
+            ),
+            [.banner, .sound, .badge]
+        )
+
+        // When the app becomes inactive (e.g. Lock Screen / Notification Center) or backgrounded,
+        // activeForegroundSessionId clears so pushes are never suppressed
+        await store.handleScenePhaseChanged(.inactive)
+        XCTAssertNil(store.activeForegroundSessionId)
+        XCTAssertEqual(
+            PushNotificationCoordinator.foregroundPresentationOptions(
+                incomingSessionId: first.id,
+                activeForegroundSessionId: store.activeForegroundSessionId,
+                isAppActive: false
+            ),
+            [.banner, .sound, .badge]
+        )
+
+        // Returning to active while still on `first` restores suppression; navigating back to list clears it
+        await store.handleScenePhaseChanged(.active)
+        XCTAssertEqual(store.activeForegroundSessionId, first.id)
+        store.clearDetailRoute()
+        XCTAssertNil(store.activeForegroundSessionId)
+        XCTAssertEqual(
+            PushNotificationCoordinator.foregroundPresentationOptions(
+                incomingSessionId: first.id,
+                activeForegroundSessionId: store.activeForegroundSessionId,
+                isAppActive: true
+            ),
+            [.banner, .sound, .badge]
+        )
+    }
 }
 
 private actor ConditionalMediaSpyClient: SuperHarnessClientProtocol {

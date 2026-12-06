@@ -657,6 +657,20 @@ public final class AppStore {
     static let listThawTimeout: TimeInterval = 3.0
     static let listInboxLimit = 400
     private var isSceneActive: Bool = true
+    public var isSplitLayoutActive: Bool = false
+
+    /// The session currently open on screen while the app is active in the foreground,
+    /// or `nil` when on the session list, composing a draft, or inactive/backgrounded.
+    public var activeForegroundSessionId: String? {
+        guard isSceneActive else { return nil }
+        if case .session(let id) = detailRoute {
+            return id
+        }
+        if isSplitLayoutActive, detailRoute == nil, let selectedSessionId {
+            return selectedSessionId
+        }
+        return nil
+    }
     private var mediaCache: [String: Data] = [:]
     private var mediaETags: [String: String] = [:]
     private var mediaRevalidatedAt: [String: Date] = [:]

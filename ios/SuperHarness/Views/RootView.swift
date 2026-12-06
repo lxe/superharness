@@ -35,9 +35,14 @@ public struct RootView: View {
             }
             #endif
         }
+        .onChange(of: sizeClass, initial: true) { _, next in
+            store.isSplitLayoutActive = (next == .regular)
+        }
         .onChange(of: scenePhase) { oldPhase, newPhase in
             if newPhase == .background {
                 Task { await store.handleScenePhaseChanged(.background) }
+            } else if newPhase == .inactive {
+                Task { await store.handleScenePhaseChanged(.inactive) }
             } else if newPhase == .active, oldPhase == .background || oldPhase == .inactive {
                 Task { await store.handleScenePhaseChanged(.active) }
             }

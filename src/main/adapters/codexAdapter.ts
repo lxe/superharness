@@ -122,28 +122,142 @@ let cachedCodexVersion: string | null | undefined;
 export interface CodexRolloutActivity {
   working: boolean;
   mtimeMs: number;
+  /** Timestamp (ms) of the newest real conversational/turn event in the rollout, or 0 if none found. */
+  lastMessageMs?: number;
   activeTurnId?: string;
   sawTerminalEvent: boolean;
 }
 
 const ROLLOUT_SCAN_WINDOWS = [65_536, 262_144, 1_048_576, 4_194_304];
+const CODEX_LAST_MSG_WINDOWS = [32_768, 262_144, 1_048_576, 4_194_304];
+const codexLastMsgTsCache = new Map<string, { size: number; mtimeMs: number; lastMessageMs: number }>();
+
+export function isRealCodexConversationEvent(parsed: Record<string, unknown>): boolean {
+  const outerType = typeof parsed.type === 'string' ? parsed.type : '';
+  const payload =
+    parsed.payload && typeof parsed.payload === 'object'
+      ? (parsed.payload as Record<string, unknown>)
+      : null;
+  const payloadType = typeof payload?.type === 'string' ? payload.type : '';
+
+  if (outerType === 'response_item') {
+    if (payloadType === 'message') {
+      const role = typeof payload?.role === 'string' ? payload.role : '';
+      return role === 'user' || role === 'assistant';
+    }
+    return (
+      payloadType === 'function_call' ||
+      payloadType === 'custom_tool_call' ||
+      payloadType === 'function_call_output' ||
+      payloadType === 'custom_tool_call_output'
+    );
+  }
+  if (outerType === 'event_msg') {
+    return (
+      payloadType === 'user_message' ||
+      payloadType === 'agent_message' ||
+      payloadType === 'task_started' ||
+      payloadType === 'task_complete' ||
+      payloadType === 'turn_aborted'
+    );
+  }
+  return false;
+}
+
+/**
+ * Finds the timestamp (ms) of the newest real conversational or turn event in a Codex
+ * rollout `.jsonl`, ignoring file-mtime touches and non-conversational metadata lines
+ * (`session_meta`, `thread_settings_applied`, `token_count`, etc.) so idle threads do not
+ * falsely jump to Recent/Active/Unread when their rollout file is touched or migrated.
+ */
+export function readLastCodexMessageMs(rolloutPath: string, preStat?: fs.Stats): number {
+  let st: fs.Stats;
+  try {
+    st = preStat ?? fs.statSync(rolloutPath);
+  } catch {
+    return 0;
+  }
+  const cached = codexLastMsgTsCache.get(rolloutPath);
+  if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) {
+    return cached.lastMessageMs;
+  }
+
+  let found = 0;
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(rolloutPath, 'r');
+    for (const win of CODEX_LAST_MSG_WINDOWS) {
+      const readLen = Math.min(st.size, win);
+      if (readLen <= 0) break;
+      const offset = st.size - readLen;
+      const buf = Buffer.allocUnsafe(readLen);
+      const bytesRead = fs.readSync(fd, buf, 0, readLen, offset);
+      const lines = buf.subarray(0, bytesRead).toString('utf8').split('\n');
+      const startIdx = offset > 0 ? 1 : 0;
+      for (let i = lines.length - 1; i >= startIdx; i--) {
+        const line = lines[i];
+        if (!line || (!line.includes('"response_item"') && !line.includes('"event_msg"'))) {
+          continue;
+        }
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(line) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        if (!isRealCodexConversationEvent(parsed)) continue;
+        const ts = normalizeTimestamp(parsed.timestamp as string | number | undefined);
+        if (ts > 0) {
+          found = ts;
+          break;
+        }
+      }
+      if (found > 0 || readLen >= st.size) break;
+    }
+  } catch {
+    // ignore unreadable rollout
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  if (codexLastMsgTsCache.size > 400) codexLastMsgTsCache.clear();
+  codexLastMsgTsCache.set(rolloutPath, { size: st.size, mtimeMs: st.mtimeMs, lastMessageMs: found });
+  return found;
+}
+
+/**
+ * Resolves a Codex thread's true activity timestamp: prefers the last real conversational/turn
+ * event recorded in its rollout over raw file mtime (which Codex can bump on migration/fsync)
+ * and over metadata-only DB `updated_at` writes.
+ */
+export function resolveCodexUpdatedAt(dbUpdatedAt: number, rolloutLastMessageMs: number): number {
+  if (rolloutLastMessageMs > 0) return rolloutLastMessageMs;
+  return dbUpdatedAt;
+}
 
 export function inspectCodexRolloutActivity(
   rolloutPath: string | undefined,
   codexAlive: boolean,
   now = Date.now()
 ): CodexRolloutActivity {
-  if (!rolloutPath) return { working: false, mtimeMs: 0, sawTerminalEvent: false };
+  if (!rolloutPath) return { working: false, mtimeMs: 0, lastMessageMs: 0, sawTerminalEvent: false };
   let st: fs.Stats;
   try {
     st = fs.statSync(rolloutPath);
   } catch {
-    return { working: false, mtimeMs: 0, sawTerminalEvent: false };
+    return { working: false, mtimeMs: 0, lastMessageMs: 0, sawTerminalEvent: false };
   }
 
+  const lastMessageMs = readLastCodexMessageMs(rolloutPath, st);
   const ageMs = now - st.mtimeMs;
   if (ageMs > 30 * 60 * 1000) {
-    return { working: false, mtimeMs: st.mtimeMs, sawTerminalEvent: false };
+    return { working: false, mtimeMs: st.mtimeMs, lastMessageMs, sawTerminalEvent: false };
   }
 
   try {
@@ -247,12 +361,12 @@ export function inspectCodexRolloutActivity(
           // boundary could plausibly have been outside our bounded tail window.
           (!sawBoundaryEvent && !scannedEntireRollout && codexAlive && ageMs < 90_000);
 
-      return { working, mtimeMs: st.mtimeMs, activeTurnId, sawTerminalEvent };
+      return { working, mtimeMs: st.mtimeMs, lastMessageMs, activeTurnId, sawTerminalEvent };
     } finally {
       fs.closeSync(fd);
     }
   } catch {
-    return { working: false, mtimeMs: st.mtimeMs, sawTerminalEvent: false };
+    return { working: false, mtimeMs: st.mtimeMs, lastMessageMs, sawTerminalEvent: false };
   }
 }
 
@@ -526,7 +640,7 @@ export async function detectCodex(
     const nativeSectionOrder = chosenGroup ? chosenGroup.order : 9999;
     const codexAlive = desktopRunning || daemonRunning || codexProcs.length > 0;
     const rolloutActivity = inspectCodexRolloutActivity(row.rollout_path || undefined, codexAlive);
-    const effectiveUpdatedAt = Math.max(updatedAt, rolloutActivity.mtimeMs);
+    const effectiveUpdatedAt = resolveCodexUpdatedAt(updatedAt, rolloutActivity.lastMessageMs ?? 0);
     const isWorking = !row.archived && rolloutActivity.working;
     const isLive =
       isWorking ||
