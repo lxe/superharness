@@ -816,6 +816,11 @@ const emitStream = (ev: StreamEvent) => {
     liveActivitySync.noteSessionWorking(ev.sessionId, now);
   } else if (ev.kind === 'done' || ev.kind === 'error') {
     activeStreamingSessionIds.delete(ev.sessionId);
+    if (ev.runId === 'abort') {
+      liveWorkingSessionIds.delete(ev.sessionId);
+      liveWorkingAddedAt.delete(ev.sessionId);
+      workingTracker.clear(ev.sessionId);
+    }
   }
   broadcastToRenderer('sh:stream', ev);
   controlServerRef?.broadcastEvent('stream', ev);
@@ -1027,6 +1032,18 @@ const markSessionDispatched = (sessionId: string) => {
   }
 };
 
+const markSessionAborted = (sessionId: string) => {
+  if (sessionId.startsWith('master:')) return;
+  activeStreamingSessionIds.delete(sessionId);
+  liveWorkingSessionIds.delete(sessionId);
+  liveWorkingAddedAt.delete(sessionId);
+  workingTracker.clear(sessionId);
+  registry.invalidateTranscriptCache(sessionId);
+  liveSyncRef?.notifyExternalActivity(sessionId);
+  broadcastActivityIfChanged();
+  void refreshAndBroadcast();
+};
+
 const dispatcher = new HarnessDispatcher(registry, store, emitStream, () => {
   void refreshAndBroadcast();
 });
@@ -1095,7 +1112,9 @@ const controlServer = new ControlServer(
       if (sessionId === 'master:root' && masterEngineRef) {
         return { ok: masterEngineRef.abort() };
       }
-      return dispatcher.abort(sessionId);
+      const res = await dispatcher.abort(sessionId);
+      if (res.ok) markSessionAborted(sessionId);
+      return res;
     },
     saveAttachment: async (dataUrl, filename) => saveDataUrlAttachment(dataUrl, filename),
     saveRawAttachment: async (buffer, mimeType, filename) =>
@@ -1596,7 +1615,9 @@ function registerIpcHandlers(): void {
     if (sessionId === 'master:root') {
       return { ok: masterEngine.abort() };
     }
-    return dispatcher.abort(sessionId);
+    const res = await dispatcher.abort(sessionId);
+    if (res.ok) markSessionAborted(sessionId);
+    return res;
   });
 
   handle('sh:start-session', async (_ev, req: StartSessionRequest) => {

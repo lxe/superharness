@@ -514,7 +514,10 @@ class AcpConnection {
 
   wasCancelledAfter(nativeSessionId: string, transcriptMtimeMs: number): boolean {
     const cancelledAt = this.lastCancelledAt.get(nativeSessionId);
-    return Boolean(cancelledAt && cancelledAt >= transcriptMtimeMs);
+    // Allow a 3s grace margin after cancel so `agy acp`'s own cancel flush touching
+    // transcript.jsonl does not immediately flip the session back to active/Working.
+    // Starting any real new turn clears `lastCancelledAt` immediately in `sendPrompt`.
+    return Boolean(cancelledAt && cancelledAt + 3_000 >= transcriptMtimeMs);
   }
 
   async sendPrompt(
@@ -758,6 +761,7 @@ class AcpConnection {
       return true;
     }
 
+    this.lastCancelledAt.set(nativeSessionId, Date.now());
     return false;
   }
 

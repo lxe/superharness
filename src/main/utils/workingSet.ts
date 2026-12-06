@@ -39,6 +39,11 @@ export class WorkingCompletionTracker {
     }
   }
 
+  /** Drops tracking silently (e.g. on explicit user abort) without emitting a completion alert. */
+  clear(sessionId: string): void {
+    this.workingSinceMs.delete(sessionId);
+  }
+
   markIdleAndCheckCompleted(
     sessionId: string,
     now = Date.now(),

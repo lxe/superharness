@@ -586,4 +586,39 @@ describe('isAntigravityTranscriptCompletedSince (ACP hung-prompt recovery)', () 
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('immediately clears Working when a turn is cancelled right after USER_INPUT (within the 35s recency window)', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-agy-cancel-user-input-'));
+    const tr = path.join(dir, 'transcript.jsonl');
+    const now = Date.now();
+    const justSentMtime = now - 500;
+    try {
+      const lines = [
+        JSON.stringify({
+          step_index: 5529,
+          type: 'USER_INPUT',
+          status: 'DONE',
+          content: '<USER_REQUEST>\nTrace what is happening?\n</USER_REQUEST>',
+        }),
+      ];
+      fs.writeFileSync(tr, lines.join('\n') + '\n');
+      fs.utimesSync(tr, new Date(justSentMtime), new Date(justSentMtime));
+
+      // Before cancel: fresh USER_INPUT is actively working
+      expect(inspectAntigravityTail(tr, justSentMtime, now).hasActiveTail).toBe(true);
+      expect(parseAntigravityJsonlLines(lines, 'antigravity:conv-cancel', justSentMtime, 40).liveActivity?.isWorking).toBe(true);
+
+      // Immediately after explicit Stop/cancel (suppressUnresolvedTasks=true): must NOT stay Working for 35s
+      const tailAfterCancel = inspectAntigravityTail(tr, justSentMtime, now, { suppressUnresolvedTasks: true });
+      expect(tailAfterCancel.isTerminal).toBe(true);
+      expect(tailAfterCancel.hasActiveTail).toBe(false);
+      const parsedAfterCancel = parseAntigravityJsonlLines(lines, 'antigravity:conv-cancel', justSentMtime, 40, {
+        suppressUnresolvedTasks: true,
+      });
+      expect(parsedAfterCancel.liveActivity?.isWorking).toBe(false);
+      expect(parsedAfterCancel.liveActivity?.runningTasks).toBeUndefined();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

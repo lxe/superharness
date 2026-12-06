@@ -242,6 +242,14 @@ function evaluateTailResult(
   liveness?: AntigravityTaskLivenessOptions
 ): { isTerminal: boolean; hasActiveTail: boolean; awaitingQuestion: boolean; lastModel?: string } {
   const ageMs = nowMs - mtimeMs;
+  if (liveness?.suppressUnresolvedTasks) {
+    return {
+      isTerminal: true,
+      hasActiveTail: false,
+      awaitingQuestion: false,
+      lastModel: entry.lastModel,
+    };
+  }
   if (entry.awaitingQuestion) {
     return {
       isTerminal: true,
@@ -1102,11 +1110,15 @@ export async function detectAntigravity(
         : DEFAULT_BG_TASK_LOG_MAX_QUIET_MS,
     });
     const isWaitingInput = tailState.awaitingQuestion;
+    const summaryRunning =
+      summary?.status === 'CASCADE_RUN_STATUS_RUNNING' &&
+      (acpActive || hasExternalEngine || Date.now() - d.mtime < 35_000 || tailState.hasActiveTail);
     const isRunning =
+      !cancelledAfter &&
       !isWaitingInput &&
       !tailState.isTerminal &&
       (acpActive ||
-        summary?.status === 'CASCADE_RUN_STATUS_RUNNING' ||
+        summaryRunning ||
         tailState.hasActiveTail ||
         (summary?.status !== 'CASCADE_RUN_STATUS_IDLE' && Date.now() - d.mtime < 20_000));
     const isLive = Boolean(isRunning || isWaitingInput) || Date.now() - d.mtime < 10 * 60 * 1000;
@@ -1678,6 +1690,7 @@ export function parseAntigravityJsonlLines(
   const nowMs = Date.now();
   const recentlyModified = nowMs - sourceMtimeMs < 35_000;
   const baseWorking =
+    !meta?.suppressUnresolvedTasks &&
     recentlyModified &&
     (hasInProgressStep ||
       lastStepType === 'GENERIC' ||
@@ -2521,6 +2534,7 @@ export function createAntigravityDriver(): HarnessDriver {
       }
       await acpPool.cancel(nativeId);
       emitStream({ sessionId, runId: 'abort', kind: 'done' });
+      activitySink?.(sessionId);
       return true;
     },
 
