@@ -1295,7 +1295,7 @@ export const SessionPane: React.FC<Props> = ({
                         {tasks.map((task) => (
                           <div
                             key={task.id}
-                            className="px-3 py-2 flex items-start justify-between gap-2.5 text-caption"
+                            className="px-3 pt-2 pb-1.5 flex items-start justify-between gap-2.5 text-caption"
                           >
                             <div className="min-w-0 flex-1 space-y-0.5">
                               <div className="flex items-center gap-1.5 min-w-0">
@@ -1306,7 +1306,7 @@ export const SessionPane: React.FC<Props> = ({
                                 {task.isDaemon && <Badge tone="neutral">daemon</Badge>}
                               </div>
                               {task.command && (
-                                <div className="text-micro font-mono text-ink-faint truncate">
+                                <div className="text-micro font-mono leading-snug text-ink-faint truncate">
                                   {task.command}
                                 </div>
                               )}
