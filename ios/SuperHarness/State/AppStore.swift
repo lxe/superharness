@@ -161,6 +161,8 @@ private struct MachineRuntimeCache {
     var transcriptLimitsBySessionId: [String: Int]
     var recentTranscriptOrder: [String]
     var mediaCache: [String: Data]
+    var mediaETags: [String: String]
+    var mediaRevalidatedAt: [String: Date]
     var pinnedOrder: [String]
     var harnessOrder: [HarnessGroup]
     var groupBy: SidebarGroupBy
@@ -656,6 +658,9 @@ public final class AppStore {
     static let listInboxLimit = 400
     private var isSceneActive: Bool = true
     private var mediaCache: [String: Data] = [:]
+    private var mediaETags: [String: String] = [:]
+    private var mediaRevalidatedAt: [String: Date] = [:]
+    private static let mediaRevalidateTTL: TimeInterval = 2.5
     private var mediaFailedKeys: Set<String> = []
     private var harnessOrderSyncTask: Task<Void, Never>?
     private var pinnedOrderSyncTask: Task<Void, Never>?
@@ -1010,6 +1015,8 @@ public final class AppStore {
         self.transcriptsBySessionId = Self.scrubStaleTranscripts(snap.recentTranscripts)
         self.transcriptLimitsBySessionId = [:]
         self.mediaCache = [:]
+        self.mediaETags = [:]
+        self.mediaRevalidatedAt = [:]
         self.hasBootstrapped = true
         return true
     }
@@ -1045,11 +1052,15 @@ public final class AppStore {
 
         // Bound stashed media cache per machine so multi-machine switching stays lean in RAM.
         var keptMedia: [String: Data] = [:]
+        var keptMediaETags: [String: String] = [:]
+        var keptMediaRevalidatedAt: [String: Date] = [:]
         var totalMediaBytes = 0
         for (key, data) in mediaCache {
             guard keptMedia.count < Self.maxCachedMediaEntriesPerMachine else { break }
             guard totalMediaBytes + data.count <= Self.maxCachedMediaBytesPerMachine else { continue }
             keptMedia[key] = data
+            if let etag = mediaETags[key] { keptMediaETags[key] = etag }
+            if let checkedAt = mediaRevalidatedAt[key] { keptMediaRevalidatedAt[key] = checkedAt }
             totalMediaBytes += data.count
         }
 
@@ -1066,6 +1077,8 @@ public final class AppStore {
             transcriptLimitsBySessionId: keptLimits,
             recentTranscriptOrder: keptOrder,
             mediaCache: keptMedia,
+            mediaETags: keptMediaETags,
+            mediaRevalidatedAt: keptMediaRevalidatedAt,
             pinnedOrder: pinnedOrder,
             harnessOrder: harnessOrder,
             groupBy: groupBy,
@@ -1101,6 +1114,8 @@ public final class AppStore {
             transcriptLimitsBySessionId = cached.transcriptLimitsBySessionId
             recentTranscriptOrder = cached.recentTranscriptOrder
             mediaCache = cached.mediaCache
+            mediaETags = cached.mediaETags
+            mediaRevalidatedAt = cached.mediaRevalidatedAt
             pinnedOrder = cached.pinnedOrder
             defaults.set(cached.pinnedOrder, forKey: StorageKey.pinnedOrder)
             harnessOrder = cached.harnessOrder
@@ -3577,32 +3592,97 @@ public final class AppStore {
         client.mediaStreamRequest(path: path)
     }
 
-    public func loadMediaData(path: String, maxWidth: Int? = nil) async -> Data? {
+    public func loadMediaData(
+        path: String,
+        maxWidth: Int? = nil,
+        forceRevalidate: Bool = false
+    ) async -> Data? {
         guard !path.isEmpty else { return nil }
-        // If full-resolution image is already cached locally, reuse it immediately.
-        if let fullCached = mediaCache[path] {
-            return fullCached
+        let requestedKey = maxWidth.map { "w\($0):\(path)" } ?? path
+        // If full-resolution bytes are already cached, revalidate that variant instead of
+        // downgrading to a thumbnail variant.
+        let useFullCached = mediaCache[path] != nil
+        let cacheKey = useFullCached ? path : requestedKey
+        let effectiveMaxWidth = useFullCached ? nil : maxWidth
+        let existingData = mediaCache[cacheKey]
+        let now = Date()
+
+        // Local draft attachment keys (pre-upload) live only in memory; never hit `/api/media`.
+        if existingData != nil, !path.hasPrefix("/"), !path.hasPrefix("file://"), !path.hasPrefix("~") {
+            return existingData
         }
-        let cacheKey = maxWidth.map { "w\($0):\(path)" } ?? path
-        if let cached = mediaCache[cacheKey] {
-            return cached
+
+        if !forceRevalidate,
+           let existingData,
+           let checkedAt = mediaRevalidatedAt[cacheKey],
+           now.timeIntervalSince(checkedAt) < Self.mediaRevalidateTTL {
+            return existingData
         }
-        // After a failed or unusable response, the next attempt goes to the host and skips the
-        // HTTP cache. Only bytes that can be shown are kept, so a bad first answer is never
-        // replayed for the rest of the app's life.
+
+        // Always bypass URLCache and revalidate with `If-None-Match` so files overwritten in
+        // place at the same filename refresh cleanly while unchanged files return a 0-byte 304.
         let generation = machineSwitchGeneration
-        let retrying = mediaFailedKeys.contains(cacheKey)
-        guard let data = try? await client.fetchMedia(path: path, maxWidth: maxWidth, ignoreLocalCache: retrying),
-              MediaDataValidator.isUsable(data, forPath: path) else {
+        let etag = existingData != nil ? mediaETags[cacheKey] : nil
+        let fetchResult: MediaFetchResult
+        do {
+            fetchResult = try await client.fetchMediaConditional(
+                path: path,
+                maxWidth: effectiveMaxWidth,
+                ifNoneMatch: etag,
+                ignoreLocalCache: true
+            )
+        } catch {
+            if let existingData {
+                // Offline or transient blip: keep showing the cached bytes rather than blanking out.
+                return existingData
+            }
             if machineSwitchGeneration == generation {
                 mediaFailedKeys.insert(cacheKey)
             }
             return nil
         }
         guard machineSwitchGeneration == generation else { return nil }
-        mediaFailedKeys.remove(cacheKey)
-        mediaCache[cacheKey] = data
-        return data
+
+        switch fetchResult {
+        case .notModified:
+            mediaFailedKeys.remove(cacheKey)
+            mediaRevalidatedAt[cacheKey] = Date()
+            return existingData
+        case .modified(let data, let newETag):
+            guard MediaDataValidator.isUsable(data, forPath: path) else {
+                if let existingData {
+                    return existingData
+                }
+                mediaFailedKeys.insert(cacheKey)
+                return nil
+            }
+            let changedInPlace = existingData != nil && existingData != data
+            if changedInPlace {
+                // Evict stale sibling resolution variants (e.g. w320 vs full-res) for this path
+                // so tapping to open the lightbox or scrolling back never replays the old version.
+                let suffix = ":\(path)"
+                let staleKeys = mediaCache.keys.filter { $0 != cacheKey && ($0 == path || $0.hasSuffix(suffix)) }
+                for key in staleKeys {
+                    mediaCache.removeValue(forKey: key)
+                    mediaETags.removeValue(forKey: key)
+                    mediaRevalidatedAt.removeValue(forKey: key)
+                }
+            }
+            mediaFailedKeys.remove(cacheKey)
+            mediaCache[cacheKey] = data
+            if let newETag, !newETag.isEmpty {
+                mediaETags[cacheKey] = newETag
+            } else {
+                mediaETags.removeValue(forKey: cacheKey)
+            }
+            mediaRevalidatedAt[cacheKey] = Date()
+            #if canImport(UIKit)
+            if changedInPlace {
+                SHMediaImageCache.shared.store(data: data, for: path, replacedInPlace: true)
+            }
+            #endif
+            return data
+        }
     }
 
 
@@ -6405,6 +6485,11 @@ public final class AppStore {
         transcriptLimitsBySessionId.removeAll()
         recentTranscriptOrder.removeAll()
         mediaCache.removeAll()
+        mediaETags.removeAll()
+        mediaRevalidatedAt.removeAll()
+        #if canImport(UIKit)
+        SHMediaImageCache.shared.removeAll()
+        #endif
         protocolVersion = nil
         lastBootstrapSeq = nil
         hasBootstrapped = false
@@ -6776,6 +6861,11 @@ public final class AppStore {
             transcriptLimitsBySessionId.removeAll()
             recentTranscriptOrder.removeAll()
             mediaCache.removeAll()
+        mediaETags.removeAll()
+        mediaRevalidatedAt.removeAll()
+        #if canImport(UIKit)
+        SHMediaImageCache.shared.removeAll()
+        #endif
         }
         for entry in inFlightTranscriptTasks.values { entry.task.cancel() }
         inFlightTranscriptTasks.removeAll()

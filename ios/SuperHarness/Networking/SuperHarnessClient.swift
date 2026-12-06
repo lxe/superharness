@@ -59,6 +59,11 @@ public protocol DictationUploadStream: AnyObject, Sendable {
     func cancel()
 }
 
+public enum MediaFetchResult: Sendable, Equatable {
+    case modified(Data, etag: String?)
+    case notModified
+}
+
 public protocol SuperHarnessClientProtocol: Sendable {
     func fetchBootstrap() async throws -> BootstrapPayload
     func fetchBootstrap(lite: Bool) async throws -> BootstrapPayload
@@ -87,6 +92,14 @@ public protocol SuperHarnessClientProtocol: Sendable {
     func fetchMedia(path: String, maxWidth: Int?) async throws -> Data
     /// `ignoreLocalCache` skips the HTTP cache, for a retry after a response that was missing or unusable.
     func fetchMedia(path: String, maxWidth: Int?, ignoreLocalCache: Bool) async throws -> Data
+    /// Fetches media conditionally using `If-None-Match` so files overwritten in place refresh
+    /// without re-downloading unchanged images.
+    func fetchMediaConditional(
+        path: String,
+        maxWidth: Int?,
+        ifNoneMatch: String?,
+        ignoreLocalCache: Bool
+    ) async throws -> MediaFetchResult
     /// Dictation always goes through the host, which proxies to the server set on the desktop.
     func fetchDictationStatus() async -> DictationStatusResponse?
     func transcribeAudio(wavData: Data) async throws -> String
@@ -192,6 +205,15 @@ public extension SuperHarnessClientProtocol {
     }
     func fetchMedia(path: String, maxWidth: Int?, ignoreLocalCache: Bool) async throws -> Data {
         try await fetchMedia(path: path, maxWidth: maxWidth)
+    }
+    func fetchMediaConditional(
+        path: String,
+        maxWidth: Int?,
+        ifNoneMatch: String?,
+        ignoreLocalCache: Bool
+    ) async throws -> MediaFetchResult {
+        let data = try await fetchMedia(path: path, maxWidth: maxWidth, ignoreLocalCache: ignoreLocalCache)
+        return .modified(data, etag: nil)
     }
     func sendMessage(sessionId: String, message: String, attachments: [ImageAttachment], mode: SendMode) async throws -> SendMessageResult {
         try await sendMessage(sessionId: sessionId, message: message, attachments: attachments)
@@ -558,6 +580,25 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
     }
 
     public func fetchMedia(path: String, maxWidth: Int?, ignoreLocalCache: Bool) async throws -> Data {
+        switch try await fetchMediaConditional(
+            path: path,
+            maxWidth: maxWidth,
+            ifNoneMatch: nil,
+            ignoreLocalCache: ignoreLocalCache
+        ) {
+        case .modified(let data, _):
+            return data
+        case .notModified:
+            throw SuperHarnessAPIError.httpError(304, "Unexpected 304 without If-None-Match")
+        }
+    }
+
+    public func fetchMediaConditional(
+        path: String,
+        maxWidth: Int?,
+        ifNoneMatch: String?,
+        ignoreLocalCache: Bool
+    ) async throws -> MediaFetchResult {
         var items = [URLQueryItem(name: "path", value: path)]
         if let maxWidth, maxWidth > 0 {
             items.append(URLQueryItem(name: "w", value: String(maxWidth)))
@@ -568,8 +609,11 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.timeoutInterval = 40
-        if ignoreLocalCache {
+        if ignoreLocalCache || (ifNoneMatch != nil && !(ifNoneMatch?.isEmpty ?? true)) {
             req.cachePolicy = .reloadIgnoringLocalCacheData
+        }
+        if let etag = ifNoneMatch, !etag.isEmpty {
+            req.setValue(etag, forHTTPHeaderField: "If-None-Match")
         }
         if !token.isEmpty {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -579,14 +623,16 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
             throw SuperHarnessAPIError.httpError(0, "Invalid HTTP response")
         }
         switch http.statusCode {
+        case 304:
+            return .notModified
         case 200..<300:
-            // The host caches media for up to an hour. A response that cannot be shown (for
-            // example a file read while it was still being written) must not be replayed from
-            // the HTTP cache on the next attempt.
+            // A response that cannot be shown (for example a file read while it was still being
+            // written) must not be replayed from the HTTP cache on the next attempt.
             if !MediaDataValidator.isUsable(data, forPath: path) {
                 session.configuration.urlCache?.removeCachedResponse(for: req)
             }
-            return data
+            let etag = http.value(forHTTPHeaderField: "ETag")
+            return .modified(data, etag: etag)
         case 401:
             throw SuperHarnessAPIError.unauthorized
         case 404:

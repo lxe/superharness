@@ -1556,6 +1556,26 @@ export class ControlServer {
             !rawRequested &&
             TRANSCODABLE_IMAGE_EXTS.has(ext) &&
             (ext === '.png' || hasExplicitWidth || stat.size > 45_000);
+          const mediaVariant =
+            !rawRequested && hasExplicitWidth && contentType.startsWith('video/')
+              ? `poster-${Math.max(64, Math.min(1600, Math.round(widthParam)))}`
+              : shouldCompressWebp
+                ? `webp-${hasExplicitWidth ? Math.max(64, Math.min(2400, Math.round(widthParam))) : 1600}`
+                : 'raw';
+          const etag = `"${stat.size.toString(36)}-${Math.floor(stat.mtimeMs).toString(36)}-${mediaVariant}"`;
+          const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : '';
+          const ifNoneMatch =
+            typeof req.headers['if-none-match'] === 'string'
+              ? req.headers['if-none-match'].trim()
+              : '';
+          if (!rangeHeader && ifNoneMatch && ifNoneMatch === etag) {
+            res.writeHead(304, {
+              ETag: etag,
+              'Cache-Control': 'no-cache',
+            });
+            res.end();
+            return;
+          }
 
           // A video asked for at a width (`w`) gets a poster frame, so lists can show a thumbnail
           // without downloading the clip. `raw=1` or no width still streams the video itself.
@@ -1567,7 +1587,8 @@ export class ControlServer {
               res.writeHead(200, {
                 'Content-Type': 'image/jpeg',
                 'Content-Length': String(posterStat.size),
-                'Cache-Control': 'private, max-age=3600',
+                ETag: etag,
+                'Cache-Control': 'no-cache',
               });
               fs.createReadStream(poster).pipe(res);
               return;
@@ -1586,14 +1607,14 @@ export class ControlServer {
               res.writeHead(200, {
                 'Content-Type': 'image/webp',
                 'Content-Length': String(webpStat.size),
-                'Cache-Control': 'private, max-age=3600',
+                ETag: etag,
+                'Cache-Control': 'no-cache',
               });
               fs.createReadStream(cachedWebp).pipe(res);
               return;
             }
           }
 
-          const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : '';
           if (rangeHeader) {
             const match = rangeHeader.match(/bytes=(\d*)-(\d*)/);
             if (match) {
@@ -1607,7 +1628,8 @@ export class ControlServer {
                   'Content-Length': String(chunkSize),
                   'Content-Range': `bytes ${start}-${end}/${fileSize}`,
                   'Accept-Ranges': 'bytes',
-                  'Cache-Control': 'private, max-age=300',
+                  ETag: etag,
+                  'Cache-Control': 'no-cache',
                 });
                 fs.createReadStream(filePath, { start, end }).pipe(res);
                 return;
@@ -1622,9 +1644,10 @@ export class ControlServer {
             'Content-Type': contentType,
             'Content-Length': String(stat.size),
             'Accept-Ranges': 'bytes',
+            ETag: etag,
             // Transcoding was wanted but failed (often a damaged or partial image): don't let
             // clients cache this body.
-            'Cache-Control': shouldCompressWebp ? 'no-store' : 'private, max-age=300',
+            'Cache-Control': shouldCompressWebp ? 'no-store' : 'no-cache',
           });
           fs.createReadStream(filePath).pipe(res);
           return;

@@ -3543,6 +3543,115 @@ final class AppStoreTests: XCTestCase {
         XCTAssertFalse(relaunched.isUsingDedicatedDictationMachine)
         XCTAssertEqual(relaunched.dictationMachineSelectionLabel, "Active Machine")
     }
+
+    func testLoadMediaDataRevalidatesWithETagAndRefreshesWhenFileOverwrittenInPlace() async {
+        let pngV1 = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=")!
+        let pngV2 = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR42mP8z8AARAwMBgAJ/wH9/9mF0wAAAABJRU5ErkJggg==")!
+        let spy = ConditionalMediaSpyClient(initialData: pngV1, initialETag: "\"v1\"")
+        let store = AppStore(
+            client: spy,
+            keychain: InMemoryKeychainStore(),
+            defaults: UserDefaults(suiteName: "sh-media-etag-\(UUID().uuidString)")!,
+            environment: [:],
+            pairingService: MockPairingService()
+        )
+        let imgPath = "/tmp/ferrite-benchmark-tweet.png"
+
+        // 1. Initial load fetches v1 and caches it with its ETag.
+        let first = await store.loadMediaData(path: imgPath, maxWidth: 320)
+        XCTAssertEqual(first, pngV1)
+
+        // 2. Forced revalidation while unchanged sends If-None-Match="v1" and gets 304 -> reuses v1.
+        let unchanged = await store.loadMediaData(path: imgPath, maxWidth: 320, forceRevalidate: true)
+        XCTAssertEqual(unchanged, pngV1)
+        let lastSentETag1 = await spy.lastIfNoneMatch
+        XCTAssertEqual(lastSentETag1, "\"v1\"")
+
+        // 3. Overwrite file in place at the exact same path -> revalidation receives 200 with v2.
+        await spy.replaceMedia(data: pngV2, etag: "\"v2\"")
+        let updated = await store.loadMediaData(path: imgPath, maxWidth: 320, forceRevalidate: true)
+        XCTAssertEqual(updated, pngV2, "Overwriting an image at the same path must refresh cached media bytes")
+        let lastSentETag2 = await spy.lastIfNoneMatch
+        XCTAssertEqual(lastSentETag2, "\"v1\"")
+
+        // 4. Subsequent revalidation uses the new ETag "v2" and stays on v2.
+        let afterUpdate = await store.loadMediaData(path: imgPath, maxWidth: 320, forceRevalidate: true)
+        XCTAssertEqual(afterUpdate, pngV2)
+        let lastSentETag3 = await spy.lastIfNoneMatch
+        XCTAssertEqual(lastSentETag3, "\"v2\"")
+    }
+}
+
+private actor ConditionalMediaSpyClient: SuperHarnessClientProtocol {
+    private let base = MockSuperHarnessClient()
+    private var currentData: Data
+    private var currentETag: String
+    private(set) var lastIfNoneMatch: String?
+
+    init(initialData: Data, initialETag: String) {
+        self.currentData = initialData
+        self.currentETag = initialETag
+    }
+
+    func replaceMedia(data: Data, etag: String) {
+        self.currentData = data
+        self.currentETag = etag
+    }
+
+    func fetchMedia(path: String) async throws -> Data { currentData }
+    func fetchMediaConditional(
+        path: String,
+        maxWidth: Int?,
+        ifNoneMatch: String?,
+        ignoreLocalCache: Bool
+    ) async throws -> MediaFetchResult {
+        lastIfNoneMatch = ifNoneMatch
+        if ifNoneMatch == currentETag {
+            return .notModified
+        }
+        return .modified(currentData, etag: currentETag)
+    }
+
+    func fetchBootstrap() async throws -> BootstrapPayload { try await base.fetchBootstrap() }
+    func fetchSessions(query: String?, harness: HarnessGroup?, liveOnly: Bool) async throws -> [UnifiedSession] { [] }
+    func fetchHarnesses() async throws -> [HarnessDetection] { [] }
+    func fetchTranscript(sessionId: String, limit: Int) async throws -> SessionTranscriptResult {
+        try await base.fetchTranscript(sessionId: sessionId, limit: limit)
+    }
+    func fetchUsage(force: Bool) async throws -> UsageSnapshot? { nil }
+    func fetchCatalog(force: Bool) async throws -> HarnessCatalog? { nil }
+    func watchSession(sessionId: String?, limit: Int) async {}
+    func fetchDictationStatus() async -> DictationStatusResponse? { nil }
+    func transcribeAudio(wavData: Data) async throws -> String { "" }
+    func sendMessage(sessionId: String, message: String, attachments: [ImageAttachment]) async throws -> SendMessageResult {
+        try await base.sendMessage(sessionId: sessionId, message: message, attachments: attachments)
+    }
+    func abortRun(sessionId: String) async throws -> Bool { false }
+    func startSession(_ request: StartSessionRequest) async throws -> StartSessionResponse {
+        try await base.startSession(request)
+    }
+    func organize(actions: [OrganizeAction]) async throws -> OrganizeResponse {
+        try await base.organize(actions: actions)
+    }
+    func archiveSession(sessionId: String, killTmux: Bool) async throws -> ArchiveResponse {
+        try await base.archiveSession(sessionId: sessionId, killTmux: killTmux)
+    }
+    func forkSession(sessionId: String) async throws -> ForkSessionResult {
+        try await base.forkSession(sessionId: sessionId)
+    }
+    func setSessionUnread(sessionId: String, unread: Bool) async throws {}
+    func controlHarness(harness: HarnessGroup, action: HarnessControlAction) async throws -> ControlHarnessResponse {
+        try await base.controlHarness(harness: harness, action: action)
+    }
+    func uploadAttachment(dataUrl: String, filename: String?) async throws -> ImageAttachment {
+        try await base.uploadAttachment(dataUrl: dataUrl, filename: filename)
+    }
+    func testConnection() async throws -> ConnectionTestResult {
+        ConnectionTestResult(ok: true, latencyMs: 5, harnessCount: 0, message: "ok")
+    }
+    nonisolated func eventStream() -> AsyncStream<SuperHarnessServerEvent> {
+        AsyncStream { _ in }
+    }
 }
 
 private actor MachineCacheSpyClient: SuperHarnessClientProtocol {

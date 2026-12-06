@@ -1,3 +1,4 @@
+import Observation
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
@@ -21,9 +22,15 @@ public enum SHLayout {
 // MARK: - Synchronous In-Memory Media Image Cache (Zero-Flash Handoff)
 
 @MainActor
+@Observable
 public final class SHMediaImageCache {
     public static let shared = SHMediaImageCache()
+    /// Bumped only when an already-cached path is replaced in place (e.g. a file overwritten
+    /// with the same filename), so every visible thumbnail/markdown view for that path refreshes
+    /// without causing invalidation churn on normal first-time loads.
+    public private(set) var inPlaceUpdateVersion: Int = 0
     #if canImport(UIKit)
+    @ObservationIgnored
     private let cache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
         c.countLimit = 120
@@ -32,17 +39,35 @@ public final class SHMediaImageCache {
 
     public func image(for path: String) -> UIImage? {
         guard !path.isEmpty else { return nil }
+        _ = inPlaceUpdateVersion
         return cache.object(forKey: path as NSString)
     }
 
-    public func store(_ image: UIImage, for path: String) {
+    public func store(_ image: UIImage, for path: String, replacedInPlace: Bool = false) {
         guard !path.isEmpty else { return }
+        let existed = cache.object(forKey: path as NSString) != nil
         cache.setObject(image, forKey: path as NSString)
+        if replacedInPlace && existed {
+            inPlaceUpdateVersion &+= 1
+        }
     }
 
-    public func store(data: Data, for path: String) {
+    public func store(data: Data, for path: String, replacedInPlace: Bool = false) {
         guard !path.isEmpty, let img = UIImage(data: data) else { return }
-        cache.setObject(img, forKey: path as NSString)
+        store(img, for: path, replacedInPlace: replacedInPlace)
+    }
+
+    public func remove(for path: String) {
+        guard !path.isEmpty else { return }
+        if cache.object(forKey: path as NSString) != nil {
+            cache.removeObject(forKey: path as NSString)
+            inPlaceUpdateVersion &+= 1
+        }
+    }
+
+    public func removeAll() {
+        cache.removeAllObjects()
+        inPlaceUpdateVersion &+= 1
     }
     #endif
 }
@@ -290,11 +315,18 @@ private struct SHAttachmentThumbTile: View {
             // video with one JPEG frame.
             guard item.isImage || item.isVideo,
                   DataURLImageDecoder.decode(item.dataUrl) == nil,
-                  remoteImage == nil,
                   !item.path.isEmpty,
                   let loader = onLoadMedia else { return }
             if let cached = SHMediaImageCache.shared.image(for: item.path) {
+                // Zero-flash: show cached bytes immediately, then conditionally revalidate
+                // via ETag/If-None-Match so files overwritten in place refresh automatically.
                 remoteImage = cached
+                if let data = await loader(item.path), let img = UIImage(data: data) {
+                    remoteImage = img
+                    if SHMediaImageCache.shared.image(for: item.path) == nil {
+                        SHMediaImageCache.shared.store(img, for: item.path)
+                    }
+                }
                 return
             }
             // Retries with pauses: the file behind a freshly generated image may not be complete yet.

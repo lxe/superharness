@@ -2972,31 +2972,42 @@ private struct SHMarkdownImageView: View {
     @MainActor
     private func loadIfNeeded() async {
         #if canImport(UIKit)
+        let hadCached: Bool
         if let cached = SHMediaImageCache.shared.image(for: cacheKey) {
             loadedImage = cached
             didFail = false
-            return
+            hadCached = true
+        } else {
+            hadCached = false
         }
         guard let resolved else {
-            didFail = true
+            if !hadCached { didFail = true }
             return
         }
-        isLoading = true
-        didFail = false
+        if !hadCached {
+            isLoading = true
+            didFail = false
+        }
         defer { isLoading = false }
         switch resolved {
         case .localPath(let path):
             guard let loader = media.loadImageData else {
-                didFail = true
+                if !hadCached { didFail = true }
                 return
             }
+            // Always revalidate local host files via ETag/If-None-Match even when cached
+            // so images regenerated at the same filename update in place without flashing.
             if let data = await loader(path, 1200), let img = UIImage(data: data) {
-                SHMediaImageCache.shared.store(img, for: path)
+                if !hadCached || SHMediaImageCache.shared.image(for: path) == nil {
+                    SHMediaImageCache.shared.store(img, for: path)
+                }
                 loadedImage = img
-            } else {
+                didFail = false
+            } else if !hadCached {
                 didFail = true
             }
         case .remoteURL(let url):
+            guard !hadCached else { return }
             if let (data, _) = try? await URLSession.shared.data(from: url), let img = UIImage(data: data) {
                 SHMediaImageCache.shared.store(img, for: url.absoluteString)
                 loadedImage = img

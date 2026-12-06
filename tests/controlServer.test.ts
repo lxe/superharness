@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   HarnessCatalog,
@@ -528,5 +531,62 @@ describe('ControlServer mobile API gateway', () => {
     expect(burst).toContain('SNAP_3');
     expect(burst).not.toContain('SNAP_1');
     expect(burst).not.toContain('SNAP_2');
+  });
+
+  it('serves /api/media with ETag + no-cache, answers 304 when unchanged, and returns fresh bytes when overwritten in place', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-media-etag-'));
+    const imgPath = path.join(tmpDir, 'chart.png');
+    const pngV1 = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
+      'base64'
+    );
+    const pngV2 = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR42mP8z8AARAwMBgAJ/wH9/9mF0wAAAABJRU5ErkJggg==',
+      'base64'
+    );
+    const past1 = new Date(Date.now() - 10_000);
+    fs.writeFileSync(imgPath, pngV1);
+    fs.utimesSync(imgPath, past1, past1);
+
+    try {
+      const { server } = makeFixtureServer();
+      activeServer = server;
+      await server.start();
+      const mobilePort = await server.syncMobileListener({
+        enabled: true,
+        bindHost: '127.0.0.1',
+        port: 0,
+        token: 'test-media-token',
+      });
+      const base = `http://127.0.0.1:${mobilePort}`;
+      const auth = { Authorization: 'Bearer test-media-token' };
+      const mediaUrl = `${base}/api/media?path=${encodeURIComponent(imgPath)}&raw=1`;
+
+      // 1. First fetch returns 200 OK with ETag and Cache-Control: no-cache
+      const r1 = await fetch(mediaUrl, { headers: auth });
+      expect(r1.status).toBe(200);
+      expect(r1.headers.get('cache-control')).toBe('no-cache');
+      const etag1 = r1.headers.get('etag');
+      expect(etag1).toBeTruthy();
+      expect(Buffer.from(await r1.arrayBuffer()).equals(pngV1)).toBe(true);
+
+      // 2. Conditional revalidation with matching ETag returns 304 Not Modified
+      const r2 = await fetch(mediaUrl, { headers: { ...auth, 'If-None-Match': etag1! } });
+      expect(r2.status).toBe(304);
+      expect(r2.headers.get('etag')).toBe(etag1);
+
+      // 3. Overwrite the exact same filename in place -> old ETag returns 200 with new bytes & ETag
+      const past2 = new Date(Date.now() - 5_000);
+      fs.writeFileSync(imgPath, pngV2);
+      fs.utimesSync(imgPath, past2, past2);
+      const r3 = await fetch(mediaUrl, { headers: { ...auth, 'If-None-Match': etag1! } });
+      expect(r3.status).toBe(200);
+      const etag2 = r3.headers.get('etag');
+      expect(etag2).toBeTruthy();
+      expect(etag2).not.toBe(etag1);
+      expect(Buffer.from(await r3.arrayBuffer()).equals(pngV2)).toBe(true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

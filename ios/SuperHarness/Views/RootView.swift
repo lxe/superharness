@@ -99,7 +99,7 @@ public struct RootView: View {
         // to the chat without disrupting SwiftUI's NavigationStack).
         .fullScreenCover(item: imageLightboxBinding) { payload in
             ImageLightboxView(payload: payload) { path in
-                await store.loadMediaData(path: path)
+                await store.loadMediaData(path: path, forceRevalidate: true)
             }
         }
         // Tapped videos open in the native system player (AVPlayerViewController).
@@ -518,7 +518,7 @@ private struct FilePreviewSheet: View {
         }
         .fullScreenCover(item: $inlineLightboxPayload) { payload in
             ImageLightboxView(payload: payload) { path in
-                await store.loadMediaData(path: path)
+                await store.loadMediaData(path: path, forceRevalidate: true)
             }
         }
         .sheet(isPresented: Binding(
@@ -841,7 +841,7 @@ private struct FilePreviewSheet: View {
             preview = result
             isLoading = false
             if result.kind == "image" {
-                imageData = await store.loadMediaData(path: result.path)
+                imageData = await store.loadMediaData(path: result.path, forceRevalidate: true)
             }
         } catch {
             loadError = error.localizedDescription
