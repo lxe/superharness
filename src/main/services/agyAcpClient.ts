@@ -9,7 +9,7 @@ type AppDataDirName = 'antigravity' | 'antigravity-cli';
 
 const EXTERNAL_TURN_FRESHNESS_MS = 35_000;
 const ACP_WATCHDOG_INTERVAL_MS = 5_000;
-const ACP_POST_DONE_QUIET_MS = 12_000;
+const ACP_POST_DONE_QUIET_MS = 60_000;
 const ACP_SEND_REAP_QUIET_MS = 4_000;
 const ACP_CANCEL_ACK_MS = 2_500;
 const ACP_ORPHAN_CANCEL_WAIT_MS = 1_200;

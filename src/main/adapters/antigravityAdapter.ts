@@ -69,7 +69,7 @@ const headerInfoCache = new Map<
 >();
 const DEFAULT_BG_TASK_LOG_MAX_QUIET_MS = 180_000;
 const EXTERNAL_ENGINE_BG_TASK_LOG_MAX_QUIET_MS = 30 * 60_000;
-const TAIL_INSPECT_MAX_BYTES = 262_144;
+const TAIL_INSPECT_MAX_BYTES = 524_288;
 
 export interface AntigravityTaskLivenessOptions {
   /** Treat unresolved non-daemon background tasks as live regardless of log-file silence (e.g. active ACP run). */
@@ -111,10 +111,116 @@ function isAntigravityTasksStoppedNotice(content: string): boolean {
   return /All your subagents and background tasks have been stopped/i.test(content);
 }
 
+interface ParsedCheckpointTask {
+  id: string;
+  summary?: string;
+  command?: string;
+  logPath?: string;
+  isDaemon: boolean;
+  isOneShotTimer: boolean;
+}
+
+/**
+ * Parses the `# Running Background Tasks` section of an Antigravity `CHECKPOINT` step.
+ * Antigravity serializes each task as a JSON object whose `description` frequently contains
+ * escaped quotes (`\"`) and whose `isDaemon` field is omitted when `false` (protobuf JSON
+ * default). In compact `transcript.jsonl`, long checkpoints are truncated in the middle with
+ * `<truncated N bytes>`, slicing off the `# Running Background Tasks` section completely —
+ * when that happens, callers must NOT wipe their already-tracked running tasks.
+ */
+function parseCheckpointBackgroundTasks(
+  content: string,
+  truncatedFields?: unknown
+): { truncated: boolean; tasks: ParsedCheckpointTask[] } {
+  const idx = content.indexOf('# Running Background Tasks');
+  const isTruncated =
+    content.includes('<truncated ') ||
+    (Array.isArray(truncatedFields) && truncatedFields.includes('content'));
+  if (idx < 0) {
+    return { truncated: isTruncated, tasks: [] };
+  }
+  const afterHeading = content.slice(idx + '# Running Background Tasks'.length);
+  const nextHeading = afterHeading.search(/\n#\s+\S/);
+  const section = nextHeading >= 0 ? afterHeading.slice(0, nextHeading) : afterHeading;
+
+  const tasks: ParsedCheckpointTask[] = [];
+  let i = 0;
+  while (i < section.length) {
+    const start = section.indexOf('{', i);
+    if (start < 0) break;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let end = -1;
+    for (let j = start; j < section.length; j++) {
+      const ch = section[j];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+      } else {
+        if (ch === '"') {
+          inString = true;
+        } else if (ch === '{') {
+          depth++;
+        } else if (ch === '}') {
+          depth--;
+          if (depth === 0) {
+            end = j;
+            break;
+          }
+        }
+      }
+    }
+    if (end < 0) break;
+    const slice = section.slice(start, end + 1);
+    i = end + 1;
+    try {
+      const parsed = JSON.parse(slice) as Record<string, unknown>;
+      const id = typeof parsed.taskId === 'string' ? parsed.taskId.trim() : '';
+      if (!id) continue;
+      const summary = typeof parsed.toolSummary === 'string' ? parsed.toolSummary.trim() : undefined;
+      const command = typeof parsed.description === 'string' ? parsed.description : undefined;
+      const rawLogUri = typeof parsed.logUri === 'string' ? parsed.logUri.trim() : '';
+      const logPath = rawLogUri ? rawLogUri.replace(/^file:\/\//, '') : undefined;
+      const isDaemon = parsed.isDaemon === true;
+      const isOneShotTimer = /^\s*Timer:/i.test(command || '');
+      tasks.push({ id, summary, command, logPath, isDaemon, isOneShotTimer });
+    } catch {
+      continue;
+    }
+  }
+  return { truncated: isTruncated && tasks.length === 0, tasks };
+}
+
+function parseManageTaskStatusOutput(
+  content: string
+): { id: string; status: 'running' | 'terminal'; logPath?: string } | null {
+  const m = content.match(
+    /(?:^|\n)Task:\s*([a-zA-Z0-9_-]+\/task-\d+)\s*\nStatus:\s*([A-Z_]+)/
+  );
+  if (!m) return null;
+  const id = m[1];
+  const rawStatus = m[2].toUpperCase();
+  const logMatch = content.match(/(?:^|\n)Log:\s*file:\/\/([^\s\n]+)/);
+  if (rawStatus === 'RUNNING') {
+    return { id, status: 'running', logPath: logMatch?.[1] };
+  }
+  if (/^(?:DONE|COMPLETED|FAILED|CANCELED|CANCELLED|STOPPED|EXITED|KILLED)$/.test(rawStatus)) {
+    return { id, status: 'terminal', logPath: logMatch?.[1] };
+  }
+  return null;
+}
+
 const terminalTailCache = new Map<
   string,
   {
-    mtimeMs: number;
+    fileMtimeMs: number;
+    fileSize: number;
     lastParsedIsTerminal: boolean;
     lastStepActive: boolean;
     awaitingQuestion: boolean;
@@ -198,20 +304,27 @@ export function inspectAntigravityTail(
   liveness?: AntigravityTaskLivenessOptions
 ): { isTerminal: boolean; hasActiveTail: boolean; awaitingQuestion: boolean; lastModel?: string } {
   if (!trPath) return { isTerminal: false, hasActiveTail: false, awaitingQuestion: false };
-  const cached = terminalTailCache.get(trPath);
-  if (cached && cached.mtimeMs === mtimeMs) {
-    return evaluateTailResult(cached, mtimeMs, nowMs, liveness);
-  }
+  // Prefer `transcript_full.jsonl` so `CHECKPOINT` steps retain their untruncated
+  // `# Running Background Tasks` JSON block instead of being clipped at 4 KB.
+  const readablePath = resolveFullAntigravityTranscriptPath(trPath) ?? trPath;
   let lastParsedIsTerminal = false;
   let lastStepActive = false;
   let awaitingQuestion = false;
   let lastModel: string | undefined;
   const unresolvedNonDaemonTasks: Array<{ logPath?: string }> = [];
+  let fileMtimeMs = mtimeMs;
+  let fileSize = 0;
   try {
-    const st = fs.statSync(trPath);
+    const st = fs.statSync(readablePath);
+    fileMtimeMs = st.mtimeMs;
+    fileSize = st.size;
+    const cached = terminalTailCache.get(readablePath);
+    if (cached && cached.fileMtimeMs === fileMtimeMs && cached.fileSize === fileSize) {
+      return evaluateTailResult(cached, mtimeMs, nowMs, liveness);
+    }
     const readBytes = Math.min(st.size, TAIL_INSPECT_MAX_BYTES);
     if (readBytes > 0) {
-      const fd = fs.openSync(trPath, 'r');
+      const fd = fs.openSync(readablePath, 'r');
       let tail = '';
       try {
         const buf = Buffer.allocUnsafe(readBytes);
@@ -241,17 +354,14 @@ export function inspectAntigravityTail(
           if (!stepType && !status) continue;
 
           if (stepType === 'CHECKPOINT' && typeof obj.content === 'string') {
-            activeTailTasks.clear();
-            const idx = obj.content.indexOf('# Running Background Tasks');
-            if (idx >= 0) {
-              const section = obj.content.slice(idx);
-              const re =
-                /"taskId":\s*"([^"]+)"[\s\S]*?"description":\s*"([^"]*)"[\s\S]*?"logUri":\s*"file:\/\/([^"]*)"[\s\S]*?"isDaemon":\s*(true|false)/g;
-              for (const m of section.matchAll(re)) {
-                activeTailTasks.set(m[1], {
-                  logPath: m[3] || undefined,
-                  isDaemon: m[4] === 'true',
-                  isOneShotTimer: /^\s*Timer:/i.test(m[2] || ''),
+            const parsedCp = parseCheckpointBackgroundTasks(obj.content, obj.truncated_fields);
+            if (!parsedCp.truncated) {
+              activeTailTasks.clear();
+              for (const task of parsedCp.tasks) {
+                activeTailTasks.set(task.id, {
+                  logPath: task.logPath,
+                  isDaemon: task.isDaemon,
+                  isOneShotTimer: task.isOneShotTimer,
                 });
               }
             }
@@ -327,6 +437,21 @@ export function inspectAntigravityTail(
                     /Task Description:\s*Timer:/i.test(obj.content),
                 });
               }
+            } else {
+              const statusInfo = parseManageTaskStatusOutput(obj.content);
+              if (statusInfo) {
+                if (statusInfo.status === 'running') {
+                  if (!activeTailTasks.has(statusInfo.id)) {
+                    activeTailTasks.set(statusInfo.id, {
+                      logPath: statusInfo.logPath,
+                      isDaemon: false,
+                      isOneShotTimer: false,
+                    });
+                  }
+                } else {
+                  activeTailTasks.delete(statusInfo.id);
+                }
+              }
             }
           } else if (stepType === 'USER_INPUT') {
             awaitingQuestion = false;
@@ -360,14 +485,15 @@ export function inspectAntigravityTail(
     awaitingQuestion = false;
   }
   const entry = {
-    mtimeMs,
+    fileMtimeMs,
+    fileSize,
     lastParsedIsTerminal,
     lastStepActive,
     awaitingQuestion,
     lastModel,
     unresolvedNonDaemonTasks,
   };
-  terminalTailCache.set(trPath, entry);
+  terminalTailCache.set(readablePath, entry);
   return evaluateTailResult(entry, mtimeMs, nowMs, liveness);
 }
 
@@ -1220,25 +1346,27 @@ export function parseAntigravityJsonlLines(
     lastEventAt = ts;
 
     // Antigravity CHECKPOINT entries contain an exact snapshot of currently running background tasks.
-    // Resetting the active task map here avoids ghost tasks from pre-compaction turns.
+    // Resetting the active task map here avoids ghost tasks from pre-compaction turns — unless the
+    // checkpoint was truncated in compact `transcript.jsonl`, in which case we keep existing tasks.
     if (stepType === 'CHECKPOINT' && typeof obj.content === 'string') {
-      runningTasks.clear();
-      oneShotTimerIds.clear();
-      const idx = obj.content.indexOf('# Running Background Tasks');
-      if (idx >= 0) {
-        const section = obj.content.slice(idx);
-        const re =
-          /"taskId":\s*"([^"]+)"[\s\S]*?"toolSummary":\s*"([^"]*)"[\s\S]*?"description":\s*"([^"]*)"[\s\S]*?"logUri":\s*"file:\/\/([^"]*)"[\s\S]*?"isDaemon":\s*(true|false)/g;
-        for (const m of section.matchAll(re)) {
-          runningTasks.set(m[1], {
-            id: m[1],
-            summary: m[2] || m[1].split('/').pop() || 'Background task',
-            command: m[3] || undefined,
-            logPath: m[4] || undefined,
-            isDaemon: m[5] === 'true',
+      const parsedCp = parseCheckpointBackgroundTasks(obj.content, obj.truncated_fields);
+      if (!parsedCp.truncated) {
+        runningTasks.clear();
+        oneShotTimerIds.clear();
+        for (const task of parsedCp.tasks) {
+          runningTasks.set(task.id, {
+            id: task.id,
+            summary:
+              task.summary ||
+              (task.command ? cleanTextPreview(task.command, 90) : undefined) ||
+              task.id.split('/').pop() ||
+              'Background task',
+            command: task.command,
+            logPath: task.logPath,
+            isDaemon: task.isDaemon,
           });
-          if (/^\s*Timer:/i.test(m[3] || '')) {
-            oneShotTimerIds.add(m[1]);
+          if (task.isOneShotTimer) {
+            oneShotTimerIds.add(task.id);
           }
         }
       }
@@ -1350,6 +1478,23 @@ export function parseAntigravityJsonlLines(
           });
           if (metaInfo?.isOneShotTimer || /Task Description:\s*Timer:/i.test(obj.content)) {
             oneShotTimerIds.add(taskId);
+          }
+        }
+      } else {
+        const statusInfo = parseManageTaskStatusOutput(obj.content);
+        if (statusInfo) {
+          if (statusInfo.status === 'running') {
+            if (!runningTasks.has(statusInfo.id)) {
+              runningTasks.set(statusInfo.id, {
+                id: statusInfo.id,
+                summary: statusInfo.id.split('/').pop() || 'Background task',
+                logPath: statusInfo.logPath,
+                isDaemon: false,
+              });
+            }
+          } else {
+            runningTasks.delete(statusInfo.id);
+            oneShotTimerIds.delete(statusInfo.id);
           }
         }
       }

@@ -435,4 +435,155 @@ describe('isAntigravityTranscriptCompletedSince (ACP hung-prompt recovery)', () 
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('survives compaction CHECKPOINT with escaped quotes, omitted isDaemon, and compact transcript truncation', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-agy-checkpoint-bg-'));
+    const compactTr = path.join(dir, 'transcript.jsonl');
+    const fullTr = path.join(dir, 'transcript_full.jsonl');
+    const logFile = path.join(dir, 'task-5208.log');
+    const now = Date.now();
+    const quietMtime = now - 20_000;
+
+    try {
+      fs.writeFileSync(logFile, 'stage 1 done\n');
+      const fullCheckpointContent = [
+        '# Resuming from a compaction',
+        'Summary of work.',
+        '',
+        '# Running Background Tasks',
+        'The following background tasks were running at the time this checkpoint was created.',
+        '',
+        JSON.stringify(
+          {
+            taskId: 'conv-ferrite/task-5208',
+            toolName: 'run_command',
+            toolSummary: 'Verify 1 MiB write DMA, push, rebuild balanced PGO+LTO, and run final benchmarks',
+            description: 'export PATH="$HOME/.cargo/bin:$PATH"\nset -e\ncargo build --release',
+            startTime: '2026-12-06T05:28:34Z',
+            stepIndex: 5208,
+            logUri: `file://${logFile}`,
+            // Note: protobuf JSON omits `isDaemon` when false!
+          },
+          null,
+          2
+        ),
+        '',
+        '# Conversation Logs',
+        '- transcript.jsonl',
+      ].join('\n');
+
+      const truncatedCheckpointContent =
+        '# Resuming from a compaction\nSummary of work.\n<truncated 18000 bytes>\n# Conversation Logs\n- transcript.jsonl';
+
+      const launchStep = JSON.stringify({
+        step_index: 5208,
+        type: 'GENERIC',
+        status: 'RUNNING',
+        content: `Tool is running as a background task with task id: conv-ferrite/task-5208\nTask Description: export PATH="$HOME/.cargo/bin:$PATH"\nTask logs are available at: file://${logFile}`,
+      });
+      const statusCheckStep = JSON.stringify({
+        step_index: 5211,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: `Created At: 2026-12-05T21:29:34-08:00\nCompleted At: 2026-12-05T21:29:35-08:00\nTask: conv-ferrite/task-5208\nStatus: RUNNING\nLog: file://${logFile}`,
+      });
+      const interimReply = JSON.stringify({
+        step_index: 5214,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: 'PGO build and gauntlet are currently executing in the background.',
+        tool_calls: [],
+      });
+
+      const compactLines = [
+        launchStep,
+        JSON.stringify({
+          step_index: 5209,
+          type: 'CHECKPOINT',
+          status: 'DONE',
+          content: truncatedCheckpointContent,
+          truncated_fields: ['content'],
+        }),
+        statusCheckStep,
+        interimReply,
+      ];
+      const fullLines = [
+        launchStep,
+        JSON.stringify({
+          step_index: 5209,
+          type: 'CHECKPOINT',
+          status: 'DONE',
+          content: fullCheckpointContent,
+        }),
+        statusCheckStep,
+        interimReply,
+      ];
+
+      // 1. Even with ONLY compact transcript.jsonl (truncated CHECKPOINT), task-5208 MUST survive
+      fs.writeFileSync(compactTr, compactLines.join('\n') + '\n');
+      fs.utimesSync(compactTr, new Date(quietMtime), new Date(quietMtime));
+      expect(isAntigravityTranscriptTerminalForAcpReap(compactTr, quietMtime, now)).toBe(false);
+      const compactParsed = parseAntigravityJsonlLines(compactLines, 'antigravity:conv-ferrite', quietMtime, 40, {
+        trustUnresolvedTasks: true,
+      });
+      expect(compactParsed.liveActivity?.runningTasks).toHaveLength(1);
+      expect(compactParsed.liveActivity?.runningTasks?.[0].id).toBe('conv-ferrite/task-5208');
+      expect(compactParsed.liveActivity?.isWorking).toBe(true);
+
+      // 2. With sibling transcript_full.jsonl (untruncated CHECKPOINT with escaped \" and omitted isDaemon),
+      //    inspectAntigravityTail & parseAntigravityJsonlLines parse the JSON cleanly even without launchStep
+      const postCompactionFullLines = fullLines.slice(1);
+      fs.writeFileSync(fullTr, postCompactionFullLines.join('\n') + '\n');
+      fs.utimesSync(fullTr, new Date(quietMtime), new Date(quietMtime));
+      expect(isAntigravityTranscriptTerminalForAcpReap(compactTr, quietMtime, now)).toBe(false);
+      const fullParsed = parseAntigravityJsonlLines(
+        postCompactionFullLines,
+        'antigravity:conv-ferrite',
+        quietMtime,
+        40,
+        { trustUnresolvedTasks: true }
+      );
+      expect(fullParsed.liveActivity?.runningTasks).toEqual([
+        {
+          id: 'conv-ferrite/task-5208',
+          summary: 'Verify 1 MiB write DMA, push, rebuild balanced PGO+LTO, and run final benchmarks',
+          command: 'export PATH="$HOME/.cargo/bin:$PATH"\nset -e\ncargo build --release',
+          logPath: logFile,
+          isDaemon: false,
+        },
+      ]);
+      expect(fullParsed.liveActivity?.isWorking).toBe(true);
+
+      // 3. When manage_task(status) reports COMPLETED, the task is cleared and the turn can finish
+      const completedLines = [
+        ...postCompactionFullLines,
+        JSON.stringify({
+          step_index: 5215,
+          type: 'GENERIC',
+          status: 'DONE',
+          content: `Task: conv-ferrite/task-5208\nStatus: COMPLETED\nLog: file://${logFile}`,
+        }),
+        JSON.stringify({
+          step_index: 5216,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 'All done!',
+          tool_calls: [],
+        }),
+      ];
+      fs.writeFileSync(fullTr, completedLines.join('\n') + '\n');
+      expect(isAntigravityTranscriptTerminalForAcpReap(compactTr, quietMtime, now)).toBe(true);
+      const completedParsed = parseAntigravityJsonlLines(
+        completedLines,
+        'antigravity:conv-ferrite',
+        quietMtime,
+        40,
+        { trustUnresolvedTasks: true }
+      );
+      expect(completedParsed.liveActivity?.runningTasks).toBeUndefined();
+      expect(completedParsed.liveActivity?.isWorking).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
