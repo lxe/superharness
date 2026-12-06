@@ -520,6 +520,90 @@ interface DictationButtonProps {
   onChange: (next: string) => void;
 }
 
+const PREFERRED_AUDIO_CONSTRAINTS: MediaTrackConstraints = {
+  echoCancellation: true,
+  noiseSuppression: true,
+  channelCount: 1,
+};
+
+function isPermissionDeniedError(err: unknown): boolean {
+  const name = err instanceof Error ? err.name : '';
+  return name === 'NotAllowedError' || name === 'PermissionDeniedError';
+}
+
+export function formatMicrophoneError(err: unknown): string {
+  if (isPermissionDeniedError(err)) return 'Microphone access was denied.';
+  const name = err instanceof Error ? err.name : '';
+  if (name === 'NotReadableError' || name === 'AbortError') {
+    return 'Microphone is busy or reconnecting — try again.';
+  }
+  return 'No microphone available.';
+}
+
+/**
+ * Acquires a live microphone stream resiliently across USB hotplugs on Linux/PipeWire
+ * and macOS: tries preferred mono voice-processed constraints first, falls back to
+ * unconstrained default audio, and finally forces Chromium's AudioService to re-enumerate
+ * `audioinput` devices so a freshly reconnected USB mic is picked up without restarting.
+ */
+export async function acquireMicrophoneStream(
+  mediaDevices: Pick<MediaDevices, 'getUserMedia' | 'enumerateDevices'> = navigator.mediaDevices,
+  settleDelayMs = 150
+): Promise<MediaStream> {
+  if (!mediaDevices || typeof mediaDevices.getUserMedia !== 'function') {
+    const err = new Error('MediaDevices API unavailable');
+    err.name = 'NotFoundError';
+    throw err;
+  }
+
+  let lastErr: unknown;
+  try {
+    return await mediaDevices.getUserMedia({ audio: PREFERRED_AUDIO_CONSTRAINTS });
+  } catch (err) {
+    if (isPermissionDeniedError(err)) throw err;
+    lastErr = err;
+  }
+
+  // Fallback 1: drop mono/APM constraints (some freshly reconnected stereo USB mics reject them)
+  try {
+    return await mediaDevices.getUserMedia({ audio: true });
+  } catch (err) {
+    if (isPermissionDeniedError(err)) throw err;
+    lastErr = err;
+  }
+
+  // Fallback 2: force AudioService device re-enumeration after hotplug and try live audioinput IDs
+  if (typeof mediaDevices.enumerateDevices === 'function') {
+    if (settleDelayMs > 0) {
+      await new Promise((r) => setTimeout(r, settleDelayMs));
+    }
+    try {
+      const devices = await mediaDevices.enumerateDevices();
+      const inputs = devices.filter((d) => d.kind === 'audioinput' && Boolean(d.deviceId));
+      // Prefer 'default' first, then explicit concrete devices (skip 'communications' duplicates)
+      const ordered = [
+        ...inputs.filter((d) => d.deviceId === 'default'),
+        ...inputs.filter((d) => d.deviceId !== 'default' && d.deviceId !== 'communications'),
+      ];
+      for (const dev of ordered) {
+        try {
+          return await mediaDevices.getUserMedia({
+            audio: { deviceId: { exact: dev.deviceId } },
+          });
+        } catch (err) {
+          if (isPermissionDeniedError(err)) throw err;
+          lastErr = err;
+        }
+      }
+    } catch (err) {
+      if (isPermissionDeniedError(err)) throw err;
+      lastErr = err;
+    }
+  }
+
+  throw lastErr ?? Object.assign(new Error('No microphone available'), { name: 'NotFoundError' });
+}
+
 export const DictationButton: React.FC<DictationButtonProps> = ({ textareaRef, value, onChange }) => {
   const { settings, readiness, openSetup, notifyHoldEnded } = useContext(DictationContext);
   const ready = readiness.ready;
@@ -601,12 +685,11 @@ export const DictationButton: React.FC<DictationButtonProps> = ({ textareaRef, v
     setPhase({ kind: 'starting' });
     let stream: MediaStream;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
-      });
+      stream = await acquireMicrophoneStream();
     } catch (err) {
+      console.warn('[Dictation] getUserMedia failed:', err instanceof Error ? `${err.name}: ${err.message}` : err);
       notifyHoldEnded(id);
-      showNotice(err instanceof Error && err.name === 'NotAllowedError' ? 'Microphone access was denied.' : 'No microphone available.');
+      showNotice(formatMicrophoneError(err));
       return;
     }
     if (
@@ -638,6 +721,17 @@ export const DictationButton: React.FC<DictationButtonProps> = ({ textareaRef, v
     const buf = new Uint8Array(analyser.fftSize);
     const rec = { stream, recorder, ctx, raf: 0, chunks: [] as Blob[], startedAt: Date.now(), cancelled: false };
     recRef.current = rec;
+
+    // If the USB mic is unplugged mid-recording, tear down cleanly instead of hanging.
+    for (const track of stream.getAudioTracks()) {
+      track.onended = () => {
+        if (recRef.current === rec && !rec.cancelled) {
+          rec.cancelled = true;
+          teardown();
+          showNotice('Microphone disconnected.');
+        }
+      };
+    }
 
     const targetLevels = new Array<number>(BAR_COUNT).fill(0);
     const displayLevels = new Array<number>(BAR_COUNT).fill(0);

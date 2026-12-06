@@ -268,4 +268,80 @@ describe('AgyAcpPool live mid-turn steering and reliable Stop/cancel', () => {
       .map((l) => JSON.parse(l) as { method: string });
     expect(rpcLog.filter((m) => m.method === 'initialize')).toHaveLength(2);
   });
+
+  it('recycles an unauthenticated agy acp worker on Authentication required and retries cleanly', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-mock-acp-auth-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const scriptPath = path.join(dir, 'mock-acp-auth.mjs');
+    const markerPath = path.join(dir, 'first-spawn-seen');
+    const logPath = path.join(dir, 'events.jsonl');
+    fs.writeFileSync(
+      scriptPath,
+      `
+import fs from 'node:fs';
+import readline from 'node:readline';
+const MARKER = ${JSON.stringify(markerPath)};
+const LOG = ${JSON.stringify(logPath)};
+const isFirstSpawn = !fs.existsSync(MARKER);
+if (isFirstSpawn) fs.writeFileSync(MARKER, '1');
+const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  fs.appendFileSync(LOG, JSON.stringify({ isFirstSpawn, method: msg.method }) + '\\n');
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+    return;
+  }
+  if (msg.method === 'session/resume') {
+    if (isFirstSpawn) {
+      send({ id: msg.id, error: { code: -32000, message: 'Authentication required' } });
+    } else {
+      send({ id: msg.id, result: {} });
+    }
+    return;
+  }
+  if (msg.method === 'session/prompt') {
+    send({
+      method: 'session/update',
+      params: {
+        sessionId: msg.params.sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'RECOVERED' } },
+      },
+    });
+    send({ id: msg.id, result: { stopReason: 'end_turn' } });
+  }
+});
+`
+    );
+
+    const pool = new AgyAcpPool({
+      spawnCommand: () => ({ bin: process.execPath, args: [scriptPath] }),
+    });
+    cleanups.push(() => pool.closeAll());
+
+    const events: StreamEvent[] = [];
+    await pool.sendPrompt(
+      'antigravity-app',
+      'antigravity:sess-auth',
+      'sess-auth',
+      '/tmp',
+      'hello after reboot',
+      undefined,
+      'run-auth',
+      (ev) => events.push(ev),
+      () => {},
+      undefined,
+      true
+    );
+    await new Promise((r) => setTimeout(r, 120));
+    expect(events.some((e) => e.kind === 'delta' && e.text === 'RECOVERED')).toBe(true);
+    const rpcLog = fs
+      .readFileSync(logPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { isFirstSpawn: boolean; method: string });
+    expect(rpcLog.filter((m) => m.method === 'initialize')).toHaveLength(2);
+  });
 });

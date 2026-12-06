@@ -5,7 +5,11 @@ import {
   matchesShortcut,
   shortcutFromEvent,
 } from '../src/renderer/utils/shortcut';
-import { insertAtSelection } from '../src/renderer/components/DictationButton';
+import {
+  acquireMicrophoneStream,
+  formatMicrophoneError,
+  insertAtSelection,
+} from '../src/renderer/components/DictationButton';
 
 const ev = (code: string, key: string, mods: Partial<Record<'ctrlKey' | 'altKey' | 'shiftKey' | 'metaKey', boolean>> = {}) => ({
   code,
@@ -50,5 +54,52 @@ describe('insertAtSelection', () => {
     expect(insertAtSelection('helloworld', 5, 5, 'big')).toEqual({ next: 'hello big world', caret: 9 });
     expect(insertAtSelection('see.', 3, 3, 'this')).toEqual({ next: 'see this.', caret: 8 });
     expect(insertAtSelection('replace ME now', 8, 10, 'this')).toEqual({ next: 'replace this now', caret: 12 });
+  });
+});
+
+describe('acquireMicrophoneStream (USB hotplug resilience)', () => {
+  const mkErr = (name: string, msg = name) => Object.assign(new Error(msg), { name });
+
+  it('re-enumerates devices and opens the reconnected USB mic when default getUserMedia fails after hotplug', async () => {
+    const fakeStream = { getAudioTracks: () => [] } as unknown as MediaStream;
+    const calls: unknown[] = [];
+    const mockMediaDevices = {
+      getUserMedia: async (constraints?: MediaStreamConstraints) => {
+        calls.push(constraints);
+        const audio = constraints?.audio;
+        if (typeof audio === 'object' && audio && 'deviceId' in audio) {
+          const exact = (audio.deviceId as { exact?: string }).exact;
+          if (exact === 'usb-blue-yeti-88') return fakeStream;
+        }
+        throw mkErr('NotReadableError', 'Could not start audio source');
+      },
+      enumerateDevices: async () =>
+        [
+          { kind: 'audiooutput', deviceId: 'spk-1', label: 'Speaker', groupId: 'g1', toJSON: () => ({}) },
+          { kind: 'audioinput', deviceId: 'default', label: 'Default', groupId: 'g0', toJSON: () => ({}) },
+          { kind: 'audioinput', deviceId: 'usb-blue-yeti-88', label: 'Blue Microphones', groupId: 'g2', toJSON: () => ({}) },
+        ] as MediaDeviceInfo[],
+    };
+
+    const stream = await acquireMicrophoneStream(mockMediaDevices, 0);
+    expect(stream).toBe(fakeStream);
+    // Attempt 1 (preferred mono/APM), Attempt 2 ({ audio: true }), Attempt 3 ('default'), Attempt 4 ('usb-blue-yeti-88')
+    expect(calls).toHaveLength(4);
+  });
+
+  it('stops immediately on NotAllowedError without retrying', async () => {
+    let attempts = 0;
+    const mockMediaDevices = {
+      getUserMedia: async () => {
+        attempts += 1;
+        throw mkErr('NotAllowedError', 'Permission denied');
+      },
+      enumerateDevices: async () => [],
+    };
+    await expect(acquireMicrophoneStream(mockMediaDevices, 0)).rejects.toThrow('Permission denied');
+    expect(attempts).toBe(1);
+    expect(formatMicrophoneError(mkErr('NotAllowedError'))).toBe('Microphone access was denied.');
+    expect(formatMicrophoneError(mkErr('NotReadableError'))).toMatch(/busy or reconnecting/i);
+    expect(formatMicrophoneError(mkErr('NotFoundError'))).toBe('No microphone available.');
   });
 });

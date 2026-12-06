@@ -478,10 +478,34 @@ class AcpConnection {
     }
   }
 
+  private isAuthRequiredError(msg: string): boolean {
+    return /auth(?:entication)?[\s_-]*required|not logged in/i.test(msg);
+  }
+
   async createSession(cwd: string, model?: string): Promise<string> {
     await this.ensureConnected();
     const safeCwd = fs.existsSync(cwd) ? cwd : os.homedir();
-    const res = await this.request('session/new', { cwd: safeCwd, mcpServers: [] });
+    let res: Record<string, unknown>;
+    try {
+      res = await this.request('session/new', { cwd: safeCwd, mcpServers: [] });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if ((/exited|not writable|closed/i.test(msg) || this.isAuthRequiredError(msg)) && this.activeRuns.size === 0) {
+        this.close();
+        await this.ensureConnected();
+        try {
+          res = await this.request('session/new', { cwd: safeCwd, mcpServers: [] });
+        } catch (retryErr) {
+          const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
+          if (this.isAuthRequiredError(retryMsg) && this.activeRuns.size === 0) {
+            this.close();
+          }
+          throw retryErr;
+        }
+      } else {
+        throw err;
+      }
+    }
     const sid = String(res.sessionId || '');
     if (!sid) throw new Error('ACP session/new did not return a sessionId');
     if (model) {
@@ -588,15 +612,25 @@ class AcpConnection {
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        if (/exited|not writable|closed/i.test(msg)) {
-          // Idle ACP worker exited right before resume — respawn once cleanly and retry
+        if (/exited|not writable|closed/i.test(msg) || (this.isAuthRequiredError(msg) && this.activeRuns.size === 0)) {
+          // Idle ACP worker exited or booted before the keyring unlocked (silent sign-in failed) —
+          // recycle once cleanly and retry so it re-reads credentials instead of staying stuck forever.
           this.close();
           await this.ensureConnected();
-          await this.request('session/resume', {
-            sessionId: nativeSessionId,
-            cwd: safeCwd,
-            mcpServers: [],
-          });
+          try {
+            await this.request('session/resume', {
+              sessionId: nativeSessionId,
+              cwd: safeCwd,
+              mcpServers: [],
+            });
+          } catch (retryErr) {
+            const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
+            if (this.isAuthRequiredError(retryMsg) && this.activeRuns.size === 0) {
+              // Don't leave an unauthenticated worker pinned in memory; next send spawns fresh.
+              this.close();
+            }
+            throw retryErr;
+          }
         } else {
           throw err;
         }
