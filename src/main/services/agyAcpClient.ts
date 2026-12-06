@@ -174,6 +174,7 @@ class AcpConnection {
   private resumedSessions = new Set<string>();
   private lastAppliedModel = new Map<string, string>();
   private lastTranscriptMtime = new Map<string, number>();
+  private lastCancelledAt = new Map<string, number>();
   private activeRuns = new Map<string, ActivePromptRun>(); // nativeSessionId -> run
   private watchdogTimer: NodeJS.Timeout | null = null;
   private stdoutBuf = '';
@@ -499,6 +500,23 @@ class AcpConnection {
     return this.activeRuns.size;
   }
 
+  hasActiveRun(nativeSessionId: string): boolean {
+    return this.activeRuns.has(nativeSessionId);
+  }
+
+  getActiveRunIds(): string[] {
+    return Array.from(this.activeRuns.keys());
+  }
+
+  getCancelledAt(nativeSessionId: string): number {
+    return this.lastCancelledAt.get(nativeSessionId) ?? 0;
+  }
+
+  wasCancelledAfter(nativeSessionId: string, transcriptMtimeMs: number): boolean {
+    const cancelledAt = this.lastCancelledAt.get(nativeSessionId);
+    return Boolean(cancelledAt && cancelledAt >= transcriptMtimeMs);
+  }
+
   async sendPrompt(
     shSessionId: string,
     nativeSessionId: string,
@@ -615,6 +633,7 @@ class AcpConnection {
     }
 
     const now = Date.now();
+    this.lastCancelledAt.delete(nativeSessionId);
     const activeRun: ActivePromptRun = {
       shSessionId,
       nativeSessionId,
@@ -662,6 +681,7 @@ class AcpConnection {
   async cancel(nativeSessionId: string): Promise<boolean> {
     const run = this.activeRuns.get(nativeSessionId);
     if (run) {
+      this.lastCancelledAt.set(nativeSessionId, Date.now());
       this.activeRuns.delete(nativeSessionId);
       this.resumedSessions.delete(nativeSessionId);
       if (this.activeRuns.size === 0) this.stopWatchdog();
@@ -712,6 +732,7 @@ class AcpConnection {
     // untracked turn still running in our `agy acp` child), still send `session/cancel` and
     // escalate to recycling the worker if the transcript stays actively running.
     if (this.proc && !this.proc.killed && this.initialized) {
+      this.lastCancelledAt.set(nativeSessionId, Date.now());
       this.resumedSessions.delete(nativeSessionId);
       try {
         this.sendJson({
@@ -838,6 +859,36 @@ export class AgyAcpPool {
     let n = 0;
     for (const conn of this.connections.values()) n += conn.activeRunCount();
     return n;
+  }
+
+  hasActiveRun(nativeSessionId: string): boolean {
+    for (const conn of this.connections.values()) {
+      if (conn.hasActiveRun(nativeSessionId)) return true;
+    }
+    return false;
+  }
+
+  getActiveRunIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const conn of this.connections.values()) {
+      for (const id of conn.getActiveRunIds()) ids.add(id);
+    }
+    return ids;
+  }
+
+  getCancelledAt(nativeSessionId: string): number {
+    let latest = 0;
+    for (const conn of this.connections.values()) {
+      latest = Math.max(latest, conn.getCancelledAt(nativeSessionId));
+    }
+    return latest;
+  }
+
+  wasCancelledAfter(nativeSessionId: string, transcriptMtimeMs: number): boolean {
+    for (const conn of this.connections.values()) {
+      if (conn.wasCancelledAfter(nativeSessionId, transcriptMtimeMs)) return true;
+    }
+    return false;
   }
 
   /** Closes idle connections (they reconnect on the next prompt); returns how many closed. */

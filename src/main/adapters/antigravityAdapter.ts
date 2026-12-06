@@ -67,40 +67,149 @@ const headerInfoCache = new Map<
   string,
   { mtimeMs: number; info: TranscriptHeaderInfo }
 >();
+const DEFAULT_BG_TASK_LOG_MAX_QUIET_MS = 180_000;
+const EXTERNAL_ENGINE_BG_TASK_LOG_MAX_QUIET_MS = 30 * 60_000;
+const TAIL_INSPECT_MAX_BYTES = 262_144;
+
+export interface AntigravityTaskLivenessOptions {
+  /** Treat unresolved non-daemon background tasks as live regardless of log-file silence (e.g. active ACP run). */
+  trustUnresolvedTasks?: boolean;
+  /** Suppress unresolved background tasks immediately after an explicit cancel before the next turn writes a notice. */
+  suppressUnresolvedTasks?: boolean;
+  /** Max silence on a background task's log file before pruning as a ghost (defaults to 3m; 30m when an external engine is running). */
+  taskLogMaxQuietMs?: number;
+}
+
+function extractAntigravityTaskDescription(content: string): string | undefined {
+  const m = content.match(
+    /Task Description:\s*([\s\S]+?)(?:\nTask logs are available at:|\nLog output:|$)/
+  );
+  const desc = m?.[1]?.trim();
+  return desc || undefined;
+}
+
+function matchPendingBgMeta<T extends { command?: string }>(
+  pending: T[],
+  taskDescription?: string
+): T | undefined {
+  if (pending.length === 0) return undefined;
+  const normDesc = taskDescription?.trim();
+  if (normDesc) {
+    const idx = pending.findIndex((item) => {
+      const cmd = item.command?.trim();
+      if (!cmd) return false;
+      return cmd === normDesc || cmd.startsWith(normDesc) || normDesc.startsWith(cmd);
+    });
+    if (idx >= 0) {
+      return pending.splice(idx, 1)[0];
+    }
+  }
+  return pending.shift();
+}
+
+function isAntigravityTasksStoppedNotice(content: string): boolean {
+  return /All your subagents and background tasks have been stopped/i.test(content);
+}
+
 const terminalTailCache = new Map<
   string,
   {
     mtimeMs: number;
-    isTerminal: boolean;
+    lastParsedIsTerminal: boolean;
     lastStepActive: boolean;
     awaitingQuestion: boolean;
     lastModel?: string;
+    unresolvedNonDaemonTasks: Array<{ logPath?: string }>;
   }
 >();
+
+function evaluateTailResult(
+  entry: {
+    lastParsedIsTerminal: boolean;
+    lastStepActive: boolean;
+    awaitingQuestion: boolean;
+    lastModel?: string;
+    unresolvedNonDaemonTasks: Array<{ logPath?: string }>;
+  },
+  mtimeMs: number,
+  nowMs: number,
+  liveness?: AntigravityTaskLivenessOptions
+): { isTerminal: boolean; hasActiveTail: boolean; awaitingQuestion: boolean; lastModel?: string } {
+  const ageMs = nowMs - mtimeMs;
+  if (entry.awaitingQuestion) {
+    return {
+      isTerminal: true,
+      hasActiveTail: false,
+      awaitingQuestion: true,
+      lastModel: entry.lastModel,
+    };
+  }
+
+  let hasActiveNonDaemonTask = false;
+  if (!liveness?.suppressUnresolvedTasks && entry.unresolvedNonDaemonTasks.length > 0) {
+    if (liveness?.trustUnresolvedTasks) {
+      hasActiveNonDaemonTask = true;
+    } else {
+      const maxQuietMs = liveness?.taskLogMaxQuietMs ?? DEFAULT_BG_TASK_LOG_MAX_QUIET_MS;
+      for (const task of entry.unresolvedNonDaemonTasks) {
+        if (task.logPath) {
+          try {
+            const logMtime = fs.statSync(task.logPath).mtimeMs;
+            if (nowMs - logMtime <= maxQuietMs) {
+              hasActiveNonDaemonTask = true;
+              break;
+            }
+          } catch {
+            // Missing log file: fall back to transcript recency window
+            if (nowMs - mtimeMs <= maxQuietMs) {
+              hasActiveNonDaemonTask = true;
+              break;
+            }
+          }
+        } else if (nowMs - mtimeMs <= maxQuietMs) {
+          hasActiveNonDaemonTask = true;
+          break;
+        }
+      }
+    }
+  }
+
+  if (entry.lastParsedIsTerminal && hasActiveNonDaemonTask) {
+    return {
+      isTerminal: false,
+      hasActiveTail: true,
+      awaitingQuestion: false,
+      lastModel: entry.lastModel,
+    };
+  }
+
+  return {
+    isTerminal: ageMs > 4_000 && entry.lastParsedIsTerminal && !hasActiveNonDaemonTask,
+    hasActiveTail: hasActiveNonDaemonTask || (ageMs < 35_000 && entry.lastStepActive),
+    awaitingQuestion: false,
+    lastModel: entry.lastModel,
+  };
+}
 
 export function inspectAntigravityTail(
   trPath: string | undefined,
   mtimeMs: number,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  liveness?: AntigravityTaskLivenessOptions
 ): { isTerminal: boolean; hasActiveTail: boolean; awaitingQuestion: boolean; lastModel?: string } {
   if (!trPath) return { isTerminal: false, hasActiveTail: false, awaitingQuestion: false };
-  const ageMs = nowMs - mtimeMs;
   const cached = terminalTailCache.get(trPath);
   if (cached && cached.mtimeMs === mtimeMs) {
-    return {
-      isTerminal: cached.awaitingQuestion || (ageMs > 4_000 && cached.isTerminal),
-      hasActiveTail: !cached.awaitingQuestion && ageMs < 35_000 && cached.lastStepActive,
-      awaitingQuestion: cached.awaitingQuestion,
-      lastModel: cached.lastModel,
-    };
+    return evaluateTailResult(cached, mtimeMs, nowMs, liveness);
   }
-  let isTerminal = false;
+  let lastParsedIsTerminal = false;
   let lastStepActive = false;
   let awaitingQuestion = false;
   let lastModel: string | undefined;
+  const unresolvedNonDaemonTasks: Array<{ logPath?: string }> = [];
   try {
     const st = fs.statSync(trPath);
-    const readBytes = Math.min(st.size, 65_536);
+    const readBytes = Math.min(st.size, TAIL_INSPECT_MAX_BYTES);
     if (readBytes > 0) {
       const fd = fs.openSync(trPath, 'r');
       let tail = '';
@@ -112,12 +221,11 @@ export function inspectAntigravityTail(
         fs.closeSync(fd);
       }
       const lines = tail.split('\n');
-      let lastParsedIsTerminal = false;
       let foundLastStep = false;
       // Track non-daemon background tasks in the tail so a text-only interim reply
       // ("Waiting for results.") while a background command is actively running is NOT
       // misclassified as terminal/idle.
-      const pendingBgMeta: Array<{ isDaemon: boolean; isOneShotTimer: boolean }> = [];
+      const pendingBgMeta: Array<{ command?: string; isDaemon: boolean; isOneShotTimer: boolean }> = [];
       const activeTailTasks = new Map<
         string,
         { logPath?: string; isDaemon: boolean; isOneShotTimer: boolean }
@@ -148,6 +256,9 @@ export function inspectAntigravityTail(
               }
             }
           } else if (stepType === 'SYSTEM_MESSAGE' && typeof obj.content === 'string') {
+            if (isAntigravityTasksStoppedNotice(obj.content)) {
+              activeTailTasks.clear();
+            }
             for (const m of obj.content.matchAll(
               /Task id "([^"]+)"\s+(?:finished|was canceled|canceled|cancelled|failed|stopped|completed|exited)/gi
             )) {
@@ -182,7 +293,12 @@ export function inspectAntigravityTail(
                   name === 'schedule' &&
                   argsObj.DurationSeconds !== undefined &&
                   !argsObj.CronExpression;
+                const rawCmd =
+                  typeof argsObj.CommandLine === 'string'
+                    ? argsObj.CommandLine.replace(/^"|"$/g, '')
+                    : undefined;
                 pendingBgMeta.push({
+                  command: rawCmd,
                   isDaemon: String(argsObj.IsDaemon) === 'true',
                   isOneShotTimer,
                 });
@@ -201,7 +317,8 @@ export function inspectAntigravityTail(
               );
               if (taskMatch) {
                 const logMatch = obj.content.match(/Task logs are available at:\s*file:\/\/([^\s\n]+)/);
-                const meta = pendingBgMeta.shift();
+                const taskDesc = extractAntigravityTaskDescription(obj.content);
+                const meta = matchPendingBgMeta(pendingBgMeta, taskDesc);
                 activeTailTasks.set(taskMatch[1], {
                   logPath: logMatch?.[1],
                   isDaemon: meta?.isDaemon ?? false,
@@ -227,52 +344,31 @@ export function inspectAntigravityTail(
         }
       }
 
-      if (foundLastStep && lastParsedIsTerminal) {
-        if (awaitingQuestion) {
-          isTerminal = true;
-        } else {
-          let hasActiveNonDaemonTask = false;
-          for (const task of activeTailTasks.values()) {
-            if (task.isDaemon) continue;
-            if (task.logPath) {
-              try {
-                const logMtime = fs.statSync(task.logPath).mtimeMs;
-                if (nowMs - logMtime <= 180_000) {
-                  hasActiveNonDaemonTask = true;
-                  break;
-                }
-              } catch {
-                // Missing log file: fall back to transcript recency window
-                if (nowMs - mtimeMs <= 180_000) {
-                  hasActiveNonDaemonTask = true;
-                  break;
-                }
-              }
-            } else if (nowMs - mtimeMs <= 180_000) {
-              hasActiveNonDaemonTask = true;
-              break;
-            }
-          }
-          isTerminal = !hasActiveNonDaemonTask;
-          if (hasActiveNonDaemonTask) {
-            // Do not cache `false` indefinitely — re-check log freshness on subsequent polls
-            return { isTerminal: false, hasActiveTail: true, awaitingQuestion: false, lastModel };
-          }
+      if (!foundLastStep) {
+        lastParsedIsTerminal = false;
+        lastStepActive = false;
+      }
+      for (const task of activeTailTasks.values()) {
+        if (!task.isDaemon) {
+          unresolvedNonDaemonTasks.push({ logPath: task.logPath });
         }
       }
     }
   } catch {
-    isTerminal = false;
+    lastParsedIsTerminal = false;
     lastStepActive = false;
     awaitingQuestion = false;
   }
-  terminalTailCache.set(trPath, { mtimeMs, isTerminal, lastStepActive, awaitingQuestion, lastModel });
-  return {
-    isTerminal: awaitingQuestion || (ageMs > 4_000 && isTerminal),
-    hasActiveTail: !awaitingQuestion && ageMs < 35_000 && lastStepActive,
+  const entry = {
+    mtimeMs,
+    lastParsedIsTerminal,
+    lastStepActive,
     awaitingQuestion,
     lastModel,
+    unresolvedNonDaemonTasks,
   };
+  terminalTailCache.set(trPath, entry);
+  return evaluateTailResult(entry, mtimeMs, nowMs, liveness);
 }
 
 /**
@@ -285,9 +381,23 @@ export function inspectAntigravityTail(
 export function isAntigravityTranscriptTerminal(
   trPath: string | undefined,
   mtimeMs: number,
+  nowMs: number = Date.now(),
+  liveness?: AntigravityTaskLivenessOptions
+): boolean {
+  return inspectAntigravityTail(trPath, mtimeMs, nowMs, liveness).isTerminal;
+}
+
+/**
+ * Strict terminal check used by `AgyAcpPool`'s hung-run watchdog: never treats a turn as
+ * completed while ANY non-daemon background task in the transcript is still unresolved,
+ * even if the task's log file has been silent for many minutes.
+ */
+export function isAntigravityTranscriptTerminalForAcpReap(
+  trPath: string | undefined,
+  mtimeMs: number,
   nowMs: number = Date.now()
 ): boolean {
-  return inspectAntigravityTail(trPath, mtimeMs, nowMs).isTerminal;
+  return inspectAntigravityTail(trPath, mtimeMs, nowMs, { trustUnresolvedTasks: true }).isTerminal;
 }
 
 export function invalidateAgyRemoteStatusCache(): void {
@@ -697,9 +807,16 @@ function readTranscriptHeaderInfo(
   }
 }
 
+export interface DetectAntigravityRuntimeOptions {
+  activeAcpNativeIds?: Set<string>;
+  wasCancelledAfter?: (nativeId: string, mtimeMs: number) => boolean;
+  hubAvailable?: boolean;
+}
+
 export async function detectAntigravity(
   processes: ProcessRow[],
-  maxSessions: number
+  maxSessions: number,
+  runtimeOpts?: DetectAntigravityRuntimeOptions
 ): Promise<{ detection: HarnessDetection; sessions: UnifiedSession[] }> {
   const binPath = await whichBinary('agy');
   cachedAgyVersion = await getBinaryVersionCached(binPath);
@@ -714,6 +831,12 @@ export async function detectAntigravity(
     (p) =>
       p.args.toLowerCase().includes('antigravity') &&
       (p.args.includes('--type=') || p.args.includes('electron') || p.args.includes('app'))
+  );
+  const externalCliRunning = agyProcs.some(
+    (p) =>
+      (p.comm === 'agy' || p.args.includes('/agy')) &&
+      !/\bacp\b/.test(p.args) &&
+      !/\bremote-control\b/.test(p.args)
   );
 
   let daemonRunning = false;
@@ -839,12 +962,25 @@ export async function detectAntigravity(
       ) || `Antigravity ${d.id.slice(0, 8)}`;
     const preview =
       cleanTextPreview(summary?.preview || header.preview, 140) || 'Antigravity conversation';
-    const tailState = inspectAntigravityTail(d.transcriptPath, d.mtime);
+    const acpActive = Boolean(runtimeOpts?.activeAcpNativeIds?.has(d.id));
+    const cancelledAfter = !acpActive && Boolean(runtimeOpts?.wasCancelledAfter?.(d.id, d.mtime));
+    const hasExternalEngine =
+      d.originApp === 'antigravity-cli'
+        ? externalCliRunning
+        : desktopRunning || Boolean(runtimeOpts?.hubAvailable);
+    const tailState = inspectAntigravityTail(d.transcriptPath, d.mtime, Date.now(), {
+      trustUnresolvedTasks: acpActive,
+      suppressUnresolvedTasks: cancelledAfter,
+      taskLogMaxQuietMs: hasExternalEngine
+        ? EXTERNAL_ENGINE_BG_TASK_LOG_MAX_QUIET_MS
+        : DEFAULT_BG_TASK_LOG_MAX_QUIET_MS,
+    });
     const isWaitingInput = tailState.awaitingQuestion;
     const isRunning =
       !isWaitingInput &&
       !tailState.isTerminal &&
-      (summary?.status === 'CASCADE_RUN_STATUS_RUNNING' ||
+      (acpActive ||
+        summary?.status === 'CASCADE_RUN_STATUS_RUNNING' ||
         tailState.hasActiveTail ||
         (summary?.status !== 'CASCADE_RUN_STATUS_IDLE' && Date.now() - d.mtime < 20_000));
     const isLive = Boolean(isRunning || isWaitingInput) || Date.now() - d.mtime < 10 * 60 * 1000;
@@ -987,7 +1123,7 @@ export function parseAntigravityJsonlLines(
   sessionId: string,
   sourceMtimeMs: number,
   limit = 120,
-  meta?: { truncated?: boolean; fileSize?: number; bytesRead?: number }
+  meta?: { truncated?: boolean; fileSize?: number; bytesRead?: number } & AntigravityTaskLivenessOptions
 ): SessionTranscriptResult {
   const messages: UnifiedMessage[] = [];
   const uniqueId = createUniqueIdGenerator();
@@ -1110,6 +1246,10 @@ export function parseAntigravityJsonlLines(
     }
 
     if (stepType === 'SYSTEM_MESSAGE' && typeof obj.content === 'string') {
+      if (isAntigravityTasksStoppedNotice(obj.content)) {
+        runningTasks.clear();
+        oneShotTimerIds.clear();
+      }
       for (const m of obj.content.matchAll(
         /Task id "([^"]+)"\s+(?:finished|was canceled|canceled|cancelled|failed|stopped|completed|exited)/gi
       )) {
@@ -1195,11 +1335,16 @@ export function parseAntigravityJsonlLines(
         if (taskMatch) {
           const taskId = taskMatch[1];
           const logMatch = obj.content.match(/Task logs are available at:\s*file:\/\/([^\s\n]+)/);
-          const metaInfo = pendingBgCmdMeta.shift();
+          const taskDesc = extractAntigravityTaskDescription(obj.content);
+          const metaInfo = matchPendingBgMeta(pendingBgCmdMeta, taskDesc);
           runningTasks.set(taskId, {
             id: taskId,
-            summary: metaInfo?.summary || taskId.split('/').pop() || 'Background task',
-            command: metaInfo?.command,
+            summary:
+              metaInfo?.summary ||
+              (taskDesc ? cleanTextPreview(taskDesc, 90) : undefined) ||
+              taskId.split('/').pop() ||
+              'Background task',
+            command: metaInfo?.command || taskDesc,
             logPath: logMatch?.[1],
             isDaemon: metaInfo?.isDaemon ?? false,
           });
@@ -1395,20 +1540,24 @@ export function parseAntigravityJsonlLines(
       lastStepType === 'USER_INPUT' ||
       (lastStepType === 'PLANNER_RESPONSE' && lastPlannerHadToolCalls));
 
-  const runningTasksList = Array.from(runningTasks.values()).filter((task) => {
-    if (task.isDaemon) return true;
-    // Prune ghost non-daemon tasks (e.g. from aborted/forked turns whose completion message never landed)
-    if (task.logPath) {
-      try {
-        const logMtime = fs.statSync(task.logPath).mtimeMs;
-        if (nowMs - logMtime > 180_000) return false;
-      } catch {
-        // If log file no longer exists, drop once the session has gone idle
-        if (!baseWorking) return false;
-      }
-    }
-    return true;
-  });
+  const maxQuietMs = meta?.taskLogMaxQuietMs ?? DEFAULT_BG_TASK_LOG_MAX_QUIET_MS;
+  const runningTasksList = meta?.suppressUnresolvedTasks
+    ? []
+    : Array.from(runningTasks.values()).filter((task) => {
+        if (task.isDaemon) return true;
+        if (meta?.trustUnresolvedTasks) return true;
+        // Prune ghost non-daemon tasks (e.g. from aborted/forked turns whose completion message never landed)
+        if (task.logPath) {
+          try {
+            const logMtime = fs.statSync(task.logPath).mtimeMs;
+            if (nowMs - logMtime > maxQuietMs) return false;
+          } catch {
+            // If log file no longer exists, drop once the session has gone idle
+            if (!baseWorking) return false;
+          }
+        }
+        return true;
+      });
 
   const hasActiveNonDaemonTask = runningTasksList.some((task) => !task.isDaemon);
   const awaitingUserQuestion = Boolean(pendingQuestionBlock && !pendingQuestionBlock.answered);
@@ -1705,7 +1854,8 @@ function computeAntigravityMessagesFingerprint(messagesDir: string | null | unde
 export async function loadAntigravityTranscript(
   nativeId: string,
   transcriptPath: string | undefined,
-  limit = 120
+  limit = 120,
+  liveness?: AntigravityTaskLivenessOptions
 ): Promise<SessionTranscriptResult> {
   const sessionId = `antigravity:${nativeId}`;
   const resolved = resolveAntigravityTranscriptPath(nativeId, transcriptPath);
@@ -1739,6 +1889,7 @@ export async function loadAntigravityTranscript(
         truncated: chunkMeta.truncated,
         fileSize: chunkMeta.fileSize,
         bytesRead: lines.reduce((sum, l) => sum + l.length + 1, 0),
+        ...liveness,
       }),
     (parsed) => parsed.messages.length >= limit,
     { initialBytes }
@@ -1800,10 +1951,12 @@ export async function loadAntigravityTranscript(
  * integration (discovery, brain transcripts, ACP persistent pool, remote-control).
  */
 export function createAntigravityDriver(): HarnessDriver {
-  const acpPool = new AgyAcpPool(isAntigravityTranscriptTerminal);
+  const acpPool = new AgyAcpPool(isAntigravityTranscriptTerminalForAcpReap);
   const lsClient = new AntigravityLsClient();
   const remote = new RemoteAntigravityMirror();
   let activitySink: ((sessionId: string) => void) | null = null;
+  let lastDesktopRunning = false;
+  let lastExternalCliRunning = false;
 
   const ensureLsSubscription = (nativeId: string): void => {
     lsClient.subscribeAgentState(nativeId, () => {
@@ -1836,13 +1989,25 @@ export function createAntigravityDriver(): HarnessDriver {
     displayName: 'Google Antigravity',
 
     async detect(processes, maxSessions) {
+      const hubAvailable = lsClient.isHubAvailable();
+      lastExternalCliRunning = processes.some(
+        (p) =>
+          (p.comm === 'agy' || p.args.includes('/agy')) &&
+          !/\bacp\b/.test(p.args) &&
+          !/\bremote-control\b/.test(p.args)
+      );
       const [local, remoteSessions] = await Promise.all([
-        detectAntigravity(processes, maxSessions),
+        detectAntigravity(processes, maxSessions, {
+          activeAcpNativeIds: acpPool.getActiveRunIds(),
+          wasCancelledAfter: (nativeId, mtimeMs) => acpPool.wasCancelledAfter(nativeId, mtimeMs),
+          hubAvailable,
+        }),
         remote.sessions().catch(() => [] as UnifiedSession[]),
       ]);
+      lastDesktopRunning = Boolean(local.detection.desktopAppRunning);
       // Promote any local session whose live hub LS stream reports RUNNING so
       // both parent and subagent rows shimmer immediately before SQLite catches up.
-      if (lsClient.isHubAvailable()) {
+      if (hubAvailable) {
         for (const s of local.sessions) {
           if (
             s.originApp === 'antigravity-cli' ||
@@ -1854,7 +2019,9 @@ export function createAntigravityDriver(): HarnessDriver {
           const observed = lsClient.getObservedStatus(s.nativeId);
           if (observed && observed !== 'CASCADE_RUN_STATUS_IDLE') {
             const trPath = resolveAntigravityTranscriptPath(s.nativeId, s.transcriptPath);
-            const tail = inspectAntigravityTail(trPath, s.updatedAt);
+            const tail = inspectAntigravityTail(trPath, s.updatedAt, Date.now(), {
+              taskLogMaxQuietMs: EXTERNAL_ENGINE_BG_TASK_LOG_MAX_QUIET_MS,
+            });
             if (tail.awaitingQuestion) {
               s.status = 'waiting_input';
               s.isLive = true;
@@ -1897,7 +2064,9 @@ export function createAntigravityDriver(): HarnessDriver {
       const messagesDir = resolveAntigravityMessagesDir(session.nativeId, resolved);
       const convDb = resolveAntigravityConversationDbPath(session.nativeId, resolved);
       const convFp = convDb ? computeFileFingerprint(convDb) : '0';
-      return `${computeFileFingerprint(readable)}|${computeAntigravityMessagesFingerprint(messagesDir)}|${convFp}`;
+      const acpFlag = acpPool.hasActiveRun(session.nativeId) ? 'acp1' : 'acp0';
+      const cancelAt = acpPool.getCancelledAt(session.nativeId);
+      return `${computeFileFingerprint(readable)}|${computeAntigravityMessagesFingerprint(messagesDir)}|${convFp}|${acpFlag}|c:${cancelAt}`;
     },
 
     async loadTranscript(session, limit) {
@@ -1909,12 +2078,46 @@ export function createAntigravityDriver(): HarnessDriver {
         if (res) return res;
       }
       const resolved = resolveAntigravityTranscriptPath(session.nativeId, session.transcriptPath);
-      const res = await loadAntigravityTranscript(session.nativeId, resolved, limit);
+      const acpActive = acpPool.hasActiveRun(session.nativeId);
+      const hubAvailable = session.originApp !== 'antigravity-cli' && lsClient.isHubAvailable();
+      let resolvedMtimeMs = session.updatedAt || 0;
+      if (resolved) {
+        try {
+          resolvedMtimeMs = fs.statSync(resolved).mtimeMs;
+        } catch {
+          // ignore
+        }
+      }
+      const suppressedByCancel = !acpActive && acpPool.wasCancelledAfter(session.nativeId, resolvedMtimeMs);
+      const hasExternalEngine =
+        session.originApp === 'antigravity-cli'
+          ? lastExternalCliRunning
+          : hubAvailable || lastDesktopRunning;
+      const liveness: AntigravityTaskLivenessOptions = {
+        trustUnresolvedTasks: acpActive,
+        suppressUnresolvedTasks: suppressedByCancel,
+        taskLogMaxQuietMs: hasExternalEngine
+          ? EXTERNAL_ENGINE_BG_TASK_LOG_MAX_QUIET_MS
+          : DEFAULT_BG_TASK_LOG_MAX_QUIET_MS,
+      };
+      const res = await loadAntigravityTranscript(session.nativeId, resolved, limit, liveness);
+      if (acpActive && !transcriptEndsInAntigravityError(res)) {
+        const tail = resolved
+          ? inspectAntigravityTail(resolved, res.sourceMtimeMs, Date.now(), liveness)
+          : { isTerminal: false, hasActiveTail: false, awaitingQuestion: false };
+        if (!tail.awaitingQuestion && !tail.isTerminal && !res.liveActivity?.isWorking) {
+          res.liveActivity = {
+            ...(res.liveActivity ?? { isWorking: true }),
+            isWorking: true,
+            lastEventAt: Math.max(res.liveActivity?.lastEventAt ?? 0, Date.now()),
+          };
+        }
+      }
       // Native live lane: the hub LS agent-state stream drives refreshes
       // (signal-gated inside the client) and supplies working state, so
       // Desktop-side turns mirror here without mtime heuristics. Status
       // comes from already-observed stream signals - no extra RPC here.
-      if (session.originApp !== 'antigravity-cli' && lsClient.isHubAvailable()) {
+      if (hubAvailable) {
         ensureLsSubscription(session.nativeId);
         const status = lsClient.getObservedStatus(session.nativeId);
         // The hub can keep reporting RUNNING after a turn stops at an error; the error wins.
@@ -1924,7 +2127,7 @@ export function createAntigravityDriver(): HarnessDriver {
           );
           const hubSaysWorking = status !== 'CASCADE_RUN_STATUS_IDLE';
           const tail = resolved
-            ? inspectAntigravityTail(resolved, res.sourceMtimeMs)
+            ? inspectAntigravityTail(resolved, res.sourceMtimeMs, Date.now(), liveness)
             : { isTerminal: false, hasActiveTail: false, awaitingQuestion: false };
           const isWorking =
             !tail.awaitingQuestion && (hasActiveNonDaemonTask || (hubSaysWorking && !tail.isTerminal));

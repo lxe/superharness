@@ -629,15 +629,16 @@ export class RemoteAntigravityMirror {
     const truncated = fileSize > TRANSCRIPT_TAIL_BYTES;
     const lines = body.split('\n');
     if (truncated) lines.shift();
-    const res = parseAntigravityJsonlLines(lines, sessionId, e.mtimeMs || Date.now(), limit, {
-      truncated,
-      fileSize,
-      bytesRead: Math.min(fileSize, TRANSCRIPT_TAIL_BYTES),
-    });
     const isWorking =
       e.status === 'CASCADE_RUN_STATUS_RUNNING' ||
       Boolean(e.tailWorking) ||
       this.activeProcs.has(sessionId);
+    const res = parseAntigravityJsonlLines(lines, sessionId, e.mtimeMs || Date.now(), limit, {
+      truncated,
+      fileSize,
+      bytesRead: Math.min(fileSize, TRANSCRIPT_TAIL_BYTES),
+      trustUnresolvedTasks: isWorking,
+    });
     if (isWorking) {
       res.liveActivity = {
         ...(res.liveActivity ?? { isWorking: true }),

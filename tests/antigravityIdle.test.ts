@@ -2,7 +2,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { isAntigravityTranscriptTerminal } from '../src/main/adapters/antigravityAdapter';
+import {
+  inspectAntigravityTail,
+  isAntigravityTranscriptTerminal,
+  isAntigravityTranscriptTerminalForAcpReap,
+  parseAntigravityJsonlLines,
+} from '../src/main/adapters/antigravityAdapter';
 import { isAntigravityTranscriptCompletedSince } from '../src/main/services/agyAcpClient';
 
 describe('isAntigravityTranscriptTerminal', () => {
@@ -253,6 +258,179 @@ describe('isAntigravityTranscriptCompletedSince (ACP hung-prompt recovery)', () 
       writeStep({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [] }, t2);
       expect(isAntigravityTranscriptCompletedSince(tr, t0, 4_000, t2 + 1_000, isAntigravityTranscriptTerminal)).toBe(false);
       expect(isAntigravityTranscriptCompletedSince(tr, t0, 4_000, t2 + 5_000, isAntigravityTranscriptTerminal)).toBe(true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('never reaps or drops a silent long-running background task (>3m quiet log) while ACP owns the run', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-agy-silent-bgtask-'));
+    const tr = path.join(dir, 'transcript.jsonl');
+    const logFile = path.join(dir, 'task-4269.log');
+    const now = Date.now();
+    const tenMinAgo = now - 10 * 60_000;
+    const preTurnMtime = now - 12 * 60_000;
+
+    try {
+      fs.writeFileSync(logFile, '=== LINUX BOOT: 3.173s ===\n');
+      fs.utimesSync(logFile, new Date(tenMinAgo), new Date(tenMinAgo));
+
+      const lines = [
+        JSON.stringify({
+          step_index: 4266,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [
+            {
+              name: 'run_command',
+              args: {
+                CommandLine: '"python3 /tmp/gauntlet.py"',
+                toolSummary: '"Run live Linux vs Ferrite gauntlet"',
+                IsDaemon: 'false',
+              },
+            },
+          ],
+        }),
+        JSON.stringify({
+          step_index: 4269,
+          type: 'GENERIC',
+          status: 'RUNNING',
+          content: `Created At: 2026-12-05T17:39:01-08:00\nTool is running as a background task with task id: conv-ferrite/task-4269\nTask Description: python3 /tmp/gauntlet.py\nTask logs are available at: file://${logFile}\nLog output:\n=== LINUX BOOT: 3.173s ===\n`,
+        }),
+        JSON.stringify({
+          step_index: 4270,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 'Linux booted in 3.173s and is running now.',
+          tool_calls: [],
+        }),
+      ];
+      fs.writeFileSync(tr, lines.join('\n') + '\n');
+      fs.utimesSync(tr, new Date(tenMinAgo), new Date(tenMinAgo));
+
+      // Default (untracked/no active engine) prunes the 10-minute-quiet task as a ghost...
+      expect(isAntigravityTranscriptTerminal(tr, tenMinAgo, now)).toBe(true);
+      // ...but the strict ACP reap check MUST STILL see the unresolved non-daemon task (no cache pollution!)
+      expect(isAntigravityTranscriptTerminalForAcpReap(tr, tenMinAgo, now)).toBe(false);
+      expect(
+        isAntigravityTranscriptCompletedSince(
+          tr,
+          preTurnMtime,
+          12_000,
+          now,
+          isAntigravityTranscriptTerminalForAcpReap
+        )
+      ).toBe(false);
+
+      // With trustUnresolvedTasks (active ACP run), the thread keeps the running task & isWorking
+      const activeParsed = parseAntigravityJsonlLines(lines, 'antigravity:conv-ferrite', tenMinAgo, 40, {
+        trustUnresolvedTasks: true,
+      });
+      expect(activeParsed.liveActivity?.isWorking).toBe(true);
+      expect(activeParsed.liveActivity?.runningTasks).toHaveLength(1);
+      expect(activeParsed.liveActivity?.runningTasks?.[0]).toMatchObject({
+        id: 'conv-ferrite/task-4269',
+        summary: 'Run live Linux vs Ferrite gauntlet',
+        isDaemon: false,
+      });
+
+      // Immediately after explicit Stop/cancel, suppressUnresolvedTasks clears it right away
+      const cancelledParsed = parseAntigravityJsonlLines(lines, 'antigravity:conv-ferrite', tenMinAgo, 40, {
+        suppressUnresolvedTasks: true,
+      });
+      expect(cancelledParsed.liveActivity?.isWorking).toBe(false);
+      expect(cancelledParsed.liveActivity?.runningTasks).toBeUndefined();
+
+      // Once Antigravity records the system-wide tasks-stopped notice, even trustUnresolvedTasks sees idle
+      const stoppedLines = [
+        ...lines,
+        JSON.stringify({
+          step_index: 4271,
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: '[Notice] All your subagents and background tasks have been stopped due to user force cancellation.',
+        }),
+        JSON.stringify({
+          step_index: 4272,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 'Stopped.',
+          tool_calls: [],
+        }),
+      ];
+      fs.writeFileSync(tr, stoppedLines.join('\n') + '\n');
+      const stoppedMtime = now - 20_000;
+      fs.utimesSync(tr, new Date(stoppedMtime), new Date(stoppedMtime));
+      expect(isAntigravityTranscriptTerminalForAcpReap(tr, stoppedMtime, now)).toBe(true);
+      const stoppedParsed = parseAntigravityJsonlLines(stoppedLines, 'antigravity:conv-ferrite', stoppedMtime, 40, {
+        trustUnresolvedTasks: true,
+      });
+      expect(stoppedParsed.liveActivity?.runningTasks).toBeUndefined();
+      expect(stoppedParsed.liveActivity?.isWorking).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('matches parallel background task metadata by Task Description instead of shifting an earlier synchronous command', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-agy-parallel-bg-'));
+    const tr = path.join(dir, 'transcript.jsonl');
+    const logFile = path.join(dir, 'task-99.log');
+    const now = Date.now();
+    try {
+      fs.writeFileSync(logFile, 'running\n');
+      const lines = [
+        JSON.stringify({
+          step_index: 10,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [
+            {
+              name: 'run_command',
+              args: { CommandLine: '"vite dev"', toolSummary: '"Start dev server"', IsDaemon: 'true' },
+            },
+            {
+              name: 'run_command',
+              args: { CommandLine: '"cargo test --release"', toolSummary: '"Run release tests"', IsDaemon: 'false' },
+            },
+          ],
+        }),
+        // First command finished synchronously (DONE), second went async (RUNNING)
+        JSON.stringify({
+          step_index: 11,
+          type: 'GENERIC',
+          status: 'DONE',
+          content: 'Command exited with code 0.',
+        }),
+        JSON.stringify({
+          step_index: 12,
+          type: 'GENERIC',
+          status: 'RUNNING',
+          content: `Tool is running as a background task with task id: conv-p/task-99\nTask Description: cargo test --release\nTask logs are available at: file://${logFile}`,
+        }),
+        JSON.stringify({
+          step_index: 13,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 'Tests are running.',
+          tool_calls: [],
+        }),
+      ];
+      fs.writeFileSync(tr, lines.join('\n') + '\n');
+      const parsed = parseAntigravityJsonlLines(lines, 'antigravity:conv-p', now - 10_000, 40, {
+        trustUnresolvedTasks: true,
+      });
+      expect(parsed.liveActivity?.runningTasks).toEqual([
+        {
+          id: 'conv-p/task-99',
+          summary: 'Run release tests',
+          command: 'cargo test --release',
+          logPath: logFile,
+          isDaemon: false,
+        },
+      ]);
+      expect(parsed.liveActivity?.isWorking).toBe(true);
+      expect(inspectAntigravityTail(tr, now - 10_000, now, { trustUnresolvedTasks: true }).isTerminal).toBe(false);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
