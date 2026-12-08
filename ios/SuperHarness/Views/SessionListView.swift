@@ -788,10 +788,8 @@ public struct SessionListView: View {
                                                     .font(.system(size: 12 * store.listTextSize.scale, weight: .medium))
                                                     .monospacedDigit()
                                                     .foregroundStyle(SHColor.inkFaint)
-                                                Rectangle()
-                                                    .fill(SHColor.lineHairline)
-                                                    .frame(height: 0.5)
                                             }
+                                            .frame(maxWidth: .infinity)
                                             .padding(.vertical, 7)
                                             .contentShape(Rectangle())
                                         }

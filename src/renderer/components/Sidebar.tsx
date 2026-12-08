@@ -2621,10 +2621,6 @@ export const Sidebar: React.FC<Props> = React.memo(({
                                               ? 'Hide older'
                                               : `Show ${sec.olderItems.length} older`}
                                           </span>
-                                          <span
-                                            aria-hidden="true"
-                                            className="flex-1 h-px ml-1 bg-line-hairline opacity-60 group-hover/older:opacity-100 transition-opacity"
-                                          />
                                         </button>
                                       </>
                                     );
@@ -2678,10 +2674,6 @@ export const Sidebar: React.FC<Props> = React.memo(({
                                       ? 'Hide older'
                                       : `Show ${grp.olderItems.length} older`}
                                   </span>
-                                  <span
-                                    aria-hidden="true"
-                                    className="flex-1 h-px ml-1 bg-line-hairline opacity-60 group-hover/older:opacity-100 transition-opacity"
-                                  />
                                 </button>
                               </>
                             );
