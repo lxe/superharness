@@ -50,6 +50,7 @@ export function ensureRichPath(): void {
   const extras = [
     path.join(home, '.gemini', 'antigravity', 'bin'),
     path.join(home, '.local', 'bin'),
+    path.join(home, '.opencode', 'bin'),
     path.join(home, '.grok', 'bin'),
     path.join(home, '.bun', 'bin'),
     path.join(home, '.cargo', 'bin'),

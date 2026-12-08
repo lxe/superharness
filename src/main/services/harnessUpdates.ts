@@ -10,6 +10,7 @@ import type {
   HarnessUpdateInfo,
   HarnessUpdateJob,
 } from '../../shared/types';
+import { ensureRichPath } from '../utils/system';
 
 /**
  * Harness updates: what's installed vs the latest release, and running each harness's own
@@ -396,6 +397,7 @@ export type StepRunner = (step: UpdateStep, onLine: (line: string) => void) => P
 
 const spawnStep: StepRunner = (step, onLine) =>
   new Promise((resolve) => {
+    ensureRichPath();
     let child;
     try {
       child = spawn(step.bin, step.args, {
@@ -484,6 +486,7 @@ function defaultIO(): UpdaterIO {
     env: process.env,
     exec: (bin, args, timeoutMs) =>
       new Promise((resolve, reject) => {
+        ensureRichPath();
         execFile(bin, args, { timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (err, stdout) =>
           err ? reject(err) : resolve(String(stdout))
         );
