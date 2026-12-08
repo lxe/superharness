@@ -23,8 +23,36 @@ const HOME = os.homedir();
 const CLAUDE_PLAN_HISTORY = path.join(HOME, '.config', 'Claude', 'plan-usage-history.json');
 const CLAUDE_CREDENTIALS = path.join(HOME, '.claude', '.credentials.json');
 const CLAUDE_OAUTH_USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
-/** Claude's own usage endpoint is asked at most this often; the usage snapshot itself refreshes every 30 s. */
-const CLAUDE_OAUTH_MIN_GAP_MS = 60_000;
+/**
+ * Claude's own usage endpoint is asked at most this often; the usage snapshot itself refreshes
+ * every 30 s. The endpoint answers 429 when asked too often (Claude Code asks it too), so a 429
+ * backs off from 5 minutes, doubling up to 30, or longer when it sends Retry-After.
+ */
+const CLAUDE_OAUTH_MIN_GAP_MS = 3 * 60_000;
+const CLAUDE_OAUTH_RATE_LIMIT_BACKOFF_MS = 5 * 60_000;
+const CLAUDE_OAUTH_MAX_BACKOFF_MS = 30 * 60_000;
+/** A failed check other than 429 (offline, token expired) is retried after this long. */
+const CLAUDE_OAUTH_RETRY_MS = 60_000;
+
+/** A failed call to Claude's usage endpoint; `retryAfterMs` comes from a 429's Retry-After. */
+export class ClaudeUsageHttpError extends Error {
+  constructor(
+    readonly status: number,
+    readonly retryAfterMs?: number
+  ) {
+    super(`HTTP ${status}`);
+  }
+}
+
+/** When to ask Claude's usage endpoint again after a call at `now` that failed with `err`. */
+export function claudeOauthRetryDelay(err: unknown, prevBackoffMs: number): number {
+  if (err instanceof ClaudeUsageHttpError && err.status === 429) {
+    const doubled = prevBackoffMs > 0 ? prevBackoffMs * 2 : CLAUDE_OAUTH_RATE_LIMIT_BACKOFF_MS;
+    const base = Math.min(CLAUDE_OAUTH_MAX_BACKOFF_MS, Math.max(CLAUDE_OAUTH_RATE_LIMIT_BACKOFF_MS, doubled));
+    return Math.max(base, err.retryAfterMs ?? 0);
+  }
+  return CLAUDE_OAUTH_RETRY_MS;
+}
 const CLAUDE_PROJECTS_DIR = path.join(HOME, '.claude', 'projects');
 const CODEX_SESSIONS_DIR = path.join(HOME, '.codex', 'sessions');
 const CODEX_STATE_DB = path.join(HOME, '.codex', 'state_5.sqlite');
@@ -826,7 +854,13 @@ async function fetchClaudeOauthQuota(now: number): Promise<UsageQuotaWindow[] | 
     },
     signal: AbortSignal.timeout(8000),
   });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  if (!res.ok) {
+    const retryAfter = Number(res.headers.get('retry-after'));
+    throw new ClaudeUsageHttpError(
+      res.status,
+      Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(retryAfter, 3600) * 1000 : undefined
+    );
+  }
   return parseClaudeOauthUsage(await res.json());
 }
 
@@ -940,7 +974,9 @@ export class UsageService {
   private claudeQuotaSamples: MuseQuotaSample[];
   private fetchClaudeQuotaOverride?: (now: number) => Promise<UsageQuotaWindow[] | null>;
   private claudePlanHistoryPath: string;
-  private claudeOauthLast?: { at: number; windows: UsageQuotaWindow[] | null };
+  /** Earliest time to ask Claude's usage endpoint again, and the current 429 backoff. */
+  private claudeOauthNextAt = 0;
+  private claudeOauthBackoffMs = 0;
   private claudeOauthFailLogged = false;
   private agyQuotaInFlight: Promise<CachedAgyLiveQuota | undefined> | null = null;
 
@@ -1472,31 +1508,52 @@ export class UsageService {
     }
   }
 
-  /** Claude's OAuth usage endpoint, asked at most once a minute; null when unavailable. */
+  /** Time of the newest sample in Claude Desktop's plan-usage-history.json, 0 when none. */
+  private latestClaudeDesktopSampleAt(): number {
+    const samples = this.readClaudeDesktopSamples();
+    const t = samples.length > 0 ? samples[samples.length - 1].t : 0;
+    return typeof t === 'number' && Number.isFinite(t) ? t : 0;
+  }
+
+  /**
+   * Asks Claude's usage endpoint when it is due (see CLAUDE_OAUTH_MIN_GAP_MS). Returns the windows
+   * from a successful call, or null when the call was not due, failed, or Claude Code is not signed
+   * in; the caller then shows the last good reading (`claudeLiveQuota`).
+   */
   private async fetchClaudeOauthQuotaThrottled(now: number): Promise<UsageQuotaWindow[] | null> {
-    if (this.claudeOauthLast && now - this.claudeOauthLast.at < CLAUDE_OAUTH_MIN_GAP_MS) {
-      return this.claudeOauthLast.windows?.map((w) => ({ ...w })) ?? null;
-    }
-    let windows: UsageQuotaWindow[] | null = null;
+    if (now < this.claudeOauthNextAt) return null;
     try {
-      windows = this.fetchClaudeQuotaOverride
+      const windows = this.fetchClaudeQuotaOverride
         ? await this.fetchClaudeQuotaOverride(now)
         : await fetchClaudeOauthQuota(now);
       this.claudeOauthFailLogged = false;
+      this.claudeOauthBackoffMs = 0;
+      this.claudeOauthNextAt = now + CLAUDE_OAUTH_MIN_GAP_MS;
+      return windows;
     } catch (err) {
+      const delay = claudeOauthRetryDelay(err, this.claudeOauthBackoffMs);
+      const rateLimited = err instanceof ClaudeUsageHttpError && err.status === 429;
+      this.claudeOauthBackoffMs = rateLimited ? delay : 0;
+      this.claudeOauthNextAt = now + delay;
       if (!this.claudeOauthFailLogged) {
-        console.warn(`[usage] Claude usage endpoint unavailable, using Claude Desktop's history: ${err instanceof Error ? err.message : String(err)}`);
+        console.warn(
+          `[usage] Claude usage endpoint unavailable (${err instanceof Error ? err.message : String(err)}); showing the last reading, next try in ${Math.round(delay / 60_000)} min`
+        );
         this.claudeOauthFailLogged = true;
       }
+      return null;
     }
-    this.claudeOauthLast = { at: now, windows };
-    return windows?.map((w) => ({ ...w })) ?? null;
   }
 
-  private async collectClaudeUsage(
+  /**
+   * Claude's quota windows and when they were read: a fresh reading from Claude's usage endpoint,
+   * else the last good reading, else Claude Desktop's plan-usage-history.json, whichever is
+   * newest. The result is remembered (and persisted) as the last good reading.
+   */
+  async resolveClaudeQuota(
     now: number,
     markDirty: () => void
-  ): Promise<HarnessUsageSummary> {
+  ): Promise<{ windows: UsageQuotaWindow[]; updatedAt: number }> {
     const windows: UsageQuotaWindow[] = [];
     let updatedAt = now;
 
@@ -1519,6 +1576,20 @@ export class UsageService {
         windows.push(w);
       }
       updatedAt = now;
+    }
+
+    // 1b. Between calls, or while the endpoint is rate-limited or unreachable: the last good
+    //     reading, unless Claude Desktop's history (below) is newer.
+    const lastGood = this.claudeLiveQuota;
+    if (windows.length === 0 && lastGood && lastGood.windows.length > 0 && lastGood.fetchedAt > this.latestClaudeDesktopSampleAt()) {
+      const history = mergeClaudeWeeklySamples(this.readClaudeDesktopSamples(), this.claudeQuotaSamples);
+      for (const cached of lastGood.windows) {
+        const w = { ...cached };
+        if (w.id === 'weekly') w.delta24h = computeMuseQuotaDelta24h(history, 'wk', w.usedPercent, lastGood.fetchedAt);
+        if (w.id === 'five_hour') w.delta24h = computeMuseQuotaDelta24h(history, 'w', w.usedPercent, lastGood.fetchedAt);
+        windows.push(w);
+      }
+      updatedAt = lastGood.fetchedAt;
     }
 
     // 2. Fallback: Claude Desktop's plan-usage-history.json (5h, 7d weekly, extra usage), which
@@ -1607,6 +1678,28 @@ export class UsageService {
     } catch {
       // ignore parse error
     }
+
+    if (windows.length > 0) {
+      const nextCached: CachedHarnessLiveQuota = {
+        fetchedAt: updatedAt,
+        planLabel: 'Claude Plan',
+        windows: windows.map((w) => ({ ...w })),
+      };
+      if (shouldPersistQuota(this.claudeLiveQuota, nextCached)) {
+        markDirty();
+      }
+      this.claudeLiveQuota = nextCached;
+    } else if (this.claudeLiveQuota && this.claudeLiveQuota.windows.length > 0) {
+      return { windows: this.claudeLiveQuota.windows.map((w) => ({ ...w })), updatedAt: this.claudeLiveQuota.fetchedAt };
+    }
+    return { windows, updatedAt };
+  }
+
+  private async collectClaudeUsage(
+    now: number,
+    markDirty: () => void
+  ): Promise<HarnessUsageSummary> {
+    const { windows: resolvedWindows, updatedAt } = await this.resolveClaudeQuota(now, markDirty);
 
     // 3. Scan Claude transcripts modified in last 14 days (with per-file mtime+size cache!)
     const acc = createAccumulator();
@@ -1703,21 +1796,6 @@ export class UsageService {
       foldBuckets(acc, buckets, now);
     }
 
-    let resolvedWindows = windows;
-    if (resolvedWindows.length > 0) {
-      const nextCached: CachedHarnessLiveQuota = {
-        fetchedAt: updatedAt,
-        planLabel: 'Claude Plan',
-        windows: resolvedWindows.map((w) => ({ ...w })),
-      };
-      if (shouldPersistQuota(this.claudeLiveQuota, nextCached)) {
-        markDirty();
-      }
-      this.claudeLiveQuota = nextCached;
-    } else if (this.claudeLiveQuota && this.claudeLiveQuota.windows.length > 0) {
-      resolvedWindows = this.claudeLiveQuota.windows.map((w) => ({ ...w }));
-      updatedAt = this.claudeLiveQuota.fetchedAt;
-    }
 
     const weekly = resolvedWindows.find((w) => w.id === 'weekly');
     const fiveHour = resolvedWindows.find((w) => w.id === 'five_hour');

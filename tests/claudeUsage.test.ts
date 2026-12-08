@@ -1,6 +1,12 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import type { HarnessUsageSummary } from '../src/shared/types';
+import type { HarnessUsageSummary, UsageQuotaWindow } from '../src/shared/types';
 import {
+  ClaudeUsageHttpError,
+  claudeOauthRetryDelay,
+  UsageService,
   computeMuseQuotaDelta24h,
   expireQuotaWindows,
   expireSummary,
@@ -91,5 +97,94 @@ describe('"+N% today" for Claude', () => {
     expect(computeMuseQuotaDelta24h(history, 'wk', 12, now)).toBe(10);
     const acrossReset = mergeClaudeWeeklySamples([{ t: now - 30 * HOUR, u: { sd: 74 } }], []);
     expect(computeMuseQuotaDelta24h(acrossReset, 'wk', 1, now)).toBeUndefined();
+  });
+});
+
+describe("Claude's usage endpoint failing or rate-limited", () => {
+  const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'sh-claude-quota-'));
+  const reading = (weekly: number): UsageQuotaWindow[] => [
+    { id: 'weekly', label: 'Weekly limit', usedPercent: weekly, resetsAt: T0 + 3 * DAY, windowMinutes: 10080 },
+  ];
+  const T0 = Date.UTC(2026, 11, 8, 17, 0, 0);
+
+  it('keeps the last good reading instead of older Claude Desktop history, and backs off', async () => {
+    const dir = tmp();
+    const history = path.join(dir, 'plan-usage-history.json');
+    // Claude Desktop last wrote two days ago, showing 0%.
+    fs.writeFileSync(history, JSON.stringify({ samples: [{ t: T0 - 2 * DAY, u: { sd: 0 } }] }));
+    const calls: number[] = [];
+    let answer: () => UsageQuotaWindow[] = () => reading(5);
+    const svc = new UsageService({
+      cachePath: path.join(dir, 'cache.json'),
+      claudePlanHistoryPath: history,
+      fetchClaudeQuota: async (now) => {
+        calls.push(now);
+        return answer();
+      },
+    });
+    const noop = () => {};
+
+    const first = await svc.resolveClaudeQuota(T0, noop);
+    expect(first.windows.find((w) => w.id === 'weekly')?.usedPercent).toBe(5);
+    expect(first.updatedAt).toBe(T0);
+
+    // Not due yet: no call, the reading stays.
+    const between = await svc.resolveClaudeQuota(T0 + 60_000, noop);
+    expect(calls).toHaveLength(1);
+    expect(between.windows.find((w) => w.id === 'weekly')?.usedPercent).toBe(5);
+    expect(between.updatedAt).toBe(T0);
+
+    // Rate-limited: the reading stays and the next try waits 5 minutes, then 10.
+    answer = () => {
+      throw new ClaudeUsageHttpError(429);
+    };
+    const limited = await svc.resolveClaudeQuota(T0 + 4 * 60_000, noop);
+    expect(calls).toHaveLength(2);
+    expect(limited.windows.find((w) => w.id === 'weekly')?.usedPercent).toBe(5);
+    expect(limited.updatedAt).toBe(T0);
+    await svc.resolveClaudeQuota(T0 + 8 * 60_000, noop);
+    expect(calls).toHaveLength(2);
+    await svc.resolveClaudeQuota(T0 + 9 * 60_000, noop);
+    expect(calls).toHaveLength(3);
+    await svc.resolveClaudeQuota(T0 + 18 * 60_000, noop);
+    expect(calls).toHaveLength(3);
+
+    // Back: a fresh reading.
+    answer = () => reading(7);
+    const back = await svc.resolveClaudeQuota(T0 + 20 * 60_000, noop);
+    expect(calls).toHaveLength(4);
+    expect(back.windows.find((w) => w.id === 'weekly')?.usedPercent).toBe(7);
+    expect(back.updatedAt).toBe(T0 + 20 * 60_000);
+  });
+
+  it('a newer Claude Desktop sample wins over an older last good reading', async () => {
+    const dir = tmp();
+    const history = path.join(dir, 'plan-usage-history.json');
+    fs.writeFileSync(history, JSON.stringify({ samples: [] }));
+    let fail = false;
+    const svc = new UsageService({
+      cachePath: path.join(dir, 'cache.json'),
+      claudePlanHistoryPath: history,
+      fetchClaudeQuota: async () => {
+        if (fail) throw new Error('offline');
+        return reading(5);
+      },
+    });
+    await svc.resolveClaudeQuota(T0, () => {});
+    fs.writeFileSync(history, JSON.stringify({ samples: [{ t: T0 + HOUR, u: { sd: 9 } }] }));
+    fail = true;
+    const r = await svc.resolveClaudeQuota(T0 + 2 * HOUR, () => {});
+    expect(r.windows.find((w) => w.id === 'weekly')?.usedPercent).toBe(9);
+    expect(r.updatedAt).toBe(T0 + HOUR);
+  });
+
+  it('retry delays: 429 doubles from 5 to 30 minutes and honors Retry-After; other errors retry in 1', () => {
+    const MIN = 60_000;
+    expect(claudeOauthRetryDelay(new ClaudeUsageHttpError(429), 0)).toBe(5 * MIN);
+    expect(claudeOauthRetryDelay(new ClaudeUsageHttpError(429), 5 * MIN)).toBe(10 * MIN);
+    expect(claudeOauthRetryDelay(new ClaudeUsageHttpError(429), 20 * MIN)).toBe(30 * MIN);
+    expect(claudeOauthRetryDelay(new ClaudeUsageHttpError(429, 45 * MIN), 0)).toBe(45 * MIN);
+    expect(claudeOauthRetryDelay(new ClaudeUsageHttpError(500), 10 * MIN)).toBe(MIN);
+    expect(claudeOauthRetryDelay(new Error('offline'), 0)).toBe(MIN);
   });
 });
