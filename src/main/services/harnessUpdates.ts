@@ -177,6 +177,10 @@ export const HARNESS_UPDATE_SPECS: Record<BuiltinHarnessGroup, HarnessSpec> = {
             if (cli && running && compareVersions(cli, running) < 0) {
               return `Skipped daemon update: running daemon (${running}) is newer than codex CLI (${cli}).`;
             }
+            const installed = latestLocal.codexDaemon?.managedCodexVersion;
+            if (!running && cli && installed && compareVersions(cli, installed) <= 0) {
+              return `Skipped daemon update: the daemon package is already on ${installed}.`;
+            }
             return null;
           },
         });
@@ -593,7 +597,12 @@ export class HarnessUpdateService {
 
   private currentOf(d: HarnessDetection): string | null {
     // Codex: the CLI on PATH is what `codex update` updates; detection reports the daemon's build.
-    if (d.id === 'codex' && this.local.codexDaemon?.cliVersion) return this.local.codexDaemon.cliVersion;
+    // A stopped daemon's package is what Superharness runs, so the older of the two counts.
+    const daemon = this.local.codexDaemon;
+    if (d.id === 'codex' && daemon?.cliVersion) {
+      const managed = daemon.status === 'stopped' ? daemon.managedCodexVersion : undefined;
+      return managed && compareVersions(managed, daemon.cliVersion) < 0 ? managed : daemon.cliVersion;
+    }
     return parseVersion(d.version);
   }
 
@@ -637,7 +646,9 @@ export class HarnessUpdateService {
         const out = await this.io.exec('codex', ['app-server', 'daemon', 'version'], 8000);
         this.local.codexDaemon = JSON.parse(out.trim().split('\n').pop() || '{}') as CodexDaemonStatus;
       } catch {
-        this.local.codexDaemon = null;
+        // `daemon version` fails while the daemon is stopped, but its installed package still
+        // exists, and it is the codex Superharness runs (resolveCodexBinary), so read it directly.
+        this.local.codexDaemon = await this.stoppedCodexDaemon();
       }
     }
     for (const d of detections) {
@@ -645,6 +656,25 @@ export class HarnessUpdateService {
       if (spec) this.stale[d.id] = await countStaleProcesses(spec, this.currentOf(d), this.exeLookup);
     }
     if (notify) this.opts.onInfoChanged();
+  }
+
+  /** The managed daemon package and the PATH CLI, read without the daemon; null when not installed. */
+  private async stoppedCodexDaemon(): Promise<CodexDaemonStatus | null> {
+    const managed = path.join(this.io.home, '.codex', 'packages', 'app-server-daemon', 'current', 'bin', 'codex');
+    if (this.io.mtimeMs(managed) === null) return null;
+    const versionOf = async (bin: string) => {
+      try {
+        return parseVersion(await this.io.exec(bin, ['--version'], 8000)) ?? undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    return {
+      status: 'stopped',
+      managedCodexPath: managed,
+      managedCodexVersion: await versionOf(managed),
+      cliVersion: await versionOf('codex'),
+    };
   }
 
   /** Update info for one detection (attached by the registry). */

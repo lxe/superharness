@@ -280,6 +280,71 @@ describe('HarnessUpdateService', () => {
     ]);
   });
 
+  it('updates a stopped Codex daemon whose package is older than the CLI', async () => {
+    // Superharness runs the daemon package's codex; with the daemon stopped, `daemon version`
+    // fails, so the package's own --version is read. The PATH CLI is already on the latest.
+    const dets = [detection('codex', 'codex-cli 0.171.0')];
+    let managedVersion = '0.171.0';
+    const ran: string[] = [];
+    const { svc, jobs } = makeService({
+      dets,
+      io: {
+        mtimeMs: (p: string) => (p.endsWith(path.join('app-server-daemon', 'current', 'bin', 'codex')) ? 1 : null),
+        exec: async (bin: string, args: string[]) => {
+          if (args.includes('daemon')) throw new Error('failed to connect to app-server-control.sock');
+          if (bin.endsWith(path.join('current', 'bin', 'codex'))) return `codex-cli ${managedVersion}`;
+          if (bin === 'codex') return 'codex-cli 0.172.0';
+          throw new Error('unexpected ' + bin);
+        },
+      },
+      runStep: async (step) => {
+        ran.push(step.display);
+        if (step.args.includes('daemon')) managedVersion = '0.172.0';
+        return 0;
+      },
+    });
+    await svc.checkAll(true);
+    expect(svc.infoFor(dets[0]!)).toMatchObject({
+      current: '0.171.0',
+      latest: '0.172.0',
+      updateAvailable: true,
+      command: 'codex update && codex app-server daemon update --from-cli --yes',
+    });
+    svc.startUpdate('codex');
+    await until(() => jobs.some((j) => j.phase === 'done'));
+    expect(ran).toEqual(['codex update', 'codex app-server daemon update --from-cli --yes']);
+    const done = jobs.find((j) => j.phase === 'done')!;
+    expect(done.to).toBe('0.172.0');
+    expect(svc.infoFor(dets[0]!)?.updateAvailable).toBe(false);
+  });
+
+  it('skips the daemon step when a stopped daemon package already matches the CLI', async () => {
+    const dets = [detection('codex', 'codex-cli 0.172.0')];
+    const ran: string[] = [];
+    const { svc, jobs } = makeService({
+      dets,
+      io: {
+        mtimeMs: (p: string) => (p.endsWith(path.join('app-server-daemon', 'current', 'bin', 'codex')) ? 1 : null),
+        exec: async (_bin: string, args: string[]) => {
+          if (args.includes('daemon')) throw new Error('not running');
+          return 'codex-cli 0.172.0';
+        },
+      },
+      runStep: async (step) => {
+        ran.push(step.display);
+        return 0;
+      },
+    });
+    await svc.checkAll(true);
+    expect(svc.infoFor(dets[0]!)).toMatchObject({ current: '0.172.0', updateAvailable: false });
+    svc.startUpdate('codex');
+    await until(() => jobs.some((j) => j.phase === 'done'));
+    expect(ran).toEqual(['codex update']);
+    expect(jobs.find((j) => j.phase === 'done')?.log).toContain(
+      'Skipped daemon update: the daemon package is already on 0.172.0.'
+    );
+  });
+
   it('waits for working turns, runs the updater, restarts hosts and reports the new version', async () => {
     const dets = [detection('pi', '1.4.0')];
     let busy = 1;
