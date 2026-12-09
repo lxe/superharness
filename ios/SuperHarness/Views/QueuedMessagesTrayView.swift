@@ -52,13 +52,14 @@ public struct QueuedMessagesTrayView: View {
     /// Matches the composer box (`SHComposerSurface`) continuous squircle corner radius.
     public static let cornerRadius: CGFloat = SHRadius.panel
 
-    public static func isEditable(_ item: QueuedMessageItem) -> Bool {
-        item.source.lowercased() == "super-harness"
+    /// Codex's own queue entries edit like ours: taken out of the queue, back into the composer.
+    public static func isEditable(_ item: QueuedMessageItem, canManageNative: Bool = false) -> Bool {
+        if item.source.lowercased() == "super-harness" { return true }
+        return canManageNative && item.id.hasPrefix("codex-q-") && item.id != "codex-q-unknown"
     }
 
     public static func isActionable(_ item: QueuedMessageItem, canManageNative: Bool) -> Bool {
-        if isEditable(item) { return true }
-        return canManageNative && item.id.hasPrefix("codex-q-") && item.id != "codex-q-unknown"
+        isEditable(item, canManageNative: canManageNative)
     }
 
     public var body: some View {
@@ -145,7 +146,7 @@ public struct QueuedMessagesTrayView: View {
     private func rowView(for item: QueuedMessageItem) -> some View {
         let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachments = item.attachments ?? []
-        let editable = Self.isEditable(item)
+        let editable = Self.isEditable(item, canManageNative: canManageNative)
         let actionable = Self.isActionable(item, canManageNative: canManageNative)
             && (onSendNow != nil || onEdit != nil || onRemove != nil)
         let isPending = pendingIds.contains(item.id)

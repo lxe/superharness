@@ -71,7 +71,7 @@ describe('Codex queue actions', () => {
 });
 
 describe('native queue tray', () => {
-  it('offers steer and delete for Codex native entries but does not pretend they are editable', () => {
+  it('offers steer, edit and delete for Codex native entries', () => {
     const props = {
       items: [{ id: 'codex-q-submission', text: 'Follow up', source: 'native' as const, createdAt: 10 }],
       onSendNow: () => {}, onEdit: () => {}, onRemove: () => {},
@@ -79,9 +79,10 @@ describe('native queue tray', () => {
     const codex = renderToStaticMarkup(React.createElement(QueuedMessagesTray, { ...props, canManageNative: true }));
     expect(codex).toContain('aria-label="Steer now"');
     expect(codex).toContain('aria-label="Delete queued message"');
-    expect(codex).not.toContain('aria-label="Edit queued message"');
+    expect(codex).toContain('aria-label="Edit queued message"');
     const unsupported = renderToStaticMarkup(React.createElement(QueuedMessagesTray, props));
     expect(unsupported).not.toContain('aria-label="Steer now"');
     expect(unsupported).not.toContain('aria-label="Delete queued message"');
+    expect(unsupported).not.toContain('aria-label="Edit queued message"');
   });
 });

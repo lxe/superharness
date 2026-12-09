@@ -85,8 +85,10 @@ export const QueuedMessagesTray: React.FC<Props> = ({
       {!collapsed && (
         <div className="border-t border-white/[0.04] divide-y divide-white/[0.04] max-h-48 overflow-y-auto">
           {items.map((item) => {
-            const editable = item.source === 'super-harness';
-            const actionable = editable || (canManageNative && item.id.startsWith('codex-q-') && item.id !== 'codex-q-unknown');
+            // Codex's own queue entries edit like ours: taken out of the queue, back into the composer.
+            const nativeCodex = canManageNative && item.id.startsWith('codex-q-') && item.id !== 'codex-q-unknown';
+            const editable = item.source === 'super-harness' || nativeCodex;
+            const actionable = editable;
             const busy = pending.has(item.id);
             const imageAtts = (item.attachments ?? []).filter(isImageAttachment);
             const itemImages: PreviewImageItem[] = imageAtts.map((att) => ({

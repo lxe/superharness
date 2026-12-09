@@ -4156,7 +4156,10 @@ public final class AppStore {
     public func editQueuedMessage(for sessionId: String, id: String) async -> Bool {
         let localItem: QueuedMessageItem? = optimisticQueuedBySessionId[sessionId]?.first(where: { $0.id == id })
         let hostItem: QueuedMessageItem? = transcriptsBySessionId[sessionId]?.liveActivity?.queuedMessages?
-            .first(where: { $0.id == id && $0.source.lowercased() == "super-harness" })
+            .first(where: {
+                $0.id == id && ($0.source.lowercased() == "super-harness"
+                    || (sessionId.hasPrefix("codex:") && $0.id.hasPrefix("codex-q-") && $0.id != "codex-q-unknown"))
+            })
         guard let item = localItem ?? hostItem else { return false }
 
         if localItem != nil {

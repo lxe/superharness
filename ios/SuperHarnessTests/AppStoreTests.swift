@@ -3414,6 +3414,7 @@ final class AppStoreTests: XCTestCase {
         XCTAssertEqual(resolved.map(\.id), ["sh-q-1", "codex-q-99"])
         XCTAssertTrue(QueuedMessagesTrayView.isEditable(shItem))
         XCTAssertFalse(QueuedMessagesTrayView.isEditable(codexNative))
+        XCTAssertTrue(QueuedMessagesTrayView.isEditable(codexNative, canManageNative: true))
         XCTAssertTrue(QueuedMessagesTrayView.isActionable(codexNative, canManageNative: true))
         XCTAssertFalse(QueuedMessagesTrayView.isActionable(codexNative, canManageNative: false))
 

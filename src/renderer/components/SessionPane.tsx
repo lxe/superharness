@@ -935,7 +935,13 @@ export const SessionPane: React.FC<Props> = ({
     async (id: string) => {
       if (!session) return;
       const local = queuedMessages.find((q) => q.id === id);
-      const item = local ?? liveActivity?.queuedMessages?.find((q) => q.id === id && q.source === 'super-harness');
+      const item =
+        local ??
+        liveActivity?.queuedMessages?.find(
+          (q) =>
+            q.id === id &&
+            (q.source === 'super-harness' || (session.harnessGroup === 'codex' && q.id.startsWith('codex-q-')))
+        );
       if (!item) return;
       if (local) onQueueChange(session.id, (prev) => prev.filter((q) => q.id !== id));
       else if (!(await manageHostQueue(id, 'remove'))) return;
