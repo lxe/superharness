@@ -1,4 +1,4 @@
-import { Marked, type Tokens } from 'marked';
+import { Marked, type Token, type Tokens } from 'marked';
 import type { HarnessGroup, HarnessKind, UnifiedSession } from '../../shared/types';
 
 function escapeHtmlAttr(str: string): string {
@@ -88,9 +88,23 @@ export function resolveMarkdownImageSrc(
 
 let activeMarkdownBaseDir: string | undefined;
 
+/** An inline code span that is nothing but a web address (`http://host:8090/v1`). */
+export const CODE_URL_RE = /^https?:\/\/[^\s<>"'`]+$/i;
+
+/** Marks code spans inside a link so they don't become links themselves. */
+function markCodeInLinks(tokens: Token[] | undefined): void {
+  for (const t of tokens ?? []) {
+    if (t.type === 'codespan') (t as Tokens.Codespan & { shInLink?: boolean }).shInLink = true;
+    markCodeInLinks((t as { tokens?: Token[] }).tokens);
+  }
+}
+
 const markdownParser = new Marked({
   breaks: true,
   gfm: true,
+  walkTokens(token) {
+    if (token.type === 'link') markCodeInLinks(token.tokens);
+  },
   tokenizer: {
     // Require standard double-tilde `~~...~~` for strikethrough. GFM's single-tilde
     // `~...~` rule treats coding prose like `~2s ... ~/path` or `~2s ... `root@host:~#``
@@ -109,6 +123,12 @@ const markdownParser = new Marked({
     },
   },
   renderer: {
+    codespan(token: Tokens.Codespan): string {
+      const text = token.text;
+      const code = `<code>${escapeHtmlAttr(text)}</code>`;
+      if ((token as Tokens.Codespan & { shInLink?: boolean }).shInLink || !CODE_URL_RE.test(text.trim())) return code;
+      return `<a href="${escapeHtmlAttr(text.trim())}" class="sh-code-link">${code}</a>`;
+    },
     code({ text, lang }: Tokens.Code): string {
       const rawLang = (lang || '').trim().split(/\s+/)[0] || '';
       if (rawLang.toLowerCase() === 'carousel') {

@@ -1012,3 +1012,16 @@ body,
     animation-play-state: paused !important;
   }
 }
+/* Inline code that is a web address renders as a link: keep the code chip, tint it like a link. */
+.sh-markdown a.sh-code-link {
+  text-decoration: none;
+}
+.sh-markdown a.sh-code-link code {
+  color: #93b4ff;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in oklab, #93b4ff 45%, transparent);
+  text-underline-offset: 2px;
+}
+.sh-markdown a.sh-code-link:hover code {
+  text-decoration-color: #93b4ff;
+}
