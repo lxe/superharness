@@ -1919,6 +1919,22 @@ final class AppStoreTests: XCTestCase {
 
         XCTAssertNil(FilePreviewTarget.parse(from: URL(string: "https://example.com/file.swift")!))
 
+        // Codex links files with bare absolute paths, often with a `:line` suffix.
+        let bare = try XCTUnwrap(FilePreviewTarget.parse(from: URL(string: "/home/lxe/h3/prompts/video-refiner.md")!))
+        XCTAssertEqual(bare.path, "/home/lxe/h3/prompts/video-refiner.md")
+        XCTAssertNil(bare.startLine)
+        let bareLine = try XCTUnwrap(FilePreviewTarget.parse(from: URL(string: "/home/lxe/h3/server/refiner/index.ts:36")!))
+        XCTAssertEqual(bareLine.path, "/home/lxe/h3/server/refiner/index.ts")
+        XCTAssertEqual(bareLine.startLine, 36)
+        let bareColumn = try XCTUnwrap(FilePreviewTarget.parse(from: URL(string: "/repo/a.swift:36:5")!))
+        XCTAssertEqual(bareColumn.path, "/repo/a.swift")
+        XCTAssertEqual(bareColumn.startLine, 36)
+        let bareRange = try XCTUnwrap(FilePreviewTarget.parse(from: URL(string: "/repo/a.swift:36-40")!))
+        XCTAssertEqual(bareRange.startLine, 36)
+        XCTAssertEqual(bareRange.endLine, 40)
+        XCTAssertNil(FilePreviewTarget.parse(from: URL(string: "prompts/video-refiner.md")!))
+        XCTAssertNil(FilePreviewTarget.parse(from: URL(string: "//example.com/a.swift")!))
+
         let store = AppStore(client: MockSuperHarnessClient())
         XCTAssertTrue(store.openFileLink(URL(string: "file:///tmp/demo/README.md#L10-L20")!))
         XCTAssertEqual(store.filePreviewTarget?.path, "/tmp/demo/README.md")

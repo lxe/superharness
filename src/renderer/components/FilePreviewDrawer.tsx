@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import type { FilePreviewData } from '../../shared/types';
 import { Badge, Button, IconButton, WorkingOrb } from '../ui';
-import { mediaUrlForPath, renderMarkdownHtml } from '../utils/format';
+import { mediaUrlForPath, parseFileLinkHref, renderMarkdownHtml } from '../utils/format';
 import { ImageLightbox, type PreviewImageItem } from './ImageLightbox';
 
 export interface PreviewTarget {
@@ -132,22 +132,11 @@ export const FilePreviewDrawer: React.FC<Props> = ({
     const linkEl = el?.closest?.<HTMLAnchorElement>('a[href]');
     if (linkEl) {
       const href = linkEl.getAttribute('href') || '';
-      if (/^file:\/\//i.test(href)) {
+      const parsed = parseFileLinkHref(href);
+      if (parsed) {
         e.preventDefault();
         e.stopPropagation();
-        const [withoutHash, hash] = href.split('#');
-        let filePath = withoutHash.replace(/^file:\/\//i, '');
-        try {
-          filePath = decodeURIComponent(filePath);
-        } catch {
-          // keep raw
-        }
-        const lineMatch = hash?.match(/^L(\d+)(?:-L?(\d+))?$/i);
-        onNavigate({
-          path: filePath,
-          startLine: lineMatch ? Number(lineMatch[1]) : undefined,
-          endLine: lineMatch && lineMatch[2] ? Number(lineMatch[2]) : undefined,
-        });
+        onNavigate({ path: parsed.filePath, startLine: parsed.startLine, endLine: parsed.endLine });
       }
     }
   };

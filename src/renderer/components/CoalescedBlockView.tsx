@@ -28,6 +28,7 @@ import { Badge, Button, CollapsibleCard, DisclosureRow, WorkingIndicator } from 
 import {
   embedUrlForPath,
   mediaUrlForPath,
+  parseFileLinkHref,
   parseSessionLinkHref,
   parseTaskNotification,
   renderMarkdownHtml,
@@ -245,35 +246,6 @@ export const CollapsedTraceGroup: React.FC<TraceGroupProps> = React.memo(({ bloc
     </DisclosureRow>
   );
 });
-
-function parseFileLinkHref(
-  href: string
-): { filePath: string; startLine?: number; endLine?: number } | null {
-  const isFile = href.startsWith('file://');
-  const isSandbox = /^sandbox:/i.test(href);
-  if (!isFile && !isSandbox) return null;
-  try {
-    const u = new URL(href);
-    let filePath = decodeURIComponent(u.pathname);
-    if (isSandbox && u.hostname) {
-      filePath = `/${decodeURIComponent(u.hostname)}${filePath}`;
-    }
-    if (!filePath.startsWith('/')) {
-      filePath = `/${filePath}`;
-    }
-    let startLine: number | undefined;
-    let endLine: number | undefined;
-    const hash = u.hash.replace(/^#/, '');
-    const m = hash.match(/^L(\d+)(?:-L?(\d+))?$/i);
-    if (m) {
-      startLine = Number(m[1]);
-      endLine = m[2] ? Number(m[2]) : startLine;
-    }
-    return { filePath, startLine, endLine };
-  } catch {
-    return null;
-  }
-}
 
 interface AgentEmbedFrameProps {
   filePath: string;

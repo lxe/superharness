@@ -603,6 +603,63 @@ export function resolveSessionLink(
   return null;
 }
 
+export interface ParsedFileLink {
+  filePath: string;
+  startLine?: number;
+  endLine?: number;
+}
+
+/**
+ * Parses a transcript link that points at a local file: `file://` and Codex `sandbox:` URLs,
+ * plus the bare absolute paths Codex writes (`[index.ts](/repo/server/index.ts:36)`).
+ * Line numbers come from `#L36`, `#L36-L40`, `:36`, `:36:5` or `:36-40`.
+ */
+export function parseFileLinkHref(href: string): ParsedFileLink | null {
+  const trimmed = href.trim();
+  let filePath: string;
+  let hash = '';
+  if (/^(?:file:\/\/|sandbox:)/i.test(trimmed)) {
+    const isSandbox = /^sandbox:/i.test(trimmed);
+    try {
+      const u = new URL(trimmed);
+      filePath = decodeURIComponent(u.pathname);
+      if (isSandbox && u.hostname) filePath = `/${decodeURIComponent(u.hostname)}${filePath}`;
+      hash = u.hash;
+    } catch {
+      return null;
+    }
+  } else if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+    const hashIdx = trimmed.indexOf('#');
+    filePath = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+    hash = hashIdx >= 0 ? trimmed.slice(hashIdx) : '';
+    try {
+      filePath = decodeURIComponent(filePath);
+    } catch {
+      // keep raw
+    }
+  } else {
+    return null;
+  }
+  if (!filePath.startsWith('/')) filePath = `/${filePath}`;
+
+  let startLine: number | undefined;
+  let endLine: number | undefined;
+  const hashMatch = hash.replace(/^#/, '').match(/^L?(\d+)(?:-L?(\d+))?$/i);
+  if (hashMatch) {
+    startLine = Number(hashMatch[1]);
+    endLine = hashMatch[2] ? Number(hashMatch[2]) : startLine;
+  } else {
+    const colonMatch = filePath.match(/^(.+?):(\d+)(?::\d+|-(\d+))?$/);
+    if (colonMatch) {
+      filePath = colonMatch[1];
+      startLine = Number(colonMatch[2]);
+      endLine = colonMatch[3] ? Number(colonMatch[3]) : startLine;
+    }
+  }
+  if (startLine !== undefined && endLine !== undefined && endLine < startLine) endLine = startLine;
+  return { filePath, startLine, endLine };
+}
+
 export function embedUrlForPath(filePath: string, token: string): string {
   return `${MEDIA_BASE}?path=${encodeURIComponent(filePath)}&embed=1&token=${encodeURIComponent(token)}`;
 }

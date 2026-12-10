@@ -1353,7 +1353,7 @@ private struct SHSelectableMarkdownText: UIViewRepresentable {
                 return nil
             }
             let scheme = url.scheme?.lowercased()
-            if scheme == "file" {
+            if scheme == "file" || (scheme == nil && FilePreviewTarget.parse(from: url) != nil) {
                 let target = FilePreviewTarget.parse(from: url)
                 let previewAction = UIAction(
                     title: "Preview File",

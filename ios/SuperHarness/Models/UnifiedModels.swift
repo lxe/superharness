@@ -2740,11 +2740,16 @@ public struct FilePreviewTarget: Identifiable, Sendable, Equatable, Hashable {
         self.endLine = endLine
     }
 
-    /// Parses a `file://` or OpenAI/Codex `sandbox:` URL (supporting `#L123`, `#L123-L145`, `#123-145`, and `:123` suffixes).
+    /// Parses a `file://` or OpenAI/Codex `sandbox:` URL, or the bare absolute path Codex writes as a
+    /// markdown link target (`[index.ts](/repo/server/index.ts:36)`). Supports `#L123`, `#L123-L145`,
+    /// `#123-145`, `:123`, `:123:45` and `:123-145` suffixes.
     public static func parse(from url: URL) -> FilePreviewTarget? {
-        guard let scheme = url.scheme?.lowercased(),
-              scheme == "file" || scheme == "sandbox" else {
-            return nil
+        let scheme = url.scheme?.lowercased()
+        if let scheme {
+            guard scheme == "file" || scheme == "sandbox" else { return nil }
+        } else {
+            // A schemeless link counts only when it is an absolute local path, not `//host/...`.
+            guard url.host == nil, url.path.hasPrefix("/") else { return nil }
         }
         var rawPath = url.path
         if scheme == "sandbox", let host = url.host, !host.isEmpty {
@@ -2774,15 +2779,14 @@ public struct FilePreviewTarget: Identifiable, Sendable, Equatable, Hashable {
             }
         }
 
-        // Also support trailing `:123` or `:123:45` in path if no fragment line was given.
-        if startLine == nil, let colonIdx = rawPath.lastIndex(of: ":") {
-            let suffix = rawPath[rawPath.index(after: colonIdx)...]
-            if let n = Int(suffix), n > 0 {
-                let prefix = String(rawPath[..<colonIdx])
-                if !prefix.isEmpty {
-                    rawPath = prefix
-                    startLine = n
-                }
+        // Also support trailing `:123`, `:123:45` or `:123-145` in path if no fragment line was given.
+        if startLine == nil,
+           let match = rawPath.firstMatch(of: #/^(.+?):(\d+)(?::\d+|-(\d+))?$/#),
+           let n = Int(match.2), n > 0 {
+            rawPath = String(match.1)
+            startLine = n
+            if let endText = match.3, let e = Int(endText), e >= n {
+                endLine = e
             }
         }
 
