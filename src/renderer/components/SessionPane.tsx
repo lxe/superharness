@@ -1029,9 +1029,9 @@ export const SessionPane: React.FC<Props> = ({
 
   const handleQuickReply = useCallback(
     (txt: string) => {
-      setInput((prev) => (prev ? `${prev}\n${txt}` : txt));
+      void handleSend(txt);
     },
-    [setInput]
+    [handleSend]
   );
 
   const handleReloadTranscript = useCallback(() => {
