@@ -1156,6 +1156,8 @@ export interface SuperHarnessApi {
   onCatalogUpdated: (cb: (catalog: HarnessCatalog) => void) => () => void;
   /** Main asks the window to show a session (e.g. after a desktop notification was clicked). */
   onOpenSession: (cb: (sessionId: string) => void) => () => void;
+  /** Main forwards OS/window back/forward navigation commands (mouse side buttons, swipe, media keys). */
+  onNavigateHistory: (cb: (direction: 'back' | 'forward') => void) => () => void;
   onSessionsUpdated: (
     cb: (payload: {
       harnesses: HarnessDetection[];

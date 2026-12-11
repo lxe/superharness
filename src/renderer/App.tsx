@@ -39,6 +39,14 @@ import {
 } from './utils/bootstrapCache';
 import { reconcileById, reuseIfEqual } from './utils/reconcile';
 import { WindowCloseButton, WindowEdgeContext } from './components/WindowCloseButton';
+import {
+  canStepSessionHistory,
+  createSessionHistory,
+  pushSessionHistory,
+  stepSessionHistory,
+  type HistoryDirection,
+  type SessionHistoryState,
+} from './utils/navigationHistory';
 
 const EMPTY_QUEUE: QueuedMessageItem[] = [];
 const ACTIVE_SESSION_STORAGE_KEY = 'sh:activeSessionId';
@@ -121,6 +129,23 @@ export const App: React.FC = () => {
   activeSessionIdRef.current = activeSessionId;
   const splitSessionIdRef = useRef(splitSessionId);
   splitSessionIdRef.current = splitSessionId;
+
+  const [sessionHistory, setSessionHistory] = useState<SessionHistoryState>(() =>
+    createSessionHistory(activeSessionId)
+  );
+  const sessionHistoryRef = useRef(sessionHistory);
+  sessionHistoryRef.current = sessionHistory;
+  const navigatingHistoryRef = useRef(false);
+  const lastHistoryNavRef = useRef<{ direction: HistoryDirection; at: number } | null>(null);
+
+  useEffect(() => {
+    if (navigatingHistoryRef.current) {
+      navigatingHistoryRef.current = false;
+      return;
+    }
+    if (!activeSessionId) return;
+    setSessionHistory((prev) => pushSessionHistory(prev, activeSessionId));
+  }, [activeSessionId]);
 
   useEffect(() => {
     if (!activeSessionId || activeSessionId.startsWith('draft:')) return;
@@ -1000,6 +1025,124 @@ export const App: React.FC = () => {
     [draftConversations, activeSessionId]
   );
 
+  const isHistoryTargetValid = useCallback(
+    (id: string): boolean => {
+      if (id.startsWith('draft:')) {
+        return draftConversations.some((d) => d.id === id);
+      }
+      if (id === 'master:root') return true;
+      return Boolean(findSessionResilient(effectiveSessions, id));
+    },
+    [draftConversations, effectiveSessions, findSessionResilient]
+  );
+
+  const isHistoryTargetValidRef = useRef(isHistoryTargetValid);
+  isHistoryTargetValidRef.current = isHistoryTargetValid;
+
+  const canGoBack = useMemo(
+    () => canStepSessionHistory(sessionHistory, 'back', isHistoryTargetValid),
+    [sessionHistory, isHistoryTargetValid]
+  );
+
+  const canGoForward = useMemo(
+    () => canStepSessionHistory(sessionHistory, 'forward', isHistoryTargetValid),
+    [sessionHistory, isHistoryTargetValid]
+  );
+
+  const handleNavigateHistory = useCallback((direction: HistoryDirection) => {
+    const now = Date.now();
+    const last = lastHistoryNavRef.current;
+    if (last && last.direction === direction && now - last.at < 80) {
+      return;
+    }
+    const step = stepSessionHistory(
+      sessionHistoryRef.current,
+      direction,
+      isHistoryTargetValidRef.current
+    );
+    if (!step) return;
+    lastHistoryNavRef.current = { direction, at: now };
+    navigatingHistoryRef.current = true;
+    sessionHistoryRef.current = step.nextState;
+    setSessionHistory(step.nextState);
+    setActiveSessionId(step.targetId);
+  }, []);
+
+  const handleNavigateBack = useCallback(() => handleNavigateHistory('back'), [handleNavigateHistory]);
+  const handleNavigateForward = useCallback(() => handleNavigateHistory('forward'), [handleNavigateHistory]);
+
+  // Listen for mouse Back/Forward side buttons (buttons 3 & 4), OS/window app-command/swipe
+  // events, and keyboard Back/Forward shortcuts (Alt+←/→, Cmd/Ctrl+[/], BrowserBack/Forward).
+  useEffect(() => {
+    const isMac = /mac/i.test(navigator.platform || navigator.userAgent);
+    const isEditable = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+    };
+    const onMouseDown = (e: MouseEvent) => {
+      if (e.button === 3 || e.button === 4) {
+        e.preventDefault();
+      }
+    };
+    const onMouseUp = (e: MouseEvent) => {
+      if (e.button === 3) {
+        e.preventDefault();
+        handleNavigateHistory('back');
+      } else if (e.button === 4) {
+        e.preventDefault();
+        handleNavigateHistory('forward');
+      }
+    };
+    const onAuxClick = (e: MouseEvent) => {
+      if (e.button === 3 || e.button === 4) {
+        e.preventDefault();
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      if (e.key === 'BrowserBack') {
+        e.preventDefault();
+        handleNavigateHistory('back');
+        return;
+      }
+      if (e.key === 'BrowserForward') {
+        e.preventDefault();
+        handleNavigateHistory('forward');
+        return;
+      }
+      if (mod && !e.shiftKey && !e.altKey && e.key === '[') {
+        e.preventDefault();
+        handleNavigateHistory('back');
+        return;
+      }
+      if (mod && !e.shiftKey && !e.altKey && e.key === ']') {
+        e.preventDefault();
+        handleNavigateHistory('forward');
+        return;
+      }
+      if (e.altKey && !mod && !e.shiftKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+        if (isMac && isEditable(e.target)) return;
+        e.preventDefault();
+        handleNavigateHistory(e.key === 'ArrowLeft' ? 'back' : 'forward');
+      }
+    };
+    const offIpc = window.superHarness?.onNavigateHistory?.((dir) => {
+      handleNavigateHistory(dir);
+    });
+    window.addEventListener('mousedown', onMouseDown, true);
+    window.addEventListener('mouseup', onMouseUp, true);
+    window.addEventListener('auxclick', onAuxClick, true);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      offIpc?.();
+      window.removeEventListener('mousedown', onMouseDown, true);
+      window.removeEventListener('mouseup', onMouseUp, true);
+      window.removeEventListener('auxclick', onAuxClick, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [handleNavigateHistory]);
+
   const handleSelectSession = useCallback((id: string) => {
     setActiveSessionId(id);
   }, []);
@@ -1128,6 +1271,10 @@ export const App: React.FC = () => {
             onRefreshCatalog={handleRefreshCatalog}
             onUpdateDraft={(patch) => handleUpdateDraftConversation(activeDraft.id, patch)}
             onDiscard={() => handleDiscardDraftConversation(activeDraft.id)}
+            canGoBack={canGoBack}
+            canGoForward={canGoForward}
+            onNavigateBack={handleNavigateBack}
+            onNavigateForward={handleNavigateForward}
             onLaunched={(newSid) => {
               // The prompt text lives in the composer draft store; read it before clearing it.
               const launchedDraft = { ...activeDraft, prompt: getComposerDraft(activeDraft.id).text };
@@ -1261,6 +1408,10 @@ export const App: React.FC = () => {
             harnesses={harnesses}
             enabledHarnesses={state?.settings.enabledHarnesses}
             onChangeMasterEngine={handleChangeMasterEngine}
+            canGoBack={canGoBack}
+            canGoForward={canGoForward}
+            onNavigateBack={handleNavigateBack}
+            onNavigateForward={handleNavigateForward}
           />
         )}
         </WindowEdgeContext.Provider>
@@ -1291,6 +1442,10 @@ export const App: React.FC = () => {
             harnesses={harnesses}
             enabledHarnesses={state?.settings.enabledHarnesses}
             onChangeMasterEngine={handleChangeMasterEngine}
+            canGoBack={canGoBack}
+            canGoForward={canGoForward}
+            onNavigateBack={handleNavigateBack}
+            onNavigateForward={handleNavigateForward}
           />
           </WindowEdgeContext.Provider>
         )}

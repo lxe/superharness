@@ -1419,10 +1419,38 @@ function createWindow(): void {
   mainWindow.on('hide', releaseBeforeInputPttIfHeld);
   mainWindow.on('minimize', releaseBeforeInputPttIfHeld);
 
+  // Forward OS-level Back/Forward mouse buttons and trackpad swipes to chat navigation history
+  mainWindow.on('app-command', (_event, cmd) => {
+    if (cmd === 'browser-backward') {
+      broadcastToRenderer('sh:navigate-history', 'back');
+    } else if (cmd === 'browser-forward') {
+      broadcastToRenderer('sh:navigate-history', 'forward');
+    }
+  });
+  mainWindow.on('swipe', (_event, direction) => {
+    if (direction === 'left') {
+      broadcastToRenderer('sh:navigate-history', 'back');
+    } else if (direction === 'right') {
+      broadcastToRenderer('sh:navigate-history', 'forward');
+    }
+  });
+
   // Suppress non-modifier push-to-talk keys (such as Linux CapsLock -> Compose) in Chromium
   // only while dictation is enabled, downloaded, warmed, and ready. Never preventDefault on
   // modifier keys (Alt/Ctrl/Shift/Meta) so OS/Chromium modifier state can never stick.
   mainWindow.webContents.on('before-input-event', (event, input) => {
+    if (input.type === 'keyDown') {
+      if (input.key === 'BrowserBack') {
+        event.preventDefault();
+        broadcastToRenderer('sh:navigate-history', 'back');
+        return;
+      }
+      if (input.key === 'BrowserForward') {
+        event.preventDefault();
+        broadcastToRenderer('sh:navigate-history', 'forward');
+        return;
+      }
+    }
     const outcome = beforeInputPttTracker.handleInput(input, {
       enabled: pushToTalkMonitor.isEnabled(),
       ready: isDictationReadyForShortcuts(),

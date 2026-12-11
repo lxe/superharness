@@ -153,6 +153,10 @@ interface Props {
   harnesses?: HarnessDetection[];
   enabledHarnesses?: Partial<Record<HarnessGroup, boolean>>;
   onChangeMasterEngine?: (patch: { harness?: HarnessGroup; model?: string }) => void;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
+  onNavigateBack?: () => void;
+  onNavigateForward?: () => void;
 }
 
 /**
@@ -185,6 +189,10 @@ export const SessionPane: React.FC<Props> = ({
   harnesses,
   enabledHarnesses,
   onChangeMasterEngine,
+  canGoBack,
+  canGoForward,
+  onNavigateBack,
+  onNavigateForward,
 }) => {
   const [messages, setMessages] = useState<UnifiedMessage[]>([]);
   const [totalCount, setTotalCount] = useState(0);
@@ -1115,6 +1123,10 @@ export const SessionPane: React.FC<Props> = ({
         onOpenPath={onOpenPath}
         onToggleSplit={onToggleSplit}
         onCloseSplit={onCloseSplit}
+        canGoBack={canGoBack}
+        canGoForward={canGoForward}
+        onNavigateBack={onNavigateBack}
+        onNavigateForward={onNavigateForward}
       />
 
       {/* Main Scroll Canvas */}

@@ -92,6 +92,7 @@ export const EVENT_CHANNELS: { readonly [K in EventMethod]: string } = {
   onUsageUpdated: 'sh:usage-updated',
   onCatalogUpdated: 'sh:catalog-updated',
   onOpenSession: 'sh:open-session',
+  onNavigateHistory: 'sh:navigate-history',
   onSessionsUpdated: 'sh:sessions-updated',
 };
 

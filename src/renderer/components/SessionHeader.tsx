@@ -3,6 +3,8 @@ import { HARNESS_TITLES } from '../utils/harnessMeta';
 import {
   Archive,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Columns2,
   Folder,
   GitBranch,
@@ -55,6 +57,10 @@ export interface SessionHeaderProps {
   ) => void;
   onToggleSplit: () => void;
   onCloseSplit?: () => void;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
+  onNavigateBack?: () => void;
+  onNavigateForward?: () => void;
 }
 
 /**
@@ -79,6 +85,10 @@ export const SessionHeader: React.FC<SessionHeaderProps> = React.memo(
     onOpenPath,
     onToggleSplit,
     onCloseSplit,
+    canGoBack,
+    canGoForward,
+    onNavigateBack,
+    onNavigateForward,
   }) => {
     const windowCloseInset = useWindowCloseInset();
     const [menuOpen, setMenuOpen] = useState(false);
@@ -104,6 +114,26 @@ export const SessionHeader: React.FC<SessionHeaderProps> = React.memo(
         className={`sh-drag-region h-12 px-5 border-b border-line-hairline flex items-center justify-between gap-3 shrink-0 relative ${windowCloseInset}`}
       >
         <div className="flex items-center gap-2.5 min-w-0">
+          {!isSplitPane && (onNavigateBack || onNavigateForward) && (
+            <div className="flex items-center gap-0.5 shrink-0 -ml-1.5">
+              <IconButton
+                size="xs"
+                label="Back (Alt+← / Mouse Back)"
+                disabled={!canGoBack}
+                onClick={onNavigateBack}
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </IconButton>
+              <IconButton
+                size="xs"
+                label="Forward (Alt+→ / Mouse Forward)"
+                disabled={!canGoForward}
+                onClick={onNavigateForward}
+              >
+                <ChevronRight className="w-4 h-4" />
+              </IconButton>
+            </div>
+          )}
           {session.isSubagent && session.parentSessionId && (
             <Button
               size="xs"

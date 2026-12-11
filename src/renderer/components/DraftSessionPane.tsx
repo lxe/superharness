@@ -4,6 +4,8 @@ import {
   Brain,
   Check,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Cpu,
   FolderOpen,
   FolderPlus,
@@ -79,6 +81,10 @@ interface Props {
   onUpdateDraft: (patch: Partial<DraftConversation>) => void;
   onDiscard: () => void;
   onLaunched: (sessionId?: string) => void;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
+  onNavigateBack?: () => void;
+  onNavigateForward?: () => void;
 }
 
 interface DraftHarnessCardOption {
@@ -126,6 +132,10 @@ export const DraftSessionPane: React.FC<Props> = ({
   onUpdateDraft,
   onDiscard,
   onLaunched,
+  canGoBack,
+  canGoForward,
+  onNavigateBack,
+  onNavigateForward,
 }) => {
   const windowCloseInset = useWindowCloseInset();
   const [busy, setBusy] = useState(false);
@@ -527,6 +537,26 @@ export const DraftSessionPane: React.FC<Props> = ({
         className={`sh-drag-region h-12 px-5 border-b border-line-hairline flex items-center justify-between gap-3 shrink-0 ${windowCloseInset}`}
       >
         <div className="flex items-center gap-2 min-w-0">
+          {(onNavigateBack || onNavigateForward) && (
+            <div className="flex items-center gap-0.5 shrink-0 -ml-1.5 mr-0.5">
+              <IconButton
+                size="xs"
+                label="Back (Alt+← / Mouse Back)"
+                disabled={!canGoBack}
+                onClick={onNavigateBack}
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </IconButton>
+              <IconButton
+                size="xs"
+                label="Forward (Alt+→ / Mouse Forward)"
+                disabled={!canGoForward}
+                onClick={onNavigateForward}
+              >
+                <ChevronRight className="w-4 h-4" />
+              </IconButton>
+            </div>
+          )}
           {selectedGroup ? (
             <HarnessLogo harness={selectedGroup} size={16} />
           ) : (

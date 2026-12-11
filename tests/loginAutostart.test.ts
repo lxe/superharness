@@ -6,6 +6,8 @@ import {
   ensureLoginAutostart,
   isLinuxAutostartEnabled,
   linuxAutostartEntryPath,
+  linuxSystemdAutostartUnitPath,
+  linuxSystemdAutostartWantsLinkPath,
   removeLinuxAutostart,
   writeLinuxAutostart,
 } from '../src/main/services/loginAutostart';
@@ -56,10 +58,29 @@ describe('Linux login autostart', () => {
   });
 
   it('first-run install never re-adds an entry the user turned off', () => {
-    ensureLoginAutostart({ execLine: '/x', configDir: dir });
+    ensureLoginAutostart({ execLine: '/x', configDir: dir, homeDir: home });
     expect(isLinuxAutostartEnabled(dir)).toBe(true);
+    expect(fs.existsSync(linuxSystemdAutostartUnitPath(dir))).toBe(true);
+    expect(fs.existsSync(linuxSystemdAutostartWantsLinkPath(dir))).toBe(true);
     removeLinuxAutostart(dir);
-    ensureLoginAutostart({ execLine: '/x', configDir: dir });
+    expect(fs.existsSync(linuxSystemdAutostartUnitPath(dir))).toBe(false);
+    expect(fs.existsSync(linuxSystemdAutostartWantsLinkPath(dir))).toBe(false);
+    ensureLoginAutostart({ execLine: '/x', configDir: dir, homeDir: home });
     expect(isLinuxAutostartEnabled(dir)).toBe(false);
+  });
+
+  it('syncs the systemd graphical-session unit when upgrading an existing enabled XDG entry', () => {
+    const entry = linuxAutostartEntryPath(dir);
+    fs.mkdirSync(path.dirname(entry), { recursive: true });
+    fs.writeFileSync(entry, '[Desktop Entry]\nType=Application\nExec=/usr/bin/electron /repo\n');
+    expect(fs.existsSync(linuxSystemdAutostartWantsLinkPath(dir))).toBe(false);
+
+    ensureLoginAutostart({ execLine: '/usr/bin/electron /repo', configDir: dir, homeDir: home });
+    expect(fs.existsSync(linuxSystemdAutostartUnitPath(dir))).toBe(true);
+    expect(fs.existsSync(linuxSystemdAutostartWantsLinkPath(dir))).toBe(true);
+    const unit = fs.readFileSync(linuxSystemdAutostartUnitPath(dir), 'utf8');
+    expect(unit).toContain('WantedBy=graphical-session.target');
+    expect(unit).toContain('ExecStart=/usr/bin/electron /repo');
+    expect(unit).toContain('KillMode=none');
   });
 });
