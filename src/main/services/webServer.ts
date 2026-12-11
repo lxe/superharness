@@ -287,6 +287,9 @@ export function bridgeScript(): string {
   api.openPath = async () => ({ ok: true, action: 'internal' });
   api.openInHarness = unavailable;
   api.restartApp = unavailable;
+  api.closeWindow = async () => ({ ok: false });
+  api.getStartAtLogin = async () => ({ supported: false, enabled: false });
+  api.setStartAtLogin = async () => ({ supported: false, enabled: false, error: 'Not available in the browser' });
   api.pickDirectory = async () => { const p = window.prompt('Folder path on the server'); return p && p.trim() ? p.trim() : null; };
   api.openExternalUrl = async (url) => { window.open(url, '_blank', 'noopener'); return { ok: true }; };
   api.pickAttachmentFiles = () => new Promise((resolve) => {

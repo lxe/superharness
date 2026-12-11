@@ -40,6 +40,7 @@ import { AttachmentFileTile } from './AttachmentFileTile';
 import { filesToAttachments, isImageAttachment } from '../utils/attachments';
 import { ImageLightbox, type PreviewImageItem } from './ImageLightbox';
 import { getComposerDraft, setComposerDraft, useComposerDraft } from '../utils/composerDraftStore';
+import { useWindowCloseInset } from './WindowCloseButton';
 
 export interface DraftConversation {
   id: string;
@@ -126,6 +127,7 @@ export const DraftSessionPane: React.FC<Props> = ({
   onDiscard,
   onLaunched,
 }) => {
+  const windowCloseInset = useWindowCloseInset();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loginLaunchStatus, setLoginLaunchStatus] = useState<string | null>(null);
@@ -521,7 +523,9 @@ export const DraftSessionPane: React.FC<Props> = ({
   return (
     <section className="flex-1 min-w-0 h-full flex flex-col bg-surface-canvas">
       {/* Header */}
-      <header className="sh-drag-region h-12 px-5 border-b border-line-hairline flex items-center justify-between gap-3 shrink-0">
+      <header
+        className={`sh-drag-region h-12 px-5 border-b border-line-hairline flex items-center justify-between gap-3 shrink-0 ${windowCloseInset}`}
+      >
         <div className="flex items-center gap-2 min-w-0">
           {selectedGroup ? (
             <HarnessLogo harness={selectedGroup} size={16} />

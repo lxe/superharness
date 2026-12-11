@@ -27,6 +27,7 @@ import type {
   HarnessGroup,
   OrganizeAction,
   SidebarGroupBy,
+  StartAtLoginState,
   SummarizerUsageStats,
   SuperHarnessSettings,
   SuperHarnessState,
@@ -66,6 +67,10 @@ import { AcpAgentsEditor } from './AcpAgentsEditor';
 import { SuperHarnessMark } from './SuperHarnessMark';
 import { HarnessUpdateAction, HarnessUpdateDetails, HarnessUpdateStatus } from './HarnessUpdateControls';
 import { useHarnessUpdateJobs } from '../utils/harnessUpdates';
+
+/** The Electron app, not the browser page the web server serves. */
+const IS_DESKTOP_APP = typeof navigator !== 'undefined' && /\bElectron\//.test(navigator.userAgent);
+const IS_MAC_APP = IS_DESKTOP_APP && /Mac/i.test(navigator.userAgent);
 
 export type SettingsTab = 'workspace' | 'apps' | 'dictation' | 'mobile' | 'harnesses' | 'master';
 
@@ -219,8 +224,13 @@ export const SettingsModal: React.FC<Props> = ({
   const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const [startAtLogin, setStartAtLoginState] = useState<StartAtLoginState | null>(null);
+  const [startAtLoginError, setStartAtLoginError] = useState<string | null>(null);
 
   useEffect(() => {
+    if (IS_DESKTOP_APP && window.superHarness?.getStartAtLogin) {
+      void window.superHarness.getStartAtLogin().then(setStartAtLoginState).catch(() => {});
+    }
     if (typeof window !== 'undefined' && window.superHarness?.getSystemApps) {
       void window.superHarness.getSystemApps().then(setSystemApps);
     }
@@ -590,6 +600,49 @@ export const SettingsModal: React.FC<Props> = ({
                     }
                   />
                 </SettingsGroup>
+
+                {IS_DESKTOP_APP && (
+                  <SettingsGroup title="App">
+                    <SettingsRow
+                      label="Start at login"
+                      description={
+                        startAtLoginError ??
+                        (startAtLogin && !startAtLogin.supported
+                          ? 'Needs the installed app'
+                          : 'Open Superharness when you sign in to this computer')
+                      }
+                      control={
+                        <Switch
+                          checked={Boolean(startAtLogin?.enabled)}
+                          disabled={!startAtLogin?.supported}
+                          label="Start at login"
+                          onChange={(v) => {
+                            setStartAtLoginError(null);
+                            void window.superHarness.setStartAtLogin(v).then((res) => {
+                              setStartAtLoginState({ supported: res.supported, enabled: res.enabled });
+                              if (res.error) setStartAtLoginError(res.error);
+                            });
+                          }}
+                        />
+                      }
+                    />
+                    <SettingsRow
+                      label={IS_MAC_APP ? 'Close to menu bar' : 'Close to tray'}
+                      description={
+                        IS_MAC_APP
+                          ? 'Closing the window keeps Superharness running; open or quit it from the menu bar icon'
+                          : 'Closing the window keeps Superharness running; open or quit it from the tray icon'
+                      }
+                      control={
+                        <Switch
+                          checked={settings.closeToTray === true}
+                          label={IS_MAC_APP ? 'Close to menu bar' : 'Close to tray'}
+                          onChange={(v) => onUpdateSettings({ closeToTray: v })}
+                        />
+                      }
+                    />
+                  </SettingsGroup>
+                )}
 
                 <SettingsGroup title="Thread summaries">
                   <SettingsRow

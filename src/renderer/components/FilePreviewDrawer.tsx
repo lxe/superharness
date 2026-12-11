@@ -17,6 +17,7 @@ import type { FilePreviewData } from '../../shared/types';
 import { Badge, Button, IconButton, WorkingOrb } from '../ui';
 import { mediaUrlForPath, parseFileLinkHref, renderMarkdownHtml } from '../utils/format';
 import { ImageLightbox, type PreviewImageItem } from './ImageLightbox';
+import { useWindowCloseInset } from './WindowCloseButton';
 
 export interface PreviewTarget {
   path: string;
@@ -43,6 +44,7 @@ export const FilePreviewDrawer: React.FC<Props> = ({
   onNavigate,
   onLaunchExternal,
 }) => {
+  const windowCloseInset = useWindowCloseInset();
   const [data, setData] = useState<FilePreviewData | null>(null);
   const [loading, setLoading] = useState(true);
   const [mdMode, setMdMode] = useState<'rendered' | 'source'>('rendered');
@@ -154,7 +156,9 @@ export const FilePreviewDrawer: React.FC<Props> = ({
       style={{ width }}
       className="max-w-[calc(100%-320px)] shrink-0 h-full flex flex-col border-l border-line-subtle bg-surface-rail focus:outline-none focus-visible:shadow-none"
     >
-      <div className="sh-drag-region h-12 px-4 border-b border-line-hairline flex items-center justify-between gap-2 shrink-0">
+      <div
+        className={`sh-drag-region h-12 px-4 border-b border-line-hairline flex items-center justify-between gap-2 shrink-0 ${windowCloseInset}`}
+      >
         <div className="flex items-center gap-2 min-w-0">
           {data?.isDirectory ? (
             <Folder className="w-4 h-4 text-ink-secondary shrink-0" />

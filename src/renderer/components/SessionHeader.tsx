@@ -29,6 +29,7 @@ import {
 } from '../ui';
 import { formatRelativeTime } from '../utils/format';
 import { HarnessLogo } from './HarnessLogo';
+import { useWindowCloseInset } from './WindowCloseButton';
 
 export interface SessionHeaderProps {
   session: UnifiedSession;
@@ -79,6 +80,7 @@ export const SessionHeader: React.FC<SessionHeaderProps> = React.memo(
     onToggleSplit,
     onCloseSplit,
   }) => {
+    const windowCloseInset = useWindowCloseInset();
     const [menuOpen, setMenuOpen] = useState(false);
     const [subagentsOpen, setSubagentsOpen] = useState(false);
     const [editingTitle, setEditingTitle] = useState(false);
@@ -98,7 +100,9 @@ export const SessionHeader: React.FC<SessionHeaderProps> = React.memo(
     };
 
     return (
-      <header className="sh-drag-region h-12 px-5 border-b border-line-hairline flex items-center justify-between gap-3 shrink-0 relative">
+      <header
+        className={`sh-drag-region h-12 px-5 border-b border-line-hairline flex items-center justify-between gap-3 shrink-0 relative ${windowCloseInset}`}
+      >
         <div className="flex items-center gap-2.5 min-w-0">
           {session.isSubagent && session.parentSessionId && (
             <Button

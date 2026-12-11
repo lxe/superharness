@@ -709,6 +709,11 @@ export interface SuperHarnessSettings {
   sidebarGroupBy: SidebarGroupBy;
   /** OS notifications when a task finishes or needs input while the window isn't focused (default on). */
   desktopNotifications?: boolean;
+  /**
+   * Closing the window hides it and leaves Superharness running behind a tray (macOS: menu bar)
+   * icon, which shows the window again or quits. Default off: closing the window quits.
+   */
+  closeToTray?: boolean;
   /** Desktop thread list: show each thread's summary (or latest message) under its title, as on iPhone. */
   showListSummaries?: boolean;
   showArchived: boolean;
@@ -723,6 +728,11 @@ export interface SuperHarnessSettings {
   localHelper?: LocalHelperSettings;
   /** Background one-line thread summaries for list rows (default: enabled, Claude Haiku). */
   summaries?: SummarySettings;
+}
+
+export interface StartAtLoginState {
+  supported: boolean;
+  enabled: boolean;
 }
 
 export type SummaryProvider = 'claude' | 'local';
@@ -1106,6 +1116,11 @@ export interface SuperHarnessApi {
   openInHarness: (sessionId: string) => Promise<{ ok: boolean; via?: string; error?: string }>;
   getUsage: (force?: boolean) => Promise<UsageSnapshot>;
   restartApp: (opts?: { build?: boolean }) => Promise<{ ok: boolean; error?: string }>;
+  /** Closes the window: hides it to the tray when Close to tray is on, otherwise quits. */
+  closeWindow: () => Promise<{ ok: boolean }>;
+  /** Whether this computer can start Superharness at login, and whether it does now. */
+  getStartAtLogin: () => Promise<StartAtLoginState>;
+  setStartAtLogin: (enabled: boolean) => Promise<StartAtLoginState & { error?: string }>;
   /** Checks the saved dictation server, or `draft` settings when given (Settings → Test). */
   getDictationStatus: (draft?: DictationSettings) => Promise<DictationStatus>;
   /** Sends recorded audio to the main process, which proxies it to the dictation server. */

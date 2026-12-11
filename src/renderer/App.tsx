@@ -38,6 +38,7 @@ import {
   saveBootstrapCache,
 } from './utils/bootstrapCache';
 import { reconcileById, reuseIfEqual } from './utils/reconcile';
+import { WindowCloseButton, WindowEdgeContext } from './components/WindowCloseButton';
 
 const EMPTY_QUEUE: QueuedMessageItem[] = [];
 const ACTIVE_SESSION_STORAGE_KEY = 'sh:activeSessionId';
@@ -1113,6 +1114,7 @@ export const App: React.FC = () => {
       />
 
       <main className="flex-1 min-w-0 h-full flex relative">
+        <WindowEdgeContext.Provider value={!splitSessionId && !previewTarget}>
         {activeDraft ? (
           <DraftSessionPane
             draft={activeDraft}
@@ -1257,8 +1259,10 @@ export const App: React.FC = () => {
             onChangeMasterEngine={handleChangeMasterEngine}
           />
         )}
+        </WindowEdgeContext.Provider>
 
         {splitSessionId && (
+          <WindowEdgeContext.Provider value={!previewTarget}>
           <SessionPane
             session={splitSession}
             initialLoading={initialLoading}
@@ -1284,6 +1288,7 @@ export const App: React.FC = () => {
             enabledHarnesses={state?.settings.enabledHarnesses}
             onChangeMasterEngine={handleChangeMasterEngine}
           />
+          </WindowEdgeContext.Provider>
         )}
 
         {previewTarget && (
@@ -1305,6 +1310,7 @@ export const App: React.FC = () => {
                 resizingPreview ? 'bg-zinc-400/50' : 'bg-transparent hover:bg-white/[0.14]'
               }`}
             />
+            <WindowEdgeContext.Provider value>
             <FilePreviewDrawer
               target={previewTarget}
               width={previewWidth}
@@ -1314,6 +1320,7 @@ export const App: React.FC = () => {
                 void handleOpenPath(p, { mode, startLine: line })
               }
             />
+            </WindowEdgeContext.Provider>
           </>
         )}
 
@@ -1330,6 +1337,7 @@ export const App: React.FC = () => {
             </button>
           </div>
         )}
+        <WindowCloseButton />
       </main>
 
       {showSettings && state && (

@@ -19,6 +19,7 @@ import type {
   OrganizeAction,
   StartSessionRequest,
   StreamEvent,
+  StartAtLoginState,
   SuperHarnessSettings,
   UnifiedBlock,
 } from '../shared/types';
@@ -72,7 +73,13 @@ import {
 import { ensureRichPath, whichBinary } from './utils/system';
 import { claudeTmuxRecords } from './adapters/claudeTmuxRevival';
 import { ACP_AGENTS_PATH, loadAcpAgents, resolveAcpCommand, saveAcpAgents, testAcpAgent } from './adapters/acpAdapter';
-import { ensureLoginAutostart } from './services/loginAutostart';
+import {
+  ensureLoginAutostart,
+  isLinuxAutostartEnabled,
+  removeLinuxAutostart,
+  writeLinuxAutostart,
+} from './services/loginAutostart';
+import { AppTray } from './services/appTray';
 import { WebServer, type WebHandler } from './services/webServer';
 import { staleWorkingIds, WorkingCompletionTracker } from './utils/workingSet';
 
@@ -96,6 +103,76 @@ let mainWindow: BrowserWindow | null = null;
 let pollTimer: NodeJS.Timeout | null = null;
 let usageTimer: NodeJS.Timeout | null = null;
 let restartInProgress = false;
+/** Set once the app is really quitting, so the window's close isn't turned into hide-to-tray. */
+let appQuitting = false;
+
+function showMainWindow(): void {
+  if (HEADLESS) return;
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow();
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+const appTray = new AppTray({
+  iconPath: path.join(app.getAppPath(), 'resources', 'icon.png'),
+  onShow: showMainWindow,
+  onQuit: () => {
+    appQuitting = true;
+    app.quit();
+  },
+});
+
+function syncTray(): void {
+  if (HEADLESS) return;
+  appTray.sync(store.getState().settings.closeToTray === true);
+}
+
+// The restart helper and session managers stop the app with SIGTERM. Quit for real then, even
+// with Close to tray on, instead of letting the window's close turn into a hide.
+for (const sig of ['SIGTERM', 'SIGINT'] as const) {
+  process.on(sig, () => {
+    appQuitting = true;
+    app.quit();
+  });
+}
+
+/** The command that starts this same app, for the Linux autostart entry. */
+function selfExecLine(): string {
+  return [process.execPath, ...process.argv.slice(1)]
+    .filter((a) => a !== '--restarted')
+    .map((a) => (/\s/.test(a) ? `"${a}"` : a))
+    .join(' ');
+}
+
+function getStartAtLogin(): StartAtLoginState {
+  if (process.platform === 'linux') {
+    return { supported: true, enabled: isLinuxAutostartEnabled() };
+  }
+  if ((process.platform === 'darwin' || process.platform === 'win32') && app.isPackaged) {
+    return { supported: true, enabled: app.getLoginItemSettings().openAtLogin };
+  }
+  return { supported: false, enabled: false };
+}
+
+function setStartAtLogin(enabled: boolean): StartAtLoginState & { error?: string } {
+  try {
+    if (process.platform === 'linux') {
+      if (enabled) writeLinuxAutostart(selfExecLine());
+      else removeLinuxAutostart();
+    } else if (getStartAtLogin().supported) {
+      app.setLoginItemSettings({ openAtLogin: enabled });
+    } else {
+      return { ...getStartAtLogin(), error: 'Start at login needs the installed app' };
+    }
+    return getStartAtLogin();
+  } catch (err) {
+    return { ...getStartAtLogin(), error: err instanceof Error ? err.message : String(err) };
+  }
+}
 
 async function scheduleDetachedRestart(opts?: {
   build?: boolean;
@@ -482,12 +559,7 @@ function showDesktopNotification(payload: Pick<PushSendPayload, 'title' | 'body'
   n.on('close', () => openNotifications.delete(n));
   n.on('click', () => {
     openNotifications.delete(n);
-    if (!mainWindow || mainWindow.isDestroyed()) createWindow();
-    else {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.show();
-      mainWindow.focus();
-    }
+    showMainWindow();
     if (payload.sessionId) broadcastToRenderer('sh:open-session', payload.sessionId);
   });
   n.show();
@@ -1402,6 +1474,15 @@ function createWindow(): void {
     void mainWindow.loadFile(indexHtml);
   }
 
+  // Close to tray: closing hides the window while the tray icon is up; quitting closes it for real.
+  mainWindow.on('close', (event) => {
+    if (appQuitting || restartInProgress) return;
+    if (store.getState().settings.closeToTray === true && appTray.active) {
+      event.preventDefault();
+      mainWindow?.hide();
+    }
+  });
+
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
@@ -1829,6 +1910,14 @@ function registerIpcHandlers(): void {
   handle('sh:restart-app', async (_ev, opts?: { build?: boolean }) => {
     return scheduleDetachedRestart(opts);
   });
+
+  handle('sh:close-window', async () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return { ok: false };
+    mainWindow.close();
+    return { ok: true };
+  });
+  handle('sh:get-start-at-login', async () => getStartAtLogin());
+  handle('sh:set-start-at-login', async (_ev, enabled: boolean) => setStartAtLogin(Boolean(enabled)));
 }
 
 async function refreshUsageAndBroadcast(): Promise<void> {
@@ -1865,12 +1954,7 @@ if (!gotSingleInstanceLock) {
       void scheduleDetachedRestart();
       return;
     }
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
-    } else if (!HEADLESS) {
-      createWindow();
-    }
+    showMainWindow();
   });
 }
 
@@ -1986,6 +2070,9 @@ app.whenReady().then(async () => {
     })
     .catch((err) => console.error('[Registry] startup discover failed:', err));
   if (!HEADLESS) createWindow();
+  syncTray();
+  // Close to tray can change from Settings or the phone; keep the icon in step either way.
+  store.subscribe(() => syncTray());
   await startWebServer();
   liveSync.start();
   harnessUpdates.start();
@@ -2009,10 +2096,7 @@ app.whenReady().then(async () => {
     })
     .catch((err) => console.error('[claude-tmux] revival failed', err));
   if (!process.env.VITE_DEV_SERVER_URL) {
-    ensureLoginAutostart({
-      execLine: [process.execPath, ...process.argv.slice(1)].map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(' '),
-      log: (m) => console.log(m),
-    });
+    ensureLoginAutostart({ execLine: selfExecLine(), log: (m) => console.log(m) });
   }
   void refreshUsageAndBroadcast();
   usageTimer = setInterval(() => {
@@ -2020,11 +2104,13 @@ app.whenReady().then(async () => {
   }, 60_000);
 
   app.on('activate', () => {
-    if (!HEADLESS && BrowserWindow.getAllWindows().length === 0) createWindow();
+    if (!HEADLESS) showMainWindow();
   });
 });
 
 app.on('before-quit', () => {
+  appQuitting = true;
+  appTray.destroy();
   liveActivitySync.dispose();
   pushToTalkMonitor.dispose();
   tailcatService.stop();
