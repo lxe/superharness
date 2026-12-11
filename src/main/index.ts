@@ -355,6 +355,10 @@ const store = new ConfigStore();
 const registry = new HarnessRegistry(store);
 const usageService = new UsageService();
 const catalogService = new HarnessCatalogService();
+catalogService.setOnUpdated((catalog) => {
+  broadcastToRenderer('sh:catalog-updated', catalog);
+  controlServerRef?.broadcastEvent('catalog', catalog);
+});
 
 /** `SUPER_HARNESS_HEADLESS=1` runs without a window (pair it with `SUPER_HARNESS_WEB_PORT`). */
 const HEADLESS = process.env.SUPER_HARNESS_HEADLESS === '1';
@@ -989,6 +993,7 @@ async function refreshAndBroadcast() {
       const decorated = { ...result, sessions };
       sessionSummarizer.noteSessions(sessions);
       void claudeTmuxRecords.noteSessions(sessions).catch(() => {});
+      catalogService.prewarm(sessions);
       const changed = broadcastSessionsDeltaToMobile(
         result.harnesses,
         sessions,
@@ -1066,6 +1071,10 @@ const harnessUpdates = new HarnessUpdateService({
   onJob: (job) => {
     broadcastToRenderer('sh:harness-update', job);
     controlServerRef?.broadcastEvent('harness_update', job);
+    if (job.phase === 'done') {
+      catalogService.invalidate();
+      void catalogService.getCatalog(registry.getCached().sessions, true).catch(() => {});
+    }
   },
 });
 registry.setUpdateLookup((detection) => harnessUpdates.infoFor(detection));

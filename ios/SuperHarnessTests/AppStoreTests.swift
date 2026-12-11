@@ -3665,6 +3665,26 @@ final class AppStoreTests: XCTestCase {
             [.banner, .sound, .badge]
         )
     }
+
+    func testRefreshCatalogRefreshesWhenStaleEvenWhenModelsAlreadyPresent() async {
+        let suiteName = "sh.test.catrefresh.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let mock = MockSuperHarnessClient()
+        let store = AppStore(client: mock, keychain: InMemoryKeychainStore(), defaults: defaults)
+        await store.bootstrap()
+
+        // Seed an old (10m ago) catalog missing GPT-6.3-Astra
+        let staleMs = (Date().timeIntervalSince1970 - 600) * 1000.0
+        store.catalog = HarnessCatalog(
+            models: [.codex: [HarnessModelOption(id: "gpt-6.2-sol", label: "GPT-6.2-Sol")]],
+            projects: [],
+            updatedAt: staleMs
+        )
+
+        await store.refreshCatalogIfNeeded(for: .codex)
+        XCTAssertGreaterThan(store.catalog?.updatedAt ?? 0, staleMs, "Stale catalog must refresh even when non-empty")
+    }
 }
 
 private actor ConditionalMediaSpyClient: SuperHarnessClientProtocol {

@@ -13,6 +13,7 @@ export const EFFORT_META: Record<string, { label: string; hint: string }> = {
   xhigh: { label: 'Extra High', hint: 'Extended deep reasoning' },
   max: { label: 'Max', hint: 'Maximum thinking budget' },
   ultra: { label: 'Ultra', hint: 'Deepest possible reasoning' },
+  persistent: { label: 'Persistent', hint: 'Sustained extended reasoning' },
 };
 
 export const EFFORT_ORDER = [
@@ -24,6 +25,7 @@ export const EFFORT_ORDER = [
   'xhigh',
   'max',
   'ultra',
+  'persistent',
 ] as const;
 
 export const AGY_EFFORT_SUFFIX_RE = /^(.*)-(none|minimal|low|medium|high|xhigh|max|ultra)$/i;

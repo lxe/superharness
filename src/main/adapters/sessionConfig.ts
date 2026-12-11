@@ -17,7 +17,7 @@ export const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
 
 /** Codex presets, applied per turn as approvalPolicy + sandboxPolicy (see codexTurnPolicy). */
 export const CODEX_PERMISSION_MODES = ['default', 'read-only', 'auto', 'full-access'] as const;
-export const CODEX_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh'] as const;
+export const CODEX_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const;
 
 const key = (s: string) => s.trim().toLowerCase().replace(/[\s_]+/g, '-');
 

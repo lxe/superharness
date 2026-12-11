@@ -12,6 +12,7 @@ public enum SuperHarnessServerEvent: Sendable {
     case sessionsDelta(SessionsDeltaEnvelope)
     case activity([String])
     case usage(UsageSnapshot)
+    case catalog(HarnessCatalog)
     case state(SuperHarnessState)
     case harnessUpdate(HarnessUpdateJob)
 }
@@ -1225,6 +1226,10 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
                     case "usage":
                         if let usage = try? jsonDecoder.decode(UsageSnapshot.self, from: data) {
                             continuation.yield(.usage(usage))
+                        }
+                    case "catalog":
+                        if let catalog = try? jsonDecoder.decode(HarnessCatalog.self, from: data) {
+                            continuation.yield(.catalog(catalog))
                         }
                     case "state":
                         if let state = try? jsonDecoder.decode(SuperHarnessState.self, from: data) {

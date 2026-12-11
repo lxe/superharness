@@ -893,9 +893,13 @@ export const DraftSessionPane: React.FC<Props> = ({
                     ref={modelTriggerRef}
                     type="button"
                     onClick={() => {
-                      setModelMenuOpen((v) => !v);
+                      const nextOpen = !modelMenuOpen;
+                      setModelMenuOpen(nextOpen);
                       setProjectMenuOpen(false);
                       setThinkingMenuOpen(false);
+                      if (nextOpen) {
+                        void window.superHarness?.getHarnessCatalog?.(false);
+                      }
                     }}
                     disabled={!selectedGroup}
                     title={draft.model || defaultModelOption?.label || 'Select model'}

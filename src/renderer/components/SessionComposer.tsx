@@ -327,8 +327,12 @@ export const SessionComposer: React.FC<SessionComposerProps> = React.memo(
                     ref={modelTriggerRef}
                     type="button"
                     onClick={() => {
-                      setModelMenuOpen((v) => !v);
+                      const nextOpen = !modelMenuOpen;
+                      setModelMenuOpen(nextOpen);
                       setThinkingMenuOpen(false);
+                      if (nextOpen) {
+                        void window.superHarness?.getHarnessCatalog?.(false);
+                      }
                     }}
                     title="Switch model"
                     aria-label="Switch model"

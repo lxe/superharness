@@ -337,6 +337,9 @@ export const App: React.FC = () => {
     const offUsage = window.superHarness.onUsageUpdated((snap) => {
       setUsage(snap);
     });
+    const offCatalog = window.superHarness.onCatalogUpdated((cat) => {
+      setCatalog(cat);
+    });
     const offStream = window.superHarness.onStreamEvent((ev) => {
       if (ev.kind === 'start' || ev.kind === 'delta' || ev.kind === 'block') {
         setStreamingIds((prev) => {
@@ -376,6 +379,7 @@ export const App: React.FC = () => {
       offState();
       offOpenSession();
       offUsage();
+      offCatalog();
       offStream();
       offTranscript();
     };

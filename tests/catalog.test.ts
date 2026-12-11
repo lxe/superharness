@@ -3,11 +3,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  HarnessCatalogService,
   createProjectDirectory,
   mergeHarnessProjects,
   parseAgyModelsOutput,
+  parseCodexAppServerModels,
   parseCodexModelsCache,
 } from '../src/main/services/catalogService';
+import type { HarnessCatalog } from '../src/shared/types';
 
 describe('catalogService parsers & project helpers', () => {
   it('parses `agy models` output (both tab-separated non-TTY and space-padded TTY) with thinking levels', () => {
@@ -133,5 +136,92 @@ describe('catalogService parsers & project helpers', () => {
     } finally {
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }
+  });
+
+  it('parses Codex app-server model/list including hidden filtering and extended reasoning efforts', () => {
+    const models = parseCodexAppServerModels(
+      [
+        {
+          id: 'gpt-6.3-astra',
+          model: 'gpt-6.3-astra',
+          displayName: 'GPT-6.3-Astra',
+          description: 'Most capable model',
+          hidden: false,
+          isDefault: true,
+          defaultReasoningEffort: 'medium',
+          supportedReasoningEfforts: [
+            { reasoningEffort: 'low' },
+            { reasoningEffort: 'medium' },
+            { reasoningEffort: 'high' },
+            { reasoningEffort: 'xhigh' },
+            { reasoningEffort: 'max' },
+            { reasoningEffort: 'ultra' },
+            { reasoningEffort: 'persistent' },
+          ],
+        },
+        {
+          id: 'gpt-6.2-sol',
+          model: 'gpt-6.2-sol',
+          displayName: 'GPT-6.2-Sol',
+          hidden: false,
+          isDefault: false,
+          defaultReasoningEffort: 'low',
+          supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }],
+        },
+        { id: 'internal-hidden', model: 'internal-hidden', hidden: true },
+      ],
+      'gpt-6.2-sol'
+    );
+
+    expect(models.map((m) => m.id)).toEqual(['gpt-6.3-astra', 'gpt-6.2-sol']);
+    expect(models[0]).toMatchObject({
+      id: 'gpt-6.3-astra',
+      label: 'GPT-6.3-Astra',
+      isDefault: false,
+      defaultReasoningLevel: 'medium',
+      reasoningLevels: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
+    });
+    expect(models[1]).toMatchObject({ id: 'gpt-6.2-sol', isDefault: true });
+  });
+
+  it('rebuilds immediately and notifies listeners when local harness model files change within TTL', async () => {
+    let fp = 'v1';
+    let version = 1;
+    const emitted: HarnessCatalog[] = [];
+    const svc = new HarnessCatalogService(
+      async () => ({
+        models: {
+          antigravity: [],
+          codex: [{ id: version === 1 ? 'gpt-6.2-sol' : 'gpt-6.3-astra', label: `v${version}` }],
+          claude: [],
+          muse: [],
+          pi: [],
+          opencode: [],
+          grok: [],
+        },
+        defaultReasoningEffort: {},
+        projects: [],
+        updatedAt: Date.now(),
+      }),
+      () => fp
+    );
+    svc.setOnUpdated((cat) => emitted.push(cat));
+
+    const c1 = await svc.getCatalog([]);
+    expect(c1.models.codex.map((m) => m.id)).toEqual(['gpt-6.2-sol']);
+    expect(emitted).toHaveLength(1);
+
+    // Unchanged source fingerprint -> cached hit, no rebuild
+    version = 2;
+    const c2 = await svc.getCatalog([]);
+    expect(c2.models.codex.map((m) => m.id)).toEqual(['gpt-6.2-sol']);
+    expect(emitted).toHaveLength(1);
+
+    // Harness writes updated models_cache.json -> fingerprint changes -> immediate rebuild + push
+    fp = 'v2';
+    const c3 = await svc.getCatalog([]);
+    expect(c3.models.codex.map((m) => m.id)).toEqual(['gpt-6.3-astra']);
+    expect(emitted).toHaveLength(2);
+    expect(emitted[1].models.codex[0].id).toBe('gpt-6.3-astra');
   });
 });

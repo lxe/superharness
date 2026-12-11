@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { OpencodeServerClient } from './opencodeClient';
 import { parseOpencodeModels } from '../adapters/opencodeAdapter';
 import fs from 'node:fs';
@@ -13,7 +13,7 @@ import type {
   UnifiedSession,
 } from '../../shared/types';
 import { querySqliteReadOnly } from '../utils/sqlite';
-import { projectNameFromCwd, whichBinary } from '../utils/system';
+import { getBinaryVersionCached, projectNameFromCwd, resolveCodexBinary, whichBinary } from '../utils/system';
 import { runPiRpcQuery } from './piRpcClient';
 import { readGrokModelsCache, resolveGrokBinary } from '../adapters/grokAdapter';
 import { acpModelsFor, loadAcpAgents } from '../adapters/acpAdapter';
@@ -26,8 +26,14 @@ const HOME = os.homedir();
 const CODEX_DIR = path.join(HOME, '.codex');
 const CODEX_MODELS_CACHE = path.join(CODEX_DIR, 'models_cache.json');
 const CODEX_CONFIG_TOML = path.join(CODEX_DIR, 'config.toml');
+const CODEX_VERSION_JSON = path.join(CODEX_DIR, 'version.json');
 const CODEX_STATE_DB = path.join(CODEX_DIR, 'state_5.sqlite');
 const CLAUDE_SETTINGS_PATH = path.join(HOME, '.claude', 'settings.json');
+const CLAUDE_JSON_PATH = path.join(HOME, '.claude.json');
+const GROK_MODELS_CACHE = path.join(HOME, '.grok', 'models_cache.json');
+const ACP_AGENTS_PATH = path.join(HOME, '.config', 'super-harness', 'acp-agents.json');
+const ACP_MODELS_PATH = path.join(HOME, '.config', 'super-harness', 'acp-models.json');
+const CODEX_MODELS_CACHE_MAX_AGE_MS = 15 * 60_000;
 const AGY_APP_DB = path.join(HOME, '.gemini', 'antigravity', 'conversation_summaries.db');
 const AGY_CLI_DB = path.join(HOME, '.gemini', 'antigravity-cli', 'conversation_summaries.db');
 const MUSE_SETTINGS_PATH = path.join(
@@ -206,6 +212,186 @@ export function parseCodexModelsCache(
   } catch {
     return [];
   }
+}
+
+/**
+ * Maps `codex app-server` `model/list` `result.data` items into picker options,
+ * matching Codex's own live `/model` list and reasoning efforts.
+ */
+export function parseCodexAppServerModels(
+  data: unknown,
+  configDefaultSlug?: string
+): HarnessModelOption[] {
+  if (!Array.isArray(data)) return [];
+  const out: HarnessModelOption[] = [];
+  const seen = new Set<string>();
+  for (const raw of data) {
+    const m = (raw ?? {}) as Record<string, unknown>;
+    if (m.hidden === true) continue;
+    const slug =
+      (typeof m.model === 'string' && m.model.trim()) ||
+      (typeof m.id === 'string' && m.id.trim()) ||
+      '';
+    if (!slug || seen.has(slug)) continue;
+    seen.add(slug);
+    const label =
+      (typeof m.displayName === 'string' && m.displayName.trim()) || slug;
+    const description =
+      typeof m.description === 'string' && m.description.trim()
+        ? m.description.trim()
+        : undefined;
+    const rawEfforts = Array.isArray(m.supportedReasoningEfforts)
+      ? m.supportedReasoningEfforts
+      : [];
+    const levels = rawEfforts
+      .map((item) => {
+        const e = (item ?? {}) as Record<string, unknown>;
+        const eff = typeof e.reasoningEffort === 'string' ? e.reasoningEffort : typeof e.effort === 'string' ? e.effort : '';
+        return eff.trim().toLowerCase();
+      })
+      .filter(Boolean);
+    const defaultReasoningLevel =
+      typeof m.defaultReasoningEffort === 'string' && m.defaultReasoningEffort.trim()
+        ? m.defaultReasoningEffort.trim().toLowerCase()
+        : undefined;
+    const isDefault = configDefaultSlug ? slug === configDefaultSlug : m.isDefault === true;
+    out.push({
+      id: slug,
+      label,
+      description,
+      isDefault,
+      reasoningLevels: levels.length > 0 ? levels : undefined,
+      defaultReasoningLevel,
+    });
+  }
+  return out;
+}
+
+/**
+ * Queries Codex's own `model/list` RPC over a short-lived `codex app-server` stdio session
+ * so Superharness receives the exact live model list even before the user opens Codex TUI.
+ */
+function queryCodexAppServerModels(bin: string, timeoutMs = 8_000): Promise<unknown[] | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let buf = '';
+    const child = spawn(bin, ['app-server'], {
+      stdio: ['pipe', 'pipe', 'ignore'],
+      env: process.env,
+    });
+    const finish = (val: unknown[] | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      resolve(val);
+    };
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    child.on('error', () => finish(null));
+    child.on('exit', () => finish(null));
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      buf += chunk;
+      let nl: number;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        try {
+          const msg = JSON.parse(line) as { id?: number; result?: { data?: unknown } };
+          if (msg.id === 2) {
+            finish(Array.isArray(msg.result?.data) ? msg.result.data : null);
+            return;
+          }
+        } catch {
+          // ignore non-JSON output
+        }
+      }
+    });
+    try {
+      child.stdin.write(
+        `${JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            clientInfo: { name: 'super-harness-catalog', version: '1.0' },
+            capabilities: { experimentalApi: true },
+          },
+        })}\n`
+      );
+      child.stdin.write(
+        `${JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'model/list',
+          params: { includeHidden: false },
+        })}\n`
+      );
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+async function fetchCodexModels(
+  defaultSlug?: string,
+  forceLive = false
+): Promise<HarnessModelOption[]> {
+  let cachedModels: HarnessModelOption[] = [];
+  let cacheFetchedAt = 0;
+  let cacheClientVersion = '';
+  try {
+    if (fs.existsSync(CODEX_MODELS_CACHE)) {
+      const raw = fs.readFileSync(CODEX_MODELS_CACHE, 'utf8');
+      cachedModels = parseCodexModelsCache(raw, defaultSlug);
+      const meta = JSON.parse(raw) as { fetched_at?: string; client_version?: string };
+      if (typeof meta.fetched_at === 'string') {
+        const parsed = Date.parse(meta.fetched_at);
+        if (Number.isFinite(parsed)) cacheFetchedAt = parsed;
+      }
+      if (typeof meta.client_version === 'string') {
+        cacheClientVersion = meta.client_version.trim();
+      }
+    }
+  } catch {
+    // ignore corrupt/missing cache
+  }
+
+  let versionMismatch = false;
+  const bin = await resolveCodexBinary().catch(() => null);
+  if (bin && cacheClientVersion) {
+    const installedVer = await getBinaryVersionCached(bin).catch(() => null);
+    const installedSemver = installedVer?.match(/\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?/)?.[0];
+    if (installedSemver && installedSemver !== cacheClientVersion) {
+      versionMismatch = true;
+    }
+  }
+
+  const cacheFresh =
+    !forceLive &&
+    !versionMismatch &&
+    cachedModels.length > 0 &&
+    cacheFetchedAt > 0 &&
+    Date.now() - cacheFetchedAt < CODEX_MODELS_CACHE_MAX_AGE_MS;
+
+  if (cacheFresh) {
+    return cachedModels;
+  }
+
+  if (bin) {
+    const liveData = await queryCodexAppServerModels(bin);
+    if (liveData) {
+      const liveModels = parseCodexAppServerModels(liveData, defaultSlug);
+      if (liveModels.length > 0) return liveModels;
+    }
+  }
+
+  return cachedModels;
 }
 
 /**
@@ -636,17 +822,54 @@ async function fetchAgyProjects(): Promise<
 }
 
 /**
+ * Fast stat-only fingerprint of local harness model/config files so `HarnessCatalogService`
+ * detects external model list updates (e.g. Codex updating `~/.codex/models_cache.json` or
+ * Claude updating `~/.claude.json`) immediately without waiting for `CATALOG_TTL_MS`.
+ */
+export function computeCatalogSourceFingerprint(): string {
+  const files = [
+    CODEX_MODELS_CACHE,
+    CODEX_CONFIG_TOML,
+    CODEX_VERSION_JSON,
+    CLAUDE_SETTINGS_PATH,
+    CLAUDE_JSON_PATH,
+    GROK_MODELS_CACHE,
+    MUSE_SETTINGS_PATH,
+    ACP_AGENTS_PATH,
+    ACP_MODELS_PATH,
+  ];
+  return files
+    .map((f) => {
+      try {
+        const st = fs.statSync(f);
+        return `${Math.floor(st.mtimeMs)}:${st.size}`;
+      } catch {
+        return '0';
+      }
+    })
+    .join('|');
+}
+
+function catalogContentFingerprint(catalog: HarnessCatalog): string {
+  const { updatedAt: _ignored, ...stable } = catalog;
+  return JSON.stringify(stable);
+}
+
+/**
  * Pure worker-thread-safe catalog builder. Runs all synchronous filesystem,
  * SQLite, JSON/TOML reads and CLI/RPC model probes out-of-band inside
  * `offloadPool` so Electron's main/UI thread never blocks.
  */
 export async function buildCatalogSnapshot(
-  sessionHints: CatalogSessionHint[] = []
+  sessionHints: CatalogSessionHint[] = [],
+  opts?: { forceLive?: boolean }
 ): Promise<HarnessCatalog> {
   const museCfg = readMuseSettingsDefaults();
+  const codexCfg = readCodexConfigDefaults();
   const acpAgents = loadAcpAgents();
-  const [agyModels, museModels, pi, opencode, grok, codexProjects, agyProjects, acpModels] = await Promise.all([
+  const [agyModels, codexModels, museModels, pi, opencode, grok, codexProjects, agyProjects, acpModels] = await Promise.all([
     fetchAgyModels(sessionHints),
+    fetchCodexModels(codexCfg.model, Boolean(opts?.forceLive)),
     fetchMuseModels(museCfg.model),
     fetchPiModels(),
     fetchOpencodeModels(),
@@ -656,10 +879,6 @@ export async function buildCatalogSnapshot(
     Promise.all(acpAgents.map((a) => acpModelsFor(a))),
   ]);
 
-  const codexCfg = readCodexConfigDefaults();
-  const codexModels = fs.existsSync(CODEX_MODELS_CACHE)
-    ? parseCodexModelsCache(fs.readFileSync(CODEX_MODELS_CACHE, 'utf8'), codexCfg.model)
-    : [];
   const claudeModels = collectClaudeModels();
   const claudeEffort = readClaudeDefaultEffort();
 
@@ -717,36 +936,60 @@ export class HarnessCatalogService {
   private inFlight: Promise<HarnessCatalog> | null = null;
   private lastBuildMs: number | null = null;
   private lastBuiltOnWorker = false;
+  private lastSourceFp: string | null = null;
+  private lastContentFp: string | null = null;
+  private onUpdated: ((catalog: HarnessCatalog) => void) | null = null;
   private readonly usingDefaultPool: boolean;
-  private readonly runner: (hints: CatalogSessionHint[]) => Promise<HarnessCatalog>;
+  private readonly runner: (
+    hints: CatalogSessionHint[],
+    opts?: { forceLive?: boolean }
+  ) => Promise<HarnessCatalog>;
+  private readonly sourceFpFn: () => string;
 
-  constructor(runner?: (hints: CatalogSessionHint[]) => Promise<HarnessCatalog>) {
+  constructor(
+    runner?: (hints: CatalogSessionHint[], opts?: { forceLive?: boolean }) => Promise<HarnessCatalog>,
+    sourceFpFn: () => string = computeCatalogSourceFingerprint
+  ) {
     this.usingDefaultPool = !runner;
-    this.runner = runner ?? ((hints) => offloadPool.run('buildCatalog', hints));
+    this.runner = runner ?? ((hints, opts) => offloadPool.run('buildCatalog', hints, opts));
+    this.sourceFpFn = sourceFpFn;
+  }
+
+  /** Called whenever a refresh produces a changed catalog so clients stay live-synced. */
+  setOnUpdated(cb: ((catalog: HarnessCatalog) => void) | null): void {
+    this.onUpdated = cb;
+  }
+
+  private hasSourceChanged(): boolean {
+    if (this.lastSourceFp === null) return false;
+    return this.sourceFpFn() !== this.lastSourceFp;
   }
 
   async getCatalog(
     sessions: UnifiedSession[],
     force = false
   ): Promise<HarnessCatalog> {
-    if (!force && this.cache) {
+    const sourceChanged = this.hasSourceChanged();
+    if (!force && !sourceChanged && this.cache) {
       if (Date.now() - this.cache.updatedAt >= CATALOG_TTL_MS && !this.inFlight) {
         // Stale-while-revalidate off the main thread so callers never stall on TTL expiry.
-        void this.refreshOffMainThread(sessions).catch(() => {});
+        void this.refreshOffMainThread(sessions, false).catch(() => {});
       }
       return this.cache;
     }
-    return this.refreshOffMainThread(sessions);
+    return this.refreshOffMainThread(sessions, force);
   }
 
   /**
    * Fires an out-of-band worker-thread catalog warm-up without blocking startup or UI.
-   * Deduplicates against any in-flight build and no-ops if a fresh cache is already warm.
+   * Deduplicates against any in-flight build and re-runs whenever TTL expires OR any
+   * harness model/config file changed on disk.
    */
   prewarm(sessions: UnifiedSession[]): void {
     if (this.inFlight) return;
-    if (this.cache && Date.now() - this.cache.updatedAt < CATALOG_TTL_MS) return;
-    void this.refreshOffMainThread(sessions).catch(() => {});
+    const sourceChanged = this.hasSourceChanged();
+    if (this.cache && !sourceChanged && Date.now() - this.cache.updatedAt < CATALOG_TTL_MS) return;
+    void this.refreshOffMainThread(sessions, false).catch(() => {});
   }
 
   getStats(): CatalogMetricsSnapshot {
@@ -760,17 +1003,28 @@ export class HarnessCatalogService {
 
   invalidate(): void {
     this.cache = null;
+    this.lastSourceFp = null;
   }
 
-  private async refreshOffMainThread(sessions: UnifiedSession[]): Promise<HarnessCatalog> {
+  private async refreshOffMainThread(
+    sessions: UnifiedSession[],
+    forceLive: boolean
+  ): Promise<HarnessCatalog> {
     if (this.inFlight) return this.inFlight;
     const hints = toSessionHints(sessions);
+    const sourceFpBefore = this.sourceFpFn();
     const t0 = performance.now();
     const job = (async () => {
-      const catalog = await this.runner(hints);
+      const catalog = await this.runner(hints, forceLive ? { forceLive: true } : undefined);
       this.cache = catalog;
+      this.lastSourceFp = this.sourceFpFn() || sourceFpBefore;
       this.lastBuildMs = Math.round((performance.now() - t0) * 10) / 10;
       this.lastBuiltOnWorker = this.usingDefaultPool && offloadPool.usesWorkers;
+      const contentFp = catalogContentFingerprint(catalog);
+      if (contentFp !== this.lastContentFp) {
+        this.lastContentFp = contentFp;
+        this.onUpdated?.(catalog);
+      }
       return catalog;
     })();
     this.inFlight = job;

@@ -1832,6 +1832,7 @@ public struct SHThinkingEffortSlider: View {
         case "xhigh": return "XHigh"
         case "max": return "Max"
         case "ultra": return "Ultra"
+        case "persistent": return "Persistent"
         default: return level.capitalized
         }
     }
@@ -1847,6 +1848,7 @@ public struct SHThinkingEffortSlider: View {
         case "xhigh": return totalStops >= 6 ? "XH" : "XHigh"
         case "max": return "Max"
         case "ultra": return totalStops >= 6 ? "Ult" : "Ultra"
+        case "persistent": return totalStops >= 6 ? "Pers" : "Persist"
         default: return level.capitalized
         }
     }

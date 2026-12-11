@@ -90,6 +90,7 @@ export const EVENT_CHANNELS: { readonly [K in EventMethod]: string } = {
   onTranscriptUpdated: 'sh:transcript-updated',
   onStateChanged: 'sh:state-changed',
   onUsageUpdated: 'sh:usage-updated',
+  onCatalogUpdated: 'sh:catalog-updated',
   onOpenSession: 'sh:open-session',
   onSessionsUpdated: 'sh:sessions-updated',
 };

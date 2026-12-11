@@ -1315,7 +1315,7 @@ public final class AppStore {
         }
 
         do {
-            let useLite = preferLite && catalog != nil && usage != nil
+            let useLite = preferLite && isCatalogFresh && usage != nil
             let fetchStart = Date()
             let payload: BootstrapPayload
             do {
@@ -1528,7 +1528,7 @@ public final class AppStore {
         }
 
         do {
-            let useLite = catalog != nil && usage != nil
+            let useLite = isCatalogFresh && usage != nil
             let fetchStart = Date()
             let payload = try await client.fetchBootstrap(
                 lite: useLite,
@@ -2535,6 +2535,11 @@ public final class AppStore {
         case .usage(let snapshot):
             if usage != snapshot {
                 usage = snapshot
+            }
+        case .catalog(let incoming):
+            if catalog != incoming {
+                catalog = incoming
+                scheduleSnapshotPersist()
             }
         case .harnessUpdate(let job):
             harnessUpdateJobs[job.harness] = job
@@ -5362,12 +5367,22 @@ public final class AppStore {
         }
     }
 
+    private var isCatalogFresh: Bool {
+        guard let catalog else { return false }
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
+        return (nowMs - catalog.updatedAt) < 300_000
+    }
+
     public func refreshCatalogIfNeeded(for group: HarnessGroup) async {
-        if let existing = catalog?.models(for: group), !existing.isEmpty {
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
+        let existing = catalog?.models(for: group) ?? []
+        let ageMs = catalog.map { nowMs - $0.updatedAt } ?? .infinity
+        if !existing.isEmpty && ageMs < 120_000 {
             return
         }
-        if let fetched = try? await client.fetchCatalog(force: true) {
+        if let fetched = try? await client.fetchCatalog(force: existing.isEmpty), catalog != fetched {
             catalog = fetched
+            scheduleSnapshotPersist()
         }
     }
 

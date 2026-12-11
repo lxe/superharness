@@ -211,7 +211,7 @@ export function compactTranscriptForMobile<T>(tr: T): T {
 
 function sseCoalesceKey(event: string, sessionId?: string): string | null {
   if (event === 'transcript' && sessionId) return `transcript:${sessionId}`;
-  if (event === 'state' || event === 'activity' || event === 'usage' || event === 'sessions') {
+  if (event === 'state' || event === 'activity' || event === 'usage' || event === 'catalog' || event === 'sessions') {
     return event;
   }
   return null;
