@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { Menu, Tray, nativeImage } from 'electron';
 
 /**
@@ -9,7 +10,7 @@ export class AppTray {
 
   constructor(
     private readonly opts: {
-      iconPath: string;
+      resourcesDir: string;
       onShow: () => void;
       onQuit: () => void;
     }
@@ -31,10 +32,17 @@ export class AppTray {
 
   private create(): void {
     try {
-      const size = process.platform === 'darwin' ? 18 : 22;
-      const image = nativeImage
-        .createFromPath(this.opts.iconPath)
-        .resize({ width: size, height: size, quality: 'best' });
+      // Just the mark on a transparent background. macOS gets a template image (black + alpha,
+      // with an @2x file beside it) so the menu bar tints it for light and dark.
+      let image: Electron.NativeImage;
+      if (process.platform === 'darwin') {
+        image = nativeImage.createFromPath(path.join(this.opts.resourcesDir, 'trayTemplate.png'));
+        image.setTemplateImage(true);
+      } else {
+        image = nativeImage
+          .createFromPath(path.join(this.opts.resourcesDir, 'tray.png'))
+          .resize({ width: 22, height: 22, quality: 'best' });
+      }
       const tray = new Tray(image);
       tray.setToolTip('Superharness');
       tray.setContextMenu(

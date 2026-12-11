@@ -118,7 +118,7 @@ function showMainWindow(): void {
 }
 
 const appTray = new AppTray({
-  iconPath: path.join(app.getAppPath(), 'resources', 'icon.png'),
+  resourcesDir: path.join(app.getAppPath(), 'resources'),
   onShow: showMainWindow,
   onQuit: () => {
     appQuitting = true;
