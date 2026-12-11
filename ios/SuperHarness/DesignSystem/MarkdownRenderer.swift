@@ -62,6 +62,8 @@ public enum SHMarkdownBlock: Sendable, Equatable, Identifiable {
     case orderedList(id: Int, items: [SHMarkdownListItem])
     case table(id: Int, headers: [String], alignments: [SHMarkdownAlignment], rows: [[String]])
     case thematicBreak(id: Int)
+    /// Display math (`$$…$$` or `\[…\]` on its own lines); `tex` is the LaTeX inside.
+    case math(id: Int, tex: String)
 
     public var id: Int {
         switch self {
@@ -74,7 +76,8 @@ public enum SHMarkdownBlock: Sendable, Equatable, Identifiable {
              .unorderedList(let id, _),
              .orderedList(let id, _),
              .table(let id, _, _, _),
-             .thematicBreak(let id):
+             .thematicBreak(let id),
+             .math(let id, _):
             return id
         }
     }
@@ -133,6 +136,13 @@ public enum SHMarkdownParser {
                     }
                 }
                 blocks.append(.codeBlock(id: takeId(), language: fence.language, code: rawBody))
+                continue
+            }
+
+            // 1a. Display math block: $$ … $$ or \[ … \], possibly over several lines.
+            if let math = SHMathScanner.displayBlock(lines, start: i) {
+                blocks.append(.math(id: takeId(), tex: math.tex))
+                i = math.next
                 continue
             }
 
@@ -287,6 +297,7 @@ public enum SHMarkdownParser {
                 let nextTrim = next.trimmingCharacters(in: .whitespaces)
                 if nextTrim.isEmpty { break }
                 if parseFenceOpen(nextTrim) != nil { break }
+                if (nextTrim.hasPrefix("$$") || nextTrim.hasPrefix("\\[")), SHMathScanner.displayBlock(lines, start: i) != nil { break }
                 if parseStandaloneImage(nextTrim) != nil { break }
                 if isThematicBreak(nextTrim) { break }
                 if parseATXHeading(nextTrim) != nil { break }
@@ -610,9 +621,61 @@ public enum SHMarkdownCache {
         fontWeight: UIFont.Weight,
         baseUIColor: UIColor,
         paragraphStyle: NSParagraphStyle,
-        scale: CGFloat
+        scale: CGFloat,
+        allowMath: Bool = true
     ) {
         let baseFont = UIFont.systemFont(ofSize: fontSize, weight: fontWeight)
+
+        // LaTeX math: swap each span for a private-use placeholder, style the rest as Markdown,
+        // then put the rendered math back in as baseline-aligned images.
+        let pieces = allowMath ? SHMathScanner.split(raw) : [.text(raw)]
+        if pieces.count > 1 || pieces.first.map({ if case .math = $0 { return true } else { return false } }) == true {
+            var masked = ""
+            var spans: [SHMathSpan] = []
+            for piece in pieces {
+                switch piece {
+                case .text(let t):
+                    masked += t
+                case .math(let span):
+                    if spans.count < SHMathScanner.maxSpans,
+                       let scalar = Unicode.Scalar(SHMathScanner.placeholderBase + UInt32(spans.count)) {
+                        masked.unicodeScalars.append(scalar)
+                        spans.append(span)
+                    } else {
+                        masked += span.raw
+                    }
+                }
+            }
+            let styled = NSMutableAttributedString()
+            appendInlineStyled(
+                masked,
+                to: styled,
+                isUserBubble: isUserBubble,
+                fontSize: fontSize,
+                fontWeight: fontWeight,
+                baseUIColor: baseUIColor,
+                paragraphStyle: paragraphStyle,
+                scale: scale,
+                allowMath: false
+            )
+            let ns = styled.string as NSString
+            var idx = ns.length - 1
+            while idx >= 0 {
+                let unit = UInt32(ns.character(at: idx))
+                if unit >= SHMathScanner.placeholderBase, unit < SHMathScanner.placeholderBase + UInt32(spans.count) {
+                    let span = spans[Int(unit - SHMathScanner.placeholderBase)]
+                    let attrs = styled.attributes(at: idx, effectiveRange: nil)
+                    let font = (attrs[.font] as? UIFont) ?? baseFont
+                    let color = (attrs[.foregroundColor] as? UIColor) ?? baseUIColor
+                    let replacement = SHMathRenderer.attachmentString(for: span, font: font, color: color, attributes: attrs)
+                    styled.replaceCharacters(in: NSRange(location: idx, length: 1), with: replacement)
+                }
+                idx -= 1
+            }
+            out.append(styled)
+            return
+        }
+
         // Fast path: plain text with no markdown or URL punctuation skips AttributedString(markdown:).
         if raw.rangeOfCharacter(from: markdownSpecialChars) == nil {
             out.append(NSAttributedString(string: raw, attributes: [
@@ -979,7 +1042,7 @@ private struct SHMarkdownBlockListView: View {
             return true
         case .unorderedList(_, let items):
             return items.allSatisfy { $0.taskChecked == nil }
-        case .codeBlock, .image, .carousel, .blockquote, .table, .thematicBreak:
+        case .codeBlock, .image, .carousel, .blockquote, .table, .thematicBreak, .math:
             return false
         }
     }
@@ -1129,6 +1192,9 @@ private struct SHMarkdownBlockListView: View {
 
         case .table(_, let headers, let alignments, let rows):
             SHMarkdownTableView(headers: headers, alignments: alignments, rows: rows)
+
+        case .math(_, let tex):
+            SHMathBlockView(tex: tex, color: isUserBubble ? SHColor.inkPrimary : SHColor.inkSecondary)
 
         case .thematicBreak:
             Rectangle()
@@ -1400,6 +1466,35 @@ private typealias SHPlatformFontWeight = Font.Weight
 
 /// Pure layout, truncation detection, and GFM export helpers for `SHMarkdownTableView`,
 /// kept independent of SwiftUI so column widths and expandability rules are unit-testable.
+/// Display math, centred when it fits and scrolling sideways when it's wider than the bubble.
+/// Shows the LaTeX source when SwiftMath can't render it.
+private struct SHMathBlockView: View {
+    let tex: String
+    let color: Color
+    @Environment(\.shChatMetrics) private var metrics
+
+    var body: some View {
+        if let rendered = SHMathRenderer.render(tex, fontSize: 16.5 * metrics.scale, color: UIColor(color), display: true) {
+            let image = Image(uiImage: rendered.image)
+            ViewThatFits(in: .horizontal) {
+                image
+                    .frame(maxWidth: .infinity, alignment: .center)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    image
+                }
+            }
+            .padding(.vertical, 2)
+            .accessibilityLabel(tex)
+        } else {
+            Text(tex)
+                .font(metrics.font(13.5, weight: .regular, design: .monospaced))
+                .foregroundStyle(color)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
 public enum SHMarkdownTableLayout {
     public nonisolated static let collapsedLineLimit: Int = 3
 

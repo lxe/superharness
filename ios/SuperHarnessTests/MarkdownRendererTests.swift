@@ -366,3 +366,79 @@ final class MarkdownRendererTests: XCTestCase {
     }
     #endif
 }
+
+@MainActor
+final class MarkdownMathTests: XCTestCase {
+    private func spans(_ raw: String) -> [SHMathSpan] {
+        SHMathScanner.split(raw).compactMap { if case .math(let s) = $0 { return s } else { return nil } }
+    }
+
+    func testInlineMathDelimiters() {
+        XCTAssertEqual(spans("Energy is $E = mc^2$ here."), [SHMathSpan(tex: "E = mc^2", raw: "$E = mc^2$", display: false)])
+        XCTAssertEqual(spans("Energy is \\(E = mc^2\\) here.").map(\.tex), ["E = mc^2"])
+        XCTAssertEqual(spans("so $$x^2$$ holds").map(\.display), [true])
+        XCTAssertEqual(spans("Peak is $2150\\text{ GOPS/s} \\times 0.8$ on paper").map(\.tex), ["2150\\text{ GOPS/s} \\times 0.8"])
+    }
+
+    func testDollarAmountsShellVariablesAndCodeStayText() {
+        for text in ["It costs $5 and $10.", "From $5-$10 a month", "Use $HOME/$USER here", "Pay $ 5 now $", "Escaped \\$5 and \\$6", "Write `$x^2$` literally"] {
+            XCTAssertTrue(spans(text).isEmpty, text)
+        }
+        let pieces = SHMathScanner.split("Write `$x^2$` and $y$")
+        XCTAssertEqual(pieces, [.text("Write `$x^2$` and "), .math(SHMathSpan(tex: "y", raw: "$y$", display: false))])
+    }
+
+    func testDisplayMathBlocks() {
+        let md = """
+        Before
+        $$
+        \\sum_{i=1}^{n} i
+
+        = \\frac{n(n+1)}{2}
+        $$
+        After
+        """
+        let blocks = SHMarkdownParser.parse(md)
+        XCTAssertEqual(blocks.count, 3)
+        guard case .paragraph(_, "Before") = blocks[0] else { return XCTFail("Expected paragraph, got \(blocks[0])") }
+        guard case .math(_, let tex) = blocks[1] else { return XCTFail("Expected math, got \(blocks[1])") }
+        XCTAssertEqual(tex, "\\sum_{i=1}^{n} i\n\n= \\frac{n(n+1)}{2}")
+        guard case .paragraph(_, "After") = blocks[2] else { return XCTFail("Expected paragraph") }
+
+        guard case .math(_, "a^2 + b^2 = c^2") = SHMarkdownParser.parse("\\[a^2 + b^2 = c^2\\]").first else {
+            return XCTFail("Expected one-line \\[ \\] block")
+        }
+        // Text after the closing $$ keeps it a paragraph with inline display math.
+        guard case .paragraph = SHMarkdownParser.parse("$$x$$ is squared").first else { return XCTFail("Expected paragraph") }
+        // Unclosed $$ stays text.
+        guard case .paragraph = SHMarkdownParser.parse("$$ never closed").first else { return XCTFail("Expected paragraph") }
+    }
+
+    func testRendererProducesImagesAndRejectsBadTeX() {
+        XCTAssertNotNil(SHMathRenderer.render("\\frac{-b \\pm \\sqrt{b^2-4ac}}{2a}", fontSize: 16, color: .white, display: true))
+        XCTAssertNotNil(SHMathRenderer.render("2150\\text{ GOPS/s} \\times 0.8", fontSize: 15, color: .white, display: false))
+        XCTAssertNil(SHMathRenderer.render("\\frac{1}{", fontSize: 15, color: .white, display: false))
+    }
+
+    func testInlineMathBecomesAttachmentAndBadMathKeepsSource() {
+        let out = NSMutableAttributedString()
+        SHMarkdownCache.appendInlineStyled(
+            "**Bold** $x^2$ and $\\frac{1}{$ end",
+            to: out,
+            isUserBubble: false,
+            fontSize: 15,
+            fontWeight: .regular,
+            baseUIColor: .white,
+            paragraphStyle: NSParagraphStyle(),
+            scale: 1
+        )
+        var attachments = 0
+        out.enumerateAttribute(.attachment, in: NSRange(location: 0, length: out.length)) { value, _, _ in
+            if value != nil { attachments += 1 }
+        }
+        XCTAssertEqual(attachments, 1)
+        XCTAssertTrue(out.string.hasPrefix("Bold "))
+        XCTAssertTrue(out.string.contains("$\\frac{1}{$"))
+        XCTAssertFalse(out.string.unicodeScalars.contains { $0.value >= 0xE000 && $0.value < 0xE400 })
+    }
+}

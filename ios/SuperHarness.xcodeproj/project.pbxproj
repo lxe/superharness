@@ -26,6 +26,7 @@
 		41D1886C5F09E1168F6EF55A /* TailcatKit in Frameworks */ = {isa = PBXBuildFile; productRef = 27031B7DCCCED85E623316B9 /* TailcatKit */; };
 		434D2CB5130DDAF2F4D52250 /* SiteScreenshotTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D2AA863736E846F362ED91 /* SiteScreenshotTests.swift */; };
 		477586E5A9C6372F23BED143 /* ForkMenuShots.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC13D3DD76D1200A047CE19A /* ForkMenuShots.swift */; };
+		4B34FA13B7BC31F6C268A46D /* SwiftMath in Frameworks */ = {isa = PBXBuildFile; productRef = BE4D1D17D9C9FB4AB24C903F /* SwiftMath */; };
 		53D3765BEBD10AADDC763323 /* SettingsShots.swift in Sources */ = {isa = PBXBuildFile; fileRef = A56D2AA640F0442C88BE021C /* SettingsShots.swift */; };
 		589B5CBA382148223528629F /* MarkdownRendererTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F2FD73070D3FD8CCBF7ADC3 /* MarkdownRendererTests.swift */; };
 		58DA92CC3EAB3D6188A68482 /* LiveActivityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D90E962AD85B5B7DF666CD95 /* LiveActivityTests.swift */; };
@@ -48,6 +49,7 @@
 		B36699D785D2AFBB19569AB8 /* TailcatTransportTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F42838CFEAC9CD89F37D29D4 /* TailcatTransportTests.swift */; };
 		B5CC7823ACC6157E2256C975 /* SuperHarnessWidgetsBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0F7FAFD4F4BDFA6FB34FDC9 /* SuperHarnessWidgetsBundle.swift */; };
 		BF59EED4F0E8348DB67D3361 /* SuperHarnessMark.swift in Sources */ = {isa = PBXBuildFile; fileRef = 21967B86378726819726498F /* SuperHarnessMark.swift */; };
+		C068F768A9E95D4E27645FC9 /* MarkdownMath.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C39B754AA48918FE6328C8E /* MarkdownMath.swift */; };
 		C14594C3E11AF45391F16AFD /* PairingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 446F83211E74E0622B22A911 /* PairingView.swift */; };
 		C303B32C1FC3946E71CA10C0 /* SSEParserTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D0A6E42E4F447EA38EFC0CF /* SSEParserTests.swift */; };
 		C95A2EB7C312F305BED1B4E7 /* SuperHarnessClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F708471A80436ECDA9FC8BC /* SuperHarnessClient.swift */; };
@@ -127,6 +129,7 @@
 		6F2FD73070D3FD8CCBF7ADC3 /* MarkdownRendererTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownRendererTests.swift; sourceTree = "<group>"; };
 		73FDF655FB2D83D34F12C181 /* SuperHarnessLiveActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SuperHarnessLiveActivity.swift; sourceTree = "<group>"; };
 		76FC82ADDCBADAFE8A4E8FF7 /* SuperHarness.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = SuperHarness.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		7C39B754AA48918FE6328C8E /* MarkdownMath.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownMath.swift; sourceTree = "<group>"; };
 		7E14F1CDD1E0D3542D3E5371 /* SuperHarnessActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SuperHarnessActivityAttributes.swift; sourceTree = "<group>"; };
 		82B60F55D8D64CF5E989B757 /* AppStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppStoreTests.swift; sourceTree = "<group>"; };
 		82BC4E00E96DE4B2A7EA4643 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
@@ -168,6 +171,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				41D1886C5F09E1168F6EF55A /* TailcatKit in Frameworks */,
+				4B34FA13B7BC31F6C268A46D /* SwiftMath in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -218,6 +222,7 @@
 			isa = PBXGroup;
 			children = (
 				4CF1A456E5B5974658EE650D /* DesignSystemCatalogView.swift */,
+				7C39B754AA48918FE6328C8E /* MarkdownMath.swift */,
 				AEC979A2F98EABAB2973B321 /* MarkdownRenderer.swift */,
 				04415CCE24B3C30A70773AC9 /* SHPrimitives.swift */,
 				21967B86378726819726498F /* SuperHarnessMark.swift */,
@@ -462,6 +467,7 @@
 			name = SuperHarness;
 			packageProductDependencies = (
 				27031B7DCCCED85E623316B9 /* TailcatKit */,
+				BE4D1D17D9C9FB4AB24C903F /* SwiftMath */,
 			);
 			productName = SuperHarness;
 			productReference = 76FC82ADDCBADAFE8A4E8FF7 /* SuperHarness.app */;
@@ -523,6 +529,7 @@
 			mainGroup = DE087CBD3CD6A97EC6DDEDB8;
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
+				5B600BA57EC4077FB5BB95D6 /* XCRemoteSwiftPackageReference "SwiftMath" */,
 				09962499796EAFB65179A3BF /* XCLocalSwiftPackageReference "Packages/TailcatKit" */,
 			);
 			preferredProjectObjectVersion = 77;
@@ -611,6 +618,7 @@
 				CB6F8D052928AE728A3861A3 /* KeychainStore.swift in Sources */,
 				1F011B753C87115DE93248B6 /* LiveActivityManager.swift in Sources */,
 				973FC65A7B4087A199B7920E /* LiveStepsBarView.swift in Sources */,
+				C068F768A9E95D4E27645FC9 /* MarkdownMath.swift in Sources */,
 				086CA60C4C732151EFB56B8A /* MarkdownRenderer.swift in Sources */,
 				27C20CB57619C8F74E87E04E /* MockSuperHarnessClient.swift in Sources */,
 				E5E7026E561804C756830876 /* NewSessionSheet.swift in Sources */,
@@ -991,10 +999,26 @@
 		};
 /* End XCLocalSwiftPackageReference section */
 
+/* Begin XCRemoteSwiftPackageReference section */
+		5B600BA57EC4077FB5BB95D6 /* XCRemoteSwiftPackageReference "SwiftMath" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/mgriebling/SwiftMath";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 1.8.0;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
 /* Begin XCSwiftPackageProductDependency section */
 		27031B7DCCCED85E623316B9 /* TailcatKit */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = TailcatKit;
+		};
+		BE4D1D17D9C9FB4AB24C903F /* SwiftMath */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 5B600BA57EC4077FB5BB95D6 /* XCRemoteSwiftPackageReference "SwiftMath" */;
+			productName = SwiftMath;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};
