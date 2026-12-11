@@ -129,6 +129,26 @@ export function resolveTargetRemoteCodexHosts(
   return targets;
 }
 
+/** How long a machine whose SSH tunnel dropped waits before Superharness reconnects. */
+export const TUNNEL_RETRY_MS = 30_000;
+
+/** Thrown while a dropped tunnel is inside its retry wait; not itself a new failure. */
+class TunnelRetryWait extends Error {}
+
+/**
+ * When the last real tunnel failure happened, after a refresh that failed with `err`. A refresh
+ * that only hit the retry wait keeps the old time: the session list refreshes every 15 s, so
+ * restarting the 30 s clock on each one would mean never reconnecting.
+ */
+export function tunnelFailedAtAfter(prevFailedAt: number, err: unknown, now: number): number {
+  return err instanceof TunnelRetryWait && prevFailedAt ? prevFailedAt : now;
+}
+
+/** Whether a machine with no tunnel must still wait before reconnecting. */
+export function tunnelRetryWaiting(failedAt: number, now: number): boolean {
+  return failedAt > 0 && now - failedAt < TUNNEL_RETRY_MS;
+}
+
 export class RemoteCodexHosts {
   private hosts = new Map<string, RemoteCodexHost>();
   /** SSH host -> its hostname (retried after 30s if a probe previously failed). */
@@ -243,8 +263,8 @@ export class RemoteCodexHosts {
         h.lastSeenAt = Date.now();
         h.failedAt = 0;
         for (const s of hostSessions) all.push(s);
-      } catch {
-        h.failedAt = Date.now();
+      } catch (err) {
+        h.failedAt = tunnelFailedAtAfter(h.failedAt, err, Date.now());
         h.client.close();
         // Keep last-known threads visible (marked offline) instead of wiping them on a transient hiccup.
         for (const s of h.lastSessions) {
@@ -267,8 +287,8 @@ export class RemoteCodexHosts {
 
   private async ensureTunnel(h: RemoteCodexHost): Promise<void> {
     if (h.tunnel && h.tunnel.exitCode === null && fs.existsSync(h.localSock)) return;
-    if (h.failedAt && Date.now() - h.failedAt < 30_000 && !h.tunnel) {
-      throw new Error(`${h.label}: waiting before reconnecting`);
+    if (!h.tunnel && tunnelRetryWaiting(h.failedAt, Date.now())) {
+      throw new TunnelRetryWait(`${h.label}: waiting before reconnecting`);
     }
     const home = await sshOut(h.host, 'printf %s "$HOME"');
     const remoteSock = `${home}/.codex/app-server-control/app-server-control.sock`;

@@ -49,3 +49,41 @@ describe('remoteCodex discovery', () => {
     expect(sameMachineName('lxebook-2021.local', 'lxebook-2021')).toBe(true);
   });
 });
+
+describe('remote Codex tunnel reconnect wait', () => {
+  it('reconnects 30 s after a drop even though the session list refreshes every 15 s', async () => {
+    const { tunnelFailedAtAfter, tunnelRetryWaiting } = await import('../src/main/services/remoteCodex');
+    const dropAt = 1_000_000;
+    let failedAt = dropAt; // the SSH tunnel exited
+    let reconnectedAt: number | null = null;
+    for (let now = dropAt + 15_000; now <= dropAt + 120_000; now += 15_000) {
+      if (!tunnelRetryWaiting(failedAt, now)) {
+        reconnectedAt = now;
+        break;
+      }
+      // ensureTunnel threw its retry-wait error; refreshOnce records the failure.
+      const waitErr = await captureRetryWait();
+      failedAt = tunnelFailedAtAfter(failedAt, waitErr, now);
+    }
+    expect(reconnectedAt).toBe(dropAt + 30_000);
+  });
+
+  it('a real failure restarts the wait', async () => {
+    const { tunnelFailedAtAfter } = await import('../src/main/services/remoteCodex');
+    expect(tunnelFailedAtAfter(1_000, new Error('SSH forwarding did not come up'), 5_000)).toBe(5_000);
+    expect(tunnelFailedAtAfter(0, new Error('x'), 5_000)).toBe(5_000);
+  });
+});
+
+/** The error ensureTunnel throws while waiting, produced the way the app produces it. */
+async function captureRetryWait(): Promise<unknown> {
+  const { RemoteCodexHosts } = await import('../src/main/services/remoteCodex');
+  const hosts = new RemoteCodexHosts(() => [], () => {});
+  const h = { label: 'mac', tunnel: null, failedAt: Date.now() } as unknown;
+  try {
+    await (hosts as unknown as { ensureTunnel(h: unknown): Promise<void> }).ensureTunnel(h);
+  } catch (err) {
+    return err;
+  }
+  throw new Error('expected the retry wait');
+}
