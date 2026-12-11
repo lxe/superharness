@@ -1,4 +1,6 @@
 import { Marked, type Token, type Tokens } from 'marked';
+import katex from 'katex';
+import 'katex/dist/katex.min.css';
 import type { HarnessGroup, HarnessKind, UnifiedSession } from '../../shared/types';
 
 function escapeHtmlAttr(str: string): string {
@@ -99,9 +101,86 @@ function markCodeInLinks(tokens: Token[] | undefined): void {
   }
 }
 
+/** First character that could open any of the four math delimiters. */
+const MATH_START_RE = /\$|\\\(|\\\[/;
+
+/**
+ * Math token from the `mathBlock` / `math` marked extensions. `tex` is the source without its
+ * delimiters; `display` is true for `$$…$$` and `\[…\]`, false for `$…$` and `\(…\)`.
+ */
+interface MathToken extends Tokens.Generic {
+  type: 'math' | 'mathBlock';
+  raw: string;
+  tex: string;
+  display: boolean;
+}
+
+/** `$$…$$` or `\[…\]` starting a block, possibly over several lines (blank lines included). */
+const MATH_BLOCK_RE = /^ {0,3}(?:\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\])[ \t]*(?:\n+|$)/;
+const MATH_DISPLAY_INLINE_RE = /^(?:\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\])/;
+/**
+ * `$…$` follows Pandoc's rule so dollar amounts stay text: no space after the opening `$`, none
+ * before the closing one, and the closing `$` is not followed by a digit. Requiring it not be
+ * followed by a letter also keeps shell variables like `$HOME/$USER` literal.
+ */
+const MATH_INLINE_RE = /^(?:\$(?![\s$])((?:\\.|[^$\\\n])+?)(?<!\s)\$(?![\w$])|\\\(([\s\S]+?)\\\))/;
+
+function mathToken(type: MathToken['type'], raw: string, tex: string | undefined, display: boolean): MathToken | undefined {
+  const trimmed = (tex ?? '').trim();
+  return trimmed ? { type, raw, tex: trimmed, display } : undefined;
+}
+
+function renderMathToken(token: Tokens.Generic): string {
+  const math = token as MathToken;
+  try {
+    const html = katex.renderToString(math.tex, {
+      displayMode: math.display,
+      throwOnError: true,
+      strict: false,
+      trust: false,
+      output: 'htmlAndMathml',
+    });
+    return math.type === 'mathBlock' ? `<div class="sh-md-math">${html}</div>` : html;
+  } catch {
+    // KaTeX could not parse it: show the source as written instead of an error box.
+    const text = escapeHtmlAttr(math.raw.trim());
+    return math.type === 'mathBlock' ? `<p>${text}</p>` : text;
+  }
+}
+
 const markdownParser = new Marked({
   breaks: true,
   gfm: true,
+  extensions: [
+    {
+      name: 'mathBlock',
+      level: 'block',
+      start(src: string) {
+        const idx = src.search(/^ {0,3}(?:\$\$|\\\[)/m);
+        return idx >= 0 ? idx : undefined;
+      },
+      tokenizer(src: string) {
+        const m = MATH_BLOCK_RE.exec(src);
+        return m ? mathToken('mathBlock', m[0], m[1] ?? m[2], true) : undefined;
+      },
+      renderer: renderMathToken,
+    },
+    {
+      name: 'math',
+      level: 'inline',
+      start(src: string) {
+        const idx = src.search(MATH_START_RE);
+        return idx >= 0 ? idx : undefined;
+      },
+      tokenizer(src: string) {
+        const display = MATH_DISPLAY_INLINE_RE.exec(src);
+        if (display) return mathToken('math', display[0], display[1] ?? display[2], true);
+        const inline = MATH_INLINE_RE.exec(src);
+        return inline ? mathToken('math', inline[0], inline[1] ?? inline[2], false) : undefined;
+      },
+      renderer: renderMathToken,
+    },
+  ],
   walkTokens(token) {
     if (token.type === 'link') markCodeInLinks(token.tokens);
   },
