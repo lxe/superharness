@@ -220,11 +220,16 @@ export const SessionComposer: React.FC<SessionComposerProps> = React.memo(
         {dispatchNote && (
           <div
             role="status"
-            className="mx-3 mt-2.5 mb-0.5 px-3 py-1.5 rounded-xl bg-amber-500/10 text-amber-200/90 text-caption flex items-center justify-between gap-2"
+            className="pl-4 pr-2.5 py-2 rounded-t-2xl border-b border-amber-500/15 bg-amber-500/10 text-amber-200/90 text-caption flex items-center justify-between gap-2"
           >
             <span className="leading-snug">{dispatchNote}</span>
             {onDismissDispatchNote && (
-              <IconButton size="xs" label="Dismiss notice" onClick={onDismissDispatchNote}>
+              <IconButton
+                size="xs"
+                label="Dismiss notice"
+                onClick={onDismissDispatchNote}
+                className="text-amber-200/70! hover:text-amber-100! hover:bg-amber-500/15!"
+              >
                 <X className="w-3.5 h-3.5" />
               </IconButton>
             )}
