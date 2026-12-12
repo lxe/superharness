@@ -1,3 +1,4 @@
+import { isJsonObject, readPrivateJson, writePrivateJson } from '../store/privateJson';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -130,7 +131,7 @@ const commandKey = (a: AcpAgentConfig) => JSON.stringify([a.command, ...(a.args 
 
 function readModelCache(file: string): ModelCache {
   try {
-    return JSON.parse(fs.readFileSync(file, 'utf8')) as ModelCache;
+    return readPrivateJson<ModelCache>(file, isJsonObject) ?? {};
   } catch {
     return {};
   }
@@ -142,8 +143,7 @@ export function rememberAcpModels(agent: AcpAgentConfig, models: AcpModels | nul
   const cache = readModelCache(file);
   cache[agent.id] = { ...models, command: commandKey(agent), updatedAt: Date.now() };
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, `${JSON.stringify(cache, null, 2)}\n`);
+    writePrivateJson(file, cache);
   } catch {
     // the picker just falls back to the agent's default model
   }
@@ -172,7 +172,7 @@ export async function acpModelsFor(agent: AcpAgentConfig, file = ACP_MODELS_PATH
 
 export function loadAcpAgents(configPath = ACP_AGENTS_PATH): AcpAgentConfig[] {
   try {
-    const raw = JSON.parse(fs.readFileSync(configPath, 'utf8')) as { agents?: unknown };
+    const raw = readPrivateJson<{ agents?: unknown }>(configPath, isJsonObject) ?? {};
     if (!Array.isArray(raw.agents)) return [];
     return raw.agents.filter(
       (a): a is AcpAgentConfig =>
@@ -204,12 +204,11 @@ export function saveAcpAgents(agents: AcpAgentConfig[], configPath = ACP_AGENTS_
   }
   let raw: Record<string, unknown> = {};
   try {
-    raw = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+    raw = readPrivateJson<Record<string, unknown>>(configPath, isJsonObject) ?? {};
   } catch {
     // new file
   }
-  fs.mkdirSync(path.dirname(configPath), { recursive: true });
-  fs.writeFileSync(configPath, `${JSON.stringify({ ...raw, agents: clean }, null, 2)}\n`);
+  writePrivateJson(configPath, { ...raw, agents: clean });
   return { ok: true };
 }
 

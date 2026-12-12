@@ -1,5 +1,5 @@
+import { readPrivateJson, writePrivateJson } from '../store/privateJson';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -117,8 +117,7 @@ export class PushNotifier {
 
   private loadDevices(): void {
     try {
-      if (!fs.existsSync(this.devicesFile)) return;
-      const raw = JSON.parse(fs.readFileSync(this.devicesFile, 'utf8')) as RegisteredPushDevice[];
+      const raw = readPrivateJson<RegisteredPushDevice[]>(this.devicesFile, Array.isArray);
       if (Array.isArray(raw)) {
         const latestByPairedId = new Map<string, RegisteredPushDevice>();
         let hadDuplicates = false;
@@ -158,17 +157,16 @@ export class PushNotifier {
           this.saveDevices();
         }
       }
-    } catch {
-      // ignore corrupt file
+    } catch (error) {
+      console.warn('[push] Unable to load registrations:', error);
     }
   }
 
   private saveDevices(): void {
     try {
-      fs.mkdirSync(path.dirname(this.devicesFile), { recursive: true });
-      fs.writeFileSync(this.devicesFile, JSON.stringify([...this.devices.values()], null, 2), { mode: 0o600 });
-    } catch {
-      // ignore write errors
+      writePrivateJson(this.devicesFile, [...this.devices.values()]);
+    } catch (error) {
+      console.error('[push] Unable to save registrations:', error);
     }
   }
 

@@ -1,3 +1,4 @@
+import { writePrivateJson } from '../main/store/privateJson';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -32,10 +33,8 @@ export function resolveControlEndpoint(): ControlEndpoint | null {
 
 /** Called by the app once its Control API listens. Mode 0600: the token grants full control. */
 export function writeControlEndpoint(endpoint: ControlEndpoint): void {
-  fs.mkdirSync(path.dirname(CONTROL_ENDPOINT_FILE), { recursive: true });
-  const tmp = `${CONTROL_ENDPOINT_FILE}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify({ ...endpoint, pid: process.pid }, null, 2)}\n`, { mode: 0o600 });
-  fs.renameSync(tmp, CONTROL_ENDPOINT_FILE);
+  // This endpoint is valid for one process only. Never recover it after exit.
+  writePrivateJson(CONTROL_ENDPOINT_FILE, { ...endpoint, pid: process.pid }, false);
 }
 
 /** Removes the file on shutdown, unless another instance has replaced it since. */

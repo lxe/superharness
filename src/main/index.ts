@@ -1,3 +1,4 @@
+import { isJsonObject, readPrivateJson, writePrivateJson } from './store/privateJson';
 import { app, BrowserWindow, clipboard, dialog, ipcMain, net, Notification, powerMonitor, protocol, shell } from 'electron';
 import { DesktopPresence, systemIdleSupported } from './services/desktopPresence';
 import { spawn } from 'node:child_process';
@@ -367,9 +368,7 @@ const WEB_FILE = path.join(os.homedir(), '.config', 'super-harness', 'web.json')
 
 function writeWebFile(host: string, port: number, token: string): string {
   const url = `http://${host}:${port}/?token=${token}`;
-  fs.mkdirSync(path.dirname(WEB_FILE), { recursive: true });
-  fs.writeFileSync(WEB_FILE, `${JSON.stringify({ url, token }, null, 2)}\n`, { mode: 0o600 });
-  fs.chmodSync(WEB_FILE, 0o600);
+  writePrivateJson(WEB_FILE, { url, token });
   return url;
 }
 
@@ -386,7 +385,7 @@ async function startWebServer(): Promise<void> {
   let token = process.env.SUPER_HARNESS_WEB_TOKEN || '';
   if (!token) {
     try {
-      token = String((JSON.parse(fs.readFileSync(WEB_FILE, 'utf8')) as { token?: unknown }).token ?? '');
+      token = String(readPrivateJson<{ token?: unknown }>(WEB_FILE, isJsonObject)?.token ?? '');
     } catch {
       // first run
     }

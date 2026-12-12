@@ -1,4 +1,4 @@
-import fs from 'node:fs';
+import { isJsonObject, readPrivateJson, writePrivateJson } from './privateJson';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -127,8 +127,8 @@ export class ConfigStore {
   private load(): SuperHarnessState {
     const def = createDefaultState();
     try {
-      if (!fs.existsSync(STATE_FILE)) return def;
-      const raw = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) as Partial<SuperHarnessState>;
+      const raw = readPrivateJson<Partial<SuperHarnessState>>(STATE_FILE, isJsonObject);
+      if (!raw) return def;
       // Migrate legacy variant-prefixed Claude IDs (claude-desktop:/claude-cli:/claude-tmux:)
       // to canonical `claude:<uuid>` so user pins, renames, folders & hidden flags stay intact.
       const migratedOverrides: SuperHarnessState['overrides'] = {};
@@ -171,15 +171,15 @@ export class ConfigStore {
             ? endInterruptedStreams(raw.masterMessages)
             : def.masterMessages,
       };
-    } catch {
-      return def;
+    } catch (error) {
+      console.error('[ConfigStore] Unable to load saved state:', error);
+      throw error;
     }
   }
 
   private save(): void {
     try {
-      fs.mkdirSync(CONFIG_DIR, { recursive: true });
-      fs.writeFileSync(STATE_FILE, JSON.stringify(this.state, null, 2), 'utf8');
+      writePrivateJson(STATE_FILE, this.state);
     } catch (err) {
       console.error('[ConfigStore] Failed to save state:', err);
     }
