@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { ORCHESTRATOR_MEMORY_PATH, readOrchestratorMemory, writeOrchestratorMemory } from './orchestratorMemory';
 import { DictationError, audioExtensionFor, checkDictationServer, transcribeAudio } from './dictation';
-import type { AuthResult, PairingService } from './pairing';
+import { LEGACY_TOKEN_RETIRED, type AuthResult, type PairingService } from './pairing';
 import type net from 'node:net';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -353,9 +353,11 @@ export function redactStateForClients<T extends { settings?: SuperHarnessSetting
   if (!state || typeof state !== 'object' || !state.settings) return state;
   const settings = { ...state.settings };
   if (settings.mobileApi) {
-    const { token: _token, pairedDevices, ...mobileRest } = settings.mobileApi;
+    const { token, legacyTokenHash, retiredLegacyTokenHash, legacyPushKeyHex: _key,
+      legacyTokenEnabled: _enabled, pairedDevices, ...mobileRest } = settings.mobileApi;
     settings.mobileApi = {
       ...mobileRest,
+      ...(!retiredLegacyTokenHash && (legacyTokenHash || token) ? { legacyTokenEnabled: true } : {}),
       ...(pairedDevices
         ? { pairedDevices: pairedDevices.map(({ tokenHash: _hash, ...d }) => d) }
         : {}),
@@ -1030,6 +1032,14 @@ export class ControlServer {
     this.sseKeepaliveTimer.unref?.();
   }
 
+  // Separate from device IDs and from the process-local MCP listener.
+  private readonly legacySockets = new Set<net.Socket>();
+
+  dropLegacyConnections(): void {
+    for (const socket of this.legacySockets) socket.destroy();
+    this.legacySockets.clear();
+  }
+
   /** Closes every open connection of a paired device (after it was revoked). */
   dropDeviceConnections(deviceId: string): void {
     const sockets = this.socketsByDevice.get(deviceId);
@@ -1187,10 +1197,18 @@ export class ControlServer {
       const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
       const authResult = bearer ? authenticate(bearer, requestTransport) : null;
       if (!authResult) {
-        sendJson({ error: 'Unauthorized' }, 401);
+        sendJson(
+          opts.mobile && pairing?.isRetiredLegacyToken(bearer) ? LEGACY_TOKEN_RETIRED : { error: 'Unauthorized' },
+          401
+        );
         return;
       }
       if (authResult.kind === 'device') this.trackDeviceSocket(authResult.deviceId, req.socket);
+      if (opts.mobile && authResult.kind === 'legacy' && !this.legacySockets.has(req.socket)) {
+        const socket = req.socket;
+        this.legacySockets.add(socket);
+        socket.once('close', () => this.legacySockets.delete(socket));
+      }
 
       // A paired phone unpairing itself: same as Revoke on the desktop. The legacy token has
       // nothing to unpair, so it gets ok and no change.
@@ -2327,7 +2345,7 @@ export class ControlServer {
         this.createRequestHandler(
           (bearer, transport) =>
             this.hooks.pairing
-              ? this.hooks.pairing.authenticate(bearer, legacyToken, transport)
+              ? this.hooks.pairing.authenticate(bearer, transport)
               : legacyToken && bearer === legacyToken
                 ? { kind: 'legacy' }
                 : null,

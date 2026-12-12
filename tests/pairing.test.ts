@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SuperHarnessSettings, SuperHarnessState } from '../src/shared/types';
-import { ControlServer } from '../src/main/services/controlServer';
+import { ControlServer, redactStateForClients } from '../src/main/services/controlServer';
 import {
   hashToken,
   PAIRING_CODE_TTL_MS,
@@ -55,6 +55,7 @@ async function setup(opts: { push?: PushNotifier } = {}) {
     hostName: () => 'test-desktop',
     version: '9.9.9',
     onEvent: (e) => events.push(e),
+    onLegacyTokenRetired: () => server.dropLegacyConnections(),
     onRevoke: (id) => {
       server.dropDeviceConnections(id);
       opts.push?.removePairedDevice(id);
@@ -291,13 +292,111 @@ describe('pairing API', () => {
   });
 });
 
+describe('retiring the legacy shared token', () => {
+  it('keeps paired phones working and tells a legacy phone to pair again', async () => {
+    const { pair, pairing, state, server } = await setup();
+    const { token } = await (await pair({ code: pairing.open().code, deviceName: 'p', deviceId: 'keep' })).json();
+
+    expect(pairing.retireLegacyToken()).toBe(true);
+    expect(state.settings.mobileApi?.token).toBeUndefined();
+    expect(state.settings.mobileApi?.retiredLegacyTokenHash).toBe(hashToken(LEGACY));
+    expect(JSON.stringify(state)).not.toContain(LEGACY);
+    // The app re-syncs the listener on every state change; do the same here.
+    const base = `http://127.0.0.1:${await server.syncMobileListener(state.settings.mobileApi)}`;
+    const get = (t: string) => fetch(`${base}/api/health`, { headers: { Authorization: `Bearer ${t}` } });
+
+    expect((await get(token)).status).toBe(200);
+    const legacy = await get(LEGACY);
+    expect(legacy.status).toBe(401);
+    expect(await legacy.json()).toMatchObject({ error: 'legacy_token_retired', message: expect.stringMatching(/pair/i) });
+    // An empty legacy token must not match an empty bearer, and other tokens get a plain 401.
+    expect(await (await get('nope')).json()).toEqual({ error: 'Unauthorized' });
+    expect(pairing.retireLegacyToken()).toBe(false);
+  });
+
+  it('closes the open legacy event stream without restarting the listener', async () => {
+    const { base, pairing, authed } = await setup();
+    await new Promise<void>((resolve, reject) => {
+      http.get(`${base}/api/events`, { headers: { Authorization: `Bearer ${LEGACY}` }, agent: false }, (res) => {
+        if (res.statusCode !== 200) return reject(new Error('stream failed'));
+        res.once('close', resolve);
+        res.resume();
+        pairing.retireLegacyToken();
+      }).once('error', reject);
+    });
+    expect((await authed(LEGACY)).status).toBe(401);
+  });
+
+  it('records when a phone last used the legacy token, at most every two minutes', async () => {
+    const { authed, state } = await setup();
+    expect((await authed(LEGACY)).status).toBe(200);
+    const first = state.settings.mobileApi?.legacyTokenLastUsedAt;
+    expect(first).toBe(clock);
+    clock += 60_000;
+    await authed(LEGACY);
+    expect(state.settings.mobileApi?.legacyTokenLastUsedAt).toBe(first);
+    clock += 61_000;
+    await authed(LEGACY);
+    expect(state.settings.mobileApi?.legacyTokenLastUsedAt).toBe(clock);
+  });
+
+  it('stays retired in ConfigStore across stale settings echoes and restarts, and drops legacy push registrations', async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-retire-'));
+    const prevHome = process.env.HOME;
+    process.env.HOME = home;
+    try {
+      vi.resetModules();
+      const { ConfigStore } = await import('../src/main/store/configStore');
+      const initial = new ConfigStore().getState();
+      expect(initial.settings.mobileApi?.token).toBeUndefined();
+      const oldToken = LEGACY;
+      initial.settings.mobileApi!.token = oldToken;
+      const file = path.join(home, '.config/super-harness/state.json');
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(initial));
+      const store = new ConfigStore();
+      const stale = store.getState().settings.mobileApi!;
+      expect(fs.readFileSync(file, 'utf8')).not.toContain(oldToken);
+      expect(stale.legacyTokenHash).toBe(hashToken(oldToken));
+      expect(stale.legacyPushKeyHex).toBe(deriveRelayCredentials(oldToken).key.toString('hex'));
+      const visible = redactStateForClients(store.getState()).settings.mobileApi!;
+      expect(visible.legacyTokenEnabled).toBe(true);
+      expect(visible.legacyTokenHash).toBeUndefined();
+      expect(visible.legacyPushKeyHex).toBeUndefined();
+      const push = new PushNotifier(() => store.getState().settings.mobileApi?.legacyPushKeyHex ?? '');
+      push.registerDevice({ relayUrl: 'http://127.0.0.1:1' }); // legacy-token registration
+      push.registerDevice({ relayUrl: 'http://127.0.0.1:1', authToken: 'paired-token', pairedDeviceId: 'd' });
+      const pairing = new PairingService(store, { onLegacyTokenRetired: () => push.removeLegacyRegistrations() });
+
+      expect(pairing.authenticate(oldToken)).toEqual({ kind: 'legacy' });
+      expect(push.getRegisteredDevices()[0].rid).toBe(deriveRelayCredentials(oldToken).rid);
+      pairing.retireLegacyToken();
+      expect(push.getRegisteredDevices().map((d) => d.pairedDeviceId)).toEqual(['d']);
+      // A renderer holding pre-retirement settings sends them back with an unrelated change.
+      store.updateSettings({ mobileApi: { ...stale, port: 47891 } });
+      const after = store.getState().settings.mobileApi!;
+      expect(after).toMatchObject({ port: 47891, retiredLegacyTokenHash: hashToken(oldToken) });
+
+      const reloaded = new ConfigStore().getState().settings.mobileApi!;
+      expect(reloaded.token).toBeUndefined();
+      expect(reloaded.legacyTokenHash).toBeUndefined();
+      expect(reloaded.legacyPushKeyHex).toBeUndefined();
+      expect(redactStateForClients(store.getState()).settings.mobileApi?.retiredLegacyTokenHash).toBeUndefined();
+      expect(new PairingService(new ConfigStore()).isRetiredLegacyToken(oldToken)).toBe(true);
+    } finally {
+      process.env.HOME = prevHome;
+      vi.resetModules();
+    }
+  });
+});
+
 describe('push relay keys for paired devices', () => {
   it('derives the relay key from the token the phone registered with and drops it on revoke', async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-push-'));
     const prevHome = process.env.HOME;
     process.env.HOME = home;
     try {
-      const push = new PushNotifier(() => LEGACY);
+      const push = new PushNotifier(() => deriveRelayCredentials(LEGACY).key.toString('hex'));
       const { pair, pairing, base } = await setup({ push });
       const { token } = await (await pair({ code: pairing.open().code, deviceName: 'p', deviceId: 'push-dev' })).json();
       const rid = deriveRelayCredentials(token).rid;
@@ -369,7 +468,7 @@ describe('ConfigStore pairing persistence across settings updates and restarts',
     const prevHome = process.env.HOME;
     process.env.HOME = home;
     try {
-      const push = new PushNotifier(() => LEGACY);
+      const push = new PushNotifier(() => deriveRelayCredentials(LEGACY).key.toString('hex'));
       push.registerDevice({ authToken: 'token-old', pairedDeviceId: 'phone-1', relayUrl: 'http://127.0.0.1:1' });
       push.registerDevice({ authToken: 'token-new', pairedDeviceId: 'phone-1', relayUrl: 'http://127.0.0.1:1' });
       expect(push.getRegisteredDevices()).toHaveLength(1);
@@ -384,7 +483,7 @@ describe('ConfigStore pairing persistence across settings updates and restarts',
           { rid: 'newer-rid', relayUrl: 'http://127.0.0.1:1', enabled: true, updatedAt: 200, pairedDeviceId: 'phone-1' },
         ])
       );
-      const reloaded = new PushNotifier(() => LEGACY);
+      const reloaded = new PushNotifier(() => deriveRelayCredentials(LEGACY).key.toString('hex'));
       expect(reloaded.getRegisteredDevices().map((d) => d.rid)).toEqual(['newer-rid']);
     } finally {
       process.env.HOME = prevHome;
@@ -411,7 +510,7 @@ describe('ConfigStore pairing persistence across settings updates and restarts',
     const relayUrl = `http://127.0.0.1:${relayPort}`;
 
     try {
-      const push = new PushNotifier(() => LEGACY);
+      const push = new PushNotifier(() => deriveRelayCredentials(LEGACY).key.toString('hex'));
       const devWithBadge = push.registerDevice({
         authToken: 'token-badge-on',
         pairedDeviceId: 'phone-badge-on',
@@ -426,7 +525,7 @@ describe('ConfigStore pairing persistence across settings updates and restarts',
       })!;
 
       // Persistence across reload preserves badgeEnabled
-      const reloaded = new PushNotifier(() => LEGACY);
+      const reloaded = new PushNotifier(() => deriveRelayCredentials(LEGACY).key.toString('hex'));
       const res = await reloaded.notify(
         {
           kind: 'task_completed',

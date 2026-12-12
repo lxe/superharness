@@ -523,7 +523,7 @@ function saveDataUrlAttachment(dataUrl: string, filename?: string): ImageAttachm
   };
 }
 
-const pushNotifier = new PushNotifier(() => store.getState().settings.mobileApi?.token ?? '');
+const pushNotifier = new PushNotifier(() => store.getState().settings.mobileApi?.legacyPushKeyHex ?? '');
 // Quiet phone while I'm here: pushes wait while someone is using this computer.
 const desktopPresence = new DesktopPresence({
   systemIdleSeconds: () => (systemIdleSupported() ? powerMonitor.getSystemIdleTime() : null),
@@ -648,6 +648,10 @@ const pairingService = new PairingService(store, {
   onRevoke: (deviceId) => {
     controlServer.dropDeviceConnections(deviceId);
     pushNotifier.removePairedDevice(deviceId);
+  },
+  onLegacyTokenRetired: () => {
+    controlServer.dropLegacyConnections();
+    pushNotifier.removeLegacyRegistrations();
   },
 });
 
@@ -1785,6 +1789,11 @@ function registerIpcHandlers(): void {
   });
 
   handle('sh:update-settings', async (_ev, patch: Partial<SuperHarnessSettings>) => {
+    // Pairing and retirement own the host credentials and device records.
+    if (patch.mobileApi) {
+      const { enabled, bindHost, port, hostName, tailcat } = patch.mobileApi;
+      patch = { ...patch, mobileApi: { enabled, bindHost, port, hostName, tailcat } };
+    }
     let next = store.updateSettings(patch);
     if (patch.enabledHarnesses) {
       const { harnesses } = registry.getCached();
@@ -1890,6 +1899,7 @@ function registerIpcHandlers(): void {
   );
   handle('sh:pairing-close', async () => pairingService.close('cancelled'));
   handle('sh:revoke-device', async (_ev, deviceId: string) => pairingService.revoke(deviceId));
+  handle('sh:retire-legacy-mobile-token', async () => pairingService.retireLegacyToken());
 
   handle('sh:clear-master', async () => {
     return redactStateForClients(store.clearMasterMessages());

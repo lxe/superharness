@@ -10,6 +10,8 @@ import type {
   SuperHarnessState,
   UnifiedMessage,
 } from '../../shared/types';
+import { hashToken } from '../services/pairing';
+import { deriveRelayCredentials } from '../services/pushNotifier';
 import { mergeDictationSettings, readYapYapConfig } from '../services/dictation';
 
 const CONFIG_DIR = path.join(os.homedir(), '.config', 'super-harness');
@@ -55,7 +57,6 @@ export function createDefaultState(): SuperHarnessState {
         enabled: false,
         bindHost: '0.0.0.0',
         port: 47890,
-        token: crypto.randomBytes(24).toString('hex'),
       },
     },
     folders: [
@@ -98,19 +99,17 @@ export class ConfigStore {
   private listeners = new Set<(state: SuperHarnessState) => void>();
 
   constructor() {
-    const hadStateFile = fs.existsSync(STATE_FILE);
     this.state = this.load();
-    if (this.migrateDictationFromYapYap()) this.save();
-    if (hadStateFile) {
-      try {
-        const raw = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) as Partial<SuperHarnessState>;
-        if (!raw.settings?.mobileApi?.token) {
-          this.save();
-        }
-      } catch {
-        // ignore parse errors
+    const mobile = this.state.settings.mobileApi;
+    const migrated = this.migrateDictationFromYapYap();
+    if (mobile && mobile.token !== undefined) {
+      if (mobile.token && !mobile.retiredLegacyTokenHash) {
+        mobile.legacyTokenHash = hashToken(mobile.token);
+        mobile.legacyPushKeyHex = deriveRelayCredentials(mobile.token).key.toString('hex');
       }
-    }
+      delete mobile.token;
+      this.save();
+    } else if (migrated) this.save();
   }
 
   /**
@@ -156,7 +155,6 @@ export class ConfigStore {
           mobileApi: {
             ...def.settings.mobileApi!,
             ...(raw.settings?.mobileApi ?? {}),
-            token: raw.settings?.mobileApi?.token || def.settings.mobileApi!.token,
           },
         },
         folders: Array.isArray(raw.folders) ? raw.folders : def.folders,
@@ -240,8 +238,17 @@ export class ConfigStore {
         enabled: this.state.settings.mobileApi?.enabled ?? false,
         bindHost: this.state.settings.mobileApi?.bindHost ?? '0.0.0.0',
         port: this.state.settings.mobileApi?.port ?? 47890,
-        token: this.state.settings.mobileApi?.token || crypto.randomBytes(24).toString('hex'),
         ...(patch.mobileApi ?? {}),
+        token: undefined,
+        legacyTokenEnabled: undefined,
+        // Once retired, the shared token stays off: a stale settings echo can't bring it back.
+        ...(this.state.settings.mobileApi?.retiredLegacyTokenHash
+          ? {
+              legacyTokenHash: undefined,
+              legacyPushKeyHex: undefined,
+              retiredLegacyTokenHash: this.state.settings.mobileApi.retiredLegacyTokenHash,
+            }
+          : {}),
       },
       // Partial patches merge; an empty baseUrl means "not configured" (kept, so the one-time
       // YapYap prefill doesn't come back).

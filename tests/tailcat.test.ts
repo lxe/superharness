@@ -126,7 +126,7 @@ describe('Tailcat transport classification & pairing URLs', () => {
 
     // Within 5 seconds (well inside the 2-minute lastSeenAt throttle), phone switches to Tailscale:
     now += 5_000;
-    const auth = pairing.authenticate(res.body.token, undefined, 'tailscale');
+    const auth = pairing.authenticate(res.body.token, 'tailscale');
     expect(auth).toEqual({ kind: 'device', deviceId: 'ios-1' });
     expect(store.getState().settings.mobileApi?.pairedDevices?.[0]?.transport).toBe('tailscale');
   });
