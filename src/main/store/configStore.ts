@@ -10,7 +10,7 @@ import type {
   SuperHarnessState,
   UnifiedMessage,
 } from '../../shared/types';
-import { readYapYapConfig } from '../services/dictation';
+import { mergeDictationSettings, readYapYapConfig } from '../services/dictation';
 
 const CONFIG_DIR = path.join(os.homedir(), '.config', 'super-harness');
 const STATE_FILE = path.join(CONFIG_DIR, 'state.json');
@@ -245,8 +245,9 @@ export class ConfigStore {
       },
       // Partial patches merge; an empty baseUrl means "not configured" (kept, so the one-time
       // YapYap prefill doesn't come back).
+      // Keep an omitted API key only for the same server.
       dictation: patch.dictation
-        ? { ...(this.state.settings.dictation ?? { baseUrl: '' }), ...patch.dictation }
+        ? mergeDictationSettings(this.state.settings.dictation, patch.dictation)
         : this.state.settings.dictation,
     };
     this.save();

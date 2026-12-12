@@ -18,6 +18,19 @@ export function normalizeDictationBaseUrl(raw: string | undefined): string {
   return url;
 }
 
+/** A saved key belongs to one server. Changing the destination requires a new key. */
+export function mergeDictationSettings(saved: DictationSettings | undefined, patch: DictationSettings): DictationSettings {
+  const { hasApiKey: _flag, ...next } = { ...saved, ...patch };
+  if (patch.apiKey === undefined) {
+    if (saved?.apiKey && normalizeDictationBaseUrl(next.baseUrl) === normalizeDictationBaseUrl(saved.baseUrl)) {
+      next.apiKey = saved.apiKey;
+    } else {
+      delete next.apiKey;
+    }
+  }
+  return next;
+}
+
 export function isDictationConfigured(cfg: DictationSettings | undefined): cfg is DictationSettings {
   return Boolean(cfg && normalizeDictationBaseUrl(cfg.baseUrl));
 }
