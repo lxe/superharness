@@ -23,7 +23,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  test:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
   build:
+    needs: test
     name: Build (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     strategy:
