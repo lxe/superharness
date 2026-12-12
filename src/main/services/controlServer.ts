@@ -8,8 +8,23 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { pipeline } from 'node:stream';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
+
+// A writer can append bytes after the client has already read Content-Length.
+// Stop there, or the next response on this connection starts with stray media bytes.
+function streamMedia(res: http.ServerResponse, file: string, size: number, start = 0): void {
+  if (!size) {
+    res.end();
+    return;
+  }
+  const source = fs.createReadStream(file, { start, end: start + size - 1 });
+  source.on('end', () => {
+    if (source.bytesRead !== size) res.destroy();
+  });
+  pipeline(source, res, () => { /* pipeline closes both streams on failure */ });
+}
 
 const execFileAsync = promisify(execFile);
 const WEBP_CACHE_DIR = path.join(os.tmpdir(), 'sh-media-webp-cache');
@@ -1609,7 +1624,7 @@ export class ControlServer {
                 ETag: etag,
                 'Cache-Control': 'no-cache',
               });
-              fs.createReadStream(poster).pipe(res);
+              streamMedia(res, poster, posterStat.size);
               return;
             }
             res.writeHead(404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -1629,7 +1644,7 @@ export class ControlServer {
                 ETag: etag,
                 'Cache-Control': 'no-cache',
               });
-              fs.createReadStream(cachedWebp).pipe(res);
+              streamMedia(res, cachedWebp, webpStat.size);
               return;
             }
           }
@@ -1650,7 +1665,7 @@ export class ControlServer {
                   ETag: etag,
                   'Cache-Control': 'no-cache',
                 });
-                fs.createReadStream(filePath, { start, end }).pipe(res);
+                streamMedia(res, filePath, chunkSize, start);
                 return;
               }
               res.writeHead(416, { 'Content-Range': `bytes */${fileSize}` });
@@ -1668,7 +1683,7 @@ export class ControlServer {
             // clients cache this body.
             'Cache-Control': shouldCompressWebp ? 'no-store' : 'no-cache',
           });
-          fs.createReadStream(filePath).pipe(res);
+          streamMedia(res, filePath, stat.size);
           return;
         }
 
