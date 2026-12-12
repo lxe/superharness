@@ -4,9 +4,10 @@ import { IconGauge, PopoverSurface } from '../ui';
 import { HARNESS_TITLES } from '../utils/harnessMeta';
 import { HarnessLogo } from './HarnessLogo';
 
-const cardWidth = 296;
+const cardWidth = 336;
 const gutter = 8;
 const count = new Intl.NumberFormat();
+const short = new Intl.NumberFormat(undefined, { notation: 'compact', maximumSignificantDigits: 3 });
 const percent = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1, style: 'percent' });
 
 interface Props {
@@ -21,11 +22,66 @@ export function sessionUsage(stats: SessionStats, capacity?: number) {
   const limit = stats.contextWindowTokens ?? capacity;
   const ratio = used > 0 && limit && limit > 0 ? used / limit : null;
   const fill = ratio === null ? null : ratio < 0.001 ? '<0.1%' : percent.format(ratio);
-  const context = used > 0
-    ? count.format(used) + (fill && limit ? ' / ' + count.format(limit) : '') + ' tokens'
-    : 'Waiting for the next model call';
+  const context = used > 0 ? count.format(used) : '—';
+  const capacityLabel = fill && limit ? count.format(limit) : null;
   const sent = stats.inputTokens + stats.cacheReadTokens + stats.cacheWriteTokens;
-  return { sent, fill, context, value: ratio === null ? null : ratio * 100 };
+  return { sent, fill, context, capacityLabel, value: ratio === null ? null : ratio * 100 };
+}
+
+function Metric({ label, value, inline }: { label: string; value: number; inline?: boolean }) {
+  const exact = count.format(value);
+  return (
+    <div className={inline ? 'flex items-baseline gap-1.5' : 'flex flex-col-reverse gap-0.5'}>
+      <dt className="text-ink-muted">{label}</dt>
+      <dd
+        className={inline ? 'font-medium text-ink-primary' : 'text-label font-medium text-ink-secondary'}
+        title={value >= 10_000 ? exact : undefined}
+        aria-label={exact}
+      >
+        {value >= 10_000 ? short.format(value) : exact}
+      </dd>
+    </div>
+  );
+}
+
+export function SessionUsageDetails({ stats, capacity }: { stats: SessionStats; capacity?: number }) {
+  const { sent, fill, context, capacityLabel } = sessionUsage(stats, capacity);
+  // Keep both readings on one baseline when the numerator and limit reach seven digits.
+  const long = context.length + (capacityLabel?.length ?? 0) + (fill?.length ?? 0) > 20;
+  return (
+    <div className="space-y-3 tabular-nums [container-type:inline-size]">
+      <dl
+        className="flex items-baseline justify-between gap-2 leading-tight text-ink-primary font-semibold tracking-tight"
+        style={{ fontSize: long ? 'min(1.375rem, 5.9cqw)' : 'min(1.375rem, 7cqw)' }}
+      >
+        <div className="flex flex-col-reverse gap-0.5">
+          <dt className="text-micro font-normal tracking-normal text-ink-muted">Context</dt>
+          <dd>{fill ?? '—'}</dd>
+        </div>
+        <div className="flex flex-col-reverse gap-0.5 text-right">
+          <dt className="text-micro font-normal tracking-normal text-ink-muted">Tokens</dt>
+          <dd>
+            {context}
+            {capacityLabel && (
+              <span className="font-medium text-ink-secondary">
+                <span className="text-ink-muted"> / </span>{capacityLabel}
+              </span>
+            )}
+          </dd>
+        </div>
+      </dl>
+      <dl className="flex items-baseline justify-between gap-2 text-caption">
+        <Metric inline label="Sent" value={sent} />
+        <Metric inline label="Received" value={stats.outputTokens} />
+      </dl>
+      <dl className="grid grid-cols-3 border-t border-line-subtle pt-3 text-micro [&>:nth-child(2)]:text-center [&>:last-child]:text-right">
+        <Metric label="Input" value={stats.inputTokens} />
+        <Metric label="Cache read" value={stats.cacheReadTokens} />
+        <Metric label="Cache write" value={stats.cacheWriteTokens} />
+      </dl>
+      {stats.partial && <div className="text-micro text-ink-muted">Loaded messages only</div>}
+    </div>
+  );
 }
 
 /** Session context and token counts, independent of the sidebar's account quotas. */
@@ -38,7 +94,7 @@ export function SessionUsage({ harness, group, stats, capacity }: Props) {
   }
 
   const name = HARNESS_TITLES[group];
-  const { sent, fill, context, value } = sessionUsage(stats, capacity);
+  const { fill, value } = sessionUsage(stats, capacity);
   const show = () => {
     const box = trigger.current!.getBoundingClientRect();
     setPosition({
@@ -82,39 +138,9 @@ export function SessionUsage({ harness, group, stats, capacity }: Props) {
             onClose={close}
             ignoreRef={trigger}
             style={{ maxHeight: window.innerHeight - position.top - gutter * 2 }}
-            className="p-4 space-y-3 tabular-nums overflow-y-auto"
+            className="p-4 overflow-y-auto"
           >
-            <div className="flex items-center gap-2 text-label font-semibold text-ink-primary">
-              <HarnessLogo harness={harness} size={16} />
-              {name}
-              <span className="ml-auto text-micro font-normal text-ink-muted">
-                {stats.partial ? 'Loaded messages' : 'This chat'}
-              </span>
-            </div>
-            <div className="rounded-xl bg-surface-canvas px-4 py-3 space-y-1">
-              <div className="flex items-center justify-between text-ink-secondary">
-                Context used
-                <span className="font-semibold text-ink-primary">{fill}</span>
-              </div>
-              <div className="text-micro text-ink-muted">{context}</div>
-            </div>
-            <dl className="grid grid-cols-[1fr_auto] gap-y-1 text-ink-secondary">
-              <dt>Tokens sent</dt>
-              <dd className="text-right text-ink-primary">{count.format(sent)}</dd>
-              <dt>Tokens received</dt>
-              <dd className="text-right text-ink-primary">{count.format(stats.outputTokens)}</dd>
-              <dt className="text-micro text-ink-muted">Uncached input</dt>
-              <dd className="text-micro text-right text-ink-muted">{count.format(stats.inputTokens)}</dd>
-              <dt className="text-micro text-ink-muted">Cache read</dt>
-              <dd className="text-micro text-right text-ink-muted">{count.format(stats.cacheReadTokens)}</dd>
-              <dt className="text-micro text-ink-muted">Cache write</dt>
-              <dd className="text-micro text-right text-ink-muted">{count.format(stats.cacheWriteTokens)}</dd>
-            </dl>
-            {group === 'pi' && (
-              <div className="text-micro text-ink-muted">
-                Use <code className="text-ink-secondary">/compact</code> to summarize older messages.
-              </div>
-            )}
+            <SessionUsageDetails stats={stats} capacity={capacity} />
           </PopoverSurface>
         </div>
       )}

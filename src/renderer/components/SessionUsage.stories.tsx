@@ -1,6 +1,7 @@
 import type { Meta, StoryObj } from '@storybook/react';
 import React from 'react';
-import { SessionUsage } from './SessionUsage';
+import { PopoverSurface } from '../ui';
+import { SessionUsage, SessionUsageDetails } from './SessionUsage';
 
 export default { title: 'Domain/SessionUsage', component: SessionUsage } satisfies Meta<typeof SessionUsage>;
 
@@ -28,6 +29,31 @@ export const SessionTitles: StoryObj = {
           />
           <h1 className="text-label font-medium text-ink-primary truncate">{title}</h1>
         </div>
+      ))}
+    </div>
+  ),
+};
+
+
+/** Compare the same card at both ends of the range, without needing a hover target. */
+export const TokenDetails: StoryObj = {
+  render: () => (
+    <div className="flex flex-wrap justify-center gap-6 p-4">
+      {[
+        { inputTokens: 2766, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 31, contextUsedTokens: 2797 },
+        { inputTokens: 871212, cacheReadTokens: 23821754, cacheWriteTokens: 127520, outputTokens: 90516, contextUsedTokens: 1030000 },
+      ].map((sample) => (
+        <PopoverSurface key={sample.inputTokens} width="auto" className="w-[336px] max-w-full p-4">
+          <SessionUsageDetails
+            capacity={1048576}
+            stats={{
+              ...sample,
+              totalTokens: sample.inputTokens + sample.cacheReadTokens + sample.cacheWriteTokens + sample.outputTokens,
+              estimatedCostUsd: 0,
+              turnCount: sample.cacheReadTokens ? 32 : 1,
+            }}
+          />
+        </PopoverSurface>
       ))}
     </div>
   ),
