@@ -32,16 +32,17 @@ Superharness takes over the sessions you already have. Each harness keeps its ow
 | **Claude** | Claude Desktop, Claude Code in `tmux` or headless, and Claude sessions on remote SSH hosts |
 | **Google Antigravity** | Desktop app and `agy` CLI, locally and on remote SSH hosts |
 | **Meta Muse** | Terminal and headless Muse sessions, with usage quotas |
-| **Pi** | `pi-coding-agent` sessions |
+| **Pi** | Token counts and latest context usage. Send `/compact` or `/compact keep the design decisions` in an idle RPC session. |
 | **OpenCode** | Sessions on OpenCode's background server |
 | **Grok Build** | xAI's `grok` CLI sessions |
+| **Custom ACP agents** | Configured stdio agents and the capabilities each advertises |
 
 ## Features
 
 - **Unified transcripts**: thinking, shell commands, file changes, tool calls, questions and attachments render the same way for every harness.
 - **Split view and live `tmux`**: two chats side by side, and any `tmux`-backed Claude chat as a live terminal.
 - **Master Orchestrator**: a built-in chat that can read your sessions, send prompts to any harness and organize the workspace.
-- **Fork a chat** with the harness's own fork (Codex, Claude, Muse, Pi, OpenCode, Grok) from the right-click or long-press menu. The fork opens right away and marks where it split off; forks made in the harness itself show up the same way.
+- **Fork a chat** with the harness's own fork (Codex, Claude, Muse, Pi, OpenCode, Grok, Antigravity and compatible ACP agents) from the right-click or long-press menu. The fork opens right away and marks where it split off; forks made in the harness itself show up the same way.
 - **Message queueing**: queue follow-ups while an agent works; edit, reorder or send them now.
 - **What the agent is doing**: the working row names the current step ("Editing App.tsx", "Running npm test"), and a chat whose turn ended but still runs a background task shows a clock.
 - **Summaries and telemetry**: one-line summaries per thread (optionally under each desktop row), how long ago each thread changed, context use, tokens and estimated cost.
@@ -68,11 +69,11 @@ npm install
 npm start
 ```
 
-`npm run typecheck` and `npm test` are what CI runs on every push and pull request.
+`npm run typecheck` and `npm test` are what CI runs on branch pushes and pull requests, and before release packaging.
 
 ### iPhone and iPad
 
-Install [Superharness from the App Store](https://apps.apple.com/app/id6839728222), then in the desktop app open **Settings → Mobile** and scan the pairing code. To build it yourself, open `ios/SuperHarness.xcodeproj` (generated from `ios/project.yml` by XcodeGen) in Xcode 26, pick your signing team and run. **Settings → General → Demo Mode** shows the app with sample data and no computer.
+Install [Superharness from the App Store](https://apps.apple.com/app/id6839728222), then in the desktop app open **Settings → Mobile** and scan the pairing code. Choose Tailscale or Tailcat for encrypted transport. Direct LAN HTTP sends credentials and chat content in plaintext. To build it yourself, open `ios/SuperHarness.xcodeproj` (generated from `ios/project.yml` by XcodeGen) in Xcode 26, pick your signing team and run. **Settings → General → Demo Mode** shows the app with sample data and no computer.
 
 ### Command line
 
