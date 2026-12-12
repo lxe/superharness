@@ -77,10 +77,10 @@ export function SessionUsageDetails({ stats, capacity }: { stats: SessionStats; 
           </dd>
         </div>
       </dl>
-      <dl className="grid grid-cols-3 mt-3 border-t border-line-subtle pt-3">
+      <dl className="grid grid-cols-3 mt-3 border-t border-line-subtle pt-3 text-left">
         <TokenMetric label="Input" value={stats.inputTokens} />
-        <TokenMetric label="Cache read" value={stats.cacheReadTokens} className="justify-self-center text-left" />
-        <TokenMetric label="Cache write" value={stats.cacheWriteTokens} className="text-right" />
+        <TokenMetric label="Cache read" value={stats.cacheReadTokens} className="justify-self-center" />
+        <TokenMetric label="Cache write" value={stats.cacheWriteTokens} className="justify-self-end" />
       </dl>
       {stats.partial && <div className="mt-2 text-micro text-ink-muted">Loaded messages only</div>}
     </div>
