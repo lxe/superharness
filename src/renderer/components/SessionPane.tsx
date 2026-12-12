@@ -1,4 +1,3 @@
-import { PiUsage } from './PiUsage';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { HARNESS_TITLES } from '../utils/harnessMeta';
 import { ArrowDown, ChevronDown, ChevronRight, FileText, GitFork, SquareTerminal, Terminal } from 'lucide-react';
@@ -1112,6 +1111,12 @@ export const SessionPane: React.FC<Props> = ({
       }`}
     >
       <SessionHeader
+        stats={stats}
+        contextCapacity={
+          session.harnessGroup === 'pi'
+            ? catalog?.models.pi?.find((m) => m.id === session.model)?.contextWindowTokens
+            : undefined
+        }
         session={session}
         isMaster={isMaster}
         subagents={subagents}
@@ -1138,13 +1143,6 @@ export const SessionPane: React.FC<Props> = ({
         onNavigateBack={onNavigateBack}
         onNavigateForward={onNavigateForward}
       />
-
-      {session.harnessGroup === 'pi' && stats && stats.turnCount > 0 && (
-        <PiUsage
-          stats={stats}
-          capacity={catalog?.models.pi?.find((m) => m.id === session.model)?.contextWindowTokens}
-        />
-      )}
 
       {/* Main Scroll Canvas */}
       <div

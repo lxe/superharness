@@ -131,7 +131,7 @@ describe('sessionStats', () => {
           info: {
             model_context_window: 400_000,
             total_token_usage: { input_tokens: 60_000, cached_input_tokens: 45_000, output_tokens: 4_000 },
-            last_token_usage: { input_tokens: 5_000, cached_input_tokens: 25_000, output_tokens: 800 },
+            last_token_usage: { input_tokens: 30_000, cached_input_tokens: 25_000, output_tokens: 800 },
           },
         },
       }),

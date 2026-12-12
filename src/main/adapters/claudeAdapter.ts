@@ -2596,6 +2596,8 @@ export function parseClaudeJsonlLines(
     totalCount = Math.max(messages.length + 1, Math.round(messages.length * ratio));
   }
 
+  const stats = computeClaudeSessionStats(lines);
+  if (stats && truncated) stats.partial = true;
   return {
     sessionId,
     messages: sliced,
@@ -2603,7 +2605,7 @@ export function parseClaudeJsonlLines(
     hasMore: truncated || messages.length > limit,
     sourceMtimeMs,
     liveActivity,
-    stats: computeClaudeSessionStats(lines),
+    stats,
   };
 }
 

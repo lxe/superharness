@@ -245,7 +245,7 @@ export function computeCodexSessionStats(lines: string[]): SessionStats | undefi
       const inp = Math.max(0, Number(total.input_tokens || 0));
       const cached = Math.max(0, Number(total.cached_input_tokens || 0));
       const out = Math.max(0, Number(total.output_tokens || 0));
-      if (inp + cached + out >= totalInput + totalCached + totalOutput) {
+      if (inp + out >= totalInput + totalOutput) {
         totalInput = inp;
         totalCached = cached;
         totalOutput = out;
@@ -254,9 +254,9 @@ export function computeCodexSessionStats(lines: string[]): SessionStats | undefi
     const last = info.last_token_usage as Record<string, unknown> | undefined;
     if (last) {
       const lin = Math.max(0, Number(last.input_tokens || 0));
-      const lcached = Math.max(0, Number(last.cached_input_tokens || 0));
-      if (lin + lcached > 0) {
-        contextUsedTokens = lin + lcached;
+      // Codex includes cache hits in input_tokens, both here and in total_token_usage.
+      if (lin > 0) {
+        contextUsedTokens = lin;
         turnCount++;
       }
     }
@@ -276,7 +276,7 @@ export function computeCodexSessionStats(lines: string[]): SessionStats | undefi
     cacheReadTokens: totalCached,
     cacheWriteTokens: 0,
     totalTokens: uncachedIn + totalCached + totalOutput,
-    contextUsedTokens: contextUsedTokens || totalInput,
+    contextUsedTokens,
     contextWindowTokens: contextWindowTokens ?? inferContextWindowTokens(lastModel, 'codex'),
     estimatedCostUsd: Number(estimatedCostUsd.toFixed(4)),
     turnCount: Math.max(1, turnCount),

@@ -28,6 +28,15 @@ export interface ProgressBarProps {
   className?: string;
 }
 
+export function progressTone(value: number | null, tone: ProgressTone, estimated = false): ProgressTone {
+  if (value === null || estimated || tone === 'neutral' || tone === 'warning' || tone === 'danger') {
+    return tone;
+  }
+  if (value >= 95) return 'danger';
+  if (value >= 80) return 'warning';
+  return tone;
+}
+
 export function resolveProgressFillClass(
   value: number | null,
   tone: ProgressTone = 'auto',
@@ -35,11 +44,7 @@ export function resolveProgressFillClass(
   muted = false
 ): string {
   if (value === null) return 'bg-zinc-600/40';
-  if (!estimated && (tone === 'auto' || tone === 'antigravity' || tone === 'codex' || tone === 'claude' || tone === 'muse' || tone === 'pi' || tone === 'opencode' || tone === 'grok' || tone === 'acp')) {
-    if (value >= 95) return 'bg-status-danger';
-    if (value >= 80) return 'bg-status-warning';
-  }
-  switch (tone) {
+  switch (progressTone(value, tone, estimated)) {
     case 'claude':
       return muted ? 'bg-brand-claude/60' : 'bg-brand-claude';
     case 'codex':

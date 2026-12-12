@@ -18,7 +18,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { OrganizeAction, SessionFolder, UnifiedSession } from '../../shared/types';
+import type { OrganizeAction, SessionFolder, SessionStats, UnifiedSession } from '../../shared/types';
 import {
   Badge,
   Button,
@@ -30,11 +30,13 @@ import {
   PopoverSurface,
 } from '../ui';
 import { formatRelativeTime } from '../utils/format';
-import { HarnessLogo } from './HarnessLogo';
+import { SessionUsage } from './SessionUsage';
 import { useWindowCloseInset } from './WindowCloseButton';
 
 export interface SessionHeaderProps {
   session: UnifiedSession;
+  stats?: SessionStats;
+  contextCapacity?: number;
   isMaster: boolean;
   subagents: UnifiedSession[];
   folders: SessionFolder[];
@@ -71,6 +73,8 @@ export interface SessionHeaderProps {
 export const SessionHeader: React.FC<SessionHeaderProps> = React.memo(
   ({
     session,
+    stats,
+    contextCapacity,
     isMaster,
     subagents,
     folders,
@@ -162,7 +166,13 @@ export const SessionHeader: React.FC<SessionHeaderProps> = React.memo(
             </div>
           ) : (
             <div className="flex items-center gap-2 min-w-0">
-              <HarnessLogo harness={session.harness} size={15} />
+              <SessionUsage
+                key={session.id}
+                harness={session.harness}
+                group={session.harnessGroup}
+                stats={stats}
+                capacity={contextCapacity}
+              />
               <h1 className="text-label font-medium text-ink-primary truncate">{session.title}</h1>
               {session.status === 'waiting_input' && (
                 <Badge

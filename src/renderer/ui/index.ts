@@ -49,3 +49,5 @@ export type {
   SettingsGroupProps,
   SettingsRowProps,
 } from './Switch';
+export { IconGauge } from './IconGauge';
+export type { IconGaugeProps } from './IconGauge';
