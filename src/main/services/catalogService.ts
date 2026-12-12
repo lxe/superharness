@@ -103,6 +103,7 @@ export function parsePiModels(
       id,
       label: typeof m.name === 'string' && m.name ? `${m.name}` : String(m.id),
       description: [id, ctx].filter(Boolean).join(' · '),
+      ...(typeof m.contextWindow === 'number' && m.contextWindow > 0 ? { contextWindowTokens: m.contextWindow } : {}),
       group: m.provider,
       isDefault: id === defaultRef,
       reasoningLevels: levels,

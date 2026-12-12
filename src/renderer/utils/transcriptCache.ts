@@ -113,6 +113,7 @@ export function isTranscriptEquivalent(
   if (a.sessionId !== b.sessionId) return false;
   if (a.sourceMtimeMs !== b.sourceMtimeMs) return false;
   if (a.totalCount !== b.totalCount) return false;
+  if (a.sessionId.startsWith('pi:') && JSON.stringify(a.stats) !== JSON.stringify(b.stats)) return false;
   if (a.hasMore !== b.hasMore) return false;
   if (a.messages.length !== b.messages.length) return false;
   if (Boolean(a.liveActivity?.isWorking) !== Boolean(b.liveActivity?.isWorking)) return false;

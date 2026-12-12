@@ -598,6 +598,8 @@ export function computePiSessionStats(branch: Array<Record<string, unknown>>): S
     turnCount: 0,
   };
   for (const e of branch) {
+    // The pre-compaction context is stale until Pi records another model call.
+    if (e.type === 'compaction') stats.contextUsedTokens = 0;
     const usage =
       e.type === 'message' ? asRecord(asRecord(e.message).usage) : e.type === 'compaction' || e.type === 'usage' ? asRecord(e.usage) : {};
     if (!Object.keys(usage).length) continue;
@@ -606,7 +608,7 @@ export function computePiSessionStats(branch: Array<Record<string, unknown>>): S
     stats.outputTokens += n('output');
     stats.cacheReadTokens += n('cacheRead');
     stats.cacheWriteTokens += n('cacheWrite');
-    stats.totalTokens += n('totalTokens');
+    stats.totalTokens += n('totalTokens') || n('input') + n('output') + n('cacheRead') + n('cacheWrite');
     const cost = asRecord(usage.cost);
     if (typeof cost.total === 'number') stats.estimatedCostUsd += cost.total;
     if (e.type === 'message' && asRecord(e.message).role === 'assistant') {
@@ -817,7 +819,7 @@ export function parsePiJsonlLines(
     hasMore: Boolean(meta?.truncated) || totalCount > limit,
     sourceMtimeMs,
     liveActivity,
-    stats: computePiSessionStats(branch),
+    stats: { ...computePiSessionStats(branch), partial: Boolean(meta?.truncated) },
     tail,
   };
 }
@@ -957,6 +959,11 @@ async function confirmTmuxDelivery(filePath: string | undefined, target: string,
   return false;
 }
 
+export function parsePiCompact(text: string): string | undefined {
+  const match = /^\/compact(?:\s+([\s\S]*))?$/.exec(text.trim());
+  return match ? (match[1] ?? '').trim() : undefined;
+}
+
 export function createPiDriver(): HarnessDriver {
   const pool = new PiRpcPool();
   let cachedVersion: string | null | undefined;
@@ -1004,6 +1011,14 @@ export function createPiDriver(): HarnessDriver {
         if (session.reasoningEffort?.trim()) await pool.setThinking(w, session.reasoningEffort.trim());
       }
       const steering = pool.isStreaming(session.id);
+      const compact = parsePiCompact(prompt);
+      if (compact !== undefined) {
+        if (queue || steering || attachments?.length) {
+          return { ok: false, error: 'Send /compact on its own after the current Pi turn finishes.' };
+        }
+        await pool.compact(w, compact, runHooks(session, runId, ctx));
+        return { ok: true, runId, settled: true, dispatchedVia: 'Pi RPC compact' };
+      }
       const disposition = await pool.prompt(w, prompt, attachments, runHooks(session, runId, ctx), { queue });
       ctx.triggerRefresh(400);
       return {

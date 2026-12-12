@@ -1,3 +1,4 @@
+import { PiUsage } from './PiUsage';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { HARNESS_TITLES } from '../utils/harnessMeta';
 import { ArrowDown, ChevronDown, ChevronRight, FileText, GitFork, SquareTerminal, Terminal } from 'lucide-react';
@@ -194,6 +195,7 @@ export const SessionPane: React.FC<Props> = ({
   onNavigateBack,
   onNavigateForward,
 }) => {
+  const [stats, setStats] = useState<SessionTranscriptResult['stats']>();
   const [messages, setMessages] = useState<UnifiedMessage[]>([]);
   const [totalCount, setTotalCount] = useState(0);
   const [liveActivity, setLiveActivity] = useState<LiveActivityState | undefined>(undefined);
@@ -380,6 +382,7 @@ export const SessionPane: React.FC<Props> = ({
       lastResultRef.current = null;
       setMessages([]);
       setTotalCount(0);
+      setStats(undefined);
       setLiveActivity(undefined);
       setLimit(DEFAULT_TRANSCRIPT_LIMIT);
       setLoading(false);
@@ -390,6 +393,7 @@ export const SessionPane: React.FC<Props> = ({
       lastResultRef.current = null;
       setMessages(masterMessages);
       setTotalCount(masterMessages.length);
+      setStats(undefined);
       setLiveActivity(undefined);
       setLimit(DEFAULT_TRANSCRIPT_LIMIT);
       setLoading(false);
@@ -401,6 +405,7 @@ export const SessionPane: React.FC<Props> = ({
       lastResultRef.current = cached.result;
       setMessages(mergeWithOptimistic(sessionId, cached.result.messages, cached.result.liveActivity));
       setTotalCount(cached.result.totalCount);
+      setStats(cached.result.stats);
       setLiveActivity(cached.result.liveActivity);
       setLimit(Math.max(DEFAULT_TRANSCRIPT_LIMIT, cached.fetchedLimit));
       setLoading(false);
@@ -408,6 +413,7 @@ export const SessionPane: React.FC<Props> = ({
       lastResultRef.current = null;
       setMessages(mergeWithOptimistic(sessionId, []));
       setTotalCount(0);
+      setStats(undefined);
       setLiveActivity(undefined);
       setLimit(DEFAULT_TRANSCRIPT_LIMIT);
     }
@@ -447,6 +453,7 @@ export const SessionPane: React.FC<Props> = ({
           const merged = mergeWithOptimistic(reqId, res.messages, res.liveActivity);
           setMessages((prev) => reconcileById(prev, merged));
           setTotalCount(res.totalCount);
+          setStats(res.stats);
           setLiveActivity(res.liveActivity);
         }
       } finally {
@@ -500,6 +507,7 @@ export const SessionPane: React.FC<Props> = ({
         const merged = mergeWithOptimistic(sessionId, res.messages, res.liveActivity);
         setMessages((prev) => reconcileById(prev, merged));
         setTotalCount(res.totalCount);
+        setStats(res.stats);
         setLiveActivity((prev) => reuseIfEqual(prev, res.liveActivity));
       }
     });
@@ -727,7 +735,8 @@ export const SessionPane: React.FC<Props> = ({
       stickyBottomRef.current = true;
 
       let optimisticId: string | null = null;
-      if (!isMaster) {
+      const compact = session.harnessGroup === 'pi' && /^\/compact(?:\s|$)/.test(prompt.trim());
+      if (!isMaster && !compact) {
         const fileRefs = msgAttachments
           .filter((a) => !isImageAttachment(a))
           .map((a) => `[Attached file: ${a.path}]`)
@@ -809,6 +818,7 @@ export const SessionPane: React.FC<Props> = ({
           // A message that went through says nothing: how it was delivered (tmux typing,
           // app-server…) is internal and only belongs in the host log.
           setDispatchNote(null);
+          if (compact) void loadTranscript(true);
           if (session.dispatchMode === 'tmux-send') {
             setTimeout(() => void loadTranscript(true), 1200);
           }
@@ -1128,6 +1138,13 @@ export const SessionPane: React.FC<Props> = ({
         onNavigateBack={onNavigateBack}
         onNavigateForward={onNavigateForward}
       />
+
+      {session.harnessGroup === 'pi' && stats && stats.turnCount > 0 && (
+        <PiUsage
+          stats={stats}
+          capacity={catalog?.models.pi?.find((m) => m.id === session.model)?.contextWindowTokens}
+        />
+      )}
 
       {/* Main Scroll Canvas */}
       <div

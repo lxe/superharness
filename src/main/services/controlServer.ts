@@ -1945,7 +1945,7 @@ export class ControlServer {
               (mode === 'queue' &&
                 typeof result.dispatchedVia === 'string' &&
                 /\b(queued|queue|held|follow_up)\b/i.test(result.dispatchedVia));
-            if (!wasQueued) {
+            if (!wasQueued && !result.settled) {
               this.hooks.onMessageSent?.(sessionId);
             }
           }
@@ -1966,7 +1966,7 @@ export class ControlServer {
           const result = this.hooks.manageQueuedMessage
             ? await this.hooks.manageQueuedMessage(sessionId, id, action)
             : await this.dispatcher.manageQueuedMessage(sessionId, id, action);
-          if (result.ok && action === 'send' && !result.queued) {
+          if (result.ok && action === 'send' && !result.queued && !result.settled) {
             void this.hooks.watchSession?.('mobile-active', sessionId, 20).catch(() => {});
             this.hooks.onMessageSent?.(sessionId);
           }

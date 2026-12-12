@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   assignPiHolders,
   buildPiUndeliverableError,
@@ -11,6 +11,8 @@ import {
   MAX_PI_LINKED_IMAGES_PER_TURN,
   isPiProcessRow,
   parsePiJsonlLines,
+  parsePiCompact,
+  computePiSessionStats,
   piActiveBranch,
   piRetryFocus,
   piSessionIdFromFilename,
@@ -19,7 +21,7 @@ import {
 } from '../src/main/adapters/piAdapter';
 import { createDefaultDrivers } from '../src/main/adapters/index';
 import { describePiModelError, summarizePiError } from '../src/main/adapters/piErrors';
-import { buildPiRpcArgs, splitPiModelRef } from '../src/main/services/piRpcClient';
+import { buildPiRpcArgs, splitPiModelRef, PiRpcPool } from '../src/main/services/piRpcClient';
 import { parsePiModels } from '../src/main/services/catalogService';
 import { readLastUserText } from '../src/main/utils/lastUserText';
 
@@ -416,5 +418,37 @@ describe('Pi model errors', () => {
     ]);
     expect(r.tail.midTurn).toBe(false);
     expect(r.tail.modelError).toBeUndefined();
+  });
+});
+
+describe('Pi usage and compaction', () => {
+  it('keeps usage totals but clears the pre-compaction context estimate', () => {
+    const stats = computePiSessionStats([
+      { type: 'message', message: { role: 'assistant', usage: { input: 10, cacheRead: 40, output: 15 } } },
+      { type: 'compaction', usage: { input: 5, output: 1 } },
+    ]);
+    expect(stats).toMatchObject({ inputTokens: 15, outputTokens: 16, totalTokens: 71, contextUsedTokens: 0 });
+    expect(parsePiModels([{ provider: 'p', id: 'm', contextWindow: 64000 }])[0].contextWindowTokens).toBe(64000);
+  });
+
+  it('routes only the exact command to compact and settles on success or failure', async () => {
+    expect(parsePiCompact('/compact')).toBe('');
+    expect(parsePiCompact('/compact   keep decisions')).toBe('keep decisions');
+    expect(parsePiCompact('/compactify')).toBeUndefined();
+    expect(parsePiCompact('explain /compact')).toBeUndefined();
+    const pool = new PiRpcPool(null);
+    const worker = { streaming: false } as Parameters<typeof pool.compact>[0];
+    const request = vi.spyOn(pool, 'request').mockResolvedValueOnce({}).mockRejectedValueOnce(Error('failed'));
+    const hooks = { shSessionId: 'pi:test', runId: '1', onEvent: vi.fn(), onPersisted: vi.fn(), onSettled: vi.fn() };
+    try {
+      await pool.compact(worker, 'keep decisions', hooks);
+      expect(request).toHaveBeenCalledWith(worker, { type: 'compact', customInstructions: 'keep decisions' }, 300_000);
+      await expect(pool.compact(worker, '', hooks)).rejects.toThrow('failed');
+      expect(worker.streaming).toBe(false);
+      expect(hooks.onPersisted).toHaveBeenCalledTimes(1);
+      expect(hooks.onSettled).toHaveBeenCalledTimes(2);
+    } finally {
+      if (worker.idleTimer) clearTimeout(worker.idleTimer);
+    }
   });
 });

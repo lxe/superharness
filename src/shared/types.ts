@@ -348,6 +348,8 @@ export interface UnifiedMessage {
 }
 
 export interface SessionStats {
+  /** The host read a tail of the transcript rather than the entire file. */
+  partial?: boolean;
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
@@ -888,6 +890,8 @@ export interface StartSessionRequest {
 }
 
 export interface SendMessageResult {
+  /** A synchronous command already finished and needs no working indicator. */
+  settled?: boolean;
   ok: boolean;
   error?: string;
   dispatchedVia?: string;
@@ -955,6 +959,7 @@ export interface OrganizeAction {
 }
 
 export interface HarnessModelOption {
+  contextWindowTokens?: number;
   id: string;
   label: string;
   description?: string;

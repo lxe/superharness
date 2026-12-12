@@ -1176,7 +1176,7 @@ const controlServer = new ControlServer(
         return masterEngineRef.handlePrompt(prompt, attachments);
       }
       const res = await dispatcher.sendToSession(sessionId, prompt, attachments, opts);
-      if (res.ok && !res.queued) {
+      if (res.ok && !res.queued && !res.settled) {
         markSessionDispatched(sessionId);
       }
       return res;
@@ -1206,7 +1206,7 @@ const controlServer = new ControlServer(
       registry.noteActivity(sessionId);
       registry.invalidateTranscriptCache(sessionId);
       liveSyncRef?.notifyExternalActivity(sessionId);
-      if (res.ok && action === 'send' && !res.queued) {
+      if (res.ok && action === 'send' && !res.queued && !res.settled) {
         markSessionDispatched(sessionId);
       }
       return res;
@@ -1699,7 +1699,7 @@ function registerIpcHandlers(): void {
         return masterEngine.handlePrompt(prompt, attachments);
       }
       const res = await dispatcher.sendToSession(sessionId, prompt, attachments, opts);
-      if (res.ok && !res.queued) {
+      if (res.ok && !res.queued && !res.settled) {
         markSessionDispatched(sessionId);
       }
       return res;
@@ -1719,7 +1719,7 @@ function registerIpcHandlers(): void {
     registry.noteActivity(sessionId);
     registry.invalidateTranscriptCache(sessionId);
     liveSyncRef?.notifyExternalActivity(sessionId);
-    if (res.ok && action === 'send' && !res.queued) markSessionDispatched(sessionId);
+    if (res.ok && action === 'send' && !res.queued && !res.settled) markSessionDispatched(sessionId);
     return res;
   });
 

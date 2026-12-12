@@ -48,6 +48,7 @@ interface PiWorker {
   pending: Map<string, PendingResponse>;
   seq: number;
   streaming: boolean;
+  compacting?: boolean;
   sessionFile?: string;
   /** Session file size/mtime after our own last write, to spot outside edits. */
   fileStamp?: string;
@@ -371,6 +372,7 @@ export class PiRpcPool {
         break;
       }
       case 'agent_settled': {
+        if (w.compacting) break;
         if (w.lastError) emit({ kind: 'error', error: describePiModelError(w.lastError) });
         w.lastError = undefined;
         w.retry = undefined;
@@ -398,7 +400,7 @@ export class PiRpcPool {
     }
   }
 
-  request(w: PiWorker, cmd: Record<string, unknown>): Promise<Record<string, unknown>> {
+  request(w: PiWorker, cmd: Record<string, unknown>, timeoutMs = RESPONSE_TIMEOUT_MS): Promise<Record<string, unknown>> {
     const id = `sh-${++w.seq}`;
     return new Promise((resolve, reject) => {
       if (w.closed) {
@@ -407,8 +409,8 @@ export class PiRpcPool {
       }
       const timer = setTimeout(() => {
         w.pending.delete(id);
-        reject(new Error(`Pi did not answer ${String(cmd.type)} within ${RESPONSE_TIMEOUT_MS / 1000}s`));
-      }, RESPONSE_TIMEOUT_MS);
+        reject(new Error(`Pi did not answer ${String(cmd.type)} within ${timeoutMs / 1000}s`));
+      }, timeoutMs);
       w.pending.set(id, { resolve, reject, timer });
       this.write(w, { ...cmd, id });
     });
@@ -432,6 +434,7 @@ export class PiRpcPool {
     hooks: PiRpcTurnHooks,
     opts?: { queue?: boolean }
   ): Promise<string> {
+    if (w.compacting) throw new Error('Wait for Pi to finish compacting the conversation.');
     const images = buildPiImages(attachments);
     const base: Record<string, unknown> = { message };
     if (images.length > 0) base.images = images;
@@ -458,6 +461,30 @@ export class PiRpcPool {
       hooks.onEvent({ sessionId: hooks.shSessionId, runId: hooks.runId, kind: 'done' });
       this.scheduleIdleClose(w);
       throw err;
+    }
+  }
+
+  /** Manual compaction is an RPC command, not a prompt or a queued model turn. */
+  async compact(w: PiWorker, instructions: string, hooks: PiRpcTurnHooks): Promise<void> {
+    if (w.streaming || w.compacting) throw new Error('Wait for Pi to finish its current turn.');
+    w.compacting = true;
+    w.streaming = true;
+    const event = { sessionId: hooks.shSessionId, runId: hooks.runId };
+    hooks.onEvent({ ...event, kind: 'start' });
+    try {
+      await this.request(w, {
+        type: 'compact',
+        ...(instructions ? { customInstructions: instructions } : {}),
+      }, 300_000);
+      w.fileStamp = fileStamp(w.sessionFile);
+      if (w.fileStamp) this.rememberWrite(w.key, w.fileStamp);
+      hooks.onPersisted();
+    } finally {
+      w.compacting = false;
+      w.streaming = false;
+      hooks.onEvent({ ...event, kind: 'done' });
+      hooks.onSettled();
+      this.scheduleIdleClose(w);
     }
   }
 
