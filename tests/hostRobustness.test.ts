@@ -254,7 +254,7 @@ describe('held messages', () => {
 });
 
 describe('registry discovery', () => {
-  it('runs one pass at a time; callers during a pass share one follow-up pass', async () => {
+  it('joins a running sweep and shares a single forced follow-up', async () => {
     let calls = 0;
     const releases: Array<() => void> = [];
     const driver = mockDriver({
@@ -273,8 +273,9 @@ describe('registry discovery', () => {
     };
     const first = registry.discover();
     await until(() => releases.length === 1);
-    const second = registry.discover();
-    const third = registry.discover();
+    expect(registry.discover()).toBe(first);
+    const second = registry.discover({ force: true });
+    const third = registry.discover({ force: true });
     expect(second).toBe(third);
     expect(calls).toBe(1);
     releases.shift()!();
@@ -319,4 +320,33 @@ describe('live sync pane watches', () => {
     await pending;
     expect(live.getWatchedSessionIds().size).toBe(0);
   });
+});
+
+it('measures idle discovery over three simulated polling intervals', async () => {
+  const driver = mockDriver();
+  const registry = new HarnessRegistry(fakeStore, [driver]);
+  const now = vi.spyOn(Date, 'now');
+  try {
+    for (let i = 0; i < 3; i++) {
+      now.mockReturnValue(1_800_000_000_000 + i * 5000);
+      await Promise.all([registry.discover(), registry.discover(), registry.discover()]);
+      await registry.discover();
+    }
+    expect(driver.detect).toHaveBeenCalledTimes(3);
+    expect(registry.getDiscoveryStats()).toMatchObject({ sweeps: 3, joined: 6, reused: 3 });
+  } finally { now.mockRestore(); }
+});
+
+it('discovers a missing session inside the reuse window and retries failed sweeps', async () => {
+  const driver = mockDriver();
+  const detect = vi.mocked(driver.detect);
+  detect.mockRejectedValueOnce(new Error('temporary'));
+  detect.mockResolvedValueOnce({ detection: createDisabledDetection('codex', 'Mock'), sessions: [] });
+  const registry = new HarnessRegistry(fakeStore, [driver]);
+  await expect(registry.discover()).rejects.toThrow('temporary');
+  await registry.discover();
+  expect(registry.getSession('codex:a')).toBeUndefined();
+  await registry.getTranscript('codex:a');
+  expect(registry.getSession('codex:a')).toBeDefined();
+  expect(detect).toHaveBeenCalledTimes(3);
 });

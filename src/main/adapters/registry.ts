@@ -123,27 +123,45 @@ export class HarnessRegistry {
   private discoverInFlight: Promise<DiscoverResult> | null = null;
   private discoverQueued: Promise<DiscoverResult> | null = null;
 
-  /**
-   * One discovery pass at a time. A caller arriving while a pass runs joins a single follow-up
-   * pass that starts when the current one ends, so it still sees state from after its call,
-   * and an older sweep can never overwrite a newer session map.
-   */
-  discover(): Promise<DiscoverResult> {
-    if (!this.discoverInFlight) {
-      this.discoverInFlight = this.discoverOnce().finally(() => {
-        this.discoverInFlight = null;
-      });
-      return this.discoverInFlight;
-    }
-    if (!this.discoverQueued) {
-      this.discoverQueued = this.discoverInFlight
-        .catch(() => undefined)
-        .then(() => {
+  private reuseUntil = 0;
+  private readonly discoveryStats = { sweeps: 0, joined: 0, reused: 0, lastDurationMs: 0, totalDurationMs: 0 };
+
+  getDiscoveryStats() {
+    return { ...this.discoveryStats };
+  }
+
+  /** Ordinary readers share one sweep. Mutations and explicit refreshes need a
+   * sweep started after their request, so they share a serialized follow-up. */
+  discover({ force = false }: { force?: boolean } = {}): Promise<DiscoverResult> {
+    if (this.discoverInFlight) {
+      if (!force) {
+        this.discoveryStats.joined++;
+        return this.discoverInFlight;
+      }
+      if (!this.discoverQueued) {
+        this.discoverQueued = this.discoverInFlight.catch(() => undefined).then(() => {
           this.discoverQueued = null;
-          return this.discover();
+          return this.discover({ force: true });
         });
+      }
+      return this.discoverQueued;
     }
-    return this.discoverQueued;
+    if (!force && Date.now() < this.reuseUntil) {
+      this.discoveryStats.reused++;
+      return Promise.resolve(this.getCached());
+    }
+    this.reuseUntil = 0;
+    this.discoveryStats.sweeps++;
+    const start = performance.now();
+    this.discoverInFlight = this.discoverOnce().then((result) => {
+      this.reuseUntil = Date.now() + 250;
+      return result;
+    }).finally(() => {
+      this.discoveryStats.lastDurationMs = Math.round(performance.now() - start);
+      this.discoveryStats.totalDurationMs += this.discoveryStats.lastDurationMs;
+      this.discoverInFlight = null;
+    });
+    return this.discoverInFlight;
   }
 
   /**
@@ -383,7 +401,7 @@ export class HarnessRegistry {
 
     let session = this.sessionMap.get(sessionId);
     if (!session) {
-      await this.discover();
+      await this.discover({ force: true });
       session = this.sessionMap.get(sessionId);
     }
     if (!session || session.harnessGroup === 'master') {

@@ -196,7 +196,7 @@ export class HarnessDispatcher {
   ): Promise<SendMessageResult> {
     let session = this.registry.getSession(sessionId);
     if (!session) {
-      await this.registry.discover();
+      await this.registry.discover({ force: true });
       session = this.registry.getSession(sessionId);
     }
     if (!session) {
@@ -339,7 +339,7 @@ export class HarnessDispatcher {
   ): Promise<SendMessageResult> {
     let session = this.registry.getSession(sessionId);
     if (!session) {
-      await this.registry.discover();
+      await this.registry.discover({ force: true });
       session = this.registry.getSession(sessionId);
     }
     if (!session) {
@@ -547,7 +547,7 @@ export class HarnessDispatcher {
     if (!trimmedId) return { ok: false, error: 'sessionId required' };
     let session = this.registry.getSession(trimmedId);
     if (!session) {
-      await this.registry.discover();
+      await this.registry.discover({ force: true });
       session = this.registry.getSession(trimmedId);
     }
     if (!session) {
@@ -600,7 +600,7 @@ export class HarnessDispatcher {
     const trimmedId = sessionId.trim();
     let session = this.registry.getSession(trimmedId);
     if (!session) {
-      await this.registry.discover();
+      await this.registry.discover({ force: true });
       session = this.registry.getSession(trimmedId);
     }
     if (!session) return { ok: false, error: 'Session not found' };
@@ -629,7 +629,7 @@ export class HarnessDispatcher {
   ): Promise<{ ok: boolean; tmuxSession?: string; error?: string }> {
     let session = this.registry.getSession(sessionId);
     if (!session) {
-      await this.registry.discover();
+      await this.registry.discover({ force: true });
       session = this.registry.getSession(sessionId);
     }
     if (!session) return { ok: false, error: 'Session not found' };

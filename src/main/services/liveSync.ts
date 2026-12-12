@@ -180,7 +180,7 @@ export class LiveSyncService {
 
     let session = this.registry.getSession(sessionId);
     if (!session) {
-      await this.registry.discover();
+      await this.registry.discover({ force: true });
       if (this.paneWatchTokens.get(paneId) !== token) return;
       session = this.registry.getSession(sessionId);
     }

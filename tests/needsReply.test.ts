@@ -508,7 +508,7 @@ describe('extractSyntheticPlainTextQuestion', () => {
     transcriptMessages = [
       msg('assistant', 'Want me to push those 3 fixes now?', { id: 'a-old', timestamp: sessionUpdatedAt }),
     ];
-    await registry.discover();
+    await registry.discover({ force: true });
     const trOld = await registry.getTranscript(sample.id, 20);
     expect(trOld.messages[0].blocks.map((b) => b.type)).toEqual(['text']);
   });

@@ -1269,13 +1269,13 @@ export class ControlServer {
 
         if (req.method === 'GET' && url.pathname === '/api/metrics') {
           sendJson(
-            this.syncMetrics.snapshot({
+            { ...this.syncMetrics.snapshot({
               seq: this.eventSeq,
               activeSseClients: this.sseClients.size,
               activeGzipSseClients: this.sseGzipByRes.size,
               activeDeltaSseClients: this.sseDeltaClients.size,
               catalog: this.hooks.getCatalogStats?.(),
-            })
+            }), discovery: this.registry.getDiscoveryStats?.() }
           );
           return;
         }

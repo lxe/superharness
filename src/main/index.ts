@@ -942,10 +942,19 @@ let refreshInFlight: Promise<{
   sessions: Awaited<ReturnType<HarnessRegistry['discover']>>['sessions'];
 }> | null = null;
 
-async function refreshAndBroadcast() {
-  if (refreshInFlight) return refreshInFlight;
+let pendingRefresh: ReturnType<HarnessRegistry["discover"]> | null = null;
+
+function refreshAndBroadcast(force = false): NonNullable<typeof refreshInFlight> {
+  if (refreshInFlight) {
+    if (!force) return refreshInFlight;
+    pendingRefresh ??= refreshInFlight.catch(() => undefined).then(() => {
+      pendingRefresh = null;
+      return refreshAndBroadcast(true);
+    });
+    return pendingRefresh;
+  }
   refreshInFlight = registry
-    .discover()
+    .discover({ force })
     .then((result) => {
       // Drop sessions stuck as working because nothing watched them when they went idle.
       const now = Date.now();
@@ -1146,7 +1155,7 @@ const controlServer = new ControlServer(
   registry,
   dispatcher,
   async () => {
-    await refreshAndBroadcast();
+    await refreshAndBroadcast(true);
   },
   {
     getUsage: async (force) => usageService.getUsage(force),
@@ -1361,7 +1370,7 @@ const masterEngine = new MasterEngine(
   controlServer,
   emitStream,
   async () => {
-    await refreshAndBroadcast();
+    await refreshAndBroadcast(true);
   }
 );
 masterEngineRef = masterEngine;
@@ -1591,12 +1600,12 @@ function registerIpcHandlers(): void {
   });
 
   handle('sh:refresh', async () => {
-    return refreshAndBroadcast();
+    return refreshAndBroadcast(true);
   });
 
   handle('sh:harness-updates-check', async () => {
     await harnessUpdates.checkAll(true);
-    return (await refreshAndBroadcast()).harnesses;
+    return (await refreshAndBroadcast(true)).harnesses;
   });
 
   handle('sh:harness-update-start', async (_ev, harness: HarnessGroup) =>
@@ -1727,7 +1736,7 @@ function registerIpcHandlers(): void {
   handle('sh:start-session', async (_ev, req: StartSessionRequest) => {
     const res = await dispatcher.startNewSession(req);
     if (res.ok) {
-      await refreshAndBroadcast();
+      await refreshAndBroadcast(true);
     }
     return res;
   });
@@ -1740,7 +1749,7 @@ function registerIpcHandlers(): void {
       action: 'start_remote' | 'stop_remote' | 'open_desktop' | 'apply_setup' | 'open_login_terminal'
     ) => {
       const res = await dispatcher.controlHarness(harness, action);
-      void refreshAndBroadcast();
+      void refreshAndBroadcast(true);
       return res;
     }
   );
@@ -1760,7 +1769,7 @@ function registerIpcHandlers(): void {
         }
       }
     }
-    void refreshAndBroadcast();
+    void refreshAndBroadcast(true);
     return redactStateForClients(next);
   });
 
@@ -1768,21 +1777,21 @@ function registerIpcHandlers(): void {
     'sh:archive-session',
     async (_ev, sessionId: string, opts?: { killTmux?: boolean }) => {
       const res = await dispatcher.archiveSession(sessionId, opts);
-      void refreshAndBroadcast();
+      void refreshAndBroadcast(true);
       return res;
     }
   );
 
   handle('sh:fork-session', async (_ev, sessionId: string) => {
     const res = await dispatcher.forkSession(sessionId);
-    void refreshAndBroadcast();
+    void refreshAndBroadcast(true);
     return res;
   });
 
     handle('sh:promote-tmux', async (_ev, sessionId: string) => {
     const res = await dispatcher.promoteToTmux(sessionId);
     if (res.ok) {
-      setTimeout(() => void refreshAndBroadcast(), 1500);
+      setTimeout(() => void refreshAndBroadcast(true), 1500);
     }
     return res;
   });
@@ -1810,7 +1819,7 @@ function registerIpcHandlers(): void {
     if (patch.dictation && patch.dictation.mode === 'external' && localDictation.isRunning()) {
       void localDictation.stop();
     }
-    void refreshAndBroadcast();
+    void refreshAndBroadcast(true);
     return redactStateForClients(next);
   });
 
