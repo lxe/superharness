@@ -1,6 +1,6 @@
 import type { Meta, StoryObj } from '@storybook/react';
 import React from 'react';
-import { Archive, Columns2, Pin, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { Archive, Columns2, CornerLeftUp, Pin, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { Button, IconButton } from './Button';
 
 const meta: Meta<typeof Button> = {
@@ -53,6 +53,7 @@ export const VariantsAndSizes: Story = {
       <div className="space-y-2">
         <div className="text-micro text-ink-muted uppercase tracking-wider">Icon Buttons</div>
         <div className="flex items-center gap-2">
+          <IconButton label="Go to parent chat" size="xs"><CornerLeftUp className="w-4 h-4" /></IconButton>
           <IconButton label="Pin" size="xs"><Pin className="w-3 h-3" /></IconButton>
           <IconButton label="Pinned" size="sm" tone="warning"><Pin className="w-3.5 h-3.5" /></IconButton>
           <IconButton label="Split" size="sm" active><Columns2 className="w-3.5 h-3.5" /></IconButton>

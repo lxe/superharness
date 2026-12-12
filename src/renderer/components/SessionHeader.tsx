@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Columns2,
+  CornerLeftUp,
   Folder,
   GitBranch,
   HelpCircle,
@@ -95,6 +96,7 @@ export const SessionHeader: React.FC<SessionHeaderProps> = React.memo(
     onNavigateForward,
   }) => {
     const windowCloseInset = useWindowCloseInset();
+    const parentId = session.isSubagent ? session.parentSessionId : undefined;
     const [menuOpen, setMenuOpen] = useState(false);
     const [subagentsOpen, setSubagentsOpen] = useState(false);
     const [editingTitle, setEditingTitle] = useState(false);
@@ -138,14 +140,10 @@ export const SessionHeader: React.FC<SessionHeaderProps> = React.memo(
               </IconButton>
             </div>
           )}
-          {session.isSubagent && session.parentSessionId && (
-            <Button
-              size="xs"
-              variant="ghost"
-              onClick={() => onSelectSession(session.parentSessionId!)}
-            >
-              ← Parent
-            </Button>
+          {parentId && (
+            <IconButton size="xs" label="Go to parent chat" onClick={() => onSelectSession(parentId)}>
+              <CornerLeftUp className="w-4 h-4" aria-hidden="true" />
+            </IconButton>
           )}
           {editingTitle ? (
             <div className="flex items-center gap-1">
