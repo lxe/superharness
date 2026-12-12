@@ -1,7 +1,7 @@
 import type { Meta, StoryObj } from '@storybook/react';
 import React from 'react';
 import { PopoverSurface } from '../ui';
-import { SessionUsage, SessionUsageDetails } from './SessionUsage';
+import { SessionUsage, SessionUsageDetails, sessionUsageWidth } from './SessionUsage';
 
 export default { title: 'Domain/SessionUsage', component: SessionUsage } satisfies Meta<typeof SessionUsage>;
 
@@ -12,7 +12,7 @@ export const SessionTitles: StoryObj = {
       {([
         ['pi', 'Testing, one, two, three.', 2800, 1000000],
         ['codex', 'Review changes', 92160, 200000],
-        ['claude', 'Loaded messages only', 171000, 200000],
+        ['claude', 'High context usage', 171000, 200000],
         ['pi', 'Waiting after compaction', 0, 128000],
         ['pi', 'Unknown model capacity', 3000, undefined],
       ] as const).map(([group, title, used, capacity]) => (
@@ -40,12 +40,12 @@ export const TokenDetails: StoryObj = {
   render: () => (
     <div className="flex flex-wrap justify-center gap-6 p-4">
       {[
-        { inputTokens: 2766, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 31, contextUsedTokens: 2797 },
-        { inputTokens: 871212, cacheReadTokens: 23821754, cacheWriteTokens: 127520, outputTokens: 90516, contextUsedTokens: 1030000 },
+        { inputTokens: 2766, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 31, contextUsedTokens: 2797, capacity: 1048576 },
+        { inputTokens: 871212, cacheReadTokens: 23821754, cacheWriteTokens: 127520, outputTokens: 90516, contextUsedTokens: 458923, capacity: 524288 },
       ].map((sample) => (
-        <PopoverSurface key={sample.inputTokens} width="auto" className="w-[336px] max-w-full p-4">
+        <PopoverSurface key={sample.inputTokens} width="auto" style={{ width: sessionUsageWidth }} className="max-w-full p-4">
           <SessionUsageDetails
-            capacity={1048576}
+            capacity={sample.capacity}
             stats={{
               ...sample,
               totalTokens: sample.inputTokens + sample.cacheReadTokens + sample.cacheWriteTokens + sample.outputTokens,

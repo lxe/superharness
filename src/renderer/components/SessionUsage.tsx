@@ -4,7 +4,7 @@ import { IconGauge, PopoverSurface } from '../ui';
 import { HARNESS_TITLES } from '../utils/harnessMeta';
 import { HarnessLogo } from './HarnessLogo';
 
-const cardWidth = 336;
+export const sessionUsageWidth = 264;
 const gutter = 8;
 const count = new Intl.NumberFormat();
 const short = new Intl.NumberFormat(undefined, { notation: 'compact', maximumSignificantDigits: 3 });
@@ -17,27 +17,34 @@ interface Props {
   capacity?: number;
 }
 
+// Model catalogs use both decimal (512,000) and binary (524,288) limits for 512K.
+export function formatContextLimit(limit: number): string {
+  if (limit < 1000) return count.format(limit);
+  const base = limit % 1000 !== 0 && limit % 1024 === 0 ? 1024 : 1000;
+  const thousands = limit / base;
+  if (limit >= 999_500) {
+    const millions = limit % 1_048_576 === 0 ? limit / 1_048_576 : limit / 1_000_000;
+    return Math.round(millions * 10) / 10 + 'M';
+  }
+  return Math.round(thousands) + 'K';
+}
+
 export function sessionUsage(stats: SessionStats, capacity?: number) {
   const used = stats.contextUsedTokens;
   const limit = stats.contextWindowTokens ?? capacity;
   const ratio = used > 0 && limit && limit > 0 ? used / limit : null;
   const fill = ratio === null ? null : ratio < 0.001 ? '<0.1%' : percent.format(ratio);
   const context = used > 0 ? count.format(used) : '—';
-  const capacityLabel = fill && limit ? count.format(limit) : null;
-  const sent = stats.inputTokens + stats.cacheReadTokens + stats.cacheWriteTokens;
-  return { sent, fill, context, capacityLabel, value: ratio === null ? null : ratio * 100 };
+  const capacityLabel = fill && limit ? formatContextLimit(limit) : null;
+  return { fill, context, capacityLabel, value: ratio === null ? null : ratio * 100 };
 }
 
-function Metric({ label, value, inline }: { label: string; value: number; inline?: boolean }) {
+function TokenMetric({ label, value, className }: { label: string; value: number; className?: string }) {
   const exact = count.format(value);
   return (
-    <div className={inline ? 'flex items-baseline gap-1.5' : 'flex flex-col-reverse gap-0.5'}>
-      <dt className="text-ink-muted">{label}</dt>
-      <dd
-        className={inline ? 'font-medium text-ink-primary' : 'text-label font-medium text-ink-secondary'}
-        title={value >= 10_000 ? exact : undefined}
-        aria-label={exact}
-      >
+    <div className={'flex flex-col-reverse gap-0.5 ' + (className ?? '')}>
+      <dt className="text-micro text-ink-muted whitespace-nowrap">{label}</dt>
+      <dd className="text-label font-medium text-ink-secondary" title={value >= 10_000 ? exact : undefined} aria-label={exact}>
         {value >= 10_000 ? short.format(value) : exact}
       </dd>
     </div>
@@ -45,14 +52,14 @@ function Metric({ label, value, inline }: { label: string; value: number; inline
 }
 
 export function SessionUsageDetails({ stats, capacity }: { stats: SessionStats; capacity?: number }) {
-  const { sent, fill, context, capacityLabel } = sessionUsage(stats, capacity);
-  // Keep both readings on one baseline when the numerator and limit reach seven digits.
-  const long = context.length + (capacityLabel?.length ?? 0) + (fill?.length ?? 0) > 20;
+  const { fill, context, capacityLabel } = sessionUsage(stats, capacity);
+  const limit = stats.contextWindowTokens ?? capacity;
+  const long = context.length + (capacityLabel?.length ?? 0) + (fill?.length ?? 0) > 15;
   return (
-    <div className="space-y-3 tabular-nums [container-type:inline-size]">
+    <div className="tabular-nums [container-type:inline-size]">
       <dl
-        className="flex items-baseline justify-between gap-2 leading-tight text-ink-primary font-semibold tracking-tight"
-        style={{ fontSize: long ? 'min(1.375rem, 5.9cqw)' : 'min(1.375rem, 7cqw)' }}
+        className="flex items-baseline justify-between gap-3 leading-tight text-ink-primary font-semibold tracking-tight"
+        style={{ fontSize: long ? 'min(1.375rem, 7.5cqw)' : 'min(1.375rem, 9cqw)' }}
       >
         <div className="flex flex-col-reverse gap-0.5">
           <dt className="text-micro font-normal tracking-normal text-ink-muted">Context</dt>
@@ -62,24 +69,20 @@ export function SessionUsageDetails({ stats, capacity }: { stats: SessionStats; 
           <dt className="text-micro font-normal tracking-normal text-ink-muted">Tokens</dt>
           <dd>
             {context}
-            {capacityLabel && (
-              <span className="font-medium text-ink-secondary">
+            {capacityLabel && limit && (
+              <span className="font-medium text-ink-secondary" title={count.format(limit)}>
                 <span className="text-ink-muted"> / </span>{capacityLabel}
               </span>
             )}
           </dd>
         </div>
       </dl>
-      <dl className="flex items-baseline justify-between gap-2 text-caption">
-        <Metric inline label="Sent" value={sent} />
-        <Metric inline label="Received" value={stats.outputTokens} />
+      <dl className="grid grid-cols-3 mt-3 border-t border-line-subtle pt-3">
+        <TokenMetric label="Input" value={stats.inputTokens} />
+        <TokenMetric label="Cache read" value={stats.cacheReadTokens} className="justify-self-center text-left" />
+        <TokenMetric label="Cache write" value={stats.cacheWriteTokens} className="text-right" />
       </dl>
-      <dl className="grid grid-cols-3 border-t border-line-subtle pt-3 text-micro [&>:nth-child(2)]:text-center [&>:last-child]:text-right">
-        <Metric label="Input" value={stats.inputTokens} />
-        <Metric label="Cache read" value={stats.cacheReadTokens} />
-        <Metric label="Cache write" value={stats.cacheWriteTokens} />
-      </dl>
-      {stats.partial && <div className="text-micro text-ink-muted">Loaded messages only</div>}
+      {stats.partial && <div className="mt-2 text-micro text-ink-muted">Loaded messages only</div>}
     </div>
   );
 }
@@ -98,7 +101,7 @@ export function SessionUsage({ harness, group, stats, capacity }: Props) {
   const show = () => {
     const box = trigger.current!.getBoundingClientRect();
     setPosition({
-      left: Math.max(gutter, Math.min(box.left - gutter, window.innerWidth - cardWidth - gutter)),
+      left: Math.max(gutter, Math.min(box.left - gutter, window.innerWidth - sessionUsageWidth - gutter)),
       top: box.bottom,
     });
   };
@@ -129,7 +132,7 @@ export function SessionUsage({ harness, group, stats, capacity }: Props) {
       {open && (
         <div
           className="fixed z-50 pt-2 max-w-[calc(100vw-1rem)]"
-          style={{ ...position, width: cardWidth }}
+          style={{ ...position, width: sessionUsageWidth }}
         >
           <PopoverSurface
             id={id}
