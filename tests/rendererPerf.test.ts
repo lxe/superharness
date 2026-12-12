@@ -1,3 +1,5 @@
+// @vitest-environment jsdom
+// The renderer sanitizes Markdown with DOMPurify, which needs a DOM.
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -100,6 +102,109 @@ describe('RendererTranscriptCache', () => {
   });
 });
 
+describe('renderMarkdownHtml sanitizes script-bearing transcript content', () => {
+  const ACTIVE = [
+    '<img src=x onerror=alert(1)>',
+    '<script>alert(1)', // unclosed: the old paired-tag regex let this through
+    '<svg onload=alert(1)><circle r=5></circle></svg>',
+    '<svg><foreignObject><img src=x onerror=alert(1)></foreignObject><use href="data:image/svg+xml,x#a"/></svg>',
+    '[click](javascript:alert(1))',
+    '[click](JaVaScRiPt:alert(1))',
+    '<a href="  javascript:alert(1)">x</a>',
+    '<a href="vbscript:msgbox(1)">x</a>',
+    '[page](data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==)',
+    '<iframe src="https://example.com"></iframe><object data="x"></object><embed src="x">',
+    '<form action="https://evil.example"><input type="text" name="q"><button formaction="https://evil.example">go</button></form>',
+    '<meta http-equiv="refresh" content="0;url=https://evil.example"><base href="https://evil.example/"><link rel="stylesheet" href="https://evil.example/x.css">',
+    '<style>body{background:url(https://evil.example/track)}</style><div style="background:url(https://evil.example/track)">styled</div>',
+    '<details open ontoggle=alert(1)><summary>s</summary></details>',
+    '<math><mtext><table><mglyph><style><img src=x onerror=alert(1)></style></mglyph></table></mtext></math>',
+  ];
+
+  function activeContent(html: string): string[] {
+    const doc = new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html');
+    const found: string[] = [];
+    for (const el of Array.from(doc.body.querySelectorAll('*'))) {
+      const tag = el.tagName.toLowerCase();
+      if (['script', 'iframe', 'object', 'embed', 'form', 'style', 'meta', 'base', 'link', 'foreignobject', 'use', 'math'].includes(tag)) {
+        found.push(`<${tag}>`);
+      }
+      if (tag === 'input' && el.getAttribute('type') !== 'checkbox') found.push('<input non-checkbox>');
+      for (const attr of Array.from(el.attributes)) {
+        const name = attr.name.toLowerCase();
+        const value = attr.value.trim().toLowerCase();
+        if (name.startsWith('on') || name === 'style' || name === 'formaction') found.push(`${tag}[${name}]`);
+        if (/^(?:javascript|vbscript):|^data:(?!image\/)/.test(value)) found.push(`${tag}[${name}=${value.slice(0, 20)}]`);
+      }
+    }
+    return found;
+  }
+
+  it.each(ACTIVE)('drops active content: %s', (payload) => {
+    clearMarkdownCache();
+    expect(activeContent(renderMarkdownHtml(`Before\n\n${payload}\n\nAfter`))).toEqual([]);
+  });
+
+  it('keeps the Markdown Superharness supports', () => {
+    clearMarkdownCache();
+    const html = renderMarkdownHtml(
+      [
+        '# Title',
+        '- [x] done',
+        '- [ ] todo',
+        '',
+        '| a | b |',
+        '|:--|--:|',
+        '| 1 | 2 |',
+        '',
+        '[site](https://example.com) and [thread](codex://thread/abc-123) and <kbd>Ctrl</kbd>',
+        '',
+        '![shot](/tmp/shot.png) ![inline](data:image/png;base64,iVBORw0KGgo=)',
+        '',
+        '```diff',
+        '- old',
+        '+ new',
+        '```',
+      ].join('\n')
+    );
+    const doc = new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html');
+    expect(doc.querySelector('h1')?.textContent).toBe('Title');
+    const boxes = Array.from(doc.querySelectorAll('input[type=checkbox]'));
+    expect(boxes.map((b) => [b.hasAttribute('checked'), b.hasAttribute('disabled')])).toEqual([
+      [true, true],
+      [false, true],
+    ]);
+    expect(doc.querySelectorAll('table td')).toHaveLength(2);
+    expect(doc.querySelector('th')?.getAttribute('align')).toBe('left');
+    expect(Array.from(doc.querySelectorAll('a')).map((a) => a.getAttribute('href'))).toEqual([
+      'https://example.com',
+      'codex://thread/abc-123',
+    ]);
+    expect(doc.querySelector('kbd')?.textContent).toBe('Ctrl');
+    const imgs = Array.from(doc.querySelectorAll('img'));
+    expect(imgs[0].getAttribute('src')).toBe('sh-media://local?path=%2Ftmp%2Fshot.png');
+    expect(imgs[0].getAttribute('data-sh-preview-path')).toBe('/tmp/shot.png');
+    expect(imgs[1].getAttribute('src')).toBe('data:image/png;base64,iVBORw0KGgo=');
+    expect(doc.querySelector('code.language-diff')?.textContent).toBe('- old\n+ new');
+    expect(doc.querySelector('button[data-sh-copy-code] svg path')).not.toBeNull();
+  });
+
+  it('serves cache hits without parsing or sanitizing again', () => {
+    clearMarkdownCache();
+    const md = 'Cached **text** <img src=x onerror=alert(1)>';
+    const parse = vi.spyOn(DOMParser.prototype, 'parseFromString');
+    try {
+      const first = renderMarkdownHtml(md);
+      const sanitizeCalls = parse.mock.calls.length;
+      expect(sanitizeCalls).toBeGreaterThan(0);
+      expect(renderMarkdownHtml(md)).toBe(first);
+      expect(parse.mock.calls.length).toBe(sanitizeCalls);
+    } finally {
+      parse.mockRestore();
+    }
+  });
+});
+
 describe('renderMarkdownHtml LRU cache', () => {
   it('caches parsed markdown, strips script tags, and bounds cache size', () => {
     clearMarkdownCache();
@@ -131,7 +236,8 @@ describe('renderMarkdownHtml LRU cache', () => {
     expect(tagged).toContain('<div class="sh-code-header">');
     expect(tagged).toContain('<span class="sh-code-lang">ts</span>');
     expect(tagged).toContain('data-sh-copy-code="true"');
-    expect(tagged).toContain('<code class="language-ts">const x = a &lt; b &amp;&amp; &quot;hi&quot;;</code>');
+    // Quotes in text need no escaping; the sanitizer's serializer writes them plainly.
+    expect(tagged).toContain('<code class="language-ts">const x = a &lt; b &amp;&amp; "hi";</code>');
 
     const untagged = renderMarkdownHtml('```\nplain <tag> text\n```');
     expect(untagged).toContain('<div class="sh-code-block" data-has-lang="false">');
@@ -141,8 +247,9 @@ describe('renderMarkdownHtml LRU cache', () => {
     expect(untagged).toContain('<code>plain &lt;tag&gt; text</code>');
 
     const xssLang = renderMarkdownHtml('```"onclick=alert(1)\nhi\n```');
-    expect(xssLang).not.toContain('"onclick=');
-    expect(xssLang).toContain('&quot;onclick=alert(1)');
+    const langDoc = new DOMParser().parseFromString(xssLang, 'text/html');
+    expect(langDoc.querySelector('[onclick]')).toBeNull();
+    expect(langDoc.querySelector('.sh-code-lang')?.textContent).toBe('"onclick=alert(1)');
   });
 
   it('renders local markdown images and carousel blocks into previewable sh-media figures', () => {

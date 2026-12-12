@@ -10,7 +10,7 @@ afterEach(() => server?.close());
 
 async function start(handlers: Record<string, WebHandler>, media: (r: Request) => Response = () => new Response('m', { status: 200 })) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-web-'));
-  fs.writeFileSync(path.join(dir, 'index.html'), '<html><head><meta name="viewport" content="width=device-width, initial-scale=1.0" /></head><body>app</body></html>');
+  fs.writeFileSync(path.join(dir, 'index.html'), '<html><head><meta http-equiv="Content-Security-Policy" content="default-src https:"><meta name="viewport" content="width=device-width, initial-scale=1.0" /></head><body>app</body></html>');
   fs.writeFileSync(path.join(os.tmpdir(), 'sh-web-secret.txt'), 'outside');
   server = new WebServer({
     host: '127.0.0.1',
@@ -39,7 +39,9 @@ describe('WebServer', () => {
     expect(login.headers.get('set-cookie')).toMatch(/sh_web=tok-123; HttpOnly/);
     const page = await (await fetch(`${base}/`, { headers: cookie })).text();
     expect(page).toContain('web-bridge.js');
-    expect(page).toContain('__SH_WEB__');
+    expect(page).toMatch(/Content-Security-Policy.*web-bridge\.js/s);
+    // No inline scripts: the renderer's CSP (script-src 'self') would block them.
+    expect(page).not.toMatch(/<script>/);
     expect(page).toContain('<meta name="viewport" content="width=1024" />');
   });
 
@@ -102,6 +104,7 @@ describe('WebServer', () => {
   it('bridge exposes every channel and stands in for each native-only one', async () => {
     const base = await start({});
     const js = await (await fetch(`${base}/web-bridge.js`, { headers: cookie })).text();
+    expect(js).toContain('window.__SH_WEB__ = true');
     const all = { ...INVOKE_CHANNELS, ...SEND_CHANNELS };
     for (const { channel } of Object.values(all)) expect(js).toContain(`"${channel}"`);
     for (const [method, { web }] of Object.entries(all)) {
