@@ -4036,13 +4036,14 @@ private actor InlineBootstrapDeltaMockClient: SuperHarnessClientProtocol {
 }
 
 extension AppStoreTests {
-    func testTransportPolicyKeepsLocalAndTailscaleAccessScoped() throws {
+    /// The phone talks plain HTTP to the desktop at LAN and Tailscale IPs. NSAllowsLocalNetworking
+    /// or NSExceptionDomains next to NSAllowsArbitraryLoads makes iOS ignore it and block those
+    /// loads (attachment uploads failed with an App Transport Security error).
+    func testTransportPolicyAllowsPlainHTTPToTheDesktop() throws {
         let policy = try XCTUnwrap(Bundle.main.object(forInfoDictionaryKey: "NSAppTransportSecurity") as? [String: Any])
-        XCTAssertNotEqual(policy["NSAllowsArbitraryLoads"] as? Bool, true)
-        XCTAssertEqual(policy["NSAllowsLocalNetworking"] as? Bool, true)
-        let domains = try XCTUnwrap(policy["NSExceptionDomains"] as? [String: [String: Any]])
-        for range in ["100.64.0.0/10", "fd7a:115c:a1e0::/48", "ts.net"] {
-            XCTAssertEqual(domains[range]?["NSExceptionAllowsInsecureHTTPLoads"] as? Bool, true)
-        }
+        XCTAssertEqual(policy["NSAllowsArbitraryLoads"] as? Bool, true)
+        XCTAssertNil(policy["NSAllowsLocalNetworking"])
+        XCTAssertNil(policy["NSAllowsArbitraryLoadsInWebContent"])
+        XCTAssertNil(policy["NSAllowsArbitraryLoadsForMedia"])
     }
 }

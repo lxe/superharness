@@ -11,8 +11,8 @@ settings:
     SWIFT_VERSION: "6.0"
     IPHONEOS_DEPLOYMENT_TARGET: "18.0"
     TARGETED_DEVICE_FAMILY: "1,2"
-    MARKETING_VERSION: "1.0.9"
-    CURRENT_PROJECT_VERSION: "11"
+    MARKETING_VERSION: "1.0.10"
+    CURRENT_PROJECT_VERSION: "12"
 
 packages:
   TailcatKit:
@@ -48,19 +48,13 @@ targets:
         UIUserInterfaceStyle: Dark
         UILaunchScreen:
           UIColorName: LaunchBackground
-        # Plain HTTP only to the desktop: IP addresses, .local and bare names (LAN, Tailscale IPs,
-        # the Tailcat loopback proxy), and Tailscale MagicDNS names under ts.net. Everything else,
-        # such as the push relay, must use HTTPS.
+        # Plain HTTP to the desktop at whatever address the phone reaches it by (LAN IP, Tailscale
+        # IP or name, the Tailcat loopback proxy). Keep NSAllowsArbitraryLoads alone: iOS ignores it
+        # when NSAllowsLocalNetworking is also set, and the scoped exceptions it was replaced with
+        # (#20) blocked attachment uploads ("App Transport Security policy requires the use of a
+        # secure connection"), because ATS ignores IP ranges in NSExceptionDomains.
         NSAppTransportSecurity:
-          NSAllowsLocalNetworking: true
-          NSExceptionDomains:
-            "100.64.0.0/10":
-              NSExceptionAllowsInsecureHTTPLoads: true
-            "fd7a:115c:a1e0::/48":
-              NSExceptionAllowsInsecureHTTPLoads: true
-            ts.net:
-              NSIncludesSubdomains: true
-              NSExceptionAllowsInsecureHTTPLoads: true
+          NSAllowsArbitraryLoads: true
         NSLocalNetworkUsageDescription: "Superharness finds and connects to your desktop over your local network or Tailscale."
         NSBonjourServices:
           - _superharness._tcp
