@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type os from 'node:os';
-import { buildPairingUrl, lanAddresses } from '../src/main/services/mobileAccess';
+import { buildPairingUrl, isTailnetOrLoopbackPeer, lanAddresses } from '../src/main/services/mobileAccess';
 
 const v4 = (address: string, internal = false) =>
   ({ address, family: 'IPv4', internal, netmask: '', mac: '11:22:33:44:55:66', cidr: null }) as os.NetworkInterfaceInfo;
@@ -38,5 +38,16 @@ describe('lanAddresses', () => {
       eth9: [v4('8.8.8.8')],
     } as NodeJS.Dict<os.NetworkInterfaceInfo[]>;
     expect(lanAddresses(ifaces)).toEqual(['192.168.0.134', '10.0.0.7']);
+  });
+});
+
+describe('isTailnetOrLoopbackPeer', () => {
+  it('serves Tailscale and this computer only, never the LAN', () => {
+    for (const ip of ['100.70.6.76', '::ffff:100.70.6.76', 'fd7a:115c:a1e0::1', '127.0.0.1', '::1', '::ffff:127.0.0.1']) {
+      expect(isTailnetOrLoopbackPeer(ip)).toBe(true);
+    }
+    for (const ip of ['192.168.0.135', '::ffff:192.168.0.135', '10.0.0.7', '172.17.0.2', '2600:1700::1', '8.8.8.8', '', undefined]) {
+      expect(isTailnetOrLoopbackPeer(ip)).toBe(false);
+    }
   });
 });

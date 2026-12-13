@@ -247,7 +247,7 @@ import type {
   SuperHarnessSettings,
   UsageSnapshot,
 } from '../../shared/types';
-import { classifyRequestTransport } from './mobileAccess';
+import { classifyRequestTransport, isTailnetOrLoopbackPeer } from './mobileAccess';
 import {
   SyncMetricsCollector,
   normalizeMetricRoute,
@@ -2370,6 +2370,12 @@ export class ControlServer {
       // Keep phone connections open between requests. Node's 5s default closes the connection
       // between a mic tap and the audio upload, so every dictation paid for a new handshake.
       // Allow up to 5 minutes per request so live-streamed voice dictations upload smoothly while speaking.
+      // Plain HTTP is only served over Tailscale (encrypted by WireGuard) and to this computer
+      // (the Tailcat tunnel's local end). Connections from the LAN or anywhere else are dropped
+      // before a byte is read, so tokens, messages and files never cross the LAN unencrypted.
+      srv.on('connection', (socket) => {
+        if (!isTailnetOrLoopbackPeer(socket.remoteAddress)) socket.destroy();
+      });
       srv.keepAliveTimeout = 75_000;
       srv.headersTimeout = 80_000;
       srv.requestTimeout = 5 * 60_000;

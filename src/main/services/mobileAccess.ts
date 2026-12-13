@@ -7,8 +7,10 @@ import type { MobileAddress, MobileTransport } from '../../shared/types';
 const execFileAsync = promisify(execFile);
 
 /**
- * Where a phone can reach this desktop, for the pairing QR code, Settings → Mobile and Bonjour.
- * Best first: Tailscale MagicDNS name, Tailscale IP, then LAN IPs.
+ * Where a phone can reach this desktop, for the pairing QR code, Settings → Mobile and Bonjour:
+ * the Tailscale MagicDNS name, then the Tailscale IP. Home-network (LAN) addresses are not
+ * offered: the phone API is plain HTTP, so it only serves Tailscale (WireGuard-encrypted) and
+ * this computer itself (the Tailcat tunnel's local end). See isTailnetOrLoopbackPeer.
  */
 
 /** Interfaces that never carry phone traffic (containers, VMs, VPN tunnels other than Tailscale). */
@@ -49,6 +51,17 @@ export function classifyRequestTransport(
   if (ip && isLoopbackAddress(ip)) return hint ?? 'tailcat';
   if (ip && isPrivateIPv4(ip)) return 'lan';
   return hint ?? 'tailcat';
+}
+
+/**
+ * True for a connection from a Tailscale address or from this computer (Tailcat's local proxy).
+ * The phone API drops every other connection, so nothing is served unencrypted on the LAN.
+ */
+export function isTailnetOrLoopbackPeer(remoteAddress: string | undefined): boolean {
+  const raw = (remoteAddress || '').trim();
+  const ip = raw.startsWith('::ffff:') ? raw.slice(7) : raw;
+  if (!ip) return false;
+  return isLoopbackAddress(ip) || isTailscaleIPv4(ip) || isTailscaleIPv6(ip);
 }
 
 function isPrivateIPv4(ip: string): boolean {
@@ -120,7 +133,6 @@ export async function mobileAddresses(): Promise<MobileAddress[]> {
   const out: MobileAddress[] = [];
   if (ts.dnsName) out.push({ address: ts.dnsName, kind: 'tailscale-dns' });
   if (ts.ipv4) out.push({ address: ts.ipv4, kind: 'tailscale-ip' });
-  for (const ip of lanAddresses()) out.push({ address: ip, kind: 'lan' });
   return out;
 }
 
