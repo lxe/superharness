@@ -13,17 +13,26 @@ export const SHOW_WINDOW_CLOSE =
   /\bElectron\//.test(navigator.userAgent) &&
   !/Mac/i.test(navigator.userAgent);
 
+/** True when the user opted into the native OS title bar and borders. */
+export const SystemTitleBarContext = createContext(false);
+
+export function useSystemTitleBar(): boolean {
+  return useContext(SystemTitleBarContext);
+}
+
 /** True for the pane whose header touches the window's right edge, under the close button. */
 export const WindowEdgeContext = createContext(false);
 
 /** Extra right padding for a header that sits under the close button; empty otherwise. */
 export function useWindowCloseInset(): string {
   const atEdge = useContext(WindowEdgeContext);
-  return SHOW_WINDOW_CLOSE && atEdge ? 'pr-14' : '';
+  const useSystemTitleBar = useContext(SystemTitleBarContext);
+  return SHOW_WINDOW_CLOSE && !useSystemTitleBar && atEdge ? 'pr-14' : '';
 }
 
 export function WindowCloseButton(): React.ReactElement | null {
-  if (!SHOW_WINDOW_CLOSE) return null;
+  const useSystemTitleBar = useContext(SystemTitleBarContext);
+  if (!SHOW_WINDOW_CLOSE || useSystemTitleBar) return null;
   return (
     <div className="sh-no-drag fixed top-0 right-0 z-40 h-12 w-12 flex items-center justify-center">
       <IconButton

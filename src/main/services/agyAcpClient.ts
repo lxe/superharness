@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { ImageAttachment, StreamEvent } from '../../shared/types';
 import { whichBinary } from '../utils/system';
-import { AGY_ACP_DAEMON_VERSION } from './agyAcpDaemon';
+import { AGY_ACP_DAEMON_VERSION, ensureSocketDir, syncAgyFileOAuthToken } from './agyAcpDaemon';
 
 type AppDataDirName = 'antigravity' | 'antigravity-cli';
 
@@ -221,6 +221,8 @@ export interface AgyAcpPoolOptions {
   daemonMode?: boolean;
   /** Custom Unix-socket path generator (primarily for tests). */
   socketPath?: (appDataDir: AppDataDirName) => string;
+  /** Override `~/.gemini` root directory for file-based OAuth token syncing (primarily for tests). */
+  geminiDir?: string;
   /** Callback invoked when an inherited daemon session updates or completes after restart. */
   onExternalActivity?: (nativeSessionId: string) => void;
 }
@@ -249,6 +251,7 @@ class AcpConnection {
   private readonly cancelAckMs: number;
   private readonly useDaemon: boolean;
   private readonly socketPath: string;
+  private readonly geminiDir?: string;
   private onExternalActivity?: (nativeSessionId: string) => void;
 
   constructor(
@@ -260,6 +263,7 @@ class AcpConnection {
     this.cancelAckMs = opts?.cancelAckMs ?? ACP_CANCEL_ACK_MS;
     this.useDaemon = opts?.daemonMode ?? !opts?.spawnCommand;
     this.socketPath = opts?.socketPath ? opts.socketPath(appDataDir) : defaultDaemonSocketPath(appDataDir);
+    this.geminiDir = opts?.geminiDir;
     this.onExternalActivity = opts?.onExternalActivity;
   }
 
@@ -409,7 +413,7 @@ class AcpConnection {
 
   private async spawnDetachedDaemon(daemonScript: string, bin: string, args: string[]): Promise<void> {
     const dir = path.dirname(this.socketPath);
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    ensureSocketDir(dir, 0o700);
     const nodeBin = await whichBinary('node');
     const runnerBin = nodeBin || process.execPath;
     const usingElectron = !nodeBin;
@@ -540,6 +544,7 @@ class AcpConnection {
     if (this.initPromise) return this.initPromise;
 
     this.initPromise = (async () => {
+      syncAgyFileOAuthToken(this.appDataDir, { geminiDir: this.geminiDir });
       let bin: string;
       let args: string[];
       if (this.spawnCommand) {
@@ -792,6 +797,9 @@ class AcpConnection {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if ((/exited|not writable|closed|disconnected/i.test(msg) || this.isAuthRequiredError(msg)) && this.activeRunCount() === 0) {
+        if (this.isAuthRequiredError(msg)) {
+          syncAgyFileOAuthToken(this.appDataDir, { geminiDir: this.geminiDir, force: true });
+        }
         this.recycle();
         await this.ensureConnected();
         try {
@@ -834,6 +842,9 @@ class AcpConnection {
         (/exited|not writable|closed|disconnected/i.test(msg) || this.isAuthRequiredError(msg)) &&
         this.activeRunCount() === 0
       ) {
+        if (this.isAuthRequiredError(msg)) {
+          syncAgyFileOAuthToken(this.appDataDir, { geminiDir: this.geminiDir, force: true });
+        }
         this.recycle();
         await this.ensureConnected();
         try {
@@ -959,8 +970,11 @@ class AcpConnection {
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (/exited|not writable|closed|disconnected/i.test(msg) || (this.isAuthRequiredError(msg) && this.activeRunCount() === 0)) {
-          // Idle ACP worker exited or booted before the keyring unlocked (silent sign-in failed) —
-          // recycle once cleanly and retry so it re-reads credentials instead of staying stuck forever.
+          // Idle ACP worker exited or booted before the keyring unlocked / file token synced —
+          // sync any peer file-based OAuth token, recycle once cleanly, and retry.
+          if (this.isAuthRequiredError(msg)) {
+            syncAgyFileOAuthToken(this.appDataDir, { geminiDir: this.geminiDir, force: true });
+          }
           this.recycle();
           await this.ensureConnected();
           try {

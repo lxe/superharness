@@ -6,6 +6,192 @@ import path from 'node:path';
 
 export const AGY_ACP_DAEMON_VERSION = 1;
 
+/**
+ * Ensure the directory holding the daemon Unix socket exists.
+ *
+ * Node's `fs.mkdirSync(dir, { recursive: true })` throws `ENOENT` when `dir`
+ * (or an ancestor) is a dangling symlink — for example when
+ * `~/.config/super-harness/run` is symlinked into `/run/user/$UID/...` and
+ * tmpfs was cleared on reboot. Recreate the symlink target directory so the
+ * symlink keeps working; if the symlink itself is unrecoverable (loop,
+ * unwritable target, or points to a non-directory), replace the broken symlink
+ * with a real directory.
+ */
+export function ensureSocketDir(dir: string, mode = 0o700): void {
+  const tryMkdir = (target: string): void => {
+    fs.mkdirSync(target, { recursive: true, mode });
+  };
+
+  try {
+    tryMkdir(dir);
+    return;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== 'ENOENT' && code !== 'EEXIST' && code !== 'ELOOP') {
+      throw err;
+    }
+  }
+
+  let cur = path.resolve(dir);
+  let brokenLink: string | null = null;
+  for (;;) {
+    try {
+      const lst = fs.lstatSync(cur);
+      if (lst.isSymbolicLink()) {
+        brokenLink = cur;
+      }
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') {
+        throw err;
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+  }
+
+  if (!brokenLink) {
+    tryMkdir(dir);
+    return;
+  }
+
+  let target = brokenLink;
+  let hops = 0;
+  let loopOrBroken = false;
+  while (hops < 16) {
+    let lst: fs.Stats;
+    try {
+      lst = fs.lstatSync(target);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+        break;
+      }
+      loopOrBroken = true;
+      break;
+    }
+    if (!lst.isSymbolicLink()) {
+      if (!lst.isDirectory()) {
+        loopOrBroken = true;
+      }
+      break;
+    }
+    const raw = fs.readlinkSync(target);
+    target = path.resolve(path.dirname(target), raw);
+    hops += 1;
+  }
+  if (hops >= 16) {
+    loopOrBroken = true;
+  }
+
+  if (!loopOrBroken) {
+    try {
+      tryMkdir(target);
+      try {
+        fs.chmodSync(target, mode);
+      } catch {
+        // ignore chmod failures on non-POSIX filesystems
+      }
+      tryMkdir(dir);
+      return;
+    } catch {
+      // Target couldn't be created (e.g. unwritable mount); fall through to replace link.
+    }
+  }
+
+  fs.unlinkSync(brokenLink);
+  tryMkdir(dir);
+}
+
+const AGY_OAUTH_TOKEN_FILE = 'antigravity-oauth-token';
+
+/**
+ * Keep file-based `agy` OAuth credentials usable across `~/.gemini/antigravity` and
+ * `~/.gemini/antigravity-cli` on systems without a shared OS keyring (e.g. Linux / Ferrite OS
+ * without a D-Bus Secret Service session bus).
+ *
+ * When there is no D-Bus keyring, `agy` stores its OAuth token inside `<appDataDir>/antigravity-oauth-token`,
+ * so `agy login` writes only to `~/.gemini/antigravity-cli/antigravity-oauth-token` while
+ * `agy acp --app-data-dir antigravity` looks in `~/.gemini/antigravity/antigravity-oauth-token`
+ * and fails with `Authentication required`. Linking the missing (or stale on `force`) token to
+ * the peer app-data directory mirrors shared-keyring behavior while still letting `agy logout`
+ * revoke access cleanly.
+ */
+export function syncAgyFileOAuthToken(
+  appDataDir: string,
+  opts?: { geminiDir?: string; force?: boolean }
+): boolean {
+  if (appDataDir !== 'antigravity' && appDataDir !== 'antigravity-cli') return false;
+  const peerAppDataDir = appDataDir === 'antigravity' ? 'antigravity-cli' : 'antigravity';
+  const geminiDir = opts?.geminiDir ?? path.join(os.homedir(), '.gemini');
+  const targetDir = path.join(geminiDir, appDataDir);
+  const targetPath = path.join(targetDir, AGY_OAUTH_TOKEN_FILE);
+  const peerPath = path.join(geminiDir, peerAppDataDir, AGY_OAUTH_TOKEN_FILE);
+
+  try {
+    const peerStat = fs.statSync(peerPath);
+    if (!peerStat.isFile() || peerStat.size === 0) return false;
+    fs.accessSync(peerPath, fs.constants.R_OK);
+    const peerReal = fs.realpathSync(peerPath);
+    if (peerReal === path.resolve(targetPath)) return false;
+
+    let shouldReplace = false;
+    try {
+      const targetLstat = fs.lstatSync(targetPath);
+      if (targetLstat.isSymbolicLink()) {
+        try {
+          const targetStat = fs.statSync(targetPath);
+          if (!targetStat.isFile() || targetStat.size === 0) {
+            shouldReplace = true;
+          } else if (opts?.force) {
+            const targetReal = fs.realpathSync(targetPath);
+            if (targetReal !== peerReal && peerStat.mtimeMs > targetStat.mtimeMs) {
+              shouldReplace = true;
+            }
+          }
+        } catch {
+          // Dangling symlink while peer token exists — repair it.
+          shouldReplace = true;
+        }
+      } else if (targetLstat.isFile()) {
+        if (targetLstat.size === 0) {
+          shouldReplace = true;
+        } else if (
+          opts?.force &&
+          peerStat.mtimeMs > targetLstat.mtimeMs &&
+          (peerStat.ino !== targetLstat.ino || peerStat.dev !== targetLstat.dev)
+        ) {
+          shouldReplace = true;
+        }
+      } else {
+        return false;
+      }
+      if (!shouldReplace) return false;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') return false;
+    }
+
+    fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+    if (shouldReplace) {
+      fs.unlinkSync(targetPath);
+    }
+    const relTarget = path.join('..', peerAppDataDir, AGY_OAUTH_TOKEN_FILE);
+    try {
+      fs.symlinkSync(relTarget, targetPath);
+    } catch {
+      fs.copyFileSync(peerPath, targetPath);
+      try {
+        fs.chmodSync(targetPath, 0o600);
+      } catch {
+        // ignore chmod failures on non-POSIX filesystems
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 interface ClientConn {
   id: number;
   socket: net.Socket;
@@ -104,7 +290,7 @@ export class AgyAcpDaemonHost {
 
   async start(): Promise<void> {
     const dir = path.dirname(this.cfg.socketPath);
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    ensureSocketDir(dir, 0o700);
     try {
       fs.chmodSync(dir, 0o700);
     } catch {
@@ -181,6 +367,7 @@ export class AgyAcpDaemonHost {
     if (this.initPromise) return this.initPromise;
 
     this.initPromise = (async () => {
+      syncAgyFileOAuthToken(this.cfg.appDataDir);
       const child = spawn(this.cfg.bin, this.cfg.args, {
         env: { ...process.env },
         stdio: ['pipe', 'pipe', 'pipe'],

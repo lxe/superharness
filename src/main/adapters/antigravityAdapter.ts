@@ -2526,14 +2526,25 @@ export function createAntigravityDriver(): HarnessDriver {
         }
       }
       try {
-        const nativeId = await acpPool.createSession('antigravity-app', cwd, req.model);
+        let originApp: 'antigravity-app' | 'antigravity-cli' = 'antigravity-app';
+        let nativeId: string;
+        try {
+          nativeId = await acpPool.createSession('antigravity-app', cwd, req.model);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!/auth(?:entication)?[\s_-]*required|not logged in/i.test(msg)) {
+            throw err;
+          }
+          originApp = 'antigravity-cli';
+          nativeId = await acpPool.createSession('antigravity-cli', cwd, req.model);
+        }
         const shId = `antigravity:${nativeId}`;
         const promptText = req.prompt?.trim() || '';
         const hasAttachments = Boolean(req.attachments && req.attachments.length > 0);
         if (promptText || hasAttachments) {
           const runId = crypto.randomBytes(6).toString('hex');
           await acpPool.sendPrompt(
-            'antigravity-app',
+            originApp,
             shId,
             nativeId,
             cwd,

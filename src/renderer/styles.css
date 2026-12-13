@@ -41,6 +41,10 @@ body,
   -webkit-app-region: drag;
   app-region: drag;
 }
+.sh-system-titlebar .sh-drag-region {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
 .sh-no-drag,
 [role="dialog"],
 [role="menu"],

@@ -641,6 +641,17 @@ export const SettingsModal: React.FC<Props> = ({
                         />
                       }
                     />
+                    <SettingsRow
+                      label="Use system title bar and borders"
+                      description="Show the OS title bar and window borders instead of borderless chrome"
+                      control={
+                        <Switch
+                          checked={settings.useSystemTitleBar === true}
+                          label="Use system title bar and borders"
+                          onChange={(v) => onUpdateSettings({ useSystemTitleBar: v })}
+                        />
+                      }
+                    />
                   </SettingsGroup>
                 )}
 

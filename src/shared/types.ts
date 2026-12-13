@@ -726,6 +726,12 @@ export interface SuperHarnessSettings {
    * icon, which shows the window again or quits. Default off: closing the window quits.
    */
   closeToTray?: boolean;
+  /**
+   * Show the OS native title bar and window borders instead of Superharness's borderless chrome
+   * (default off). When enabled, the in-window close button (Linux/Windows) and macOS traffic-light
+   * inset are hidden since the OS title bar provides native window controls.
+   */
+  useSystemTitleBar?: boolean;
   /** Desktop thread list: show each thread's summary (or latest message) under its title, as on iPhone. */
   showListSummaries?: boolean;
   showArchived: boolean;

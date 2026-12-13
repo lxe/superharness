@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { AgentTurnActiveError, AgyAcpPool } from '../src/main/services/agyAcpClient';
+import { ensureSocketDir, syncAgyFileOAuthToken } from '../src/main/services/agyAcpDaemon';
 import type { StreamEvent } from '../src/shared/types';
 
 function writeMockAcpServer(mode: 'normal' | 'ignore-cancel'): { scriptPath: string; logPath: string; cleanup: () => void } {
@@ -569,5 +570,156 @@ rl.on('line', (line) => {
     expect(rpcLog.some((m) => m.method === 'session/set_model' && m.params?.sessionId === 'forked-orig-123')).toBe(true);
     // Forked session is already registered as resumed, so sending its first prompt needs no extra session/resume
     expect(rpcLog.some((m) => m.method === 'session/resume')).toBe(false);
+  });
+
+  it('ensureSocketDir recreates missing targets of dangling symlinks (e.g. tmpfs cleared on reboot)', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-sock-dir-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    // 1. Direct dangling symlink (like ~/.config/super-harness/run -> /run/user/1000/super-harness-run)
+    const missingTarget = path.join(dir, 'tmpfs-root', 'super-harness-run');
+    const runLink = path.join(dir, 'run');
+    fs.symlinkSync(missingTarget, runLink);
+    expect(fs.existsSync(runLink)).toBe(false);
+
+    ensureSocketDir(runLink, 0o700);
+    expect(fs.lstatSync(runLink).isSymbolicLink()).toBe(true);
+    expect(fs.statSync(runLink).isDirectory()).toBe(true);
+    expect(fs.statSync(missingTarget).isDirectory()).toBe(true);
+
+    // 2. Nested child under a relative dangling symlink
+    const relLink = path.join(dir, 'rel-run');
+    fs.symlinkSync('./missing-rel/sub', relLink);
+    const nested = path.join(relLink, 'inner');
+    ensureSocketDir(nested, 0o700);
+    expect(fs.lstatSync(relLink).isSymbolicLink()).toBe(true);
+    expect(fs.statSync(nested).isDirectory()).toBe(true);
+
+    // 3. Symlink loop is replaced with a real directory
+    const loopA = path.join(dir, 'loop-a');
+    const loopB = path.join(dir, 'loop-b');
+    fs.symlinkSync(loopB, loopA);
+    fs.symlinkSync(loopA, loopB);
+    ensureSocketDir(loopA, 0o700);
+    expect(fs.lstatSync(loopA).isDirectory()).toBe(true);
+
+    // 4. Symlink pointing to a regular file is replaced without deleting the target file
+    const regularFile = path.join(dir, 'regular.txt');
+    fs.writeFileSync(regularFile, 'keep-me');
+    const fileLink = path.join(dir, 'file-link');
+    fs.symlinkSync(regularFile, fileLink);
+    ensureSocketDir(fileLink, 0o700);
+    expect(fs.lstatSync(fileLink).isDirectory()).toBe(true);
+    expect(fs.readFileSync(regularFile, 'utf8')).toBe('keep-me');
+  });
+
+  it('syncAgyFileOAuthToken shares file-based OAuth tokens across antigravity and antigravity-cli', () => {
+    const geminiDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-gemini-oauth-'));
+    cleanups.push(() => fs.rmSync(geminiDir, { recursive: true, force: true }));
+
+    const cliDir = path.join(geminiDir, 'antigravity-cli');
+    const appDir = path.join(geminiDir, 'antigravity');
+    const cliToken = path.join(cliDir, 'antigravity-oauth-token');
+    const appToken = path.join(appDir, 'antigravity-oauth-token');
+
+    // 1. Neither exists -> no-op
+    expect(syncAgyFileOAuthToken('antigravity', { geminiDir })).toBe(false);
+    expect(fs.existsSync(appToken)).toBe(false);
+
+    // 2. CLI token exists, app token missing -> creates relative symlink
+    fs.mkdirSync(cliDir, { recursive: true });
+    fs.writeFileSync(cliToken, 'fresh-cli-token', { mode: 0o600 });
+    expect(syncAgyFileOAuthToken('antigravity', { geminiDir })).toBe(true);
+    expect(fs.lstatSync(appToken).isSymbolicLink()).toBe(true);
+    expect(fs.readlinkSync(appToken)).toBe(path.join('..', 'antigravity-cli', 'antigravity-oauth-token'));
+    expect(fs.readFileSync(appToken, 'utf8')).toBe('fresh-cli-token');
+
+    // 3. Subsequent sync is idempotent no-op
+    expect(syncAgyFileOAuthToken('antigravity', { geminiDir })).toBe(false);
+
+    // 4. Deleting CLI token (e.g. agy logout) revokes access through symlink too
+    fs.unlinkSync(cliToken);
+    expect(fs.existsSync(appToken)).toBe(false);
+    expect(syncAgyFileOAuthToken('antigravity', { geminiDir })).toBe(false);
+
+    // 5. Dangling symlink pointing elsewhere gets repaired once peer token exists again
+    fs.unlinkSync(appToken);
+    fs.symlinkSync('./missing-elsewhere', appToken);
+    fs.writeFileSync(cliToken, 'relogged-token', { mode: 0o600 });
+    expect(syncAgyFileOAuthToken('antigravity', { geminiDir })).toBe(true);
+    expect(fs.readFileSync(appToken, 'utf8')).toBe('relogged-token');
+
+    // 6. Stale regular file is preserved without force, but refreshed on force=true when peer is newer
+    fs.unlinkSync(appToken);
+    fs.writeFileSync(appToken, 'stale-app-token', { mode: 0o600 });
+    const oldTime = new Date(Date.now() - 60_000);
+    const newTime = new Date(Date.now());
+    fs.utimesSync(appToken, oldTime, oldTime);
+    fs.utimesSync(cliToken, newTime, newTime);
+
+    expect(syncAgyFileOAuthToken('antigravity', { geminiDir })).toBe(false);
+    expect(fs.readFileSync(appToken, 'utf8')).toBe('stale-app-token');
+
+    expect(syncAgyFileOAuthToken('antigravity', { geminiDir, force: true })).toBe(true);
+    expect(fs.readFileSync(appToken, 'utf8')).toBe('relogged-token');
+  });
+
+  it('AgyAcpPool syncs a newer peer file token on auth_required before recycling and retrying session/new', async () => {
+    const geminiDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-acp-auth-'));
+    cleanups.push(() => fs.rmSync(geminiDir, { recursive: true, force: true }));
+
+    const cliDir = path.join(geminiDir, 'antigravity-cli');
+    const appDir = path.join(geminiDir, 'antigravity');
+    fs.mkdirSync(cliDir, { recursive: true });
+    fs.mkdirSync(appDir, { recursive: true });
+
+    const cliToken = path.join(cliDir, 'antigravity-oauth-token');
+    const appToken = path.join(appDir, 'antigravity-oauth-token');
+    fs.writeFileSync(appToken, 'expired-token', { mode: 0o600 });
+    fs.writeFileSync(cliToken, 'valid-token', { mode: 0o600 });
+    const oldTime = new Date(Date.now() - 60_000);
+    const newTime = new Date(Date.now());
+    fs.utimesSync(appToken, oldTime, oldTime);
+    fs.utimesSync(cliToken, newTime, newTime);
+
+    const scriptPath = path.join(geminiDir, 'mock-auth-acp.mjs');
+    fs.writeFileSync(
+      scriptPath,
+      `
+import fs from 'node:fs';
+import readline from 'node:readline';
+
+const tokenPath = ${JSON.stringify(appToken)};
+const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
+const bootToken = fs.existsSync(tokenPath) ? fs.readFileSync(tokenPath, 'utf8').trim() : '';
+
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+    return;
+  }
+  if (msg.method === 'session/new') {
+    if (bootToken !== 'valid-token') {
+      send({ id: msg.id, error: { code: -32000, message: 'Authentication required' } });
+      return;
+    }
+    send({ id: msg.id, result: { sessionId: 'new-authed-sess' } });
+  }
+});
+`
+    );
+
+    const pool = new AgyAcpPool({
+      spawnCommand: () => ({ bin: process.execPath, args: [scriptPath] }),
+      geminiDir,
+    });
+    cleanups.push(() => pool.closeAll());
+
+    const sid = await pool.createSession('antigravity-app', '/tmp');
+    expect(sid).toBe('new-authed-sess');
+    expect(fs.readFileSync(appToken, 'utf8')).toBe('valid-token');
   });
 });

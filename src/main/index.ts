@@ -1,5 +1,6 @@
 import { isJsonObject, readPrivateJson, writePrivateJson } from './store/privateJson';
 import { app, BrowserWindow, clipboard, dialog, ipcMain, net, Notification, powerMonitor, protocol, shell } from 'electron';
+import { buildMainWindowChromeOptions } from './windowOptions';
 import { DesktopPresence, systemIdleSupported } from './services/desktopPresence';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -101,6 +102,8 @@ process.on('unhandledRejection', (reason) => {
 process.env.SUPER_HARNESS_APP_PID = String(process.pid);
 
 let mainWindow: BrowserWindow | null = null;
+let appliedUseSystemTitleBar: boolean | null = null;
+const replacingWindows = new WeakSet<BrowserWindow>();
 let pollTimer: NodeJS.Timeout | null = null;
 let usageTimer: NodeJS.Timeout | null = null;
 let restartInProgress = false;
@@ -1380,6 +1383,16 @@ store.subscribe((state) => {
   controlServer.broadcastEvent('state', state);
   schedulePolling(state.settings.pollIntervalMs);
   syncPushToTalk();
+  const wantSystemTitleBar = state.settings.useSystemTitleBar === true;
+  if (
+    !HEADLESS &&
+    mainWindow &&
+    !mainWindow.isDestroyed() &&
+    appliedUseSystemTitleBar !== null &&
+    wantSystemTitleBar !== appliedUseSystemTitleBar
+  ) {
+    recreateMainWindow();
+  }
   void controlServer.syncMobileListener(state.settings.mobileApi).then(() => {
     void syncBonjour();
     void syncTailcat();
@@ -1398,19 +1411,27 @@ function schedulePolling(intervalMs: number): void {
   }, safeMs);
 }
 
-function createWindow(): void {
-  mainWindow = new BrowserWindow({
-    width: 1480,
-    height: 920,
+function createWindow(opts?: {
+  bounds?: Electron.Rectangle;
+  maximized?: boolean;
+  show?: boolean;
+}): BrowserWindow {
+  const useSystemTitleBar = store.getState().settings.useSystemTitleBar === true;
+  const chromeOptions = buildMainWindowChromeOptions({
+    useSystemTitleBar,
+    platform: process.platform,
+  });
+  const win = new BrowserWindow({
+    width: opts?.bounds?.width ?? 1480,
+    height: opts?.bounds?.height ?? 920,
+    ...(opts?.bounds ? { x: opts.bounds.x, y: opts.bounds.y } : {}),
     minWidth: 980,
     minHeight: 640,
     title: 'Superharness',
     icon: path.join(app.getAppPath(), 'resources', 'icon.png'),
     backgroundColor: '#16171b',
-    titleBarStyle: 'hidden',
-    // macOS: centre the window buttons vertically in the 48px top bar. The sidebar's top bar
-    // leaves room for them (see MAC_WINDOW_BUTTONS_INSET in Sidebar.tsx).
-    ...(process.platform === 'darwin' ? { trafficLightPosition: { x: 16, y: 17 } } : {}),
+    show: opts?.show ?? true,
+    ...chromeOptions,
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -1419,27 +1440,33 @@ function createWindow(): void {
       sandbox: false,
     },
   });
+  mainWindow = win;
+  appliedUseSystemTitleBar = useSystemTitleBar;
+
+  if (opts?.maximized) {
+    win.maximize();
+  }
 
   // Opening the window marks the visible session read right away.
-  mainWindow.on('focus', () => {
+  win.on('focus', () => {
     desktopPresence.noteActivity();
     publishPhoneAlertsStatus();
     void refreshAndBroadcast();
   });
 
-  mainWindow.on('blur', releaseBeforeInputPttIfHeld);
-  mainWindow.on('hide', releaseBeforeInputPttIfHeld);
-  mainWindow.on('minimize', releaseBeforeInputPttIfHeld);
+  win.on('blur', releaseBeforeInputPttIfHeld);
+  win.on('hide', releaseBeforeInputPttIfHeld);
+  win.on('minimize', releaseBeforeInputPttIfHeld);
 
   // Forward OS-level Back/Forward mouse buttons and trackpad swipes to chat navigation history
-  mainWindow.on('app-command', (_event, cmd) => {
+  win.on('app-command', (_event, cmd) => {
     if (cmd === 'browser-backward') {
       broadcastToRenderer('sh:navigate-history', 'back');
     } else if (cmd === 'browser-forward') {
       broadcastToRenderer('sh:navigate-history', 'forward');
     }
   });
-  mainWindow.on('swipe', (_event, direction) => {
+  win.on('swipe', (_event, direction) => {
     if (direction === 'left') {
       broadcastToRenderer('sh:navigate-history', 'back');
     } else if (direction === 'right') {
@@ -1450,7 +1477,7 @@ function createWindow(): void {
   // Suppress non-modifier push-to-talk keys (such as Linux CapsLock -> Compose) in Chromium
   // only while dictation is enabled, downloaded, warmed, and ready. Never preventDefault on
   // modifier keys (Alt/Ctrl/Shift/Meta) so OS/Chromium modifier state can never stick.
-  mainWindow.webContents.on('before-input-event', (event, input) => {
+  win.webContents.on('before-input-event', (event, input) => {
     if (input.type === 'keyDown') {
       if (input.key === 'BrowserBack') {
         event.preventDefault();
@@ -1473,7 +1500,7 @@ function createWindow(): void {
     if (outcome.preventDefault) event.preventDefault();
     if (outcome.emit) broadcastToRenderer('sh:ptt-event', outcome.emit);
   });
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+  win.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith('http://') || url.startsWith('https://')) {
       void shell.openExternal(url);
     }
@@ -1481,16 +1508,16 @@ function createWindow(): void {
   });
 
   // Auto-recover if the Chromium renderer process ever crashes (e.g. GPU reset or memory spike)
-  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+  win.webContents.on('render-process-gone', (_event, details) => {
     if (details.reason === 'clean-exit') return;
     console.error(`[super-harness] renderer process gone (${details.reason}); reloading window`);
     setTimeout(() => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
+      if (!win.isDestroyed()) {
         const devUrl = process.env.VITE_DEV_SERVER_URL;
         if (devUrl) {
-          void mainWindow.loadURL(devUrl);
+          void win.loadURL(devUrl);
         } else {
-          void mainWindow.loadFile(
+          void win.loadFile(
             path.resolve(__dirname, '../../../dist/renderer/index.html')
           );
         }
@@ -1498,14 +1525,14 @@ function createWindow(): void {
     }, 300);
   });
 
-  mainWindow.webContents.on('console-message', (_event, level, message, line, sourceId) => {
+  win.webContents.on('console-message', (_event, level, message, line, sourceId) => {
     if (level >= 3) {
       console.error(`[renderer-error] ${message} (${sourceId}:${line})`);
     }
   });
 
   // Never allow clicking file:// or http(s):// links inside markdown to hijack the Electron window!
-  mainWindow.webContents.on('will-navigate', (event, url) => {
+  win.webContents.on('will-navigate', (event, url) => {
     const devUrl = process.env.VITE_DEV_SERVER_URL;
     if (devUrl && url.startsWith(devUrl)) return;
     if (url.includes('/dist/renderer/index.html')) return;
@@ -1517,24 +1544,56 @@ function createWindow(): void {
 
   const devUrl = process.env.VITE_DEV_SERVER_URL;
   if (devUrl) {
-    void mainWindow.loadURL(devUrl);
+    void win.loadURL(devUrl);
   } else {
     const indexHtml = path.resolve(__dirname, '../../../dist/renderer/index.html');
-    void mainWindow.loadFile(indexHtml);
+    void win.loadFile(indexHtml);
   }
 
   // Close to tray: closing hides the window while the tray icon is up; quitting closes it for real.
-  mainWindow.on('close', (event) => {
-    if (appQuitting || restartInProgress) return;
+  win.on('close', (event) => {
+    if (appQuitting || restartInProgress || replacingWindows.has(win)) return;
     if (store.getState().settings.closeToTray === true && appTray.active) {
       event.preventDefault();
-      mainWindow?.hide();
+      win.hide();
     }
   });
 
-  mainWindow.on('closed', () => {
-    mainWindow = null;
+  win.on('closed', () => {
+    if (mainWindow === win) {
+      mainWindow = null;
+    }
   });
+
+  return win;
+}
+
+function recreateMainWindow(): void {
+  const prev = mainWindow;
+  if (!prev || prev.isDestroyed()) {
+    createWindow();
+    return;
+  }
+  const wasMaximized = prev.isMaximized();
+  const bounds = prev.getNormalBounds();
+  replacingWindows.add(prev);
+
+  const next = createWindow({ bounds, maximized: wasMaximized, show: false });
+  let finished = false;
+  const finishSwap = () => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(fallbackTimer);
+    if (!next.isDestroyed()) {
+      next.show();
+      next.focus();
+    }
+    if (!prev.isDestroyed()) {
+      prev.destroy();
+    }
+  };
+  const fallbackTimer = setTimeout(finishSwap, 1500);
+  next.once('ready-to-show', finishSwap);
 }
 
 function registerIpcHandlers(): void {

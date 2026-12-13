@@ -38,7 +38,11 @@ import {
   saveBootstrapCache,
 } from './utils/bootstrapCache';
 import { reconcileById, reuseIfEqual } from './utils/reconcile';
-import { WindowCloseButton, WindowEdgeContext } from './components/WindowCloseButton';
+import {
+  SystemTitleBarContext,
+  WindowCloseButton,
+  WindowEdgeContext,
+} from './components/WindowCloseButton';
 import {
   canStepSessionHistory,
   createSessionHistory,
@@ -1204,9 +1208,16 @@ export const App: React.FC = () => {
   const masterMessages = state?.masterMessages ?? [];
   const initialLoading = !bootstrapped && effectiveSessions.length === 0;
 
+  const useSystemTitleBar = state?.settings.useSystemTitleBar === true;
+
   return (
     <DictationProvider settings={state?.settings.dictation} openSetup={openDictationSetup}>
-    <div className="h-screen w-screen flex overflow-hidden bg-surface-canvas text-ink-primary">
+    <SystemTitleBarContext.Provider value={useSystemTitleBar}>
+    <div
+      className={`h-screen w-screen flex overflow-hidden bg-surface-canvas text-ink-primary ${
+        useSystemTitleBar ? 'sh-system-titlebar' : ''
+      }`}
+    >
       <Sidebar
         width={sidebarWidth}
         harnesses={harnesses}
@@ -1515,6 +1526,7 @@ export const App: React.FC = () => {
         />
       )}
     </div>
+    </SystemTitleBarContext.Provider>
     </DictationProvider>
   );
 };

@@ -83,6 +83,7 @@ import { SuperHarnessMark } from './SuperHarnessMark';
 import { harnessUpdateNotice } from '../utils/harnessUpdates';
 import { HarnessUsageHoverCard } from './HarnessUsageHoverCard';
 import { SidebarContextMenu } from './SidebarContextMenu';
+import { useSystemTitleBar } from './WindowCloseButton';
 import { isHarnessAvailableToStart, isHarnessNeedsLogin } from '../../shared/harnessAvailability';
 
 /** On macOS the window's close, minimise and zoom buttons sit over the top-left corner. */
@@ -1950,6 +1951,8 @@ export const Sidebar: React.FC<Props> = React.memo(({
     );
   };
 
+  const systemTitleBar = useSystemTitleBar();
+
   return (
     <aside
       ref={asideRef}
@@ -1959,7 +1962,7 @@ export const Sidebar: React.FC<Props> = React.memo(({
       {/* Top Bar (draggable window region): Logo (Settings), Master | Phone, Search, Filter, New */}
       <div
         className="sh-drag-region h-12 px-3 flex items-center justify-between"
-        style={IS_MAC ? { paddingLeft: MAC_WINDOW_BUTTONS_INSET } : undefined}
+        style={IS_MAC && !systemTitleBar ? { paddingLeft: MAC_WINDOW_BUTTONS_INSET } : undefined}
       >
         <div className="flex items-center gap-0.5">
           <IconButton label="Settings" onClick={onOpenSettings}>
