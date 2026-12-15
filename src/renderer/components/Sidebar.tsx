@@ -9,6 +9,7 @@ import {
   HelpCircle,
   Clock3,
   Laptop,
+  Loader2,
   WifiOff,
   ListFilter,
   MoreHorizontal,
@@ -24,6 +25,7 @@ import type {
   HarnessGroup,
   OrganizeAction,
   SessionFolder,
+  SessionSearchHit,
   SidebarGroupBy,
   UnifiedSession,
   UsageSnapshot,
@@ -238,8 +240,44 @@ interface SessionRowProps {
   apiRef: React.MutableRefObject<SessionRowApi>;
   /** Show the summary (or latest message) line under the title, as on iPhone. */
   showSummary?: boolean;
+  /** Full-text search match details when the sidebar search box is active. */
+  searchHit?: SessionSearchHit;
   /** Changes once a minute so the relative times ("5m ago") stay current. */
   minuteTick?: number;
+}
+
+/**
+ * Renders a plain-text search snippet containing `\u0001` / `\u0002` highlight
+ * markers into React nodes without touching `innerHTML`.
+ */
+function renderSearchSnippet(snippet: string): React.ReactNode {
+  const parts: React.ReactNode[] = [];
+  let cursor = 0;
+  let key = 0;
+  while (cursor < snippet.length) {
+    const start = snippet.indexOf('\u0001', cursor);
+    if (start === -1) {
+      parts.push(snippet.slice(cursor));
+      break;
+    }
+    if (start > cursor) parts.push(snippet.slice(cursor, start));
+    const end = snippet.indexOf('\u0002', start + 1);
+    if (end === -1) {
+      parts.push(snippet.slice(start + 1));
+      break;
+    }
+    const term = snippet.slice(start + 1, end);
+    parts.push(
+      <span
+        key={key++}
+        className="text-ink-primary font-medium bg-indigo-500/20 rounded-[3px] px-0.5"
+      >
+        {term}
+      </span>
+    );
+    cursor = end + 1;
+  }
+  return parts;
 }
 
 /** An unsent-draft row whose title follows the draft's text; typing re-renders only this row. */
@@ -271,6 +309,7 @@ const SessionRow = React.memo(function SessionRow({
   workingTone,
   apiRef,
   showSummary = false,
+  searchHit,
 }: SessionRowProps) {
   const showInlinePin = !isChild && showPin && showLogo;
   const leadingIcon = isChild ? (
@@ -326,7 +365,7 @@ const SessionRow = React.memo(function SessionRow({
   const isWorking = s.status === 'running';
   // The turn ended but a background command or agent still runs: a clock, not the shimmer.
   const backgroundOnly = !isWorking && (s.backgroundTasks ?? 0) > 0;
-  const sub = showSummary ? sessionRowSubtitle(s) : null;
+  const sub = !searchHit?.snippet && showSummary ? sessionRowSubtitle(s) : null;
 
   return (
     <NavRow
@@ -337,11 +376,13 @@ const SessionRow = React.memo(function SessionRow({
       unread={Boolean(s.unread)}
       title={s.title}
       tooltip={
-        s.summary
-          ? `${s.title}\n${s.summary.replace(/^Done:\s*/i, '✓ ')}`
-          : s.lastUserText
-            ? `${s.title}\n${s.lastUserText}`
-            : s.title
+        searchHit?.snippet
+          ? `${s.title}\n${searchHit.snippet.replace(/[\u0001\u0002]/g, '')}`
+          : s.summary
+            ? `${s.title}\n${s.summary.replace(/^Done:\s*/i, '✓ ')}`
+            : s.lastUserText
+              ? `${s.title}\n${s.lastUserText}`
+              : s.title
       }
       titleBadge={titleBadge}
       trailingBadge={childToggleBadge}
@@ -353,7 +394,14 @@ const SessionRow = React.memo(function SessionRow({
       className={isBeingDragged ? 'opacity-45' : undefined}
       onPointerDown={(e) => apiRef.current.pointerDown(s, e)}
       subtitle={
-        sub ? (
+        searchHit?.snippet ? (
+          <>
+            {searchHit.snippetRole === 'user' && (
+              <span className="text-ink-muted mr-1">You:</span>
+            )}
+            {renderSearchSnippet(searchHit.snippet)}
+          </>
+        ) : sub ? (
           <>
             {sub.done && '✓ '}
             {sub.text}
@@ -543,6 +591,84 @@ export const Sidebar: React.FC<Props> = React.memo(({
     return () => window.clearInterval(id);
   }, []);
   const [query, setQuery] = useState('');
+  const [searchHitsById, setSearchHitsById] = useState<Map<string, SessionSearchHit>>(
+    () => new Map()
+  );
+  const [searchBusy, setSearchBusy] = useState(false);
+  const [searchIndexingProgress, setSearchIndexingProgress] = useState<{
+    indexing: boolean;
+    indexedCount: number;
+    totalCount: number;
+  } | null>(null);
+  const searchSeqRef = useRef(0);
+
+  const trimmedQuery = query.trim();
+
+  // Fast full-text search backed by the main-process SQLite FTS5 index.
+  // Metadata matches filter synchronously on every keystroke; full-text hits and
+  // highlighted message snippets merge in within ~80ms (and auto-refresh if the
+  // initial background index is still catching up).
+  useEffect(() => {
+    const reqId = ++searchSeqRef.current;
+    if (!trimmedQuery) {
+      setSearchHitsById((prev) => (prev.size === 0 ? prev : new Map()));
+      setSearchBusy(false);
+      setSearchIndexingProgress(null);
+      return;
+    }
+
+    const searchFn = window.superHarness?.searchSessions;
+    if (typeof searchFn !== 'function') return;
+
+    let cancelled = false;
+    let pollTimer: number | null = null;
+    setSearchBusy(true);
+
+    const runSearch = async () => {
+      try {
+        const res = await searchFn(trimmedQuery, { limit: 150 });
+        if (cancelled || reqId !== searchSeqRef.current) return;
+        const map = new Map<string, SessionSearchHit>();
+        for (const hit of res.hits) {
+          map.set(hit.sessionId, hit);
+        }
+        setSearchHitsById(map);
+        setSearchBusy(false);
+        setSearchIndexingProgress(
+          res.indexing
+            ? { indexing: true, indexedCount: res.indexedCount, totalCount: res.totalCount }
+            : null
+        );
+        if (res.indexing) {
+          pollTimer = window.setTimeout(() => {
+            if (!cancelled && reqId === searchSeqRef.current) {
+              void runSearch();
+            }
+          }, 800);
+        }
+      } catch {
+        if (!cancelled && reqId === searchSeqRef.current) {
+          setSearchBusy(false);
+          setSearchIndexingProgress(null);
+        }
+      }
+    };
+
+    const debounceTimer = window.setTimeout(() => {
+      void runSearch();
+    }, 80);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(debounceTimer);
+      if (pollTimer !== null) window.clearTimeout(pollTimer);
+    };
+  }, [trimmedQuery]);
+
+  const fullTextMatchIds = useMemo(
+    () => (trimmedQuery && searchHitsById.size > 0 ? new Set(searchHitsById.keys()) : undefined),
+    [trimmedQuery, searchHitsById]
+  );
   const [filter, setFilter] = useState<FilterTab>(() => {
     try {
       const saved = localStorage.getItem('sh:sidebarFilter') as FilterTab | null;
@@ -1051,10 +1177,18 @@ export const Sidebar: React.FC<Props> = React.memo(({
 
   const globalPinnedSessions = useMemo(
     () =>
-      query.trim()
-        ? filterSidebarSessions(allGlobalPinned, 'all', query, childrenByParentId)
+      trimmedQuery
+        ? filterSidebarSessions(
+            allGlobalPinned,
+            'all',
+            query,
+            childrenByParentId,
+            null,
+            Date.now(),
+            fullTextMatchIds
+          )
         : allGlobalPinned,
-    [allGlobalPinned, query, childrenByParentId]
+    [allGlobalPinned, trimmedQuery, query, childrenByParentId, fullTextMatchIds]
   );
 
   const filtered = useMemo(
@@ -1063,9 +1197,12 @@ export const Sidebar: React.FC<Props> = React.memo(({
         stabilizedWorkerSessions,
         filter,
         query,
-        childrenByParentId
+        childrenByParentId,
+        null,
+        Date.now(),
+        fullTextMatchIds
       ),
-    [stabilizedWorkerSessions, filter, query, childrenByParentId]
+    [stabilizedWorkerSessions, filter, query, childrenByParentId, fullTextMatchIds]
   );
 
   const sectionOrderContextKey = `${groupBy}|${filter}`;
@@ -1082,7 +1219,7 @@ export const Sidebar: React.FC<Props> = React.memo(({
         : applyManualGroupOrder(sorted, sectionOrderMap[sectionOrderContextKey]);
     return partitionGroupsByActivityWindow(
       ordered,
-      maxInactiveDays,
+      trimmedQuery ? null : maxInactiveDays,
       childrenByParentId,
       expandedOlderSections
     );
@@ -1095,6 +1232,7 @@ export const Sidebar: React.FC<Props> = React.memo(({
     sortBy,
     sectionOrderMap,
     sectionOrderContextKey,
+    trimmedQuery,
     maxInactiveDays,
     childrenByParentId,
     expandedOlderSections,
@@ -1896,6 +2034,7 @@ export const Sidebar: React.FC<Props> = React.memo(({
         workingTone={resolveHarnessOrbTone(s.harnessGroup, usage)}
         apiRef={rowApiRef}
         showSummary={showListSummaries}
+        searchHit={trimmedQuery ? searchHitsById.get(s.id) : undefined}
         minuteTick={minuteTick}
       />
     );
@@ -1942,6 +2081,7 @@ export const Sidebar: React.FC<Props> = React.memo(({
                 workingTone={resolveHarnessOrbTone(child.harnessGroup, usage)}
                 apiRef={rowApiRef}
                 showSummary={showListSummaries}
+                searchHit={trimmedQuery ? searchHitsById.get(child.id) : undefined}
                 minuteTick={minuteTick}
               />
             )
@@ -2183,7 +2323,20 @@ export const Sidebar: React.FC<Props> = React.memo(({
                 }`}
               >
                 <div className="h-9 flex items-center gap-2 px-3 rounded-xl bg-surface-popover sh-shadow-card focus-within:bg-surface-raised/85 focus-within:sh-shadow-card-focus transition-all">
-                  <Search className="w-3.5 h-3.5 text-ink-faint shrink-0" strokeWidth={1.75} />
+                  {searchBusy || searchIndexingProgress?.indexing ? (
+                    <span
+                      title={
+                        searchIndexingProgress?.indexing
+                          ? `Indexing transcripts (${searchIndexingProgress.indexedCount}/${searchIndexingProgress.totalCount})…`
+                          : 'Searching…'
+                      }
+                      className="inline-flex shrink-0"
+                    >
+                      <Loader2 className="w-3.5 h-3.5 text-ink-muted animate-spin" strokeWidth={1.75} />
+                    </span>
+                  ) : (
+                    <Search className="w-3.5 h-3.5 text-ink-faint shrink-0" strokeWidth={1.75} />
+                  )}
                   <input
                     ref={searchInputRef}
                     type="text"
@@ -2199,7 +2352,7 @@ export const Sidebar: React.FC<Props> = React.memo(({
                         }
                       }
                     }}
-                    placeholder="Filter conversations…"
+                    placeholder="Search conversations & messages…"
                     className="flex-1 min-w-0 bg-transparent p-0 text-[13.5px] leading-normal text-ink-primary placeholder:text-ink-faint focus:outline-none focus-visible:shadow-none"
                   />
                   <IconButton

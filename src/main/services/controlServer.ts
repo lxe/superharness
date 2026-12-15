@@ -243,6 +243,8 @@ import type {
   MobileTransport,
   OrganizeAction,
   SendMessageResult,
+  SessionSearchOptions,
+  SessionSearchResult,
   StartSessionRequest,
   SuperHarnessSettings,
   UsageSnapshot,
@@ -345,6 +347,7 @@ export interface ControlServerHooks {
   refreshSummaries?: (opts: { force?: boolean; sessionIds?: string[] }) => Promise<unknown>;
   getSummaries?: () => Record<string, { text: string; updatedAt: number; at: number }>;
   getCatalogStats?: () => CatalogMetricsSnapshot;
+  searchSessions?: (query: string, opts?: SessionSearchOptions) => SessionSearchResult;
 }
 
 interface BufferedEvent {
@@ -1718,6 +1721,51 @@ export class ControlServer {
           return;
         }
 
+        if (req.method === 'GET' && url.pathname === '/api/search') {
+          const q = (url.searchParams.get('q') || '').trim();
+          const harness = url.searchParams.get('harness') || undefined;
+          const rawLimit = Number(url.searchParams.get('limit') || '80');
+          const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 80;
+          if (!q) {
+            sendJson({
+              query: '',
+              hits: [],
+              indexing: false,
+              indexedCount: 0,
+              totalCount: 0,
+            } satisfies SessionSearchResult);
+            return;
+          }
+          if (this.hooks.searchSessions) {
+            sendJson(this.hooks.searchSessions(q, { harness, limit }));
+            return;
+          }
+          const { sessions } = await this.readSessionInventory();
+          const ql = q.toLowerCase();
+          const hits = sessions
+            .filter((s) => {
+              if (s.harness === 'master') return false;
+              if (harness && harness !== 'all' && s.harness !== harness && s.harnessGroup !== harness) return false;
+              return `${s.title} ${s.summary || ''} ${s.preview} ${s.projectName} ${s.cwd}`
+                .toLowerCase()
+                .includes(ql);
+            })
+            .slice(0, limit)
+            .map((s) => ({
+              sessionId: s.id,
+              score: 50,
+              matchedIn: 'title' as const,
+            }));
+          sendJson({
+            query: q,
+            hits,
+            indexing: false,
+            indexedCount: sessions.length,
+            totalCount: sessions.length,
+          } satisfies SessionSearchResult);
+          return;
+        }
+
         if (req.method === 'GET' && url.pathname === '/api/sessions') {
           const { harnesses, sessions, activeWorkingSessionIds } = await this.readSessionInventory();
           const q = (url.searchParams.get('q') || '').toLowerCase();
@@ -1725,6 +1773,14 @@ export class ControlServer {
           const folderId = url.searchParams.get('folderId') || '';
           const liveOnly = url.searchParams.get('live') === 'true';
           const includeMaster = url.searchParams.get('includeMaster') === 'true';
+          const fullTextHitIds =
+            q && this.hooks.searchSessions
+              ? new Set(
+                  this.hooks
+                    .searchSessions(q, { harness: harness || undefined, limit: 200 })
+                    .hits.map((h) => h.sessionId)
+                )
+              : null;
           const filtered = sessions.filter((s) => {
             if (!includeMaster && s.harness === 'master') return false;
             if (liveOnly && !s.isLive) return false;
@@ -1732,7 +1788,8 @@ export class ControlServer {
             if (folderId && s.folderId !== folderId) return false;
             if (
               q &&
-              !`${s.title} ${s.projectName} ${s.cwd} ${s.preview} ${s.tags.join(' ')}`
+              !fullTextHitIds?.has(s.id) &&
+              !`${s.title} ${s.summary || ''} ${s.projectName} ${s.cwd} ${s.preview} ${s.tags.join(' ')}`
                 .toLowerCase()
                 .includes(q)
             ) {

@@ -558,7 +558,20 @@ public final class AppStore {
     public var pendingInitialSessionId: String?
     public var pendingInitialRoute: DetailRoute?
     public var selectedHarnessFilter: HarnessGroup? = nil
-    public var searchQuery: String = ""
+    public var searchQuery: String = "" {
+        didSet {
+            if searchQuery != oldValue {
+                scheduleFullTextSearch()
+            }
+        }
+    }
+    /// Full-text search hits returned by the host's SQLite FTS5 index, keyed by session ID.
+    public var searchHitsBySessionId: [String: SessionSearchHit] = [:]
+    public var isSearchingFullText: Bool = false
+    @ObservationIgnored
+    private var searchTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var searchRequestSeq: Int = 0
     public var groupBy: SidebarGroupBy = .native {
         didSet { defaults.set(groupBy.rawValue, forKey: StorageKey.groupBy) }
     }
@@ -3060,9 +3073,10 @@ public final class AppStore {
                 return false
             }
             if !q.isEmpty {
-                let selfMatches = SessionRowFormatting.matches(s, query: q)
+                let hitIds = searchHitsBySessionId
+                let selfMatches = hitIds[s.id] != nil || SessionRowFormatting.matches(s, query: q)
                 let childMatches = (childrenMap[s.id] ?? []).contains {
-                    SessionRowFormatting.matches($0, query: q)
+                    hitIds[$0.id] != nil || SessionRowFormatting.matches($0, query: q)
                 }
                 if !selfMatches && !childMatches { return false }
             }
@@ -3070,7 +3084,52 @@ public final class AppStore {
         }
     }
 
+    private func scheduleFullTextSearch() {
+        searchTask?.cancel()
+        searchRequestSeq &+= 1
+        let seq = searchRequestSeq
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            if !searchHitsBySessionId.isEmpty { searchHitsBySessionId = [:] }
+            isSearchingFullText = false
+            return
+        }
+        isSearchingFullText = true
+        searchTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            guard let self, !Task.isCancelled, self.searchRequestSeq == seq else { return }
+            do {
+                let res = try await self.client.searchSessions(query: trimmed, harness: nil, limit: 150)
+                guard !Task.isCancelled, self.searchRequestSeq == seq else { return }
+                var map: [String: SessionSearchHit] = [:]
+                map.reserveCapacity(res.hits.count)
+                for hit in res.hits {
+                    map[hit.sessionId] = hit
+                }
+                self.searchHitsBySessionId = map
+                self.isSearchingFullText = res.indexing
+                if res.indexing {
+                    try? await Task.sleep(nanoseconds: 800_000_000)
+                    guard !Task.isCancelled, self.searchRequestSeq == seq else { return }
+                    let retry = try? await self.client.searchSessions(query: trimmed, harness: nil, limit: 150)
+                    guard let retry, !Task.isCancelled, self.searchRequestSeq == seq else { return }
+                    var retryMap: [String: SessionSearchHit] = [:]
+                    for hit in retry.hits { retryMap[hit.sessionId] = hit }
+                    self.searchHitsBySessionId = retryMap
+                    self.isSearchingFullText = retry.indexing
+                }
+            } catch {
+                if self.searchRequestSeq == seq {
+                    self.isSearchingFullText = false
+                }
+            }
+        }
+    }
+
     public var filteredNonMasterSessions: [UnifiedSession] {
+        if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return baseFilteredNonMasterSessions
+        }
         guard activityWindowFilter != .anyTime else { return baseFilteredNonMasterSessions }
         let childrenMap = childSessionsByParentId
         let nowMs = Date().timeIntervalSince1970 * 1000

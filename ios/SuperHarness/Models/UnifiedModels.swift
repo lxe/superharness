@@ -2848,3 +2848,50 @@ public struct FilePreviewData: Codable, Sendable, Equatable {
         self.error = error
     }
 }
+
+public struct SessionSearchHit: Codable, Sendable, Equatable, Hashable {
+    public let sessionId: String
+    public let snippet: String?
+    public let snippetRole: String?
+    public let matchTimestamp: Double?
+    public let score: Double
+    public let matchedIn: String
+
+    public init(
+        sessionId: String,
+        snippet: String? = nil,
+        snippetRole: String? = nil,
+        matchTimestamp: Double? = nil,
+        score: Double = 0,
+        matchedIn: String = "transcript"
+    ) {
+        self.sessionId = sessionId
+        self.snippet = snippet
+        self.snippetRole = snippetRole
+        self.matchTimestamp = matchTimestamp
+        self.score = score
+        self.matchedIn = matchedIn
+    }
+}
+
+public struct SessionSearchResult: Codable, Sendable, Equatable {
+    public let query: String
+    public let hits: [SessionSearchHit]
+    public let indexing: Bool
+    public let indexedCount: Int
+    public let totalCount: Int
+
+    public init(
+        query: String,
+        hits: [SessionSearchHit] = [],
+        indexing: Bool = false,
+        indexedCount: Int = 0,
+        totalCount: Int = 0
+    ) {
+        self.query = query
+        self.hits = hits
+        self.indexing = indexing
+        self.indexedCount = indexedCount
+        self.totalCount = totalCount
+    }
+}

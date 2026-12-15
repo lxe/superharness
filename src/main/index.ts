@@ -19,6 +19,7 @@ import type {
   PairingSession,
   ImageAttachment,
   OrganizeAction,
+  SessionSearchOptions,
   StartSessionRequest,
   StreamEvent,
   StartAtLoginState,
@@ -62,6 +63,7 @@ import {
   readFilePreview,
 } from './services/systemLauncher';
 import { SessionSummarizer, SUMMARY_SYSTEM_PROMPT } from './services/sessionSummarizer';
+import { SearchIndexService } from './services/searchIndex';
 import { UsageService } from './services/usageService';
 import { ConfigStore } from './store/configStore';
 import { HarnessUpdateService } from './services/harnessUpdates';
@@ -1007,6 +1009,7 @@ function refreshAndBroadcast(force = false): NonNullable<typeof refreshInFlight>
       }
       const decorated = { ...result, sessions };
       sessionSummarizer.noteSessions(sessions);
+      searchIndex.noteSessions(sessions);
       void claudeTmuxRecords.noteSessions(sessions).catch(() => {});
       catalogService.prewarm(sessions);
       const changed = broadcastSessionsDeltaToMobile(
@@ -1067,6 +1070,12 @@ const sessionSummarizer = new SessionSummarizer({
 });
 registry.setSummaryLookup((id) => sessionSummarizer.get(id));
 registry.setSummaryEntryLookup((id) => sessionSummarizer.getEntry(id));
+
+// Persistent incremental SQLite FTS5 full-text search index over all harness transcripts.
+const searchIndex = new SearchIndexService({
+  dbPath: path.join(app.getPath('userData'), 'search-index.sqlite'),
+  loadTranscript: (sessionId, limit) => registry.getTranscript(sessionId, limit),
+});
 
 // Harness updates: installed vs latest per harness, and running each harness's own updater.
 const harnessUpdates = new HarnessUpdateService({
@@ -1252,6 +1261,13 @@ const controlServer = new ControlServer(
     rotateWebToken: () => rotateWebToken(),
     refreshSummaries: async (opts) => sessionSummarizer.refresh(opts),
     getSummaries: () => sessionSummarizer.getAll(),
+    searchSessions: (query, opts) => {
+      const cached = registry.getCached();
+      if (cached.sessions.length > 0 && searchIndex.getStatus().totalCount === 0) {
+        searchIndex.noteSessions(cached.sessions);
+      }
+      return searchIndex.search(query, opts);
+    },
   }
 );
 controlServerRef = controlServer;
@@ -1262,6 +1278,7 @@ const liveSync = new LiveSyncService(
     void refreshAndBroadcast();
   },
   (transcript) => {
+    searchIndex.noteTranscript(transcript.sessionId, transcript.messages, transcript.sourceMtimeMs);
     if (typeof transcript.liveActivity?.isWorking === 'boolean') {
       const wasWorking = liveWorkingSessionIds.has(transcript.sessionId);
       const now = Date.now();
@@ -1678,7 +1695,17 @@ function registerIpcHandlers(): void {
   handle('sh:harness-update-jobs', async () => harnessUpdates.jobs());
 
   handle('sh:transcript', async (_ev, sessionId: string, limit?: number) => {
-    return registry.getTranscript(sessionId, limit ?? 120);
+    const tr = await registry.getTranscript(sessionId, limit ?? 120);
+    searchIndex.noteTranscript(tr.sessionId, tr.messages, tr.sourceMtimeMs);
+    return tr;
+  });
+
+  handle('sh:search-sessions', async (_ev, query: string, opts?: SessionSearchOptions) => {
+    const cached = registry.getCached();
+    if (cached.sessions.length > 0 && searchIndex.getStatus().totalCount === 0) {
+      searchIndex.noteSessions(cached.sessions);
+    }
+    return searchIndex.search(query, opts);
   });
 
   handle(
@@ -2251,6 +2278,7 @@ app.on('window-all-closed', () => {
   controlServer.close();
   webServer?.close();
   removeControlEndpoint(controlServer.token);
+  searchIndex.close();
   closeSqlitePool();
   if (process.platform !== 'darwin') {
     app.quit();

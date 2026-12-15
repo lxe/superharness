@@ -22,6 +22,7 @@ export const INVOKE_CHANNELS: { readonly [K in InvokeMethod]: { channel: string;
   testAcpAgent: { channel: 'sh:acp-agent-test', web: true },
   createProjectDirectory: { channel: 'sh:create-project', web: true },
   refreshDiscovery: { channel: 'sh:refresh', web: true },
+  searchSessions: { channel: 'sh:search-sessions', web: true },
   getTranscript: { channel: 'sh:transcript', web: true },
   watchSession: { channel: 'sh:watch-session', web: true },
   captureTmux: { channel: 'sh:capture-tmux', web: true },

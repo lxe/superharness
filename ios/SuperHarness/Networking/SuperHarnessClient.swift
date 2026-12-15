@@ -76,6 +76,7 @@ public protocol SuperHarnessClientProtocol: Sendable {
         raceFreshSocket: Bool
     ) async throws -> BootstrapPayload
     func fetchSessions(query: String?, harness: HarnessGroup?, liveOnly: Bool) async throws -> [UnifiedSession]
+    func searchSessions(query: String, harness: HarnessGroup?, limit: Int) async throws -> SessionSearchResult
     func fetchHarnesses() async throws -> [HarnessDetection]
     func fetchTranscript(sessionId: String, limit: Int) async throws -> SessionTranscriptResult
     func fetchTranscriptDeltaOrFull(
@@ -155,6 +156,9 @@ public protocol SuperHarnessClientProtocol: Sendable {
 public extension SuperHarnessClientProtocol {
     func fetchBootstrap(lite: Bool) async throws -> BootstrapPayload {
         try await fetchBootstrap()
+    }
+    func searchSessions(query: String, harness: HarnessGroup?, limit: Int) async throws -> SessionSearchResult {
+        SessionSearchResult(query: query)
     }
     func fetchBootstrap(
         lite: Bool,
@@ -458,6 +462,17 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
         }
         let envelope: SessionsEnvelope = try await request(path: "/api/sessions", method: "GET", queryItems: items)
         return envelope.sessions
+    }
+
+    public func searchSessions(query: String, harness: HarnessGroup?, limit: Int = 150) async throws -> SessionSearchResult {
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "limit", value: "\(limit)"),
+        ]
+        if let harness {
+            items.append(URLQueryItem(name: "harness", value: harness.rawValue))
+        }
+        return try await request(path: "/api/search", method: "GET", queryItems: items)
     }
 
     public func fetchHarnesses() async throws -> [HarnessDetection] {

@@ -852,6 +852,49 @@ public actor MockSuperHarnessClient: SuperHarnessClientProtocol {
         }
     }
 
+    public func searchSessions(query: String, harness: HarnessGroup?, limit: Int = 150) async throws -> SessionSearchResult {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return SessionSearchResult(query: "") }
+        var hits: [SessionSearchHit] = []
+        for s in sessions where !s.isMaster {
+            if let harness, s.harness.harnessGroup != harness { continue }
+            var snippet: String? = nil
+            var role: String? = nil
+            if let tr = transcripts[s.id] {
+                for m in tr.messages {
+                    for b in m.blocks {
+                        if case .text(let t) = b, let range = t.lowercased().range(of: q) {
+                            let start = t.index(range.lowerBound, offsetBy: -24, limitedBy: t.startIndex) ?? t.startIndex
+                            let end = t.index(range.upperBound, offsetBy: 48, limitedBy: t.endIndex) ?? t.endIndex
+                            let prefix = start > t.startIndex ? "…" : ""
+                            let suffix = end < t.endIndex ? "…" : ""
+                            let before = String(t[start..<range.lowerBound])
+                            let matched = String(t[range])
+                            let after = String(t[range.upperBound..<end])
+                            snippet = "\(prefix)\(before)\u{0001}\(matched)\u{0002}\(after)\(suffix)"
+                                .replacingOccurrences(of: "\n", with: " ")
+                            role = m.role.rawValue
+                            break
+                        }
+                    }
+                    if snippet != nil { break }
+                }
+            }
+            let titleMatch = "\(s.displayTitle) \(s.projectName) \(s.cwd) \(s.preview)".lowercased().contains(q)
+            if titleMatch || snippet != nil {
+                hits.append(SessionSearchHit(
+                    sessionId: s.id,
+                    snippet: snippet,
+                    snippetRole: role,
+                    score: titleMatch ? 100 : 40,
+                    matchedIn: titleMatch && snippet != nil ? "both" : (titleMatch ? "title" : "transcript")
+                ))
+            }
+            if hits.count >= limit { break }
+        }
+        return SessionSearchResult(query: query, hits: hits, indexing: false, indexedCount: sessions.count, totalCount: sessions.count)
+    }
+
     public func fetchHarnesses() async throws -> [HarnessDetection] {
         harnesses
     }

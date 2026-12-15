@@ -1031,6 +1031,37 @@ export interface AbortRunResult {
   ownedByDesktop?: boolean;
 }
 
+export interface SessionSearchHit {
+  sessionId: string;
+  /**
+   * Best matching transcript excerpt with `\u0001` / `\u0002` delimiters around
+   * highlighted match terms (plain text, never raw HTML). Omitted when the match
+   * came only from session metadata (title/summary/project).
+   */
+  snippet?: string;
+  /** Speaker of the message containing `snippet`, when known. */
+  snippetRole?: 'user' | 'assistant';
+  /** Timestamp (ms) of the matching message, when known. */
+  matchTimestamp?: number;
+  /** Higher is more relevant (title/metadata match + FTS5 BM25 + recency). */
+  score: number;
+  matchedIn: 'title' | 'transcript' | 'both';
+}
+
+export interface SessionSearchOptions {
+  harness?: string;
+  limit?: number;
+}
+
+export interface SessionSearchResult {
+  query: string;
+  hits: SessionSearchHit[];
+  /** True while the background indexer is still catching up on unindexed sessions. */
+  indexing: boolean;
+  indexedCount: number;
+  totalCount: number;
+}
+
 export interface SuperHarnessApi {
   getBootstrap: () => Promise<{
     harnesses: HarnessDetection[];
@@ -1051,6 +1082,7 @@ export interface SuperHarnessApi {
     harnesses: HarnessDetection[];
     sessions: UnifiedSession[];
   }>;
+  searchSessions: (query: string, opts?: SessionSearchOptions) => Promise<SessionSearchResult>;
   getTranscript: (
     sessionId: string,
     limit?: number

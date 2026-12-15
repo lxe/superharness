@@ -450,9 +450,16 @@ public struct SessionListView: View {
     /// in place; the X clears the filter and removes the box.
     private var inlineSearchField: some View {
         HStack(spacing: SHSpacing.sm) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(SHColor.inkMuted)
+            if store.isSearchingFullText {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(SHColor.inkMuted)
+                    .frame(width: 18, height: 18)
+            } else {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(SHColor.inkMuted)
+            }
             TextField("Search sessions, messages, projects", text: $store.searchQuery)
                 .font(SHTypography.body)
                 .foregroundStyle(SHColor.inkPrimary)
@@ -902,6 +909,9 @@ public struct SessionListView: View {
                 // With one harness selected every row is that harness, so the logo adds nothing.
                 showsHarnessLogo: !isChild && store.selectedHarnessFilter == nil,
                 showSummaryPreviews: store.showSummaryPreviews,
+                searchHit: store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? nil
+                    : store.searchHitsBySessionId[session.id],
                 isChild: isChild,
                 childCount: children.count,
                 childrenExpanded: childrenExpanded,
@@ -2102,6 +2112,7 @@ struct SessionListRow: View, Equatable {
     var isPinned: Bool = false
     var showsHarnessLogo: Bool = true
     var showSummaryPreviews: Bool = true
+    var searchHit: SessionSearchHit? = nil
     var isChild: Bool = false
     var childCount: Int = 0
     var childrenExpanded: Bool = false
@@ -2115,6 +2126,7 @@ struct SessionListRow: View, Equatable {
             && lhs.isPinned == rhs.isPinned
             && lhs.showsHarnessLogo == rhs.showsHarnessLogo
             && lhs.showSummaryPreviews == rhs.showSummaryPreviews
+            && lhs.searchHit == rhs.searchHit
             && lhs.isChild == rhs.isChild
             && lhs.childCount == rhs.childCount
             && lhs.childrenExpanded == rhs.childrenExpanded
@@ -2125,7 +2137,10 @@ struct SessionListRow: View, Equatable {
 
     var body: some View {
         let hostBadge = isChild ? nil : SessionRowFormatting.hostBadgeLabel(session.hostAddress)
-        let subtitle = SessionRowFormatting.formattedSubtitle(for: session, showSummary: showSummaryPreviews)
+        let searchSnippet = searchHit?.snippet?.isEmpty == false ? searchHit?.snippet : nil
+        let subtitle = searchSnippet == nil
+            ? SessionRowFormatting.formattedSubtitle(for: session, showSummary: showSummaryPreviews)
+            : nil
 
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .center, spacing: 7) {
@@ -2223,7 +2238,7 @@ struct SessionListRow: View, Equatable {
                 }
             }
 
-            if hostBadge != nil || subtitle != nil {
+            if hostBadge != nil || subtitle != nil || searchSnippet != nil {
                 HStack(alignment: .center, spacing: 6) {
                     if let hostBadge, let address = session.hostAddress {
                         Text(hostBadge)
@@ -2242,7 +2257,11 @@ struct SessionListRow: View, Equatable {
                             .fixedSize()
                             .accessibilityLabel(SessionRowFormatting.hostAccessibilityLabel(address: address, label: session.hostLabel))
                     }
-                    if let subtitle {
+                    if let searchSnippet {
+                        Text(Self.attributedSearchSnippet(searchSnippet, role: searchHit?.snippetRole, scale: scale, isChild: isChild))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    } else if let subtitle {
                         HStack(alignment: .center, spacing: 4) {
                             if subtitle.isDone {
                                 Image(systemName: "checkmark")
@@ -2262,6 +2281,56 @@ struct SessionListRow: View, Equatable {
             }
         }
         .contentShape(Rectangle())
+    }
+
+    private static func attributedSearchSnippet(
+        _ raw: String,
+        role: String?,
+        scale: CGFloat,
+        isChild: Bool
+    ) -> AttributedString {
+        var result = AttributedString()
+        let baseFont = Font.system(size: 12.5 * scale)
+        let matchFont = Font.system(size: 12.5 * scale, weight: .semibold)
+        let baseColor = isChild ? SHColor.inkFaint : SHColor.inkMuted
+
+        if role == "user" {
+            var prefix = AttributedString("You: ")
+            prefix.font = baseFont
+            prefix.foregroundColor = SHColor.inkSecondary
+            result.append(prefix)
+        }
+
+        var cursor = raw.startIndex
+        while cursor < raw.endIndex {
+            guard let start = raw[cursor...].firstIndex(of: "\u{0001}") else {
+                var tail = AttributedString(String(raw[cursor...]))
+                tail.font = baseFont
+                tail.foregroundColor = baseColor
+                result.append(tail)
+                break
+            }
+            if start > cursor {
+                var plain = AttributedString(String(raw[cursor..<start]))
+                plain.font = baseFont
+                plain.foregroundColor = baseColor
+                result.append(plain)
+            }
+            let afterStart = raw.index(after: start)
+            guard let end = raw[afterStart...].firstIndex(of: "\u{0002}") else {
+                var tail = AttributedString(String(raw[afterStart...]))
+                tail.font = baseFont
+                tail.foregroundColor = baseColor
+                result.append(tail)
+                break
+            }
+            var hit = AttributedString(String(raw[afterStart..<end]))
+            hit.font = matchFont
+            hit.foregroundColor = SHColor.inkPrimary
+            result.append(hit)
+            cursor = raw.index(after: end)
+        }
+        return result
     }
 }
 

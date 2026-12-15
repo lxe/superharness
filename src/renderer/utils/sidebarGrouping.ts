@@ -298,10 +298,17 @@ export function shouldExpandChildThreads(
   return children.length <= 3;
 }
 
-function sessionMatchesSearchQuery(s: UnifiedSession, q: string): boolean {
+function sessionMatchesSearchQuery(
+  s: UnifiedSession,
+  q: string,
+  fullTextMatchIds?: ReadonlySet<string>
+): boolean {
+  if (fullTextMatchIds?.has(s.id)) return true;
   const hay =
-    `${s.title} ${s.preview || ''} ${s.summary || ''} ${s.projectName} ${s.nativeSection || ''} ${s.cwd} ${s.harness} ${s.tmuxSessionName || ''}`.toLowerCase();
-  return hay.includes(q);
+    `${s.customTitle || ''} ${s.title} ${s.preview || ''} ${s.summary || ''} ${s.lastUserText || ''} ${s.projectName} ${s.nativeSection || ''} ${s.cwd} ${s.harness} ${s.tmuxSessionName || ''}`.toLowerCase();
+  if (hay.includes(q)) return true;
+  const terms = q.split(/\s+/).filter(Boolean);
+  return terms.length > 1 && terms.every((t) => hay.includes(t));
 }
 
 export type ActivityWindowDays = 1 | 7 | 14 | 30 | null;
@@ -350,7 +357,8 @@ export function filterSidebarSessions(
   query: string,
   childrenByParentId?: Map<string, UnifiedSession[]>,
   maxInactiveDays: ActivityWindowDays = null,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  fullTextMatchIds?: ReadonlySet<string>
 ): UnifiedSession[] {
   const q = query.trim().toLowerCase();
   return workerSessions.filter((s) => {
@@ -364,9 +372,12 @@ export function filterSidebarSessions(
     if (filter === 'pi' && s.harnessGroup !== 'pi') return false;
     if (filter === 'opencode' && s.harnessGroup !== 'opencode') return false;
     if (filter === 'grok' && s.harnessGroup !== 'grok') return false;
-    if (!matchesActivityWindow(s, maxInactiveDays, children, nowMs)) return false;
+    if (!q && !matchesActivityWindow(s, maxInactiveDays, children, nowMs)) return false;
     if (q) {
-      if (!sessionMatchesSearchQuery(s, q) && !children.some((c) => sessionMatchesSearchQuery(c, q))) {
+      if (
+        !sessionMatchesSearchQuery(s, q, fullTextMatchIds) &&
+        !children.some((c) => sessionMatchesSearchQuery(c, q, fullTextMatchIds))
+      ) {
         return false;
       }
     }
