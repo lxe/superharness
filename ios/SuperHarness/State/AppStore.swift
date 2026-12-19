@@ -3141,6 +3141,8 @@ public final class AppStore {
     /// The pinned chats on screen, in the shared pinned order. Pins the order does not list
     /// follow, most recently updated first.
     public var pinnedToTopSessions: [UnifiedSession] {
+        // While searching, pinned chats rank in the results list with everything else.
+        if isSearchActive { return [] }
         let pinned = filteredNonMasterSessions
             .filter(\.pinnedToTop)
             .sorted { $0.updatedAt > $1.updatedAt }
@@ -3378,7 +3380,45 @@ public final class AppStore {
         return nil
     }
 
+    private var isSearchActive: Bool {
+        !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Search results in the host's relevance order (title matches first, whole words above
+    /// partial ones). A parent ranks by its best-matching child thread; chats only the local
+    /// text filter kept come last, newest first.
+    static func rankedSearchResults(
+        _ sessions: [UnifiedSession],
+        hits: [String: SessionSearchHit],
+        children: [String: [UnifiedSession]]
+    ) -> [UnifiedSession] {
+        func score(_ s: UnifiedSession) -> Double {
+            var best = hits[s.id]?.score ?? -1
+            for c in children[s.id] ?? [] {
+                if let cs = hits[c.id]?.score, cs > best { best = cs }
+            }
+            return best
+        }
+        return sessions
+            .map { ($0, score($0)) }
+            .sorted { a, b in
+                if a.1 != b.1 { return a.1 > b.1 }
+                return a.0.updatedAt > b.0.updatedAt
+            }
+            .map(\.0)
+    }
+
     public var groupedSections: [SessionListSection] {
+        if isSearchActive {
+            let ranked = Self.rankedSearchResults(
+                baseFilteredNonMasterSessions,
+                hits: searchHitsBySessionId,
+                children: childSessionsByParentId
+            )
+            return ranked.isEmpty
+                ? []
+                : [SessionListSection(id: "search-results", title: "Results", isHeadless: true, sessions: ranked)]
+        }
         let regular = baseFilteredNonMasterSessions.filter { !$0.pinnedToTop }
         let sorted = regular.sorted { a, b in
             if a.pinned != b.pinned { return a.pinned }

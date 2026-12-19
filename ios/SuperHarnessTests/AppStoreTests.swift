@@ -276,6 +276,21 @@ final class AppStoreTests: XCTestCase {
         XCTAssertEqual(SessionRowFormatting.cleanProjectName(for: distinctSession), "super-harness")
     }
 
+    func testSearchResultsFollowHostRankingAndLiftParentsByChildren() {
+        let a = UnifiedSession(id: "codex:a", harness: .codex, title: "A", updatedAt: 3000)
+        let b = UnifiedSession(id: "codex:b", harness: .codex, title: "B", updatedAt: 2000)
+        let c = UnifiedSession(id: "codex:c", harness: .codex, title: "C", updatedAt: 1000)
+        let d = UnifiedSession(id: "codex:d", harness: .codex, title: "D", updatedAt: 4000)
+        let child = UnifiedSession(id: "codex:b-child", harness: .codex, title: "B child", updatedAt: 5000)
+        let hits: [String: SessionSearchHit] = [
+            "codex:a": SessionSearchHit(sessionId: "codex:a", score: 500, matchedIn: "title"),
+            "codex:b-child": SessionSearchHit(sessionId: "codex:b-child", score: 1000, matchedIn: "title"),
+            "codex:c": SessionSearchHit(sessionId: "codex:c", score: 200, matchedIn: "transcript"),
+        ]
+        let ranked = AppStore.rankedSearchResults([a, b, c, d], hits: hits, children: ["codex:b": [child]])
+        XCTAssertEqual(ranked.map(\.id), ["codex:b", "codex:a", "codex:c", "codex:d"])
+    }
+
     func testArchiveActiveSessionClearsRouteAndDraftRouteFlow() async {
         let suiteName = "AppStoreDraftArchiveTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
