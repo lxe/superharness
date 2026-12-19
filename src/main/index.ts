@@ -63,7 +63,7 @@ import {
   readFilePreview,
 } from './services/systemLauncher';
 import { SessionSummarizer, SUMMARY_SYSTEM_PROMPT } from './services/sessionSummarizer';
-import { SearchIndexService } from './services/searchIndex';
+import { SearchIndexClient } from './services/searchIndexClient';
 import { UsageService } from './services/usageService';
 import { ConfigStore } from './store/configStore';
 import { HarnessUpdateService } from './services/harnessUpdates';
@@ -1072,9 +1072,10 @@ registry.setSummaryLookup((id) => sessionSummarizer.get(id));
 registry.setSummaryEntryLookup((id) => sessionSummarizer.getEntry(id));
 
 // Persistent incremental SQLite FTS5 full-text search index over all harness transcripts.
-const searchIndex = new SearchIndexService({
+const searchIndex = new SearchIndexClient({
   dbPath: path.join(app.getPath('userData'), 'search-index.sqlite'),
   loadTranscript: (sessionId, limit) => registry.getTranscript(sessionId, limit),
+  log: (line) => console.warn(`[search] ${line}`),
 });
 
 // Harness updates: installed vs latest per harness, and running each harness's own updater.
@@ -1263,7 +1264,7 @@ const controlServer = new ControlServer(
     getSummaries: () => sessionSummarizer.getAll(),
     searchSessions: (query, opts) => {
       const cached = registry.getCached();
-      if (cached.sessions.length > 0 && searchIndex.getStatus().totalCount === 0) {
+      if (cached.sessions.length > 0 && !searchIndex.hasSessions) {
         searchIndex.noteSessions(cached.sessions);
       }
       return searchIndex.search(query, opts);
@@ -1702,10 +1703,12 @@ function registerIpcHandlers(): void {
 
   handle('sh:search-sessions', async (_ev, query: string, opts?: SessionSearchOptions) => {
     const cached = registry.getCached();
-    if (cached.sessions.length > 0 && searchIndex.getStatus().totalCount === 0) {
+    if (cached.sessions.length > 0 && !searchIndex.hasSessions) {
       searchIndex.noteSessions(cached.sessions);
     }
-    return searchIndex.search(query, opts);
+    // One channel per window: a newer keystroke replaces a search still waiting.
+    const senderId = (_ev as { sender?: { id?: number } } | undefined)?.sender?.id;
+    return searchIndex.search(query, opts, `sidebar:${senderId ?? 'web'}`);
   });
 
   handle(

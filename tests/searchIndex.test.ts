@@ -8,7 +8,10 @@ import {
   SNIPPET_MARK_START,
   SearchIndexService,
   parseSearchQuery,
+  makeSnippet,
+  termMatchLevel,
 } from '../src/main/services/searchIndex';
+import { rankSearchResults } from '../src/renderer/utils/sidebarGrouping';
 
 const tempDirs: string[] = [];
 
@@ -356,5 +359,124 @@ describe('SearchIndexService', () => {
     // Special chars / unbalanced quotes never throw
     expect(() => idx.search('foo-bar:baz (OR "unclosed')).not.toThrow();
     idx.close();
+  });
+
+  it('ranks title matches first and whole words above partial words', async () => {
+    const idx = new SearchIndexService({ dbPath: ':memory:', manualPump: true });
+    const now = Date.now();
+    const day = 86_400_000;
+    const sessions = [
+      // Older, but the title says it outright.
+      makeSession({ id: 'codex:title-whole', title: 'Fix dictation 500', updatedAt: now - 20 * day }),
+      // Title only contains a longer word that starts with the query.
+      makeSession({ id: 'codex:title-prefix', title: 'Dictations backlog', updatedAt: now - 1 * day }),
+      // Newest, but the word is only in the transcript.
+      makeSession({ id: 'codex:transcript-whole', title: 'Misc chat', updatedAt: now }),
+      // Transcript only has the longer word.
+      makeSession({ id: 'codex:transcript-prefix', title: 'Other chat', updatedAt: now }),
+    ];
+    idx.noteSessions(sessions);
+    const say = (id: string, text: string) =>
+      idx.noteTranscript(id, [{ id: 'm', role: 'user', timestamp: now, blocks: [{ type: 'text', text }] }], now);
+    say('codex:transcript-whole', 'Why is dictation returning a 500 again?');
+    say('codex:transcript-prefix', 'The dictations folder grew large.');
+
+    const ids = idx.search('dictation').hits.map((h) => h.sessionId);
+    expect(ids).toEqual([
+      'codex:title-whole',
+      'codex:title-prefix',
+      'codex:transcript-whole',
+      'codex:transcript-prefix',
+    ]);
+
+    // Text inside a word ("api" in "rapid") ranks below a whole-word transcript hit.
+    const idx2 = new SearchIndexService({ dbPath: ':memory:', manualPump: true });
+    idx2.noteSessions([
+      makeSession({ id: 'codex:rapid', title: 'Rapid prototyping', updatedAt: now }),
+      makeSession({ id: 'codex:api', title: 'Some chat', updatedAt: now - 3 * day }),
+    ]);
+    idx2.noteTranscript(
+      'codex:api',
+      [{ id: 'm', role: 'user', timestamp: now, blocks: [{ type: 'text', text: 'Serve the phone API over Tailscale.' }] }],
+      now
+    );
+    expect(idx2.search('api').hits.map((h) => h.sessionId)).toEqual(['codex:api', 'codex:rapid']);
+    idx.close();
+    idx2.close();
+  });
+
+  it('matches terms spread across turns without scanning per session', async () => {
+    const idx = new SearchIndexService({ dbPath: ':memory:', manualPump: true });
+    const now = Date.now();
+    const sessions = Array.from({ length: 40 }, (_, i) =>
+      makeSession({ id: `codex:s${i}`, title: `Chat ${i}`, updatedAt: now - i * 1000 })
+    );
+    idx.noteSessions(sessions);
+    for (let i = 0; i < 40; i++) {
+      idx.noteTranscript(
+        `codex:s${i}`,
+        [
+          { id: 'a', role: 'user', timestamp: now, blocks: [{ type: 'text', text: 'the tailscale node is up' }] },
+          { id: 'b', role: 'assistant', timestamp: now, blocks: [{ type: 'text', text: i % 2 ? 'the phone paired' : 'nothing else' }] },
+        ],
+        now
+      );
+    }
+    const res = idx.search('tailscale phone');
+    expect(res.hits).toHaveLength(20);
+    for (const h of res.hits) {
+      expect(Number(h.sessionId.slice('codex:s'.length)) % 2).toBe(1);
+      expect(h.snippet).toContain(SNIPPET_MARK_START);
+    }
+    idx.close();
+  });
+});
+
+describe('makeSnippet', () => {
+  it('centers on the densest cluster and marks whole words that start with a term', () => {
+    const filler = 'lorem ipsum dolor sit amet '.repeat(20);
+    const text = `${filler}Tailscale only. ${filler}The phone reaches the API over Tailscale here. ${filler}`;
+    const snip = makeSnippet(text, ['tailscale', 'phone', 'api']);
+    expect(snip).toContain(`${SNIPPET_MARK_START}phone${SNIPPET_MARK_END}`);
+    expect(snip).toContain(`${SNIPPET_MARK_START}API${SNIPPET_MARK_END}`);
+    expect(snip).toContain(`${SNIPPET_MARK_START}Tailscale${SNIPPET_MARK_END}`);
+    expect(snip.startsWith('…')).toBe(true);
+    expect(snip.endsWith('…')).toBe(true);
+    // A prefix term highlights the whole word.
+    expect(makeSnippet('Dictations pile up', ['dicta'])).toBe(
+      `${SNIPPET_MARK_START}Dictations${SNIPPET_MARK_END} pile up`
+    );
+    // One-letter terms only mark whole words.
+    expect(makeSnippet('the t key', ['t'])).toBe(`the ${SNIPPET_MARK_START}t${SNIPPET_MARK_END} key`);
+    // Regex characters in terms are literal.
+    expect(() => makeSnippet('a+b (c)', ['a+b', '(c'])).not.toThrow();
+  });
+});
+
+describe('termMatchLevel', () => {
+  it('tells whole words from word starts and text inside words', () => {
+    expect(termMatchLevel('fix dictation 500', 'dictation')).toBe(3);
+    expect(termMatchLevel('dictations backlog', 'dictation')).toBe(2);
+    expect(termMatchLevel('rapid prototyping', 'api')).toBe(1);
+    expect(termMatchLevel('rapid api', 'api')).toBe(3);
+    expect(termMatchLevel('nothing', 'api')).toBe(0);
+  });
+});
+
+describe('rankSearchResults', () => {
+  it('orders by score, lifts parents by their best child, then newest unscored', () => {
+    const now = Date.now();
+    const a = makeSession({ id: 'a', updatedAt: now - 3000 });
+    const b = makeSession({ id: 'b', updatedAt: now - 2000 });
+    const c = makeSession({ id: 'c', updatedAt: now - 1000 });
+    const d = makeSession({ id: 'd', updatedAt: now });
+    const child = makeSession({ id: 'b-child', updatedAt: now });
+    const hits = new Map([
+      ['a', { score: 500 }],
+      ['b-child', { score: 1000 }],
+      ['c', { score: 200 }],
+    ]);
+    const ranked = rankSearchResults([a, b, c, d], hits, new Map([['b', [child]]]));
+    expect(ranked.map((s) => s.id)).toEqual(['b', 'a', 'c', 'd']);
   });
 });

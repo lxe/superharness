@@ -347,7 +347,7 @@ export interface ControlServerHooks {
   refreshSummaries?: (opts: { force?: boolean; sessionIds?: string[] }) => Promise<unknown>;
   getSummaries?: () => Record<string, { text: string; updatedAt: number; at: number }>;
   getCatalogStats?: () => CatalogMetricsSnapshot;
-  searchSessions?: (query: string, opts?: SessionSearchOptions) => SessionSearchResult;
+  searchSessions?: (query: string, opts?: SessionSearchOptions) => Promise<SessionSearchResult>;
 }
 
 interface BufferedEvent {
@@ -1737,7 +1737,7 @@ export class ControlServer {
             return;
           }
           if (this.hooks.searchSessions) {
-            sendJson(this.hooks.searchSessions(q, { harness, limit }));
+            sendJson(await this.hooks.searchSessions(q, { harness, limit }));
             return;
           }
           const { sessions } = await this.readSessionInventory();
@@ -1776,9 +1776,9 @@ export class ControlServer {
           const fullTextHitIds =
             q && this.hooks.searchSessions
               ? new Set(
-                  this.hooks
-                    .searchSessions(q, { harness: harness || undefined, limit: 200 })
-                    .hits.map((h) => h.sessionId)
+                  (
+                    await this.hooks.searchSessions(q, { harness: harness || undefined, limit: 200 })
+                  ).hits.map((h) => h.sessionId)
                 )
               : null;
           const filtered = sessions.filter((s) => {

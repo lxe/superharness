@@ -110,6 +110,11 @@ export interface ParsedSearchQuery {
   ftsClauseQueries: string[];
   /** FTS5 MATCH expression combining clauses with OR (for cross-chunk snippet fetch). */
   ftsOrQuery: string | null;
+  /**
+   * Same as `ftsAndQuery` but without prefix stars, so it only matches whole words.
+   * Null when it would equal `ftsAndQuery` (phrase-only or one-letter queries).
+   */
+  ftsExactQuery: string | null;
 }
 
 /**
@@ -142,6 +147,7 @@ export function parseSearchQuery(rawQuery: string): ParsedSearchQuery {
       ftsAndQuery: null,
       ftsClauseQueries: [],
       ftsOrQuery: null,
+      ftsExactQuery: null,
     };
   }
 
@@ -172,6 +178,7 @@ export function parseSearchQuery(rawQuery: string): ParsedSearchQuery {
   }
 
   const ftsClauses: string[] = [];
+  const exactClauses: string[] = [];
   const phraseWords = new Set<string>();
   for (const phrase of phrases) {
     const words = phrase.split(/\s+/).filter(Boolean);
@@ -179,6 +186,7 @@ export function parseSearchQuery(rawQuery: string): ParsedSearchQuery {
     for (const w of words) phraseWords.add(w);
     // Double-quoted phrase in FTS5 safely quotes reserved keywords (AND/OR/NOT/NEAR)
     ftsClauses.push(`"${words.join(' ')}"`);
+    exactClauses.push(`"${words.join(' ')}"`);
   }
 
   for (const term of terms) {
@@ -186,15 +194,19 @@ export function parseSearchQuery(rawQuery: string): ParsedSearchQuery {
     // Quote every token so FTS5 reserved keywords like "not" or "or" search literally;
     // append `*` for prefix matching on >= 2 char terms.
     ftsClauses.push(term.length >= 2 ? `"${term}"*` : `"${term}"`);
+    exactClauses.push(`"${term}"`);
   }
 
+  const ftsAndQuery = ftsClauses.length > 0 ? ftsClauses.join(' AND ') : null;
+  const exactQuery = exactClauses.length > 0 ? exactClauses.join(' AND ') : null;
   return {
     raw,
     phrases,
     terms,
-    ftsAndQuery: ftsClauses.length > 0 ? ftsClauses.join(' AND ') : null,
+    ftsAndQuery,
     ftsClauseQueries: ftsClauses,
     ftsOrQuery: ftsClauses.length > 0 ? ftsClauses.join(' OR ') : null,
+    ftsExactQuery: exactQuery && exactQuery !== ftsAndQuery ? exactQuery : null,
   };
 }
 
@@ -645,32 +657,182 @@ function extractTurnsFromUnifiedMessages(messages: ReadonlyArray<UnifiedMessage>
   return out;
 }
 
+const SNIPPET_BEFORE_CHARS = 40;
+const SNIPPET_AFTER_CHARS = 110;
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Builds a short excerpt around the densest cluster of query terms with every term
+ * wrapped in SNIPPET_MARK_START/END. Done in JS on the chunk text because FTS5's
+ * snippet() re-runs the whole MATCH per row (about 20 ms per row for a common prefix
+ * such as "th", 3 s for a page of results).
+ */
+export function makeSnippet(text: string, terms: ReadonlyArray<string>): string {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  if (!flat) return '';
+  const words = terms.filter(Boolean);
+  const matches: Array<{ start: number; end: number; term: number }> = [];
+  if (words.length > 0) {
+    // A term matches at the start of a word and highlights the whole word, as FTS5 does.
+    // One-letter terms are not prefix-searched (see parseSearchQuery), so they must be
+    // whole words here too.
+    const alternatives = words.map((w) =>
+      w.length >= 2 ? `${escapeRegExp(w)}[\\p{L}\\p{N}_]*` : `${escapeRegExp(w)}(?![\\p{L}\\p{N}_])`
+    );
+    const re = new RegExp(`(?<![\\p{L}\\p{N}_])(?:${alternatives.join('|')})`, 'giu');
+    for (const m of flat.matchAll(re)) {
+      const lower = m[0].toLowerCase();
+      const term = words.findIndex((w) => lower.startsWith(w));
+      matches.push({ start: m.index ?? 0, end: (m.index ?? 0) + m[0].length, term });
+      if (matches.length > 400) break;
+    }
+  }
+  if (matches.length === 0) {
+    return flat.length > SNIPPET_BEFORE_CHARS + SNIPPET_AFTER_CHARS
+      ? `${flat.slice(0, SNIPPET_BEFORE_CHARS + SNIPPET_AFTER_CHARS).trimEnd()}…`
+      : flat;
+  }
+
+  // Anchor on the match whose window covers the most distinct terms (earliest wins ties).
+  let anchor = matches[0];
+  let bestDistinct = 0;
+  for (const a of matches) {
+    const seen = new Set<number>();
+    for (const m of matches) {
+      if (m.start >= a.start && m.end <= a.start + SNIPPET_AFTER_CHARS) seen.add(m.term);
+    }
+    if (seen.size > bestDistinct) {
+      bestDistinct = seen.size;
+      anchor = a;
+      if (bestDistinct === words.length) break;
+    }
+  }
+
+  let from = Math.max(0, anchor.start - SNIPPET_BEFORE_CHARS);
+  let to = Math.min(flat.length, anchor.start + SNIPPET_AFTER_CHARS);
+  if (from > 0) {
+    const sp = flat.indexOf(' ', from);
+    if (sp !== -1 && sp < anchor.start) from = sp + 1;
+  }
+  if (to < flat.length) {
+    const sp = flat.lastIndexOf(' ', to);
+    if (sp > anchor.end) to = sp;
+  }
+  let out = from > 0 ? '…' : '';
+  let cursor = from;
+  for (const m of matches) {
+    if (m.start < from || m.end > to) continue;
+    if (m.start < cursor) continue;
+    out += flat.slice(cursor, m.start) + SNIPPET_MARK_START + flat.slice(m.start, m.end) + SNIPPET_MARK_END;
+    cursor = m.end;
+  }
+  out += flat.slice(cursor, to);
+  if (to < flat.length) out += '…';
+  return out;
+}
+
 function cleanSnippet(raw: string): string {
   return raw.replace(/\s+/g, ' ').trim();
+}
+
+const WORD_CHAR = /[\p{L}\p{N}_]/u;
+
+/** Lowercases and turns punctuation into spaces, the way query terms are cleaned. */
+function normalizeHaystack(text: string): string {
+  return sanitizeFtsToken(text).toLowerCase();
+}
+
+/**
+ * How well `term` appears in `hay`: 3 = as a whole word, 2 = at the start of a word,
+ * 1 = inside a word, 0 = not at all. Both sides are already normalized.
+ */
+export function termMatchLevel(hay: string, term: string): 0 | 1 | 2 | 3 {
+  if (!term) return 0;
+  let best: 0 | 1 | 2 | 3 = 0;
+  let from = 0;
+  for (;;) {
+    const i = hay.indexOf(term, from);
+    if (i === -1) return best;
+    const startOk = i === 0 || !WORD_CHAR.test(hay[i - 1]);
+    const endOk = i + term.length >= hay.length || !WORD_CHAR.test(hay[i + term.length]);
+    const level: 1 | 2 | 3 = startOk ? (endOk ? 3 : 2) : 1;
+    if (level > best) best = level;
+    if (best === 3) return 3;
+    from = i + 1;
+  }
+}
+
+interface FieldWeights {
+  phrase: number;
+  whole: number;
+  prefix: number;
+  inside: number;
+}
+
+/**
+ * Relevance tiers, highest first: whole words in the title, word starts in the title,
+ * other metadata (summary, project, folder), whole words in the transcript, then text
+ * found only inside longer words ("api" in "rapid"). Recency (0..30) and BM25 (0..40)
+ * only order hits within a tier.
+ */
+export const SEARCH_TIERS = {
+  title: { phrase: 1100, whole: 1000, prefix: 850, inside: 200 } satisfies FieldWeights,
+  meta: { phrase: 450, whole: 400, prefix: 320, inside: 100 } satisfies FieldWeights,
+  transcriptWhole: 250,
+  transcriptPrefix: 180,
+  transcriptAcrossTurns: 120,
+} as const;
+
+function scoreField(hay: string, parsed: ParsedSearchQuery, w: FieldWeights): number {
+  if (!hay || parsed.terms.length === 0) return 0;
+  for (const phrase of parsed.phrases) {
+    if (termMatchLevel(hay, phrase) < 2) return 0;
+  }
+  let min = 3;
+  for (const t of parsed.terms) {
+    const level = termMatchLevel(hay, t);
+    if (level === 0) return 0;
+    if (level < min) min = level;
+  }
+  if (parsed.terms.length > 1 && min >= 2 && termMatchLevel(hay, parsed.terms.join(' ')) >= 2) {
+    return w.phrase;
+  }
+  return min === 3 ? w.whole : min === 2 ? w.prefix : w.inside;
 }
 
 function matchesMetadata(
   s: UnifiedSession,
   parsed: ParsedSearchQuery
 ): { matched: boolean; titleMatch: boolean; score: number } {
-  const titleHay = `${s.customTitle || ''} ${s.title || ''}`.toLowerCase();
-  const metaHay = `${titleHay} ${s.summary || ''} ${s.preview || ''} ${s.lastUserText || ''} ${s.projectName || ''} ${s.nativeSection || ''} ${s.cwd || ''} ${s.harness || ''} ${s.tmuxSessionName || ''}`.toLowerCase();
-
-  const rawLower = parsed.raw.toLowerCase();
-  if (rawLower && titleHay.includes(rawLower)) {
-    return { matched: true, titleMatch: true, score: 120 };
-  }
-  if (rawLower && metaHay.includes(rawLower)) {
-    return { matched: true, titleMatch: false, score: 55 };
-  }
-  if (parsed.terms.length === 0) {
-    return { matched: false, titleMatch: false, score: 0 };
-  }
-  const allInTitle = parsed.terms.every((t) => titleHay.includes(t));
-  if (allInTitle) return { matched: true, titleMatch: true, score: 100 };
-  const allInMeta = parsed.terms.every((t) => metaHay.includes(t));
-  if (allInMeta) return { matched: true, titleMatch: false, score: 45 };
+  const titleScore = scoreField(
+    normalizeHaystack(`${s.customTitle || ''} ${s.title || ''}`),
+    parsed,
+    SEARCH_TIERS.title
+  );
+  if (titleScore > 0) return { matched: true, titleMatch: true, score: titleScore };
+  const metaScore = scoreField(
+    normalizeHaystack(
+      `${s.summary || ''} ${s.preview || ''} ${s.lastUserText || ''} ${s.projectName || ''} ${s.nativeSection || ''} ${s.cwd || ''} ${s.harness || ''} ${s.tmuxSessionName || ''}`
+    ),
+    parsed,
+    SEARCH_TIERS.meta
+  );
+  if (metaScore > 0) return { matched: true, titleMatch: false, score: metaScore };
   return { matched: false, titleMatch: false, score: 0 };
+}
+
+interface FtsMatch {
+  sessionId: string;
+  role: 'user' | 'assistant';
+  ts: number;
+  snippet: string;
+  rank: number;
+  hitCount: number;
+  /** whole: every term as a whole word in one chunk; prefix: some term only as a word start; across: terms in different chunks. */
+  kind: 'whole' | 'prefix' | 'across';
 }
 
 export class SearchIndexService {
@@ -1309,12 +1471,15 @@ export class SearchIndexService {
     };
 
     const hitsById = new Map<string, SessionSearchHit>();
+    const metaScoreById = new Map<string, number>();
 
-    // 1. Instant metadata matches across all currently known sessions
+    // 1. Title and metadata matches across all known sessions. Whole words in the
+    //    title rank first, then word starts, then text inside a word.
     for (const s of this.sessionsById.values()) {
       if (!passesHarnessFilter(s)) continue;
       const meta = matchesMetadata(s, parsed);
       if (meta.matched) {
+        metaScoreById.set(s.id, meta.score);
         hitsById.set(s.id, {
           sessionId: s.id,
           score: meta.score,
@@ -1332,33 +1497,37 @@ export class SearchIndexService {
       const session = this.sessionsById.get(m.sessionId);
       if (!session || !passesHarnessFilter(session)) continue;
 
-      // BM25 returns negative values (more negative = better match); convert to positive score
-      const bm25Score = Math.max(1, Math.min(60, -m.rank * 4 + Math.log1p(m.hitCount) * 3));
+      // BM25 is negative (more negative = better); turn it into a bounded bonus so it
+      // orders hits inside a tier without lifting them into the next one.
+      const bonus = Math.max(0, Math.min(40, -m.rank * 2 + Math.log1p(m.hitCount) * 4));
+      const transcriptScore =
+        (m.kind === 'whole'
+          ? SEARCH_TIERS.transcriptWhole
+          : m.kind === 'prefix'
+            ? SEARCH_TIERS.transcriptPrefix
+            : SEARCH_TIERS.transcriptAcrossTurns) + bonus;
+      const metaScore = metaScoreById.get(m.sessionId) ?? 0;
       const existing = hitsById.get(m.sessionId);
-      if (existing) {
-        existing.snippet = m.snippet;
-        existing.snippetRole = m.role;
-        existing.matchTimestamp = m.ts > 0 ? m.ts : undefined;
-        existing.score += bm25Score;
-        existing.matchedIn = 'both';
-      } else {
-        hitsById.set(m.sessionId, {
-          sessionId: m.sessionId,
-          snippet: m.snippet,
-          snippetRole: m.role,
-          matchTimestamp: m.ts > 0 ? m.ts : undefined,
-          score: bm25Score,
-          matchedIn: 'transcript',
-        });
-      }
+      const hit: SessionSearchHit = existing ?? {
+        sessionId: m.sessionId,
+        score: 0,
+        matchedIn: 'transcript',
+      };
+      hit.snippet = m.snippet;
+      hit.snippetRole = m.role;
+      hit.matchTimestamp = m.ts > 0 ? m.ts : undefined;
+      hit.score =
+        Math.max(metaScore, transcriptScore) + 0.1 * Math.min(metaScore, transcriptScore);
+      if (existing) hit.matchedIn = 'both';
+      hitsById.set(m.sessionId, hit);
     }
 
-    // 3. Gentle recency tie-break (0..8 points over the last 30 days)
+    // 3. Recency orders hits within a tier (0..30 points, halving about every week).
     const nowMs = this.now();
     for (const hit of hitsById.values()) {
       const s = this.sessionsById.get(hit.sessionId);
       const ageDays = s?.updatedAt ? Math.max(0, (nowMs - s.updatedAt) / 86_400_000) : 365;
-      hit.score += 8 / (1 + ageDays / 7);
+      hit.score += 30 / (1 + ageDays / 7);
     }
 
     const sorted = Array.from(hitsById.values())
@@ -1379,100 +1548,101 @@ export class SearchIndexService {
     };
   }
 
-  private queryFts(
-    parsed: ParsedSearchQuery,
-    limit: number
-  ): Array<{
-    sessionId: string;
-    role: 'user' | 'assistant';
-    ts: number;
-    snippet: string;
-    rank: number;
-    hitCount: number;
-  }> {
+  /**
+   * For each session, the best chunk that matches `match` on its own, with its BM25 rank
+   * and how many chunks matched. Snippets are computed afterwards for the winners only.
+   */
+  private bestChunkPerSession(
+    match: string,
+    cap: number
+  ): Array<{ chunkId: number; sessionId: string; role: 'user' | 'assistant'; ts: number; rank: number; hitCount: number }> {
+    if (!this.db) return [];
+    const rows = this.db
+      .prepare(
+        `WITH raw AS (
+           SELECT c.id AS chunk_id, c.session_id AS session_id, c.role AS role, c.ts AS ts,
+                  bm25(messages_fts) AS rank
+           FROM messages_fts
+           JOIN chunks c ON c.id = messages_fts.rowid
+           WHERE messages_fts MATCH ?
+         ),
+         ranked AS (
+           SELECT chunk_id, session_id, role, ts, rank,
+                  ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY rank ASC, ts DESC) AS rn,
+                  COUNT(*) OVER (PARTITION BY session_id) AS hit_count
+           FROM raw
+         )
+         SELECT chunk_id, session_id, role, ts, rank, hit_count
+         FROM ranked
+         WHERE rn = 1
+         ORDER BY rank ASC, ts DESC
+         LIMIT ?`
+      )
+      .all(match, cap);
+    return rows.map((r) => ({
+      chunkId: Number(r.chunk_id),
+      sessionId: String(r.session_id),
+      role: r.role === 'user' ? 'user' : 'assistant',
+      ts: Number(r.ts ?? 0),
+      rank: Number(r.rank ?? -1),
+      hitCount: Number(r.hit_count ?? 1),
+    }));
+  }
+
+  /** Highlighted snippets for specific chunks, built from their stored text. */
+  private snippetsFor(parsed: ParsedSearchQuery, chunkIds: number[]): Map<number, string> {
+    const out = new Map<number, string>();
+    if (!this.db || chunkIds.length === 0) return out;
+    const placeholders = chunkIds.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(`SELECT id, text FROM chunks WHERE id IN (${placeholders})`)
+      .all(...chunkIds);
+    for (const r of rows) out.set(Number(r.id), makeSnippet(String(r.text ?? ''), parsed.terms));
+    return out;
+  }
+
+  private queryFts(parsed: ParsedSearchQuery, limit: number): FtsMatch[] {
     if (!this.db || !parsed.ftsAndQuery) return [];
-    const results = new Map<
-      string,
-      {
-        sessionId: string;
-        role: 'user' | 'assistant';
-        ts: number;
-        snippet: string;
-        rank: number;
-        hitCount: number;
-      }
-    >();
+    const results = new Map<string, FtsMatch>();
+    const cap = limit * 2;
 
-    // Step A: single-chunk matches containing ALL query clauses (best proximity & snippets).
-    // Two-phase query: first pick the single best-scoring chunk rowid per session using
-    // only bm25() (no snippet() scan across thousands of rows on common words like "the"),
-    // then compute snippet() solely for the winning rows.
-    try {
-      const winners = this.db
-        .prepare(
-          `WITH raw AS (
-             SELECT
-               c.id AS chunk_id,
-               c.session_id AS session_id,
-               c.role AS role,
-               c.ts AS ts,
-               bm25(messages_fts) AS rank
-             FROM messages_fts
-             JOIN chunks c ON c.id = messages_fts.rowid
-             WHERE messages_fts MATCH ?
-           ),
-           ranked AS (
-             SELECT
-               chunk_id,
-               session_id,
-               role,
-               ts,
-               rank,
-               ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY rank ASC, ts DESC) AS rn,
-               COUNT(*) OVER (PARTITION BY session_id) AS hit_count
-             FROM raw
-           )
-           SELECT chunk_id, session_id, role, ts, rank, hit_count
-           FROM ranked
-           WHERE rn = 1
-           ORDER BY rank ASC, ts DESC
-           LIMIT ?`
-        )
-        .all(parsed.ftsAndQuery, limit * 2);
-
-      if (winners.length > 0) {
-        const chunkIds = winners.map((r) => Number(r.chunk_id));
-        const placeholders = chunkIds.map(() => '?').join(',');
-        const snippetRows = this.db
-          .prepare(
-            `SELECT rowid AS chunk_id, snippet(messages_fts, 0, ?, ?, '…', 18) AS snippet
-             FROM messages_fts
-             WHERE messages_fts MATCH ? AND rowid IN (${placeholders})`
-          )
-          .all(SNIPPET_MARK_START, SNIPPET_MARK_END, parsed.ftsAndQuery, ...chunkIds);
-        const snippetByChunkId = new Map<number, string>();
-        for (const sr of snippetRows) {
-          snippetByChunkId.set(Number(sr.chunk_id), cleanSnippet(String(sr.snippet ?? '')));
-        }
-
-        for (const r of winners) {
-          const sid = String(r.session_id);
-          const cid = Number(r.chunk_id);
-          results.set(sid, {
-            sessionId: sid,
-            role: r.role === 'user' ? 'user' : 'assistant',
-            ts: Number(r.ts ?? 0),
-            snippet: snippetByChunkId.get(cid) ?? '',
-            rank: Number(r.rank ?? -1),
-            hitCount: Number(r.hit_count ?? 1),
+    // Step A: one chunk holds every term. Whole-word matches first, then matches where a
+    // term is only the start of a longer word (typing "dicta" while "dictation" exists).
+    const passes: Array<{ match: string; kind: FtsMatch['kind'] }> = [];
+    if (parsed.ftsExactQuery) passes.push({ match: parsed.ftsExactQuery, kind: 'whole' });
+    passes.push({
+      match: parsed.ftsAndQuery,
+      kind: parsed.ftsExactQuery ? 'prefix' : 'whole',
+    });
+    for (const pass of passes) {
+      if (results.size >= cap) break;
+      try {
+        const winners = this.bestChunkPerSession(pass.match, cap).filter(
+          (w) => !results.has(w.sessionId)
+        );
+        const snippets = this.snippetsFor(
+          parsed,
+          winners.map((w) => w.chunkId)
+        );
+        for (const w of winners) {
+          results.set(w.sessionId, {
+            sessionId: w.sessionId,
+            role: w.role,
+            ts: w.ts,
+            snippet: snippets.get(w.chunkId) ?? '',
+            rank: w.rank,
+            hitCount: w.hitCount,
+            kind: pass.kind,
           });
         }
+      } catch {
+        // Ignore unexpected FTS syntax edge cases
       }
-    } catch {
-      // Ignore unexpected FTS syntax edge cases
     }
 
-    // Step B: cross-chunk multi-term intersection (e.g. "trump" in turn 2, "kids" in turn 5)
+    // Step B: the terms are spread over different turns of one conversation (e.g. "trump"
+    // in turn 2, "kids" in turn 5). One grouped query per term, intersected in JS, then a
+    // snippet from the rarest term's chunk. No per-session FTS scans.
     if (
       parsed.ftsClauseQueries.length >= 2 &&
       parsed.ftsClauseQueries.length <= 6 &&
@@ -1480,56 +1650,60 @@ export class SearchIndexService {
       results.size < limit
     ) {
       try {
-        let intersection: Set<string> | null = null;
         const stmt = this.db.prepare(
-          `SELECT DISTINCT c.session_id AS session_id
+          `SELECT c.session_id AS session_id, MAX(c.id) AS chunk_id, COUNT(*) AS n
            FROM messages_fts
            JOIN chunks c ON c.id = messages_fts.rowid
-           WHERE messages_fts MATCH ?`
+           WHERE messages_fts MATCH ?
+           GROUP BY c.session_id`
         );
+        let intersection: Map<string, { chunkId: number; n: number; total: number }> | null = null;
         for (const clause of parsed.ftsClauseQueries) {
-          const rows = stmt.all(clause);
-          const sids = new Set(rows.map((r) => String(r.session_id)));
-          if (intersection === null) {
-            intersection = sids;
-          } else {
-            const next = new Set<string>();
-            for (const id of intersection) {
-              if (sids.has(id)) next.add(id);
+          const next = new Map<string, { chunkId: number; n: number; total: number }>();
+          for (const r of stmt.all(clause)) {
+            const sid = String(r.session_id);
+            const n = Number(r.n ?? 1);
+            const chunkId = Number(r.chunk_id);
+            if (intersection === null) {
+              next.set(sid, { chunkId, n, total: n });
+            } else {
+              const prev = intersection.get(sid);
+              if (!prev) continue;
+              // Keep the chunk of the rarer term: its snippet says the most.
+              next.set(sid, n < prev.n ? { chunkId, n, total: prev.total + n } : { ...prev, total: prev.total + n });
             }
-            intersection = next;
           }
+          intersection = next;
           if (intersection.size === 0) break;
         }
 
-        if (intersection && intersection.size > 0) {
-          const snippetStmt = this.db.prepare(
-            `SELECT
-               c.role AS role,
-               c.ts AS ts,
-               snippet(messages_fts, 0, ?, ?, '…', 18) AS snippet,
-               bm25(messages_fts) AS rank
-             FROM messages_fts
-             JOIN chunks c ON c.id = messages_fts.rowid
-             WHERE messages_fts MATCH ? AND c.session_id = ?
-             ORDER BY rank ASC, c.ts DESC
-             LIMIT 1`
-          );
-          for (const sid of intersection) {
-            if (results.has(sid)) continue;
-            if (!this.sessionsById.has(sid)) continue;
-            const row = snippetStmt.get(SNIPPET_MARK_START, SNIPPET_MARK_END, parsed.ftsOrQuery, sid);
-            if (!row) continue;
+        const candidates = Array.from(intersection?.entries() ?? [])
+          .filter(([sid]) => !results.has(sid) && this.sessionsById.has(sid))
+          .slice(0, Math.max(0, cap - results.size));
+        if (candidates.length > 0) {
+          const chunkIds = candidates.map(([, v]) => v.chunkId);
+          const snippets = this.snippetsFor(parsed, chunkIds);
+          const placeholders = chunkIds.map(() => '?').join(',');
+          const meta = new Map<number, { role: 'user' | 'assistant'; ts: number }>();
+          for (const r of this.db
+            .prepare(`SELECT id, role, ts FROM chunks WHERE id IN (${placeholders})`)
+            .all(...chunkIds)) {
+            meta.set(Number(r.id), {
+              role: r.role === 'user' ? 'user' : 'assistant',
+              ts: Number(r.ts ?? 0),
+            });
+          }
+          for (const [sid, v] of candidates) {
+            const m = meta.get(v.chunkId);
             results.set(sid, {
               sessionId: sid,
-              role: row.role === 'user' ? 'user' : 'assistant',
-              ts: Number(row.ts ?? 0),
-              snippet: cleanSnippet(String(row.snippet ?? '')),
-              // Slightly lower score than same-chunk match
-              rank: Number(row.rank ?? -0.5) * 0.5,
-              hitCount: 1,
+              role: m?.role ?? 'assistant',
+              ts: m?.ts ?? 0,
+              snippet: snippets.get(v.chunkId) ?? '',
+              rank: -1,
+              hitCount: v.total,
+              kind: 'across',
             });
-            if (results.size >= limit * 2) break;
           }
         }
       } catch {
@@ -1543,23 +1717,9 @@ export class SearchIndexService {
   private queryMemoryFallback(
     parsed: ParsedSearchQuery,
     limit: number
-  ): Array<{
-    sessionId: string;
-    role: 'user' | 'assistant';
-    ts: number;
-    snippet: string;
-    rank: number;
-    hitCount: number;
-  }> {
+  ): FtsMatch[] {
     if (parsed.terms.length === 0) return [];
-    const out: Array<{
-      sessionId: string;
-      role: 'user' | 'assistant';
-      ts: number;
-      snippet: string;
-      rank: number;
-      hitCount: number;
-    }> = [];
+    const out: FtsMatch[] = [];
 
     for (const [sessionId, chunks] of this.memoryChunks.entries()) {
       let bestChunk: ExtractedTurn | null = null;
@@ -1604,6 +1764,7 @@ export class SearchIndexService {
         snippet: cleanSnippet(highlighted),
         rank: hitCount > 0 ? -5 : -2,
         hitCount: Math.max(1, hitCount),
+        kind: hitCount > 0 ? 'prefix' : 'across',
       });
       if (out.length >= limit * 2) break;
     }

@@ -65,6 +65,7 @@ import {
   isSingleHarnessFilter,
   parseActivityWindowDays,
   partitionGroupsByActivityWindow,
+  rankSearchResults,
   shouldExpandChildThreads,
   SIDEBAR_SORT_OPTIONS,
   sortSidebarGroups,
@@ -74,6 +75,7 @@ import {
   type SidebarSortBy,
   type DragSectionTarget,
   type SidebarFilterTab,
+  type TopGroup,
 } from '../utils/sidebarGrouping';
 import { prefetchSessionTranscript } from '../utils/transcriptCache';
 import { useComposerDraft } from '../utils/composerDraftStore';
@@ -1175,20 +1177,10 @@ export const Sidebar: React.FC<Props> = React.memo(({
     });
   }, [allGlobalPinned]);
 
+  // While searching, pinned chats rank in the results list with everything else.
   const globalPinnedSessions = useMemo(
-    () =>
-      trimmedQuery
-        ? filterSidebarSessions(
-            allGlobalPinned,
-            'all',
-            query,
-            childrenByParentId,
-            null,
-            Date.now(),
-            fullTextMatchIds
-          )
-        : allGlobalPinned,
-    [allGlobalPinned, trimmedQuery, query, childrenByParentId, fullTextMatchIds]
+    () => (trimmedQuery ? [] : allGlobalPinned),
+    [allGlobalPinned, trimmedQuery]
   );
 
   const filtered = useMemo(
@@ -1206,7 +1198,14 @@ export const Sidebar: React.FC<Props> = React.memo(({
   );
 
   const sectionOrderContextKey = `${groupBy}|${filter}`;
-  const topGroups = useMemo(() => {
+  const topGroups = useMemo((): TopGroup[] => {
+    if (trimmedQuery) {
+      // Search results are one flat list in relevance order, not the usual sections.
+      const ranked = rankSearchResults(filtered, searchHitsById, childrenByParentId);
+      return ranked.length > 0
+        ? [{ id: 'search-results', label: 'Results', headless: true, items: ranked }]
+        : [];
+    }
     const sorted = sortSidebarGroups(
       groupSessionsForSidebar(filtered, groupBy, folders, filter, harnessOrder),
       sortBy
@@ -1233,6 +1232,7 @@ export const Sidebar: React.FC<Props> = React.memo(({
     sectionOrderMap,
     sectionOrderContextKey,
     trimmedQuery,
+    searchHitsById,
     maxInactiveDays,
     childrenByParentId,
     expandedOlderSections,

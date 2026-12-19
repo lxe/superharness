@@ -830,3 +830,27 @@ export function hostBadgeLabel(address: string | undefined): string | undefined 
   if (v4) return `.${v4[1]}`;
   return host.split('.')[0].slice(0, 8);
 }
+
+/**
+ * Orders sidebar search results by the index's relevance score (title matches first,
+ * whole words above partial ones). A parent ranks by its best-matching child thread.
+ * Sessions the index didn't return but the local text filter kept come last, newest first.
+ */
+export function rankSearchResults(
+  sessions: UnifiedSession[],
+  hitsById: ReadonlyMap<string, { score: number }>,
+  childrenByParentId?: Map<string, UnifiedSession[]>
+): UnifiedSession[] {
+  const scoreOf = (s: UnifiedSession): number => {
+    let best = hitsById.get(s.id)?.score ?? -1;
+    for (const c of childrenByParentId?.get(s.id) ?? []) {
+      const cs = hitsById.get(c.id)?.score;
+      if (cs !== undefined && cs > best) best = cs;
+    }
+    return best;
+  };
+  return sessions
+    .map((s) => ({ s, score: scoreOf(s) }))
+    .sort((a, b) => b.score - a.score || (b.s.updatedAt || 0) - (a.s.updatedAt || 0))
+    .map((x) => x.s);
+}
