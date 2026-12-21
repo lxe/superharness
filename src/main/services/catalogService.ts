@@ -30,6 +30,8 @@ const CODEX_VERSION_JSON = path.join(CODEX_DIR, 'version.json');
 const CODEX_STATE_DB = path.join(CODEX_DIR, 'state_5.sqlite');
 const CLAUDE_SETTINGS_PATH = path.join(HOME, '.claude', 'settings.json');
 const CLAUDE_JSON_PATH = path.join(HOME, '.claude.json');
+const CLAUDE_LOCAL_BIN = path.join(HOME, '.local', 'bin', 'claude');
+const CLAUDE_VERSIONS_DIR = path.join(HOME, '.local', 'share', 'claude', 'versions');
 const GROK_MODELS_CACHE = path.join(HOME, '.grok', 'models_cache.json');
 const ACP_AGENTS_PATH = path.join(HOME, '.config', 'super-harness', 'acp-agents.json');
 const ACP_MODELS_PATH = path.join(HOME, '.config', 'super-harness', 'acp-models.json');
@@ -466,17 +468,252 @@ function readClaudeDefaultEffort(): string | undefined {
 }
 
 /**
- * Claude Code's own /model picker, main section: one row per tier, newest
- * model first. Update when Claude Code's picker changes (its built-in list
- * lives in the CLI; extra rows such as Fable come from ~/.claude.json).
+ * Fallback for Claude Code's /model picker main section when live CLI probing
+ * isn't available (e.g. offline/tests). Live sessions query `claude` directly
+ * via `fetchClaudeModels()` so model versions and account-specific rows (like
+ * Fable) always stay in sync with the installed Claude Code CLI.
  */
 const CLAUDE_PICKER_TIERS: Array<{ family: string; id: string; label: string; description: string }> = [
-  { family: 'opus', id: 'claude-opus-5-5', label: 'Opus 5.5', description: 'For complex work and everyday tasks' },
-  { family: 'sonnet', id: 'claude-sonnet-5-5', label: 'Sonnet 5.5', description: 'Most efficient for everyday tasks' },
+  { family: 'opus', id: 'claude-opus-5-6', label: 'Opus 5.6', description: 'For complex work and everyday tasks' },
+  { family: 'sonnet', id: 'claude-sonnet-5-6', label: 'Sonnet 5.6', description: 'Most efficient for everyday tasks' },
   { family: 'haiku', id: 'claude-haiku-5-5', label: 'Haiku 5.5', description: 'Fastest for quick answers' },
 ];
 
 const CLAUDE_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+interface ClaudeInitModelRecord {
+  value?: unknown;
+  resolvedModel?: unknown;
+  displayName?: unknown;
+  description?: unknown;
+  overflow?: unknown;
+  supportsEffort?: unknown;
+  supportedEffortLevels?: unknown;
+}
+
+function readClaudeSettingsDefaultModel(): string | undefined {
+  try {
+    if (fs.existsSync(CLAUDE_SETTINGS_PATH)) {
+      const s = JSON.parse(fs.readFileSync(CLAUDE_SETTINGS_PATH, 'utf8')) as { model?: string };
+      if (typeof s.model === 'string' && s.model.trim()) return s.model.trim();
+    }
+  } catch {
+    // ignore
+  }
+  return undefined;
+}
+
+/**
+ * Parses the live `models` array returned by Claude Code's `stream-json` `initialize`
+ * control response into Superharness picker rows. Keeps the main (non-overflow) picker
+ * tiers in Claude Code's exact order — e.g. Opus 5.6, Fable 5.2, Sonnet 5.6, Haiku 5.5 —
+ * plus any overflow model that matches the user's configured default in settings.json.
+ */
+export function parseClaudeInitModels(
+  rawModels: unknown,
+  settingsDefault?: string
+): HarnessModelOption[] {
+  if (!Array.isArray(rawModels)) return [];
+
+  const records = rawModels.filter(
+    (m): m is ClaudeInitModelRecord => Boolean(m) && typeof m === 'object'
+  );
+  if (records.length === 0) return [];
+
+  const defaultEntry = records.find((m) => m.value === 'default');
+  const defaultResolved =
+    typeof defaultEntry?.resolvedModel === 'string' ? defaultEntry.resolvedModel.trim() : undefined;
+  const trimmedSettings = settingsDefault?.trim() || undefined;
+  const settingsBase = trimmedSettings?.replace(/\[[^\]]+\]$/, '');
+  const settingsFamily = trimmedSettings ? claudeFamily(trimmedSettings) : null;
+
+  const out: HarnessModelOption[] = [];
+  const seen = new Set<string>();
+
+  for (const m of records) {
+    const value = typeof m.value === 'string' ? m.value.trim() : '';
+    if (!value || value === 'default') continue;
+    const resolved =
+      typeof m.resolvedModel === 'string' && m.resolvedModel.trim()
+        ? m.resolvedModel.trim()
+        : value;
+    const isOverflow = m.overflow === true;
+
+    const matchesSettingsExact = Boolean(
+      trimmedSettings &&
+        (value === trimmedSettings ||
+          value === settingsBase ||
+          resolved === trimmedSettings ||
+          resolved === settingsBase)
+    );
+    const family = claudeFamily(value) ?? claudeFamily(resolved) ?? value;
+    const matchesSettingsFamily = Boolean(
+      !isOverflow && settingsFamily && settingsFamily === family && trimmedSettings === family
+    ) || Boolean(
+      !isOverflow && settingsFamily && settingsFamily === family && settingsBase === family
+    );
+    const isDefault = trimmedSettings
+      ? matchesSettingsExact || matchesSettingsFamily
+      : Boolean(!isOverflow && defaultResolved && resolved === defaultResolved);
+
+    // Keep main picker rows; only pull an overflow row in if it is explicitly configured as default.
+    if (isOverflow && !isDefault) continue;
+
+    const launchId = isDefault && trimmedSettings ? trimmedSettings : resolved;
+    if (seen.has(launchId)) continue;
+    seen.add(launchId);
+
+    const rawLabel =
+      typeof m.displayName === 'string' && m.displayName.trim() ? m.displayName.trim() : resolved;
+    const description =
+      typeof m.description === 'string' && m.description.trim() ? m.description.trim() : undefined;
+
+    const rawEfforts = Array.isArray(m.supportedEffortLevels)
+      ? m.supportedEffortLevels
+          .filter((lvl): lvl is string => typeof lvl === 'string' && Boolean(lvl.trim()))
+          .map((lvl) => lvl.trim().toLowerCase())
+      : [];
+    const reasoningLevels =
+      rawEfforts.length > 0
+        ? rawEfforts
+        : m.supportsEffort === false
+          ? undefined
+          : CLAUDE_EFFORT_LEVELS;
+
+    const aliases = new Set<string>([
+      ...withContextVariants(resolved),
+      ...withContextVariants(launchId),
+      ...withContextVariants(value),
+    ]);
+    if (!isOverflow && claudeFamily(value)) {
+      aliases.add(family);
+    }
+
+    out.push({
+      id: launchId,
+      label: rawLabel,
+      description,
+      isDefault,
+      reasoningLevels,
+      aliases: Array.from(aliases),
+    });
+  }
+
+  return out;
+}
+
+/**
+ * Queries the installed `claude` CLI's `stream-json` `initialize` control handshake
+ * with `--no-session-persistence` and empty MCP config so we receive Claude Code's
+ * live `/model` list in ~100 ms with zero stray sessions or MCP overhead.
+ */
+async function queryClaudeCliModels(claudeBin: string): Promise<unknown[] | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let buf = '';
+    const finish = (val: unknown[] | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      resolve(val);
+    };
+
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(
+        claudeBin,
+        [
+          '-p',
+          '--input-format',
+          'stream-json',
+          '--output-format',
+          'stream-json',
+          '--verbose',
+          '--no-session-persistence',
+          '--strict-mcp-config',
+          '--mcp-config',
+          '{"mcpServers":{}}',
+          '--disable-slash-commands',
+        ],
+        {
+          cwd: os.tmpdir(),
+          stdio: ['pipe', 'pipe', 'ignore'],
+          env: process.env,
+        }
+      );
+    } catch {
+      resolve(null);
+      return;
+    }
+
+    const timer = setTimeout(() => finish(null), 5000);
+    timer.unref?.();
+
+    child.on('error', () => finish(null));
+    child.on('exit', () => finish(null));
+    child.stdout?.on('data', (chunk: Buffer) => {
+      buf += chunk.toString('utf8');
+      let nl = buf.indexOf('\n');
+      while (nl !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (line.includes('"control_response"')) {
+          try {
+            const msg = JSON.parse(line) as {
+              type?: string;
+              response?: { request_id?: string; response?: { models?: unknown[] } };
+            };
+            if (
+              msg.type === 'control_response' &&
+              msg.response?.request_id === 'sh_catalog_init'
+            ) {
+              const models = msg.response?.response?.models;
+              finish(Array.isArray(models) ? models : null);
+              return;
+            }
+          } catch {
+            // ignore non-JSON output
+          }
+        }
+        nl = buf.indexOf('\n');
+      }
+    });
+
+    try {
+      child.stdin?.write(
+        `${JSON.stringify({
+          type: 'control_request',
+          request_id: 'sh_catalog_init',
+          request: { subtype: 'initialize' },
+        })}\n`
+      );
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+async function fetchClaudeModels(): Promise<HarnessModelOption[]> {
+  const settingsDefault = readClaudeSettingsDefaultModel();
+  try {
+    const bin = await whichBinary('claude');
+    if (bin) {
+      const raw = await queryClaudeCliModels(bin);
+      if (raw) {
+        const parsed = parseClaudeInitModels(raw, settingsDefault);
+        if (parsed.length > 0) return parsed;
+      }
+    }
+  } catch {
+    // fall back to static + .claude.json picker tiers
+  }
+  return collectClaudeModels();
+}
 
 /** `opus`, `opus[1m]`, `claude-opus-5-5[1m]` → `opus`; null when it isn't a Claude tier ID. */
 function claudeFamily(id: string): string | null {
@@ -548,10 +785,19 @@ export function collectClaudeModels(): HarnessModelOption[] {
   return out;
 }
 
-let claudeRowsCache: { at: number; rows: HarnessModelOption[] } | null = null;
+let claudeRowsCache: { at: number; rows: HarnessModelOption[]; live?: boolean } | null = null;
 
 /**
- * The Claude picker row ID for a model a session reports, e.g. `claude-opus-5-5` → `opus[1m]`
+ * Updates the main-thread Claude model cache from a freshly built catalog (which runs
+ * in a worker thread) so `canonicalClaudeModelId` always matches the live CLI's models.
+ */
+export function syncClaudeModelCache(rows: HarnessModelOption[] | undefined): void {
+  if (!rows || rows.length === 0) return;
+  claudeRowsCache = { at: Date.now(), rows, live: true };
+}
+
+/**
+ * The Claude picker row ID for a model a session reports, e.g. `claude-opus-5-6` → `opus[1m]`
  * when that is the Opus row. Sessions log bare model names; clients (the iOS app in particular)
  * match the current model to a row by exact ID, so an unmapped name shows no checkmark and no
  * effort levels. Unknown models (e.g. an older Opus) are returned unchanged.
@@ -559,8 +805,9 @@ let claudeRowsCache: { at: number; rows: HarnessModelOption[] } | null = null;
 export function canonicalClaudeModelId(model: string | undefined): string | undefined {
   if (!model) return model;
   const now = Date.now();
-  if (!claudeRowsCache || now - claudeRowsCache.at > 30_000) {
-    claudeRowsCache = { at: now, rows: collectClaudeModels() };
+  const ttl = claudeRowsCache?.live ? CATALOG_TTL_MS : 30_000;
+  if (!claudeRowsCache || now - claudeRowsCache.at > ttl) {
+    claudeRowsCache = { at: now, rows: collectClaudeModels(), live: false };
   }
   for (const row of claudeRowsCache.rows) {
     if (row.id === model || row.aliases?.includes(model)) return row.id;
@@ -834,21 +1081,29 @@ export function computeCatalogSourceFingerprint(): string {
     CODEX_VERSION_JSON,
     CLAUDE_SETTINGS_PATH,
     CLAUDE_JSON_PATH,
+    CLAUDE_VERSIONS_DIR,
     GROK_MODELS_CACHE,
     MUSE_SETTINGS_PATH,
     ACP_AGENTS_PATH,
     ACP_MODELS_PATH,
   ];
-  return files
-    .map((f) => {
+  let claudeTarget = '';
+  try {
+    claudeTarget = fs.realpathSync(CLAUDE_LOCAL_BIN);
+  } catch {
+    claudeTarget = '';
+  }
+  return [
+    claudeTarget,
+    ...files.map((f) => {
       try {
         const st = fs.statSync(f);
         return `${Math.floor(st.mtimeMs)}:${st.size}`;
       } catch {
         return '0';
       }
-    })
-    .join('|');
+    }),
+  ].join('|');
 }
 
 function catalogContentFingerprint(catalog: HarnessCatalog): string {
@@ -868,9 +1123,10 @@ export async function buildCatalogSnapshot(
   const museCfg = readMuseSettingsDefaults();
   const codexCfg = readCodexConfigDefaults();
   const acpAgents = loadAcpAgents();
-  const [agyModels, codexModels, museModels, pi, opencode, grok, codexProjects, agyProjects, acpModels] = await Promise.all([
+  const [agyModels, codexModels, claudeModels, museModels, pi, opencode, grok, codexProjects, agyProjects, acpModels] = await Promise.all([
     fetchAgyModels(sessionHints),
     fetchCodexModels(codexCfg.model, Boolean(opts?.forceLive)),
+    fetchClaudeModels(),
     fetchMuseModels(museCfg.model),
     fetchPiModels(),
     fetchOpencodeModels(),
@@ -880,7 +1136,6 @@ export async function buildCatalogSnapshot(
     Promise.all(acpAgents.map((a) => acpModelsFor(a))),
   ]);
 
-  const claudeModels = collectClaudeModels();
   const claudeEffort = readClaudeDefaultEffort();
 
   const rawProjects: Array<{
@@ -1017,6 +1272,7 @@ export class HarnessCatalogService {
     const t0 = performance.now();
     const job = (async () => {
       const catalog = await this.runner(hints, forceLive ? { forceLive: true } : undefined);
+      syncClaudeModelCache(catalog.models.claude);
       this.cache = catalog;
       this.lastSourceFp = this.sourceFpFn() || sourceFpBefore;
       this.lastBuildMs = Math.round((performance.now() - t0) * 10) / 10;

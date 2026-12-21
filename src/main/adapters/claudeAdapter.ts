@@ -928,15 +928,36 @@ export function inspectClaudeTranscriptActivity(
         turnState = 'working';
       } else if (type === 'system') {
         const sub = obj.subtype;
-        if (sub === 'stop_hook_summary' || sub === 'turn_duration') {
+        if (
+          sub === 'stop_hook_summary' ||
+          sub === 'turn_duration' ||
+          sub === 'model_refusal_no_fallback' ||
+          sub === 'api_error'
+        ) {
           turnState = 'idle';
           pendingTools.clear();
           pendingQuestionIds.clear();
         }
       } else if (type === 'assistant') {
         const msg = obj.message as Record<string, unknown> | undefined;
-        if (msg?.model === '<synthetic>') continue;
         const stopReason = msg?.stop_reason;
+        const isTerminalStop =
+          stopReason === 'end_turn' ||
+          stopReason === 'stop_sequence' ||
+          stopReason === 'max_tokens' ||
+          stopReason === 'refusal';
+        const isApiError = obj.isApiErrorMessage === true;
+        if (msg?.model === '<synthetic>') {
+          // Synthetic refusal / API error records (e.g. safety classifier refusal)
+          // terminate the active turn; idle-restore placeholders ("No response requested.")
+          // have no terminal stop_reason and are ignored so they don't disturb turn state.
+          if (isApiError || isTerminalStop) {
+            pendingTools.clear();
+            pendingQuestionIds.clear();
+            turnState = 'idle';
+          }
+          continue;
+        }
         const content = msg?.content;
         let sawToolUse = false;
         if (Array.isArray(content)) {
@@ -955,14 +976,10 @@ export function inspectClaudeTranscriptActivity(
         }
         if (sawToolUse || stopReason === 'tool_use') {
           turnState = 'working';
-        } else if (
-          stopReason === 'end_turn' ||
-          stopReason === 'stop_sequence' ||
-          stopReason === 'max_tokens'
-        ) {
-          // A final assistant message with no tool_use concludes the turn;
-          // drop any orphaned/background tool_use IDs from earlier turns so
-          // "Working · Running Bash" never gets stuck after Claude finishes.
+        } else if (isTerminalStop || isApiError) {
+          // A final assistant message with no tool_use (or a refusal/API error) concludes
+          // the turn; drop any orphaned/background tool_use IDs from earlier turns so
+          // "Working · Running Bash" never gets stuck after Claude finishes or refuses.
           pendingTools.clear();
           pendingQuestionIds.clear();
           turnState = 'idle';
@@ -1087,7 +1104,9 @@ function readJsonlHeadMeta(filePath: string): {
       }
       if (obj.type === 'assistant' && !model) {
         const msg = obj.message as Record<string, unknown> | undefined;
-        if (typeof msg?.model === 'string') model = msg.model;
+        if (typeof msg?.model === 'string' && msg.model && msg.model !== '<synthetic>') {
+          model = msg.model;
+        }
       }
     }
     const meta = { title, preview, cwd, model, forkedFrom };
@@ -1100,14 +1119,20 @@ function readJsonlHeadMeta(filePath: string): {
 
 const titleTailCache = new Map<
   string,
-  { mtimeMs: number; size: number; meta: { customTitle?: string; aiTitle?: string } }
+  { mtimeMs: number; size: number; meta: { customTitle?: string; aiTitle?: string; lastModel?: string } }
 >();
 
 /**
- * Latest `custom-title` / `ai-title` records in a Claude transcript. Claude Code appends
- * (and re-appends) these after turns, so they live near the end of the file, not the head.
+ * Latest `custom-title` / `ai-title` and latest real assistant `model` in a Claude
+ * transcript tail (256 KB window, cached by mtime/size). Reading `lastModel` here
+ * catches both long sessions whose first assistant message sits past the 64 KB head
+ * window and mid-session `/model` switches.
  */
-export function readJsonlTitleMeta(filePath: string): { customTitle?: string; aiTitle?: string } {
+export function readJsonlTitleMeta(filePath: string): {
+  customTitle?: string;
+  aiTitle?: string;
+  lastModel?: string;
+} {
   try {
     const st = fs.statSync(filePath);
     const cached = titleTailCache.get(filePath);
@@ -1120,17 +1145,26 @@ export function readJsonlTitleMeta(filePath: string): { customTitle?: string; ai
     } finally {
       fs.closeSync(fd);
     }
-    const meta: { customTitle?: string; aiTitle?: string } = {};
+    const meta: { customTitle?: string; aiTitle?: string; lastModel?: string } = {};
     for (const line of buf.toString('utf8').split('\n')) {
       const isCustom = line.includes('"custom-title"');
       const isAi = !isCustom && line.includes('"ai-title"');
-      if (!isCustom && !isAi) continue;
+      const isAssistant =
+        !isCustom &&
+        !isAi &&
+        (line.includes('"type":"assistant"') || line.includes('"type": "assistant"'));
+      if (!isCustom && !isAi && !isAssistant) continue;
       try {
         const obj = JSON.parse(line) as Record<string, unknown>;
         if (obj.type === 'custom-title' && typeof obj.customTitle === 'string' && obj.customTitle.trim()) {
           meta.customTitle = obj.customTitle;
         } else if (obj.type === 'ai-title' && typeof obj.aiTitle === 'string' && obj.aiTitle.trim()) {
           meta.aiTitle = obj.aiTitle;
+        } else if (obj.type === 'assistant' && obj.isSidechain !== true) {
+          const msg = obj.message as Record<string, unknown> | undefined;
+          if (typeof msg?.model === 'string' && msg.model && msg.model !== '<synthetic>') {
+            meta.lastModel = msg.model;
+          }
         }
       } catch {
         // partial first line of the window
@@ -1455,7 +1489,7 @@ export async function detectClaude(
           nativeMetaPath: desktopMatch?.file,
           permissionMode: desktopMatch?.data.permissionMode,
           gitBranch: branch,
-          model: launchFlags.model || desktopMatch?.data.model || headMeta.model,
+          model: tailTitles.lastModel || launchFlags.model || desktopMatch?.data.model || headMeta.model,
           forkedFrom: 'forkedFrom' in headMeta ? headMeta.forkedFrom : undefined,
           backgroundTasks: backgroundTasks > 0 ? backgroundTasks : undefined,
           reasoningEffort: launchFlags.effort,
@@ -1530,7 +1564,7 @@ export async function detectClaude(
       nativeMetaPath: item.file,
       permissionMode: data.permissionMode,
       gitBranch: branch,
-      model: data.model || undefined,
+      model: (transcriptPath ? readJsonlTitleMeta(transcriptPath).lastModel : undefined) || data.model || undefined,
       status: data.isArchived
         ? 'archived'
         : activity.awaitingInput
@@ -1617,7 +1651,7 @@ export async function detectClaude(
         projectName: projectNameFromCwd(cwd),
         nativeSection: 'Ungrouped',
         nativeSectionOrder: 9999,
-        model: meta.model,
+        model: tailTitles.lastModel || meta.model,
         forkedFrom: meta.forkedFrom,
         status: activity.awaitingInput ? 'waiting_input' : activity.working ? 'running' : 'idle',
         isLive: activity.working || Boolean(activity.awaitingInput),
@@ -2031,7 +2065,12 @@ export function parseClaudeJsonlLines(
 
     if (type === 'system') {
       const sub = obj.subtype;
-      if (sub === 'stop_hook_summary' || sub === 'turn_duration') {
+      if (
+        sub === 'stop_hook_summary' ||
+        sub === 'turn_duration' ||
+        sub === 'model_refusal_no_fallback' ||
+        sub === 'api_error'
+      ) {
         pendingToolNames.clear();
       }
       continue;
@@ -2456,7 +2495,9 @@ export function parseClaudeJsonlLines(
       !sawAssistantToolUse &&
       (stopReason === 'end_turn' ||
         stopReason === 'stop_sequence' ||
-        stopReason === 'max_tokens')
+        stopReason === 'max_tokens' ||
+        stopReason === 'refusal' ||
+        obj.isApiErrorMessage === true)
     ) {
       pendingToolNames.clear();
     }
