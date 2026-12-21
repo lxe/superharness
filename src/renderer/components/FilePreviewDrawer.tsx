@@ -294,6 +294,16 @@ export const FilePreviewDrawer: React.FC<Props> = ({
               />
             )}
           </div>
+        ) : data?.kind === 'video' ? (
+          <div className="p-5 flex items-center justify-center min-h-[260px]">
+            <video
+              controls
+              playsInline
+              preload="metadata"
+              src={mediaUrlForPath(data.path)}
+              className="max-w-full max-h-[75vh] rounded-xl border border-line-subtle bg-black"
+            />
+          </div>
         ) : data?.kind === 'directory' ? (
           <div className="p-2.5 space-y-0.5">
             {target.path !== '/' && (

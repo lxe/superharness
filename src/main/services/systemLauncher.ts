@@ -19,6 +19,7 @@ import { resolveCodexBinary, whichBinary } from '../utils/system';
 const execFileAsync = promisify(execFile);
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg', '.bmp', '.ico']);
+const VIDEO_EXTS = new Set(['.mp4', '.mov', '.m4v', '.webm', '.mkv', '.avi', '.3gp']);
 const MARKDOWN_EXTS = new Set(['.md', '.mdx', '.markdown']);
 const MAX_PREVIEW_BYTES = 512 * 1024;
 
@@ -210,6 +211,15 @@ export async function readFilePreview(
         name,
         isDirectory: false,
         kind: 'image',
+        sizeBytes: st.size,
+      };
+    }
+    if (VIDEO_EXTS.has(ext)) {
+      return {
+        path: filePath,
+        name,
+        isDirectory: false,
+        kind: 'video',
         sizeBytes: st.size,
       };
     }

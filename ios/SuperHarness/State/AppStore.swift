@@ -102,7 +102,12 @@ public struct LightboxPayload: Identifiable, Equatable {
     /// True for a video file: these open in the system player instead of the image lightbox.
     public var isVideo: Bool {
         guard let path else { return false }
-        return ["mp4", "m4v", "mov", "webm", "mkv", "avi"].contains((path as NSString).pathExtension.lowercased())
+        return Self.isVideoPath(path)
+    }
+
+    public static func isVideoPath(_ path: String) -> Bool {
+        let ext = (path as NSString).pathExtension.lowercased()
+        return ["mp4", "m4v", "mov", "webm", "mkv", "avi", "3gp"].contains(ext)
     }
 }
 

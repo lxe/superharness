@@ -1,4 +1,6 @@
+import AVFoundation
 import AVKit
+import Photos
 import SwiftUI
 
 public struct RootView: View {
@@ -107,12 +109,10 @@ public struct RootView: View {
                 await store.loadMediaData(path: path, forceRevalidate: true)
             }
         }
-        // Tapped videos open in the native system player (AVPlayerViewController).
-        .onChange(of: store.lightboxPayload?.id) { _, _ in
-            guard let payload = store.lightboxPayload, payload.isVideo else { return }
-            store.lightboxPayload = nil
-            guard let path = payload.path, let stream = store.mediaStreamRequest(path: path) else { return }
-            SHVideoPlayerPresenter.present(url: stream.url, headers: stream.headers)
+        // Tapped videos open in our native AVPlayerViewController full-screen cover with
+        // system playback controls (play/pause, scrub, AirPlay, PiP) plus native Share & Save to Photos.
+        .fullScreenCover(item: videoLightboxBinding) { payload in
+            VideoLightboxView(store: store, payload: payload)
         }
     }
 
@@ -134,6 +134,18 @@ public struct RootView: View {
             get: {
                 guard store.filePreviewTarget == nil else { return nil }
                 return store.lightboxPayload.flatMap { $0.isVideo ? nil : $0 }
+            },
+            set: { next in
+                if next == nil { store.lightboxPayload = nil }
+            }
+        )
+    }
+
+    private var videoLightboxBinding: Binding<LightboxPayload?> {
+        Binding(
+            get: {
+                guard store.filePreviewTarget == nil else { return nil }
+                return store.lightboxPayload.flatMap { $0.isVideo ? $0 : nil }
             },
             set: { next in
                 if next == nil { store.lightboxPayload = nil }
@@ -385,27 +397,439 @@ public struct ConnectionStatusPill: View {
     }
 }
 
-/// Presents the system video player full screen, with its own close button, scrubbing and
-/// Picture in Picture. The player streams the file with range requests, so long clips start
-/// playing before they finish downloading.
-@MainActor
-enum SHVideoPlayerPresenter {
-    static func present(url: URL, headers: [String: String]) {
-        let asset = AVURLAsset(url: url, options: headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": headers])
-        let player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+// MARK: - Native iOS Video Player (AVPlayerViewController + Chrome)
+
+#if canImport(UIKit)
+private struct SHNativeAVPlayerView: UIViewControllerRepresentable {
+    let player: AVPlayer
+
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
         let controller = AVPlayerViewController()
         controller.player = player
-        controller.modalPresentationStyle = .fullScreen
-        guard let presenter = topViewController() else { return }
-        presenter.present(controller, animated: true) { player.play() }
+        controller.showsPlaybackControls = true
+        controller.allowsPictureInPicturePlayback = true
+        controller.entersFullScreenWhenPlaybackBegins = false
+        controller.exitsFullScreenWhenPlaybackEnds = false
+        controller.view.backgroundColor = .black
+        return controller
     }
 
-    static func topViewController() -> UIViewController? {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        let window = scenes.flatMap(\.windows).first(where: \.isKeyWindow) ?? scenes.first?.windows.first
-        var top = window?.rootViewController
-        while let next = top?.presentedViewController { top = next }
-        return top
+    func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
+        if controller.player !== player {
+            controller.player = player
+        }
+    }
+}
+#endif
+
+@MainActor
+@Observable
+final class SHVideoPlayerController {
+    enum PlaybackState: Equatable {
+        case loading
+        case ready
+        case failed(String)
+    }
+
+    var player: AVPlayer?
+    var state: PlaybackState = .loading
+    var downloadedFileURL: URL?
+    var isDownloading: Bool = false
+    var isSavingToPhotos: Bool = false
+    var savedToPhotos: Bool = false
+    var actionError: String? = nil
+
+    @ObservationIgnored private var statusObservation: NSKeyValueObservation?
+    @ObservationIgnored private var activePath: String = ""
+    @ObservationIgnored private var triedLocalFallback: Bool = false
+    @ObservationIgnored private var tempURLs: [URL] = []
+
+    func load(path: String, fileName: String, store: AppStore, autoPlay: Bool) {
+        stop(keepTempFiles: false)
+        activePath = path
+        triedLocalFallback = false
+        state = .loading
+        actionError = nil
+        savedToPhotos = false
+
+        #if canImport(UIKit)
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: [])
+        try? AVAudioSession.sharedInstance().setActive(true)
+        #endif
+
+        guard let stream = store.mediaStreamRequest(path: path) else {
+            state = .failed("Unable to reach the desktop host to stream this video.")
+            return
+        }
+
+        let asset = AVURLAsset(
+            url: stream.url,
+            options: stream.headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": stream.headers]
+        )
+        let item = AVPlayerItem(asset: asset)
+        let avPlayer = AVPlayer(playerItem: item)
+        self.player = avPlayer
+        observe(item: item, path: path, fileName: fileName, store: store, autoPlay: autoPlay)
+    }
+
+    private func observe(
+        item: AVPlayerItem,
+        path: String,
+        fileName: String,
+        store: AppStore,
+        autoPlay: Bool
+    ) {
+        statusObservation?.invalidate()
+        statusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
+            let status = observedItem.status
+            let errorMessage = observedItem.error?.localizedDescription
+            Task { @MainActor [weak self] in
+                guard let self, self.activePath == path else { return }
+                switch status {
+                case .readyToPlay:
+                    self.state = .ready
+                    if autoPlay {
+                        self.player?.play()
+                    }
+                case .failed:
+                    if !self.triedLocalFallback {
+                        self.triedLocalFallback = true
+                        await self.tryLocalFileFallback(
+                            path: path,
+                            fileName: fileName,
+                            store: store,
+                            autoPlay: autoPlay,
+                            originalError: errorMessage
+                        )
+                    } else {
+                        let ext = (path as NSString).pathExtension.uppercased()
+                        let hint = ["WEBM", "MKV", "AVI"].contains(ext)
+                            ? "\(ext) videos aren't natively playable on iOS. Use Download & Share to save or open in another app."
+                            : (errorMessage ?? "Couldn't play this video.")
+                        self.state = .failed(hint)
+                    }
+                case .unknown:
+                    break
+                @unknown default:
+                    break
+                }
+            }
+        }
+    }
+
+    private func tryLocalFileFallback(
+        path: String,
+        fileName: String,
+        store: AppStore,
+        autoPlay: Bool,
+        originalError: String?
+    ) async {
+        do {
+            let localURL = try await ensureLocalFile(path: path, fileName: fileName, store: store)
+            guard activePath == path else { return }
+            let localItem = AVPlayerItem(url: localURL)
+            if let player {
+                player.replaceCurrentItem(with: localItem)
+            } else {
+                player = AVPlayer(playerItem: localItem)
+            }
+            observe(item: localItem, path: path, fileName: fileName, store: store, autoPlay: autoPlay)
+        } catch {
+            guard activePath == path else { return }
+            state = .failed(originalError ?? error.localizedDescription)
+        }
+    }
+
+    func ensureLocalFile(path: String, fileName: String, store: AppStore) async throws -> URL {
+        if let existing = downloadedFileURL, FileManager.default.fileExists(atPath: existing.path) {
+            return existing
+        }
+        isDownloading = true
+        actionError = nil
+        defer { isDownloading = false }
+        let data = try await store.downloadHostFile(path: path)
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sh-video-downloads", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fallbackName = (path as NSString).lastPathComponent
+        let baseName = fileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? (fallbackName.isEmpty ? "video.mp4" : fallbackName)
+            : fileName
+        let safeName = baseName.replacingOccurrences(of: "/", with: "_")
+        let outURL = dir.appendingPathComponent("\(UUID().uuidString.prefix(8))-\(safeName)")
+        try data.write(to: outURL, options: .atomic)
+        downloadedFileURL = outURL
+        tempURLs.append(outURL)
+        return outURL
+    }
+
+    func saveToPhotos(path: String, fileName: String, store: AppStore) async {
+        guard !isSavingToPhotos else { return }
+        isSavingToPhotos = true
+        actionError = nil
+        defer { isSavingToPhotos = false }
+        do {
+            let localURL = try await ensureLocalFile(path: path, fileName: fileName, store: store)
+            let auth = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+            guard auth == .authorized || auth == .limited else {
+                actionError = "Photo Library access denied. Enable Add Photos permission in Settings or use Share."
+                return
+            }
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: localURL)
+            }
+            savedToPhotos = true
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(2.2))
+                self?.savedToPhotos = false
+            }
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
+
+    func stop(keepTempFiles: Bool = false) {
+        statusObservation?.invalidate()
+        statusObservation = nil
+        player?.pause()
+        player?.replaceCurrentItem(with: nil)
+        player = nil
+        activePath = ""
+        if !keepTempFiles {
+            for url in tempURLs {
+                try? FileManager.default.removeItem(at: url)
+            }
+            tempURLs.removeAll()
+            downloadedFileURL = nil
+        }
+    }
+}
+
+private struct SHVideoPlayerSurface: View {
+    let store: AppStore
+    let path: String
+    let fileName: String
+    let sizeBytes: Int?
+    let controller: SHVideoPlayerController
+    let onShare: () -> Void
+
+    var body: some View {
+        ZStack {
+            Color.black
+
+            switch controller.state {
+            case .failed(let message):
+                VStack(spacing: 14) {
+                    Image(systemName: "film")
+                        .font(.system(size: 34))
+                        .foregroundStyle(SHColor.inkMuted)
+                    Text(fileName)
+                        .font(SHTypography.label.weight(.semibold))
+                        .foregroundStyle(SHColor.inkPrimary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                    Text(message)
+                        .font(SHTypography.caption)
+                        .foregroundStyle(SHColor.inkMuted)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 28)
+                    if let sizeBytes, sizeBytes > 0 {
+                        Text(ByteCountFormatter.string(fromByteCount: Int64(sizeBytes), countStyle: .file))
+                            .font(SHTypography.micro.monospacedDigit())
+                            .foregroundStyle(SHColor.inkFaint)
+                    }
+                    Button {
+                        onShare()
+                    } label: {
+                        HStack(spacing: 8) {
+                            if controller.isDownloading {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(SHColor.surfaceCanvas)
+                            } else {
+                                Image(systemName: "square.and.arrow.up")
+                            }
+                            Text(controller.isDownloading ? "Downloading…" : "Download & Share")
+                                .font(SHTypography.label.weight(.semibold))
+                        }
+                        .foregroundStyle(SHColor.surfaceCanvas)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 11)
+                        .background(SHColor.porcelain, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(controller.isDownloading)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(SHColor.surfaceCanvas)
+
+            case .loading, .ready:
+                #if canImport(UIKit)
+                if let player = controller.player {
+                    SHNativeAVPlayerView(player: player)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .ignoresSafeArea(edges: .bottom)
+                }
+                #endif
+                if controller.state == .loading {
+                    VStack(spacing: 10) {
+                        ProgressView()
+                            .tint(SHColor.inkPrimary)
+                        Text("Loading video…")
+                            .font(SHTypography.caption)
+                            .foregroundStyle(SHColor.inkSecondary)
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 12)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous))
+                    .allowsHitTesting(false)
+                }
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if controller.savedToPhotos {
+                Label("Saved to Photos", systemImage: "checkmark.circle.fill")
+                    .font(SHTypography.caption.weight(.semibold))
+                    .foregroundStyle(SHColor.inkPrimary)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .padding(.bottom, 24)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            } else if let err = controller.actionError {
+                Text(err)
+                    .font(SHTypography.caption)
+                    .foregroundStyle(SHColor.statusDanger)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(SHColor.surfaceRaised, in: RoundedRectangle(cornerRadius: SHRadius.md, style: .continuous))
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 24)
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: controller.savedToPhotos)
+    }
+}
+
+/// Full-screen native video player (sibling of `ImageLightboxView`) with iOS AVPlayerViewController
+/// playback chrome plus native Save to Photos and Share controls in the top bar.
+private struct VideoLightboxView: View {
+    let store: AppStore
+    let payload: LightboxPayload
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var controller = SHVideoPlayerController()
+    @State private var shareFileURL: URL? = nil
+
+    private var videoPath: String { payload.path ?? "" }
+    private var displayName: String {
+        let trimmed = payload.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        let last = (videoPath as NSString).lastPathComponent
+        return last.isEmpty ? "Video" : last
+    }
+
+    var body: some View {
+        NavigationStack {
+            SHVideoPlayerSurface(
+                store: store,
+                path: videoPath,
+                fileName: displayName,
+                sizeBytes: nil,
+                controller: controller,
+                onShare: {
+                    Task { await prepareAndShare() }
+                }
+            )
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbarBackground(Color.black.opacity(0.75), for: .navigationBar)
+            .toolbarColorScheme(.dark, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .accessibilityLabel("Close")
+                    .accessibilityIdentifier("videoLightbox.close")
+                }
+
+                ToolbarItem(placement: .principal) {
+                    Text(displayName)
+                        .font(SHTypography.label)
+                        .foregroundStyle(SHColor.inkPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        Task {
+                            await controller.saveToPhotos(
+                                path: videoPath,
+                                fileName: displayName,
+                                store: store
+                            )
+                        }
+                    } label: {
+                        if controller.isSavingToPhotos {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: controller.savedToPhotos ? "checkmark" : "square.and.arrow.down")
+                                .foregroundStyle(controller.savedToPhotos ? SHColor.statusSuccess : SHColor.inkPrimary)
+                        }
+                    }
+                    .disabled(controller.isSavingToPhotos || videoPath.isEmpty)
+                    .accessibilityLabel("Save video to Photos")
+
+                    Button {
+                        Task { await prepareAndShare() }
+                    } label: {
+                        if controller.isDownloading && !controller.isSavingToPhotos {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "square.and.arrow.up")
+                        }
+                    }
+                    .disabled(controller.isDownloading || videoPath.isEmpty)
+                    .accessibilityLabel("Share or Save Video")
+                }
+            }
+        }
+        .task(id: videoPath) {
+            guard !videoPath.isEmpty else { return }
+            controller.load(path: videoPath, fileName: displayName, store: store, autoPlay: true)
+        }
+        .onDisappear {
+            controller.stop()
+        }
+        .sheet(isPresented: Binding(
+            get: { shareFileURL != nil },
+            set: { if !$0 { shareFileURL = nil } }
+        )) {
+            if let url = shareFileURL {
+                SHFileShareSheet(url: url)
+                    .ignoresSafeArea()
+            }
+        }
+    }
+
+    private func prepareAndShare() async {
+        guard !videoPath.isEmpty else { return }
+        do {
+            shareFileURL = try await controller.ensureLocalFile(
+                path: videoPath,
+                fileName: displayName,
+                store: store
+            )
+        } catch {
+            controller.actionError = error.localizedDescription
+        }
     }
 }
 
@@ -429,9 +853,14 @@ private struct FilePreviewSheet: View {
     @State private var isDownloadingFile: Bool = false
     @State private var downloadError: String? = nil
     @State private var shareFileURL: URL? = nil
+    @State private var videoController = SHVideoPlayerController()
 
     private var activeTarget: FilePreviewTarget {
         navStack.last ?? initialTarget
+    }
+
+    private var isVideoPreview: Bool {
+        preview?.kind == "video" || LightboxPayload.isVideoPath(activeTarget.path)
     }
 
     var body: some View {
@@ -474,8 +903,56 @@ private struct FilePreviewSheet: View {
                         }
                         .accessibilityLabel(wrapLines ? "Disable Line Wrap" : "Wrap Lines")
                     }
+                    if isVideoPreview && preview != nil {
+                        Button {
+                            Task {
+                                await videoController.saveToPhotos(
+                                    path: activeTarget.path,
+                                    fileName: activeTarget.fileName,
+                                    store: store
+                                )
+                            }
+                        } label: {
+                            if videoController.isSavingToPhotos {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: videoController.savedToPhotos ? "checkmark" : "square.and.arrow.down")
+                                    .foregroundStyle(videoController.savedToPhotos ? SHColor.statusSuccess : SHColor.inkPrimary)
+                            }
+                        }
+                        .disabled(videoController.isSavingToPhotos)
+                        .accessibilityLabel("Save video to Photos")
+
+                        Button {
+                            Task { await downloadAndShareActiveFile() }
+                        } label: {
+                            if isDownloadingFile || (videoController.isDownloading && !videoController.isSavingToPhotos) {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "square.and.arrow.up")
+                            }
+                        }
+                        .disabled(isDownloadingFile || videoController.isDownloading)
+                        .accessibilityLabel("Share or Save Video")
+                    }
 
                     Menu {
+                        if isVideoPreview {
+                            Button {
+                                Task {
+                                    await videoController.saveToPhotos(
+                                        path: activeTarget.path,
+                                        fileName: activeTarget.fileName,
+                                        store: store
+                                    )
+                                }
+                            } label: {
+                                Label("Save to Photos", systemImage: "square.and.arrow.down")
+                            }
+                            .disabled(videoController.isSavingToPhotos)
+                        }
                         if preview?.isDirectory != true {
                             Button {
                                 Task { await downloadAndShareActiveFile() }
@@ -521,9 +998,16 @@ private struct FilePreviewSheet: View {
         .task(id: activeTarget.id) {
             await loadActiveTarget()
         }
+        .onDisappear {
+            videoController.stop()
+        }
         .fullScreenCover(item: $inlineLightboxPayload) { payload in
-            ImageLightboxView(payload: payload) { path in
-                await store.loadMediaData(path: path, forceRevalidate: true)
+            if payload.isVideo {
+                VideoLightboxView(store: store, payload: payload)
+            } else {
+                ImageLightboxView(payload: payload) { path in
+                    await store.loadMediaData(path: path, forceRevalidate: true)
+                }
             }
         }
         .sheet(isPresented: Binding(
@@ -620,6 +1104,28 @@ private struct FilePreviewSheet: View {
                 directoryView(preview.entries ?? [])
             case "image":
                 imagePreviewView
+            case "video":
+                SHVideoPlayerSurface(
+                    store: store,
+                    path: preview.path,
+                    fileName: preview.name,
+                    sizeBytes: preview.sizeBytes,
+                    controller: videoController,
+                    onShare: {
+                        Task { await downloadAndShareActiveFile() }
+                    }
+                )
+            case _ where LightboxPayload.isVideoPath(activeTarget.path):
+                SHVideoPlayerSurface(
+                    store: store,
+                    path: preview.path,
+                    fileName: preview.name,
+                    sizeBytes: preview.sizeBytes,
+                    controller: videoController,
+                    onShare: {
+                        Task { await downloadAndShareActiveFile() }
+                    }
+                )
             case "markdown" where !showRawMarkdown:
                 ScrollView {
                     SHMarkdownView(text: preview.content ?? "", isUserBubble: false)
@@ -663,16 +1169,19 @@ private struct FilePreviewSheet: View {
                             if isDownloadingFile {
                                 ProgressView()
                                     .controlSize(.small)
+                                    .tint(SHColor.surfaceCanvas)
                             } else {
                                 Image(systemName: "arrow.down.circle.fill")
                             }
                             Text(isDownloadingFile ? "Downloading…" : "Download & Share")
                                 .font(SHTypography.label.weight(.semibold))
                         }
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 10)
+                        .foregroundStyle(SHColor.surfaceCanvas)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 11)
+                        .background(SHColor.porcelain, in: Capsule())
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.plain)
                     .disabled(isDownloadingFile)
                     if let downloadError {
                         Text(downloadError)
@@ -774,7 +1283,9 @@ private struct FilePreviewSheet: View {
                 navigateTo(FilePreviewTarget(path: entry.path))
             } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: entry.isDirectory ? "folder.fill" : "doc.text")
+                    Image(systemName: entry.isDirectory
+                        ? "folder.fill"
+                        : (LightboxPayload.isVideoPath(entry.path) ? "film" : "doc.text"))
                         .font(.system(size: 15))
                         .foregroundStyle(entry.isDirectory ? SHColor.brandAntigravity : SHColor.inkMuted)
                         .frame(width: 22)
@@ -822,6 +1333,7 @@ private struct FilePreviewSheet: View {
     }
 
     private func loadActiveTarget() async {
+        videoController.stop()
         isLoading = true
         loadError = nil
         preview = nil
@@ -847,6 +1359,13 @@ private struct FilePreviewSheet: View {
             isLoading = false
             if result.kind == "image" {
                 imageData = await store.loadMediaData(path: result.path, forceRevalidate: true)
+            } else if result.kind == "video" || LightboxPayload.isVideoPath(target.path) {
+                videoController.load(
+                    path: result.path,
+                    fileName: result.name,
+                    store: store,
+                    autoPlay: true
+                )
             }
         } catch {
             loadError = error.localizedDescription
@@ -870,6 +1389,15 @@ private struct FilePreviewSheet: View {
         defer { isDownloadingFile = false }
         let target = activeTarget
         do {
+            if isVideoPreview {
+                let outURL = try await videoController.ensureLocalFile(
+                    path: preview?.path ?? target.path,
+                    fileName: preview?.name ?? target.fileName,
+                    store: store
+                )
+                shareFileURL = outURL
+                return
+            }
             let data: Data
             do {
                 data = try await store.downloadHostFile(path: target.path)

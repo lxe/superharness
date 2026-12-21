@@ -3004,6 +3004,7 @@ private struct SHMarkdownImageView: View {
     private var imageSurface: some View {
         #if canImport(UIKit)
         let displayImage = SHMediaImageCache.shared.image(for: cacheKey) ?? loadedImage
+        let isVideoTarget = localPathForTap.map { LightboxPayload.isVideoPath($0) } ?? false
         if let displayImage {
             Button {
                 if let path = localPathForTap {
@@ -3016,6 +3017,18 @@ private struct SHMarkdownImageView: View {
                         .resizable()
                         .scaledToFit()
                         .frame(maxWidth: .infinity, maxHeight: 360)
+                    if isVideoTarget {
+                        Circle()
+                            .fill(.ultraThinMaterial)
+                            .frame(width: 54, height: 54)
+                            .overlay(
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 22, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .offset(x: 2)
+                            )
+                            .shadow(color: Color.black.opacity(0.45), radius: 10, y: 3)
+                    }
                 }
                 .frame(maxWidth: .infinity)
                 .clipShape(RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous))
@@ -3026,25 +3039,33 @@ private struct SHMarkdownImageView: View {
             }
             .buttonStyle(.plain)
             .disabled(localPathForTap == nil)
-            .accessibilityLabel(alt.isEmpty ? "Open image preview" : alt)
+            .accessibilityLabel(alt.isEmpty ? (isVideoTarget ? "Play video" : "Open image preview") : alt)
         } else if didFail {
-            HStack(spacing: SHSpacing.sm) {
-                Image(systemName: "photo")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(SHColor.inkFaint)
-                Text(alt.isEmpty ? (cacheKey as NSString).lastPathComponent : alt)
-                    .font(SHTypography.micro)
-                    .foregroundStyle(SHColor.inkMuted)
-                    .lineLimit(2)
+            Button {
+                if isVideoTarget, let path = localPathForTap {
+                    media.onOpenImage?(path, alt.isEmpty ? nil : alt)
+                }
+            } label: {
+                HStack(spacing: SHSpacing.sm) {
+                    Image(systemName: isVideoTarget ? "play.rectangle.fill" : "photo")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(isVideoTarget ? SHColor.accentInfo : SHColor.inkFaint)
+                    Text(alt.isEmpty ? (cacheKey as NSString).lastPathComponent : alt)
+                        .font(SHTypography.micro)
+                        .foregroundStyle(isVideoTarget ? SHColor.inkPrimary : SHColor.inkMuted)
+                        .lineLimit(2)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, SHSpacing.md)
+                .padding(.vertical, SHSpacing.sm + 2)
+                .background(SHColor.surfaceCode, in: RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous)
+                        .stroke(SHColor.lineHairline, lineWidth: 1)
+                )
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, SHSpacing.md)
-            .padding(.vertical, SHSpacing.sm + 2)
-            .background(SHColor.surfaceCode, in: RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous)
-                    .stroke(SHColor.lineHairline, lineWidth: 1)
-            )
+            .buttonStyle(.plain)
+            .disabled(!isVideoTarget || localPathForTap == nil)
         } else {
             ZStack {
                 SHColor.surfaceCode

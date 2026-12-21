@@ -1116,13 +1116,19 @@ private struct VideoBlockView: View, Equatable {
     let path: String
     let name: String?
     let mimeType: String?
-    /// Opens the video in the system player (the root view routes video payloads there).
+    /// Opens the video in the native video player (`VideoLightboxView`).
     var onTapImage: ((LightboxPayload) -> Void)? = nil
+    @Environment(\.shMarkdownMedia) private var media
     @State private var copied = false
+    #if canImport(UIKit)
+    @State private var posterImage: UIImage? = nil
+    #endif
 
     nonisolated static func == (lhs: VideoBlockView, rhs: VideoBlockView) -> Bool {
         lhs.path == rhs.path && lhs.name == rhs.name && lhs.mimeType == rhs.mimeType
     }
+
+    private var posterCacheKey: String { "video-poster:\(path)" }
 
     private var displayName: String {
         if let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1141,72 +1147,125 @@ private struct VideoBlockView: View, Equatable {
     }
 
     var body: some View {
-        HStack(spacing: SHSpacing.md) {
-            ZStack {
-                RoundedRectangle(cornerRadius: SHRadius.md, style: .continuous)
-                    .fill(SHColor.accentInfo.opacity(0.16))
-                    .frame(width: 40, height: 40)
-                Image(systemName: "play.rectangle.fill")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(SHColor.accentInfo)
+        VStack(alignment: .leading, spacing: 0) {
+            #if canImport(UIKit)
+            let resolvedPoster = SHMediaImageCache.shared.image(for: posterCacheKey) ?? posterImage
+            if let resolvedPoster {
+                ZStack {
+                    Color.black
+                    Image(uiImage: resolvedPoster)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(maxWidth: .infinity, maxHeight: 220)
+                        .clipped()
+                    Color.black.opacity(0.22)
+                    Circle()
+                        .fill(.ultraThinMaterial)
+                        .frame(width: 54, height: 54)
+                        .overlay(
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 22, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .offset(x: 2)
+                        )
+                        .shadow(color: Color.black.opacity(0.45), radius: 10, y: 3)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 196)
+                .clipped()
             }
+            #endif
 
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(displayName)
-                        .font(SHTypography.label.weight(.semibold))
-                        .foregroundStyle(SHColor.inkPrimary)
-                        .lineLimit(1)
-                    if let formatTag {
-                        Text(formatTag)
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+            HStack(spacing: SHSpacing.md) {
+                #if canImport(UIKit)
+                let hasPoster = (SHMediaImageCache.shared.image(for: posterCacheKey) ?? posterImage) != nil
+                #else
+                let hasPoster = false
+                #endif
+                if !hasPoster {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: SHRadius.md, style: .continuous)
+                            .fill(SHColor.accentInfo.opacity(0.16))
+                            .frame(width: 40, height: 40)
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(SHColor.accentInfo)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1.5)
-                            .background(SHColor.accentInfo.opacity(0.14))
-                            .clipShape(Capsule())
+                            .offset(x: 1)
                     }
                 }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(displayName)
+                            .font(SHTypography.label.weight(.semibold))
+                            .foregroundStyle(SHColor.inkPrimary)
+                            .lineLimit(1)
+                        if let formatTag {
+                            Text(formatTag)
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(SHColor.accentInfo)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(SHColor.accentInfo.opacity(0.14))
+                                .clipShape(Capsule())
+                        }
+                    }
+                    if !path.isEmpty {
+                        Text(path)
+                            .font(SHTypography.monoSmall)
+                            .foregroundStyle(SHColor.inkMuted)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
                 if !path.isEmpty {
-                    Text(path)
-                        .font(SHTypography.monoSmall)
-                        .foregroundStyle(SHColor.inkMuted)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-            }
-
-            Spacer(minLength: 4)
-
-            if !path.isEmpty {
-                Button {
-                    #if canImport(UIKit)
-                    UIPasteboard.general.string = path
-                    #endif
-                    copied = true
-                    Task {
-                        try? await Task.sleep(nanoseconds: 1_400_000_000)
-                        copied = false
+                    Button {
+                        #if canImport(UIKit)
+                        UIPasteboard.general.string = path
+                        #endif
+                        copied = true
+                        Task {
+                            try? await Task.sleep(nanoseconds: 1_400_000_000)
+                            copied = false
+                        }
+                    } label: {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(copied ? SHColor.statusSuccess : SHColor.inkMuted)
+                            .frame(width: 28, height: 28)
+                            .background(SHColor.surfaceRaised)
+                            .clipShape(Circle())
                     }
-                } label: {
-                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(copied ? SHColor.statusSuccess : SHColor.inkMuted)
-                        .frame(width: 28, height: 28)
-                        .background(SHColor.surfaceRaised)
-                        .clipShape(Circle())
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Copy video path")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Copy video path")
             }
+            .padding(12)
         }
-        .padding(13)
         .background(SHColor.surfaceCode)
         .clipShape(RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous)
+                .stroke(SHColor.lineHairline, lineWidth: 1)
+        )
         .contentShape(RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous))
         .onTapGesture {
             guard !path.isEmpty else { return }
             onTapImage?(LightboxPayload(title: displayName, dataUrl: nil, path: path))
+        }
+        .task(id: path) {
+            #if canImport(UIKit)
+            guard !path.isEmpty,
+                  SHMediaImageCache.shared.image(for: posterCacheKey) == nil,
+                  let loader = media.loadImageData else { return }
+            if let data = await loader(path, 640), let img = UIImage(data: data) {
+                SHMediaImageCache.shared.store(img, for: posterCacheKey)
+                posterImage = img
+            }
+            #endif
         }
     }
 }

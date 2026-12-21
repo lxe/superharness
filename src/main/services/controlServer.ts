@@ -456,6 +456,7 @@ const MEDIA_MIME_TYPES: Record<string, string> = {
   '.mov': 'video/quicktime',
   '.mkv': 'video/x-matroska',
   '.avi': 'video/x-msvideo',
+  '.3gp': 'video/3gpp',
 };
 
 /**

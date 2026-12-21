@@ -62,6 +62,7 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         NSMicrophoneUsageDescription: "Superharness records voice dictation and sends it to your desktop for transcription."
         NSPhotoLibraryUsageDescription: "Superharness attaches photos and videos you select to your coding agent conversations."
+        NSPhotoLibraryAddUsageDescription: "Superharness saves photos and videos from your conversations to your Photo Library."
         UIBackgroundModes:
           - audio
           - fetch

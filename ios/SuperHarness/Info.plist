@@ -54,6 +54,8 @@
 	<string>Superharness records voice dictation and sends it to your desktop for transcription.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Superharness attaches photos and videos you select to your coding agent conversations.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Superharness saves photos and videos from your conversations to your Photo Library.</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>NSSupportsLiveActivitiesFrequentUpdates</key>
