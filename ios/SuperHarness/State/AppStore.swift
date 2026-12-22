@@ -6011,6 +6011,55 @@ public final class AppStore {
         }
     }
 
+    /// Harnesses the Master Orchestrator can run on (matches desktop MASTER_ENGINE_HARNESSES).
+    public static let masterEngineHarnesses: [HarnessGroup] = [.claude, .codex, .antigravity, .muse]
+
+    /// Master Orchestrator engines that are enabled, installed, startable, and signed in.
+    public var availableMasterHarnesses: [HarnessGroup] {
+        Self.masterEngineHarnesses.filter { isHarnessAvailableToStart($0) }
+    }
+
+    /// Effective Master Orchestrator harness and model, falling back to the first available engine
+    /// if the saved harness is unavailable or disabled.
+    public var effectiveMasterEngine: (harness: HarnessGroup, model: String) {
+        let configuredHarness = settings.master?.harnessGroup ?? .claude
+        let configuredModel = settings.master?.model.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let available = availableMasterHarnesses
+        if available.contains(configuredHarness) || available.isEmpty {
+            return (configuredHarness, configuredModel)
+        }
+        return (available[0], "")
+    }
+
+    /// Switches the Master Orchestrator's harness and/or model on the paired host via POST /api/settings.
+    public func setMasterEngine(harness: HarnessGroup, model: String) async {
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let previousMaster = settings.master
+        let previousSessions = sessions
+        var nextMaster = settings.master ?? MasterEngineConfig()
+        nextMaster.harness = harness.rawValue
+        nextMaster.model = trimmedModel
+        settings.master = nextMaster
+        if let idx = sessions.firstIndex(where: { $0.isMaster }) {
+            sessions[idx].model = trimmedModel.isEmpty ? "\(harness.rawValue) (default)" : trimmedModel
+            sessions[idx].preview = "Engine: \(harness.rawValue) • Full Superharness MCP control"
+        }
+        scheduleSnapshotPersist()
+        do {
+            if let updated = try await client.updateSettings(
+                masterHarness: harness.rawValue,
+                masterModel: trimmedModel
+            ) {
+                settings = updated
+                scheduleSnapshotPersist()
+            }
+        } catch {
+            settings.master = previousMaster
+            sessions = previousSessions
+            reportError(error)
+        }
+    }
+
     public func controlHarness(_ harness: HarnessGroup, action: HarnessControlAction) async {
         do {
             let resp = try await client.controlHarness(harness: harness, action: action)

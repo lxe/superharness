@@ -124,6 +124,7 @@ public protocol SuperHarnessClientProtocol: Sendable {
     func updateSettings(harnessOrder: [String]) async throws -> SuperHarnessSettings?
     func updateSettings(pinnedOrder: [String]) async throws -> SuperHarnessSettings?
     func updateSettings(enabledHarnesses: [String: Bool]) async throws -> SuperHarnessSettings?
+    func updateSettings(masterHarness: String, masterModel: String) async throws -> SuperHarnessSettings?
     func archiveSession(sessionId: String, killTmux: Bool) async throws -> ArchiveResponse
     /// Forks a session with its harness's native fork; returns the new session's id.
     func forkSession(sessionId: String) async throws -> ForkSessionResult
@@ -236,6 +237,7 @@ public extension SuperHarnessClientProtocol {
     func updateSettings(harnessOrder: [String]) async throws -> SuperHarnessSettings? { nil }
     func updateSettings(pinnedOrder: [String]) async throws -> SuperHarnessSettings? { nil }
     func updateSettings(enabledHarnesses: [String: Bool]) async throws -> SuperHarnessSettings? { nil }
+    func updateSettings(masterHarness: String, masterModel: String) async throws -> SuperHarnessSettings? { nil }
     func startHarnessUpdate(harness: HarnessGroup) async throws -> HarnessUpdateStartResponse {
         HarnessUpdateStartResponse(ok: false, job: nil, error: "Updates are not available here.")
     }
@@ -968,6 +970,20 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
             path: "/api/settings",
             method: "POST",
             body: SettingsBody(pinnedOrder: pinnedOrder)
+        )
+        return res.settings
+    }
+
+    public func updateSettings(masterHarness: String, masterModel: String) async throws -> SuperHarnessSettings? {
+        struct MasterPatch: Encodable {
+            let harness: String
+            let model: String
+        }
+        struct SettingsBody: Encodable { let master: MasterPatch }
+        let res: UpdateSettingsResponse = try await request(
+            path: "/api/settings",
+            method: "POST",
+            body: SettingsBody(master: MasterPatch(harness: masterHarness, model: masterModel))
         )
         return res.settings
     }

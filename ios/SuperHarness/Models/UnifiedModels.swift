@@ -1428,6 +1428,37 @@ public struct MobileApiSettings: Codable, Sendable, Equatable {
     }
 }
 
+public struct MasterEngineConfig: Codable, Sendable, Equatable {
+    public var harness: String
+    public var model: String
+    public var cwd: String?
+    public var autoApplyActions: Bool?
+
+    public init(
+        harness: String = "claude",
+        model: String = "",
+        cwd: String? = nil,
+        autoApplyActions: Bool? = nil
+    ) {
+        self.harness = harness
+        self.model = model
+        self.cwd = cwd
+        self.autoApplyActions = autoApplyActions
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        harness = try c.decodeIfPresent(String.self, forKey: .harness) ?? "claude"
+        model = try c.decodeIfPresent(String.self, forKey: .model) ?? ""
+        cwd = try? c.decodeIfPresent(String.self, forKey: .cwd)
+        autoApplyActions = try? c.decodeIfPresent(Bool.self, forKey: .autoApplyActions)
+    }
+
+    public var harnessGroup: HarnessGroup? {
+        HarnessGroup(rawValue: harness)
+    }
+}
+
 public struct SuperHarnessSettings: Codable, Sendable, Equatable {
     public var sidebarGroupBy: SidebarGroupBy
     public var showArchived: Bool
@@ -1435,6 +1466,7 @@ public struct SuperHarnessSettings: Codable, Sendable, Equatable {
     public var enabledHarnesses: [String: Bool]?
     public var defaultNewSessionCwd: String
     public var mobileApi: MobileApiSettings?
+    public var master: MasterEngineConfig?
     /// Order of the harness gauges and of the harness sections in the All view, shared by clients.
     public var harnessOrder: [String]?
     /// Session ids of the pinned chats in display order, shared by clients. Pinned chats that
@@ -1447,7 +1479,8 @@ public struct SuperHarnessSettings: Codable, Sendable, Equatable {
         showHidden: Bool = false,
         enabledHarnesses: [String: Bool]? = nil,
         defaultNewSessionCwd: String = "~",
-        mobileApi: MobileApiSettings? = nil
+        mobileApi: MobileApiSettings? = nil,
+        master: MasterEngineConfig? = nil
     ) {
         self.sidebarGroupBy = sidebarGroupBy
         self.showArchived = showArchived
@@ -1455,6 +1488,7 @@ public struct SuperHarnessSettings: Codable, Sendable, Equatable {
         self.enabledHarnesses = enabledHarnesses
         self.defaultNewSessionCwd = defaultNewSessionCwd
         self.mobileApi = mobileApi
+        self.master = master
     }
 
     public init(from decoder: Decoder) throws {
@@ -1465,6 +1499,7 @@ public struct SuperHarnessSettings: Codable, Sendable, Equatable {
         enabledHarnesses = try? c.decodeIfPresent([String: Bool].self, forKey: .enabledHarnesses)
         defaultNewSessionCwd = try c.decodeIfPresent(String.self, forKey: .defaultNewSessionCwd) ?? "~"
         mobileApi = try? c.decodeIfPresent(MobileApiSettings.self, forKey: .mobileApi)
+        master = try? c.decodeIfPresent(MasterEngineConfig.self, forKey: .master)
         harnessOrder = try? c.decodeIfPresent([String].self, forKey: .harnessOrder)
         pinnedOrder = try? c.decodeIfPresent([String].self, forKey: .pinnedOrder)
     }

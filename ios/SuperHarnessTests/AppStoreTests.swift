@@ -4061,4 +4061,85 @@ extension AppStoreTests {
         XCTAssertNil(policy["NSAllowsArbitraryLoadsInWebContent"])
         XCTAssertNil(policy["NSAllowsArbitraryLoadsForMedia"])
     }
+
+    func testMasterEngineConfigDecodingAndPickerResolution() async throws {
+        let json = """
+        {
+          "sidebarGroupBy": "native",
+          "showArchived": false,
+          "showHidden": false,
+          "defaultNewSessionCwd": "/home/lxe",
+          "master": {
+            "harness": "antigravity",
+            "model": "gemini-4-neon-medium",
+            "cwd": "/home/lxe",
+            "autoApplyActions": true
+          }
+        }
+        """.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(SuperHarnessSettings.self, from: json)
+        XCTAssertEqual(decoded.master?.harness, "antigravity")
+        XCTAssertEqual(decoded.master?.model, "gemini-4-neon-medium")
+        XCTAssertEqual(decoded.master?.harnessGroup, .antigravity)
+
+        let agyModels = [
+            HarnessModelOption(id: "gemini-4-neon-low", label: "Gemini Neon (Low)"),
+            HarnessModelOption(id: "gemini-4-neon-medium", label: "Gemini Neon (Medium)"),
+            HarnessModelOption(id: "gemini-4-neon-high", label: "Gemini Neon (High)"),
+            HarnessModelOption(id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)"),
+        ]
+        let codexModels = [
+            HarnessModelOption(id: "gpt-6.2-sol", label: "GPT-6.2-Sol"),
+        ]
+        let cfg = MasterEnginePickerConfig(
+            activeHarness: .antigravity,
+            activeModel: "gemini-4-neon-medium",
+            availableHarnesses: [.claude, .codex, .antigravity, .muse],
+            modelsByHarness: [.antigravity: agyModels, .codex: codexModels],
+            allowExtremeReasoning: false
+        )
+
+        let grouped = SHMasterEngineMenu.groupedModels(
+            for: .antigravity,
+            in: cfg,
+            activeModelId: "gemini-4-neon-medium"
+        )
+        XCTAssertEqual(grouped.count, 2)
+        XCTAssertEqual(grouped[0].id, "gemini-4-neon")
+        XCTAssertEqual(grouped[0].label, "Gemini Neon")
+        XCTAssertEqual(grouped[0].siblingEfforts, ["low", "medium", "high"])
+        XCTAssertEqual(grouped[1].id, "gemini-pro-orchestrator-neon")
+        XCTAssertEqual(grouped[1].siblingEfforts, [])
+
+        XCTAssertEqual(
+            SHMasterEngineMenu.resolvedModelId(harness: .antigravity, stem: "gemini-4-neon", effort: "medium", in: cfg),
+            "gemini-4-neon-medium"
+        )
+        XCTAssertEqual(
+            SHMasterEngineMenu.resolvedModelId(harness: .codex, stem: "", effort: nil, in: cfg),
+            ""
+        )
+
+        let agyDisplay = SHMasterEngineMenu.pillDisplay(harness: .antigravity, modelId: "gemini-4-neon-medium", in: cfg)
+        XCTAssertEqual(agyDisplay.title, "Gemini Neon")
+        XCTAssertEqual(agyDisplay.effort, "Medium")
+
+        let defaultDisplay = SHMasterEngineMenu.pillDisplay(harness: .codex, modelId: "", in: cfg)
+        XCTAssertEqual(defaultDisplay.title, "Codex · Default")
+        XCTAssertNil(defaultDisplay.effort)
+
+        let suite = "sh.tests.masterengine.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let mock = MockSuperHarnessClient()
+        let store = AppStore(client: mock, keychain: InMemoryKeychainStore(), defaults: defaults, environment: [:])
+        defer { store.stopEventStream() }
+        await store.refresh()
+
+        await store.setMasterEngine(harness: .antigravity, model: "gemini-4-neon-medium")
+        XCTAssertEqual(store.settings.master?.harness, "antigravity")
+        XCTAssertEqual(store.settings.master?.model, "gemini-4-neon-medium")
+        XCTAssertEqual(store.effectiveMasterEngine.harness, .antigravity)
+        XCTAssertEqual(store.effectiveMasterEngine.model, "gemini-4-neon-medium")
+        XCTAssertEqual(store.sessions.first(where: { $0.isMaster })?.model, "gemini-4-neon-medium")
+    }
 }

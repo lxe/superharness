@@ -25,6 +25,28 @@ private struct VideoTransferable: Transferable {
     }
 }
 
+public struct MasterEnginePickerConfig: Equatable {
+    public let activeHarness: HarnessGroup
+    public let activeModel: String
+    public let availableHarnesses: [HarnessGroup]
+    public let modelsByHarness: [HarnessGroup: [HarnessModelOption]]
+    public let allowExtremeReasoning: Bool
+
+    public init(
+        activeHarness: HarnessGroup,
+        activeModel: String,
+        availableHarnesses: [HarnessGroup],
+        modelsByHarness: [HarnessGroup: [HarnessModelOption]],
+        allowExtremeReasoning: Bool = false
+    ) {
+        self.activeHarness = activeHarness
+        self.activeModel = activeModel
+        self.availableHarnesses = availableHarnesses
+        self.modelsByHarness = modelsByHarness
+        self.allowExtremeReasoning = allowExtremeReasoning
+    }
+}
+
 public struct ComposerView: View {
     public let harness: HarnessKind
     public let model: String?
@@ -54,6 +76,9 @@ public struct ComposerView: View {
     public let onSelectModel: ((HarnessModelOption) -> Void)?
     public let onSelectReasoningEffort: ((String) -> Void)?
     public let onSelectModelAndEffort: ((HarnessModelOption, String?) -> Void)?
+    /// Master Orchestrator only: harness + model picker state and change callback.
+    public let masterEngineConfig: MasterEnginePickerConfig?
+    public let onSelectMasterEngine: ((HarnessGroup, String) -> Void)?
     public let onTranscribeAudio: DictationController.TranscribeHandler?
     public let onStartDictationStream: DictationController.StreamFactory?
     /// Runs when recording starts, so the host connection can be opened while the user speaks.
@@ -104,6 +129,8 @@ public struct ComposerView: View {
         onSelectModel: ((HarnessModelOption) -> Void)? = nil,
         onSelectReasoningEffort: ((String) -> Void)? = nil,
         onSelectModelAndEffort: ((HarnessModelOption, String?) -> Void)? = nil,
+        masterEngineConfig: MasterEnginePickerConfig? = nil,
+        onSelectMasterEngine: ((HarnessGroup, String) -> Void)? = nil,
         onTranscribeAudio: DictationController.TranscribeHandler? = nil,
         onStartDictationStream: DictationController.StreamFactory? = nil,
         onDictationStart: (@MainActor () async -> Void)? = nil,
@@ -137,6 +164,8 @@ public struct ComposerView: View {
         self.onSelectModel = onSelectModel
         self.onSelectReasoningEffort = onSelectReasoningEffort
         self.onSelectModelAndEffort = onSelectModelAndEffort
+        self.masterEngineConfig = masterEngineConfig
+        self.onSelectMasterEngine = onSelectMasterEngine
         self.onTranscribeAudio = onTranscribeAudio
         self.onStartDictationStream = onStartDictationStream
         self.onDictationStart = onDictationStart
@@ -164,6 +193,8 @@ public struct ComposerView: View {
         onSelectModel: ((HarnessModelOption) -> Void)? = nil,
         onSelectReasoningEffort: ((String) -> Void)? = nil,
         onSelectModelAndEffort: ((HarnessModelOption, String?) -> Void)? = nil,
+        masterEngineConfig: MasterEnginePickerConfig? = nil,
+        onSelectMasterEngine: ((HarnessGroup, String) -> Void)? = nil,
         onTranscribeAudio: DictationController.TranscribeHandler? = nil,
         onStartDictationStream: DictationController.StreamFactory? = nil,
         onDictationStart: (@MainActor () async -> Void)? = nil,
@@ -197,6 +228,8 @@ public struct ComposerView: View {
             onSelectModel: onSelectModel,
             onSelectReasoningEffort: onSelectReasoningEffort,
             onSelectModelAndEffort: onSelectModelAndEffort,
+            masterEngineConfig: masterEngineConfig,
+            onSelectMasterEngine: onSelectMasterEngine,
             onTranscribeAudio: onTranscribeAudio,
             onStartDictationStream: onStartDictationStream,
             onDictationStart: onDictationStart,
@@ -622,7 +655,14 @@ public struct ComposerView: View {
 
     @ViewBuilder
     private var combinedModelEffortPill: some View {
-        if !availableModels.isEmpty, let onSelectModel {
+        if harness == .master, let masterEngineConfig, let onSelectMasterEngine {
+            SHMasterEngineMenu(
+                config: masterEngineConfig,
+                identifier: modelMenuIdentifier,
+                onSelect: onSelectMasterEngine
+            )
+            .equatable()
+        } else if !availableModels.isEmpty, let onSelectModel {
             let currentStem = Self.selectedModelStem(model: model, availableModels: availableModels)
             let options = menuModelOptions
             let supportsReasoning = harness != .master && onSelectReasoningEffort != nil
@@ -2521,6 +2561,473 @@ final class SHModelEffortDraft: ObservableObject {
     /// Remembers the user's most recent non-nil thinking effort during a popover session so
     /// switching past a non-thinking model and back restores their choice.
     var preferredEffort: String?
+}
+
+// MARK: - Master Orchestrator Engine & Model Menu
+
+@MainActor
+final class SHMasterEngineDraft: ObservableObject {
+    @Published var harness: HarnessGroup = .claude
+    /// Stem ID for the selected model within `harness`, or `""` for Harness default.
+    @Published var modelStem: String = ""
+    /// Selected thinking effort when `harness` encodes effort into sibling model slugs (Antigravity).
+    @Published var effort: String?
+    var preferredEffort: String?
+}
+
+struct SHMasterEngineMenu: View, Equatable {
+    static let defaultRowId = ""
+
+    struct GroupedModel: Equatable, Identifiable {
+        let id: String
+        let label: String
+        let representative: HarnessModelOption
+        /// Sibling effort levels encoded directly into model IDs (e.g. Antigravity `gemini-4-neon-medium`).
+        let siblingEfforts: [String]
+        let defaultEffort: String?
+    }
+
+    let config: MasterEnginePickerConfig
+    let identifier: String
+    let onSelect: (HarnessGroup, String) -> Void
+
+    @State private var isPopoverPresented = false
+    @State private var hasActiveDraftSession = false
+    @State private var frozenConfig: MasterEnginePickerConfig?
+    @State private var initialHarness: HarnessGroup = .claude
+    @State private var initialModelId: String = ""
+    @StateObject private var draft = SHMasterEngineDraft()
+    @State private var isClosing = false
+
+    nonisolated static func == (lhs: SHMasterEngineMenu, rhs: SHMasterEngineMenu) -> Bool {
+        lhs.config == rhs.config && lhs.identifier == rhs.identifier
+    }
+
+    private var activeConfig: MasterEnginePickerConfig {
+        hasActiveDraftSession ? (frozenConfig ?? config) : config
+    }
+
+    nonisolated static func shortHarnessLabel(_ group: HarnessGroup) -> String {
+        switch group {
+        case .antigravity: return "AGY"
+        case .claude: return "Claude"
+        case .codex: return "Codex"
+        case .muse: return "Muse"
+        default: return group.title
+        }
+    }
+
+    /// Groups a harness's models by base stem; for harnesses that encode thinking effort into
+    /// sibling model IDs (e.g. Antigravity `gemini-4-neon-low/medium/high`), collapses siblings
+    /// into one row paired with an effort slider that resolves back to the exact model slug.
+    nonisolated static func groupedModels(
+        for harness: HarnessGroup,
+        in config: MasterEnginePickerConfig,
+        activeModelId: String
+    ) -> [GroupedModel] {
+        let rawModels = config.modelsByHarness[harness] ?? []
+        let activeStem = activeModelId.isEmpty ? nil : ComposerView.baseModelStem(activeModelId)
+        var order: [String] = []
+        var byStem: [String: [HarnessModelOption]] = [:]
+        for opt in rawModels {
+            let stem = ComposerView.baseModelStem(opt.id)
+            if byStem[stem] == nil { order.append(stem) }
+            byStem[stem, default: []].append(opt)
+        }
+        return order.compactMap { stem in
+            guard let group = byStem[stem], !group.isEmpty else { return nil }
+            let rep = (stem == activeStem ? group.first(where: { $0.id == activeModelId }) : nil) ?? group[0]
+            // Only offer effort slider when multiple sibling slugs encode effort (so the
+            // slider maps directly to a concrete `settings.master.model` id).
+            var siblingEfforts: [String] = []
+            if group.count > 1 {
+                let rawLevels = group.compactMap { opt -> String? in
+                    let lower = opt.id.lowercased()
+                    for level in ["low", "medium", "high", "xhigh", "max"] where lower.hasSuffix("-\(level)") {
+                        return level
+                    }
+                    return nil
+                }
+                siblingEfforts = ReasoningEffortPolicy.offered(
+                    rawLevels,
+                    allowExtreme: config.allowExtremeReasoning,
+                    keeping: embeddedEffort(from: activeModelId)
+                )
+            }
+            let defEffort = rep.defaultReasoningLevel ?? siblingEfforts.first(where: { $0 == "medium" }) ?? siblingEfforts.last
+            return GroupedModel(
+                id: stem,
+                label: ComposerView.cleanBaseDisplayLabel(rep.label),
+                representative: rep,
+                siblingEfforts: siblingEfforts,
+                defaultEffort: defEffort
+            )
+        }
+    }
+
+    nonisolated static func embeddedEffort(from modelId: String) -> String? {
+        let lower = modelId.lowercased()
+        for level in ["low", "medium", "high", "xhigh", "max"] where lower.hasSuffix("-\(level)") {
+            return level
+        }
+        return nil
+    }
+
+    nonisolated static func resolvedModelId(
+        harness: HarnessGroup,
+        stem: String,
+        effort: String?,
+        in config: MasterEnginePickerConfig
+    ) -> String {
+        let trimmedStem = stem.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedStem.isEmpty else { return "" }
+        let rawModels = config.modelsByHarness[harness] ?? []
+        if let effort, !effort.isEmpty {
+            let candidate = "\(trimmedStem)-\(effort.lowercased())"
+            if let match = rawModels.first(where: { $0.id.lowercased() == candidate.lowercased() }) {
+                return match.id
+            }
+        }
+        if let exact = rawModels.first(where: { $0.id.lowercased() == trimmedStem.lowercased() }) {
+            return exact.id
+        }
+        if let byStem = rawModels.first(where: { ComposerView.baseModelStem($0.id).lowercased() == trimmedStem.lowercased() }) {
+            return byStem.id
+        }
+        return trimmedStem
+    }
+
+    nonisolated static func pillDisplay(
+        harness: HarnessGroup,
+        modelId: String,
+        in config: MasterEnginePickerConfig
+    ) -> (title: String, effort: String?) {
+        let trimmed = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return ("\(shortHarnessLabel(harness)) · Default", nil)
+        }
+        let rawModels = config.modelsByHarness[harness] ?? []
+        if let match = rawModels.first(where: { $0.matches(trimmed) }) {
+            let clean = ComposerView.cleanBaseDisplayLabel(match.label)
+            let eff = embeddedEffort(from: match.id).map(SHThinkingEffortSlider.displayName(for:))
+            return (clean, eff)
+        }
+        let eff = embeddedEffort(from: trimmed).map(SHThinkingEffortSlider.displayName(for:))
+        return (ComposerView.cleanBaseDisplayLabel(trimmed), eff)
+    }
+
+    private func beginDraftSession() {
+        frozenConfig = config
+        initialHarness = config.activeHarness
+        initialModelId = config.activeModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        draft.harness = config.activeHarness
+        if initialModelId.isEmpty {
+            draft.modelStem = Self.defaultRowId
+            draft.effort = nil
+        } else {
+            let rawModels = config.modelsByHarness[config.activeHarness] ?? []
+            if let match = rawModels.first(where: { $0.matches(initialModelId) }) {
+                draft.modelStem = ComposerView.baseModelStem(match.id)
+                draft.effort = Self.embeddedEffort(from: match.id)
+            } else {
+                draft.modelStem = ComposerView.baseModelStem(initialModelId)
+                draft.effort = Self.embeddedEffort(from: initialModelId)
+            }
+        }
+        draft.preferredEffort = draft.effort
+        hasActiveDraftSession = true
+    }
+
+    private func commitDraftSession() {
+        guard hasActiveDraftSession else { return }
+        let snap = frozenConfig ?? config
+        let nextHarness = draft.harness
+        let nextModelId = Self.resolvedModelId(
+            harness: nextHarness,
+            stem: draft.modelStem,
+            effort: draft.effort,
+            in: snap
+        )
+        hasActiveDraftSession = false
+        frozenConfig = nil
+        if nextHarness != initialHarness || nextModelId != initialModelId {
+            onSelect(nextHarness, nextModelId)
+        }
+    }
+
+    var body: some View {
+        let shownHarness = hasActiveDraftSession ? draft.harness : config.activeHarness
+        let shownModelId = hasActiveDraftSession
+            ? Self.resolvedModelId(harness: draft.harness, stem: draft.modelStem, effort: draft.effort, in: activeConfig)
+            : config.activeModel
+        let display = Self.pillDisplay(harness: shownHarness, modelId: shownModelId, in: activeConfig)
+
+        Button {
+            #if canImport(UIKit)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            #endif
+            if !isPopoverPresented {
+                beginDraftSession()
+                isClosing = false
+                isPopoverPresented = true
+            } else {
+                isPopoverPresented = false
+            }
+        } label: {
+            HStack(spacing: 6) {
+                HarnessLogoView(harness: shownHarness.defaultKind, size: 14.5)
+                Text(display.title)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(SHColor.inkPrimary)
+                    .lineLimit(1)
+                if let eff = display.effort, !eff.isEmpty {
+                    Text(eff)
+                        .font(.system(size: 13.5, weight: .regular))
+                        .foregroundStyle(SHColor.inkMuted)
+                        .lineLimit(1)
+                }
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(SHColor.inkFaint)
+            }
+            .padding(.horizontal, 13)
+            .frame(height: ComposerView.controlSize)
+        }
+        .buttonStyle(SHControlPressStyle(fill: SHColor.surfaceBubble, shape: Capsule(), isOn: isPopoverPresented && !isClosing))
+        .accessibilityLabel("Switch orchestrator harness and model")
+        .accessibilityValue([display.title, display.effort ?? ""].filter { !$0.isEmpty }.joined(separator: " "))
+        .accessibilityIdentifier(identifier)
+        .popover(
+            isPresented: $isPopoverPresented,
+            attachmentAnchor: .rect(.rect(CGRect(x: 56, y: 0, width: 1, height: ComposerView.controlSize))),
+            arrowEdge: .bottom
+        ) {
+            SHMasterEnginePopoverBody(
+                draft: draft,
+                config: activeConfig,
+                onWillClose: {
+                    isClosing = true
+                    commitDraftSession()
+                }
+            )
+            .presentationCompactAdaptation(.popover)
+        }
+        .onChange(of: isPopoverPresented) { _, presented in
+            if !presented {
+                commitDraftSession()
+                isClosing = false
+            }
+        }
+    }
+}
+
+struct SHMasterEnginePopoverBody: View {
+    @ObservedObject var draft: SHMasterEngineDraft
+    @Namespace private var modelSelectionNamespace
+    let config: MasterEnginePickerConfig
+    let onWillClose: () -> Void
+
+    static let popoverWidth: CGFloat = 304
+
+    var body: some View {
+        let harnesses = config.availableHarnesses.isEmpty ? [draft.harness] : config.availableHarnesses
+        let activeModelId = SHMasterEngineMenu.resolvedModelId(
+            harness: draft.harness,
+            stem: draft.modelStem,
+            effort: draft.effort,
+            in: config
+        )
+        let grouped = SHMasterEngineMenu.groupedModels(
+            for: draft.harness,
+            in: config,
+            activeModelId: activeModelId
+        )
+        let selectedGroup = grouped.first(where: { $0.id == draft.modelStem })
+        let currentLevels = selectedGroup?.siblingEfforts ?? []
+        let hasThinking = !currentLevels.isEmpty
+        let accentColor = SHColor.harness(draft.harness)
+
+        let harnessSectionHeight: CGFloat = 54
+        let thinkingSectionHeight: CGFloat = hasThinking ? (12 + 56) : 0
+        let rowHeight: CGFloat = 44
+        let totalRows = 1 + grouped.count
+        let listHeight = min(CGFloat(max(1, totalRows)) * rowHeight + SHPopoverRowMetrics.bottomInset, 310)
+        let totalHeight = harnessSectionHeight + thinkingSectionHeight + 6 + listHeight
+
+        return VStack(alignment: .leading, spacing: 0) {
+            // Harness selector bar
+            HStack(spacing: 6) {
+                ForEach(harnesses, id: \.self) { h in
+                    let isSelected = draft.harness == h
+                    Button {
+                        #if canImport(UIKit)
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        #endif
+                        guard draft.harness != h else { return }
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                            draft.harness = h
+                            draft.modelStem = SHMasterEngineMenu.defaultRowId
+                            draft.effort = nil
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            HarnessLogoView(harness: h.defaultKind, size: 13)
+                            Text(SHMasterEngineMenu.shortHarnessLabel(h))
+                                .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                                .foregroundStyle(isSelected ? SHColor.inkPrimary : SHColor.inkMuted)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 34)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(isSelected ? SHColor.harness(h).opacity(0.22) : SHColor.surfaceBubble.opacity(0.45))
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(isSelected ? SHColor.harness(h).opacity(0.6) : SHColor.lineSubtle, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("master.harness.\(h.rawValue)")
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 12)
+            .padding(.bottom, 8)
+            .frame(height: harnessSectionHeight)
+
+            if hasThinking {
+                VStack(alignment: .leading, spacing: 0) {
+                    SHThinkingEffortSlider(
+                        levels: currentLevels,
+                        selectedLevel: draft.effort,
+                        accentColor: accentColor,
+                        onSelect: { level in
+                            draft.effort = level
+                            draft.preferredEffort = level
+                        }
+                    )
+                }
+                .padding(.horizontal, 17)
+                .padding(.top, 12)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+
+            Color.clear.frame(height: 6)
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing: 2) {
+                        // Harness default row
+                        modelRow(
+                            id: SHMasterEngineMenu.defaultRowId,
+                            label: "Harness default",
+                            isChecked: draft.modelStem == SHMasterEngineMenu.defaultRowId,
+                            isFirst: true,
+                            isLast: grouped.isEmpty,
+                            accentColor: accentColor,
+                            onTap: {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                    draft.modelStem = SHMasterEngineMenu.defaultRowId
+                                    draft.effort = nil
+                                }
+                            }
+                        )
+
+                        ForEach(grouped) { item in
+                            modelRow(
+                                id: item.id,
+                                label: item.label,
+                                isChecked: draft.modelStem == item.id,
+                                isFirst: false,
+                                isLast: item.id == grouped.last?.id,
+                                accentColor: accentColor,
+                                onTap: {
+                                    let nextEffort: String?
+                                    if item.siblingEfforts.isEmpty {
+                                        nextEffort = nil
+                                    } else if let pref = draft.preferredEffort,
+                                              let matched = item.siblingEfforts.first(where: { $0.lowercased() == pref.lowercased() }) {
+                                        nextEffort = matched
+                                    } else {
+                                        nextEffort = item.defaultEffort ?? item.siblingEfforts.last
+                                    }
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                        draft.modelStem = item.id
+                                        draft.effort = nextEffort
+                                        if let nextEffort { draft.preferredEffort = nextEffort }
+                                    }
+                                }
+                            )
+                        }
+                    }
+                    .padding(.horizontal, SHPopoverRowMetrics.sideInset)
+                    .padding(.bottom, SHPopoverRowMetrics.bottomInset)
+                }
+                .frame(height: listHeight)
+                .onAppear {
+                    proxy.scrollTo(draft.modelStem, anchor: .center)
+                }
+            }
+        }
+        .frame(width: Self.popoverWidth, height: totalHeight, alignment: .top)
+        .clipped()
+        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: hasThinking)
+        .animation(nil, value: draft.effort)
+        .background(
+            SHPopoverLifecycleHook(
+                preferredSize: CGSize(width: Self.popoverWidth, height: totalHeight),
+                onWillDisappear: onWillClose,
+                onDidDisappear: nil
+            )
+        )
+    }
+
+    @ViewBuilder
+    private func modelRow(
+        id: String,
+        label: String,
+        isChecked: Bool,
+        isFirst: Bool,
+        isLast: Bool,
+        accentColor: Color,
+        onTap: @escaping () -> Void
+    ) -> some View {
+        Button {
+            #if canImport(UIKit)
+            UISelectionFeedbackGenerator().selectionChanged()
+            #endif
+            onTap()
+        } label: {
+            HStack(spacing: 10) {
+                Text(label)
+                    .font(.system(size: 14.5, weight: isChecked ? .semibold : .regular))
+                    .foregroundStyle(isChecked ? SHColor.inkPrimary : SHColor.inkSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                if isChecked {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(accentColor)
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 42)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background {
+                if isChecked {
+                    SHPopoverRowHighlight(isFirst: isFirst, isLast: isLast)
+                        .matchedGeometryEffect(id: "master-model-selection", in: modelSelectionNamespace)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .id(id)
+        .accessibilityAddTraits(isChecked ? .isSelected : [])
+        .accessibilityIdentifier("master.model.\(id.isEmpty ? "default" : id)")
+    }
 }
 
 // MARK: - Attachment Popover & Recent Photo Library Strip

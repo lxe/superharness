@@ -1230,6 +1230,19 @@ public actor MockSuperHarnessClient: SuperHarnessClientProtocol {
         return settings
     }
 
+    public func updateSettings(masterHarness: String, masterModel: String) async throws -> SuperHarnessSettings? {
+        var next = settings.master ?? MasterEngineConfig()
+        next.harness = masterHarness
+        next.model = masterModel
+        settings.master = next
+        if let idx = sessions.firstIndex(where: { $0.isMaster }) {
+            let trimmed = masterModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            sessions[idx].model = trimmed.isEmpty ? "\(masterHarness) (default)" : trimmed
+            sessions[idx].preview = "Engine: \(masterHarness) • Full Superharness MCP control"
+        }
+        return settings
+    }
+
     public func organize(actions: [OrganizeAction]) async throws -> OrganizeResponse {
         for action in actions {
             switch action.type {

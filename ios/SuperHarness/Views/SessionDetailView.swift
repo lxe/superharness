@@ -147,6 +147,22 @@ public struct SessionDetailView: View {
             guard !currentSession.isMaster, let group = currentSession.harness.harnessGroup else { return [] }
             return store.catalog?.models(for: group) ?? []
         }()
+        let masterEngineConfig: MasterEnginePickerConfig? = {
+            guard currentSession.isMaster else { return nil }
+            let effective = store.effectiveMasterEngine
+            let available = store.availableMasterHarnesses
+            var modelsByHarness: [HarnessGroup: [HarnessModelOption]] = [:]
+            for h in Set(available + [effective.harness]) {
+                modelsByHarness[h] = store.catalog?.models(for: h) ?? []
+            }
+            return MasterEnginePickerConfig(
+                activeHarness: effective.harness,
+                activeModel: effective.model,
+                availableHarnesses: available,
+                modelsByHarness: modelsByHarness,
+                allowExtremeReasoning: store.allowExtremeReasoning
+            )
+        }()
         let currentModelOption: HarnessModelOption? = {
             guard !availableModels.isEmpty else { return nil }
             guard let currentId = currentSession.model else {
@@ -540,6 +556,12 @@ public struct SessionDetailView: View {
                         reasoningEffort: resolved.effort
                     )
                 },
+                masterEngineConfig: masterEngineConfig,
+                onSelectMasterEngine: currentSession.isMaster ? { harness, model in
+                    Task {
+                        await store.setMasterEngine(harness: harness, model: model)
+                    }
+                } : nil,
                 onTranscribeAudio: { wavData, onProgress in
                     try await store.transcribeDictation(wavData: wavData, onProgress: onProgress)
                 },

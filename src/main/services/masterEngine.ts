@@ -38,6 +38,23 @@ const ENGINE_NAMES: Partial<Record<HarnessGroup, string>> = {
   antigravity: 'Antigravity',
 };
 
+const BROKEN_OUTGOING_SEGMENT_RE =
+  /can't use your .+ subscription|plan has ended|payment is past due|authentication required|not logged in|invalid api key|quota exceeded|credit balance is too low|billing/i;
+
+/**
+ * True when the most recent assistant reply on the outgoing orchestrator segment failed
+ * (explicit error or subscription/billing/auth refusal), meaning an outgoing compaction
+ * turn on that same harness would fail too and should be skipped.
+ */
+export function isBrokenOutgoingSegmentMessage(msg: UnifiedMessage | undefined): boolean {
+  if (!msg || msg.role !== 'assistant') return false;
+  if (typeof msg.error === 'string' && msg.error.trim().length > 0) return true;
+  const text = (msg.blocks ?? [])
+    .map((b) => (b.type === 'text' ? b.text : b.type === 'notice' ? `${b.title} ${b.detail ?? ''}` : ''))
+    .join('\n');
+  return BROKEN_OUTGOING_SEGMENT_RE.test(text);
+}
+
 /** The host supplies this read-only context even when an engine cannot invoke MCP tools. */
 export function buildMasterWorkspaceSnapshot(
   harnesses: HarnessDetection[],
@@ -276,7 +293,14 @@ export class MasterEngine {
       }
       return { seg: { ...current, model: model || current.model }, firstTurn: !current.nativeId || !current.turns };
     }
-    const canCompactOutgoing = Boolean(current?.nativeId && availableEngines.includes(current.engine));
+    const lastAssistant = [...(this.store.getState().masterMessages ?? [])]
+      .reverse()
+      .find((m) => m.role === 'assistant');
+    const canCompactOutgoing = Boolean(
+      current?.nativeId &&
+        availableEngines.includes(current.engine) &&
+        !isBrokenOutgoingSegmentMessage(lastAssistant)
+    );
     if (canCompactOutgoing && current) {
       await this.compactSegment(current, engine, cwd);
     }
