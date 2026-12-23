@@ -621,4 +621,77 @@ describe('isAntigravityTranscriptCompletedSince (ACP hung-prompt recovery)', () 
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('matches schedule(IsDaemon=true) even when preceded by a parallel synchronous run_command in the same turn', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-agy-parallel-daemon-cron-'));
+    const tr = path.join(dir, 'transcript.jsonl');
+    const logFile = path.join(dir, 'task-100.log');
+    const now = Date.now();
+    const mtime = now - 60_000;
+    try {
+      fs.writeFileSync(logFile, '');
+      fs.utimesSync(logFile, new Date(mtime), new Date(mtime));
+
+      const lines = [
+        JSON.stringify({
+          step_index: 97,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [
+            {
+              name: 'run_command',
+              args: {
+                CommandLine: '"systemctl --user disable --now orble-alert-watch.service"',
+                WaitMsBeforeAsync: '10000',
+              },
+            },
+            {
+              name: 'schedule',
+              args: {
+                CronExpression: '"36 */6 * * *"',
+                IsDaemon: 'true',
+                Prompt: '"Periodic Orble check"',
+              },
+            },
+          ],
+        }),
+        JSON.stringify({
+          step_index: 99,
+          type: 'GENERIC',
+          status: 'DONE',
+          exit_code: 0,
+          content: 'Created At: 2026-12-22T21:37:26-08:00\nCompleted At: 2026-12-22T21:37:29-08:00\nCommand exited with code 0.',
+        }),
+        JSON.stringify({
+          step_index: 100,
+          type: 'GENERIC',
+          status: 'RUNNING',
+          content: `Created At: 2026-12-22T21:37:28-08:00\nTool is running as a background task with task id: conv-orble/task-100\nTask Description: Cron: 36 */6 * * *, Prompt: Periodic Orble check\nTask logs are available at: file://${logFile}`,
+        }),
+        JSON.stringify({
+          step_index: 101,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 'Switched to a 6-hour daemon cron.',
+          tool_calls: [],
+        }),
+      ];
+      fs.writeFileSync(tr, lines.join('\n') + '\n');
+      fs.utimesSync(tr, new Date(mtime), new Date(mtime));
+
+      // Must NOT report Working/running for the daemon cron even with trustUnresolvedTasks=true
+      const tail = inspectAntigravityTail(tr, mtime, now, { trustUnresolvedTasks: true });
+      expect(tail.isTerminal).toBe(true);
+      expect(tail.hasActiveTail).toBe(false);
+
+      const parsed = parseAntigravityJsonlLines(lines, 'antigravity:conv-orble', mtime, 40, {
+        trustUnresolvedTasks: true,
+      });
+      expect(parsed.liveActivity?.isWorking).toBe(false);
+      expect(parsed.liveActivity?.runningTasks).toHaveLength(1);
+      expect(parsed.liveActivity?.runningTasks?.[0]?.isDaemon).toBe(true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

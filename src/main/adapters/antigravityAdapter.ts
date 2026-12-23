@@ -88,10 +88,9 @@ function extractAntigravityTaskDescription(content: string): string | undefined 
   return desc || undefined;
 }
 
-function matchPendingBgMeta<T extends { command?: string }>(
-  pending: T[],
-  taskDescription?: string
-): T | undefined {
+function matchPendingBgMeta<
+  T extends { command?: string; toolKind?: 'schedule' | 'run_command' },
+>(pending: T[], taskDescription?: string): T | undefined {
   if (pending.length === 0) return undefined;
   const normDesc = taskDescription?.trim();
   if (normDesc) {
@@ -103,8 +102,23 @@ function matchPendingBgMeta<T extends { command?: string }>(
     if (idx >= 0) {
       return pending.splice(idx, 1)[0];
     }
+    const isScheduleDesc = /^(?:Cron|Timer):/i.test(normDesc);
+    const kindIdx = pending.findIndex((item) =>
+      isScheduleDesc ? item.toolKind === 'schedule' : item.toolKind !== 'schedule'
+    );
+    if (kindIdx >= 0) {
+      return pending.splice(kindIdx, 1)[0];
+    }
   }
   return pending.shift();
+}
+
+function buildSchedulePendingCommand(argsObj: Record<string, unknown>): string {
+  const cronExpr =
+    typeof argsObj.CronExpression === 'string'
+      ? argsObj.CronExpression.replace(/^"|"$/g, '').trim()
+      : '';
+  return cronExpr ? `Cron: ${cronExpr}` : 'Timer:';
 }
 
 function isAntigravityTasksStoppedNotice(content: string): boolean {
@@ -128,21 +142,7 @@ interface ParsedCheckpointTask {
  * `<truncated N bytes>`, slicing off the `# Running Background Tasks` section completely —
  * when that happens, callers must NOT wipe their already-tracked running tasks.
  */
-function parseCheckpointBackgroundTasks(
-  content: string,
-  truncatedFields?: unknown
-): { truncated: boolean; tasks: ParsedCheckpointTask[] } {
-  const idx = content.indexOf('# Running Background Tasks');
-  const isTruncated =
-    content.includes('<truncated ') ||
-    (Array.isArray(truncatedFields) && truncatedFields.includes('content'));
-  if (idx < 0) {
-    return { truncated: isTruncated, tasks: [] };
-  }
-  const afterHeading = content.slice(idx + '# Running Background Tasks'.length);
-  const nextHeading = afterHeading.search(/\n#\s+\S/);
-  const section = nextHeading >= 0 ? afterHeading.slice(0, nextHeading) : afterHeading;
-
+function parseSerializedTaskObjects(section: string): ParsedCheckpointTask[] {
   const tasks: ParsedCheckpointTask[] = [];
   let i = 0;
   while (i < section.length) {
@@ -194,7 +194,50 @@ function parseCheckpointBackgroundTasks(
       continue;
     }
   }
+  return tasks;
+}
+
+function parseCheckpointBackgroundTasks(
+  content: string,
+  truncatedFields?: unknown
+): { truncated: boolean; tasks: ParsedCheckpointTask[] } {
+  const idx = content.indexOf('# Running Background Tasks');
+  const isTruncated =
+    content.includes('<truncated ') ||
+    (Array.isArray(truncatedFields) && truncatedFields.includes('content'));
+  if (idx < 0) {
+    return { truncated: isTruncated, tasks: [] };
+  }
+  const afterHeading = content.slice(idx + '# Running Background Tasks'.length);
+  const nextHeading = afterHeading.search(/\n#\s+\S/);
+  const section = nextHeading >= 0 ? afterHeading.slice(0, nextHeading) : afterHeading;
+  const tasks = parseSerializedTaskObjects(section);
   return { truncated: isTruncated && tasks.length === 0, tasks };
+}
+
+/**
+ * Parses `manage_task(Action="list")` tool output so live task state (including `isDaemon`)
+ * stays authoritative even when earlier steps were compacted or truncated.
+ */
+function parseManageTaskListOutput(
+  content: string,
+  truncatedFields?: unknown
+): { matched: boolean; truncated: boolean; tasks: ParsedCheckpointTask[] } {
+  if (/(?:^|\n)No background tasks are currently running\./i.test(content)) {
+    return { matched: true, truncated: false, tasks: [] };
+  }
+  const m = content.match(/(?:^|\n)You have (\d+) background task\(s\) currently running:\s*\n([\s\S]*)/i);
+  if (!m) return { matched: false, truncated: false, tasks: [] };
+  const expectedCount = Number(m[1]);
+  const isTruncated =
+    content.includes('<truncated ') ||
+    (Array.isArray(truncatedFields) && truncatedFields.includes('content'));
+  const tasks = parseSerializedTaskObjects(m[2]);
+  return {
+    matched: true,
+    truncated: isTruncated && expectedCount > 0 && tasks.length === 0,
+    tasks,
+  };
 }
 
 function parseManageTaskStatusOutput(
@@ -346,7 +389,12 @@ export function inspectAntigravityTail(
       // Track non-daemon background tasks in the tail so a text-only interim reply
       // ("Waiting for results.") while a background command is actively running is NOT
       // misclassified as terminal/idle.
-      const pendingBgMeta: Array<{ command?: string; isDaemon: boolean; isOneShotTimer: boolean }> = [];
+      const pendingBgMeta: Array<{
+        command?: string;
+        toolKind: 'schedule' | 'run_command';
+        isDaemon: boolean;
+        isOneShotTimer: boolean;
+      }> = [];
       const activeTailTasks = new Map<
         string,
         { logPath?: string; isDaemon: boolean; isOneShotTimer: boolean }
@@ -412,11 +460,14 @@ export function inspectAntigravityTail(
                   argsObj.DurationSeconds !== undefined &&
                   !argsObj.CronExpression;
                 const rawCmd =
-                  typeof argsObj.CommandLine === 'string'
-                    ? argsObj.CommandLine.replace(/^"|"$/g, '')
-                    : undefined;
+                  name === 'schedule'
+                    ? buildSchedulePendingCommand(argsObj)
+                    : typeof argsObj.CommandLine === 'string'
+                      ? argsObj.CommandLine.replace(/^"|"$/g, '')
+                      : undefined;
                 pendingBgMeta.push({
                   command: rawCmd,
+                  toolKind: name === 'schedule' ? 'schedule' : 'run_command',
                   isDaemon: String(argsObj.IsDaemon) === 'true',
                   isOneShotTimer,
                 });
@@ -446,18 +497,30 @@ export function inspectAntigravityTail(
                 });
               }
             } else {
-              const statusInfo = parseManageTaskStatusOutput(obj.content);
-              if (statusInfo) {
-                if (statusInfo.status === 'running') {
-                  if (!activeTailTasks.has(statusInfo.id)) {
-                    activeTailTasks.set(statusInfo.id, {
-                      logPath: statusInfo.logPath,
-                      isDaemon: false,
-                      isOneShotTimer: false,
-                    });
+              const listInfo = parseManageTaskListOutput(obj.content, obj.truncated_fields);
+              if (listInfo.matched && !listInfo.truncated) {
+                activeTailTasks.clear();
+                for (const task of listInfo.tasks) {
+                  activeTailTasks.set(task.id, {
+                    logPath: task.logPath,
+                    isDaemon: task.isDaemon,
+                    isOneShotTimer: task.isOneShotTimer,
+                  });
+                }
+              } else {
+                const statusInfo = parseManageTaskStatusOutput(obj.content);
+                if (statusInfo) {
+                  if (statusInfo.status === 'running') {
+                    if (!activeTailTasks.has(statusInfo.id)) {
+                      activeTailTasks.set(statusInfo.id, {
+                        logPath: statusInfo.logPath,
+                        isDaemon: false,
+                        isOneShotTimer: false,
+                      });
+                    }
+                  } else {
+                    activeTailTasks.delete(statusInfo.id);
                   }
-                } else {
-                  activeTailTasks.delete(statusInfo.id);
                 }
               }
             }
@@ -1333,6 +1396,7 @@ export function parseAntigravityJsonlLines(
   let pendingBgCmdMeta: Array<{
     summary: string;
     command?: string;
+    toolKind: 'schedule' | 'run_command';
     isDaemon: boolean;
     isOneShotTimer: boolean;
   }> = [];
@@ -1546,20 +1610,42 @@ export function parseAntigravityJsonlLines(
           }
         }
       } else {
-        const statusInfo = parseManageTaskStatusOutput(obj.content);
-        if (statusInfo) {
-          if (statusInfo.status === 'running') {
-            if (!runningTasks.has(statusInfo.id)) {
-              runningTasks.set(statusInfo.id, {
-                id: statusInfo.id,
-                summary: statusInfo.id.split('/').pop() || 'Background task',
-                logPath: statusInfo.logPath,
-                isDaemon: false,
-              });
+        const listInfo = parseManageTaskListOutput(obj.content, obj.truncated_fields);
+        if (listInfo.matched && !listInfo.truncated) {
+          runningTasks.clear();
+          oneShotTimerIds.clear();
+          for (const task of listInfo.tasks) {
+            runningTasks.set(task.id, {
+              id: task.id,
+              summary:
+                task.summary ||
+                (task.command ? cleanTextPreview(task.command, 90) : undefined) ||
+                task.id.split('/').pop() ||
+                'Background task',
+              command: task.command,
+              logPath: task.logPath,
+              isDaemon: task.isDaemon,
+            });
+            if (task.isOneShotTimer) {
+              oneShotTimerIds.add(task.id);
             }
-          } else {
-            runningTasks.delete(statusInfo.id);
-            oneShotTimerIds.delete(statusInfo.id);
+          }
+        } else {
+          const statusInfo = parseManageTaskStatusOutput(obj.content);
+          if (statusInfo) {
+            if (statusInfo.status === 'running') {
+              if (!runningTasks.has(statusInfo.id)) {
+                runningTasks.set(statusInfo.id, {
+                  id: statusInfo.id,
+                  summary: statusInfo.id.split('/').pop() || 'Background task',
+                  logPath: statusInfo.logPath,
+                  isDaemon: false,
+                });
+              }
+            } else {
+              runningTasks.delete(statusInfo.id);
+              oneShotTimerIds.delete(statusInfo.id);
+            }
           }
         }
       }
@@ -1615,9 +1701,11 @@ export function parseAntigravityJsonlLines(
             argsObj.toolSummary ?? argsObj.CommandLine ?? argsObj.Prompt ?? name
           ).replace(/^"|"$/g, '');
           const rawCmd =
-            typeof argsObj.CommandLine === 'string'
-              ? argsObj.CommandLine.replace(/^"|"$/g, '')
-              : undefined;
+            name === 'schedule'
+              ? buildSchedulePendingCommand(argsObj)
+              : typeof argsObj.CommandLine === 'string'
+                ? argsObj.CommandLine.replace(/^"|"$/g, '')
+                : undefined;
           const isOneShotTimer =
             name === 'schedule' &&
             argsObj.DurationSeconds !== undefined &&
@@ -1625,6 +1713,7 @@ export function parseAntigravityJsonlLines(
           pendingBgCmdMeta.push({
             summary: rawSummary,
             command: rawCmd,
+            toolKind: name === 'schedule' ? 'schedule' : 'run_command',
             isDaemon: String(argsObj.IsDaemon) === 'true',
             isOneShotTimer,
           });
