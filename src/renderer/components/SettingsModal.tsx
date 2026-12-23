@@ -668,6 +668,7 @@ export const SettingsModal: React.FC<Props> = ({
                             summaries: {
                               enabled,
                               model: settings.summaries?.model || 'claude-haiku-5-5',
+                              provider: settings.summaries?.provider,
                             },
                           })
                         }
@@ -676,22 +677,34 @@ export const SettingsModal: React.FC<Props> = ({
                   />
                   <SettingsRow
                     label="Model"
-                    description="Runs through Claude Code after a thread goes quiet"
+                    description={
+                      (settings.summaries?.provider === 'codex' ||
+                        /^(gpt-|o[134]\b|codex)/i.test(settings.summaries?.model || ''))
+                        ? 'Runs ephemerally through Codex after a thread goes quiet'
+                        : settings.summaries?.provider === 'local'
+                          ? 'Runs locally after a thread goes quiet'
+                          : 'Runs through Claude Code after a thread goes quiet'
+                    }
                     control={
                       <Select
                         inputSize="sm"
-                        className="w-48"
+                        className="w-52"
                         disabled={!(settings.summaries?.enabled ?? true)}
                         value={settings.summaries?.model || 'claude-haiku-5-5'}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          const model = e.target.value;
+                          const provider = /^(gpt-|o[134]\b|codex)/i.test(model) ? 'codex' : 'claude';
                           onUpdateSettings({
                             summaries: {
                               enabled: settings.summaries?.enabled ?? true,
-                              model: e.target.value,
+                              model,
+                              provider,
                             },
-                          })
-                        }
+                          });
+                        }}
                       >
+                        <option value="gpt-6-luna">GPT-6-Luna (Codex)</option>
+                        <option value="gpt-6.2-sol">GPT-6.2-Sol (Codex)</option>
                         <option value="claude-haiku-5-5">Claude Haiku 5.5</option>
                         <option value="claude-sonnet-5-5">Claude Sonnet 5.5</option>
                       </Select>

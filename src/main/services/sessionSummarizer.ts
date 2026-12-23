@@ -11,7 +11,7 @@ import type {
   UnifiedSession,
 } from '../../shared/types';
 import { cleanUserPreview, isInjectedText } from '../utils/lastUserText';
-import { whichBinary } from '../utils/system';
+import { resolveCodexBinary, whichBinary } from '../utils/system';
 
 /**
  * One-line "what this thread is doing now" summaries for list rows.
@@ -225,6 +225,139 @@ export function parseSummaryReply(raw: string): Map<number, string> {
     if (s) out.set(r.n, clipWordBoundary(s, MAX_SUMMARY));
   }
   return out;
+}
+
+export function resolveSummaryProvider(
+  model: string,
+  explicit?: SummaryProvider
+): SummaryProvider {
+  if (explicit === 'local' || explicit === 'codex' || explicit === 'claude') {
+    return explicit;
+  }
+  if (/^(gpt-|o[134]\b|codex)/i.test(model.trim())) {
+    return 'codex';
+  }
+  return 'claude';
+}
+
+export function parseCodexJsonlReply(stdout: string): {
+  text: string;
+  usage?: SummarizerModelUsage;
+  error?: string;
+} {
+  let text = '';
+  let usage: SummarizerModelUsage | undefined;
+  let error: string | undefined;
+
+  for (const rawLine of stdout.split('\n')) {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith('{')) continue;
+    let obj: Record<string, unknown>;
+    try {
+      obj = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const type = obj.type;
+    if (type === 'item.completed') {
+      const item = obj.item as Record<string, unknown> | undefined;
+      if (item?.type === 'agent_message' && typeof item.text === 'string' && item.text.trim()) {
+        text = item.text;
+      }
+    } else if (type === 'turn.completed') {
+      const u = obj.usage as Record<string, unknown> | undefined;
+      if (u) {
+        const totalIn = Math.max(0, Number(u.input_tokens || 0));
+        const cachedIn = Math.max(0, Number(u.cached_input_tokens || 0));
+        const cacheWrite = Math.max(0, Number(u.cache_write_input_tokens || 0));
+        usage = {
+          inputTokens: Math.max(0, totalIn - cachedIn),
+          cacheReadTokens: cachedIn,
+          cacheCreationTokens: cacheWrite,
+          outputTokens: Math.max(0, Number(u.output_tokens || 0)),
+        };
+      }
+    } else if (type === 'error' || type === 'turn.failed') {
+      const msg =
+        typeof obj.message === 'string'
+          ? obj.message
+          : typeof (obj.error as Record<string, unknown> | undefined)?.message === 'string'
+            ? String((obj.error as Record<string, unknown>).message)
+            : undefined;
+      if (msg) error = msg;
+    }
+  }
+
+  return { text, usage, error };
+}
+
+async function callCodex(
+  prompt: string,
+  model: string
+): Promise<{ text: string; costUsd?: number; usage?: SummarizerModelUsage }> {
+  const bin = await resolveCodexBinary();
+  if (!bin) throw new Error('codex binary not found');
+  const cwd = path.join(os.tmpdir(), SUMMARIZER_CWD_BASENAME);
+  fs.mkdirSync(cwd, { recursive: true });
+  const args = [
+    'exec',
+    '-m',
+    model,
+    '--effort',
+    'low',
+    '--ephemeral',
+    '--ignore-user-config',
+    '--ignore-rules',
+    '--no-read-memories',
+    '--no-subagents',
+    '--web-search',
+    'disabled',
+    '-s',
+    'read-only',
+    '--skip-git-repo-check',
+    '-C',
+    cwd,
+    '--json',
+    '-',
+  ];
+  const fullPrompt = `${SUMMARY_SYSTEM_PROMPT}\n\n${prompt}`;
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, args, {
+      cwd,
+      env: process.env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const childPid = child.pid;
+    if (childPid) activeSummarizerPids.add(childPid);
+    const releasePid = () => {
+      if (childPid) activeSummarizerPids.delete(childPid);
+    };
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => child.kill('SIGKILL'), 120_000);
+    child.stdout.on('data', (c: Buffer) => (stdout += c.toString('utf8')));
+    child.stderr.on('data', (c: Buffer) => (stderr += c.toString('utf8')));
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      releasePid();
+      reject(e);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      releasePid();
+      const parsed = parseCodexJsonlReply(stdout);
+      if (parsed.error) {
+        reject(new Error(`codex summary failed: ${parsed.error.slice(0, 300)}`));
+        return;
+      }
+      if (!parsed.text && code && code !== 0) {
+        reject(new Error(`codex summary failed (exit ${code}): ${(stderr || stdout).slice(0, 300)}`));
+        return;
+      }
+      resolve({ text: parsed.text, costUsd: 0, usage: parsed.usage });
+    });
+    child.stdin.end(fullPrompt);
+  });
 }
 
 async function callClaude(
@@ -539,17 +672,20 @@ export class SessionSummarizer {
       return { ok: true, summarized: 0, pending: Math.max(0, pending.length - batch.length) };
     }
 
+    const provider = resolveSummaryProvider(cfg.model, cfg.provider);
     let reply: { text: string; costUsd?: number; usage?: Partial<SummarizerModelUsage> };
     try {
       const caller =
-        cfg.provider === 'local'
+        provider === 'local'
           ? (this.opts.callLocalModel ?? this.opts.callModel ?? callClaude)
-          : (this.opts.callModel ?? callClaude);
+          : provider === 'codex'
+            ? (this.opts.callModel ?? callCodex)
+            : (this.opts.callModel ?? callClaude);
       reply = await caller(buildPrompt(threads), cfg.model);
     } catch (e) {
       return { ok: false, summarized: 0, pending: pending.length, error: (e as Error).message };
     }
-    const effectiveCostUsd = cfg.provider === 'local' ? (reply.costUsd ?? 0) : reply.costUsd;
+    const effectiveCostUsd = provider === 'local' ? (reply.costUsd ?? 0) : reply.costUsd;
     const parsed = parseSummaryReply(reply.text);
     const at = this.now();
     const runRecord: SummarizerRunRecord = {

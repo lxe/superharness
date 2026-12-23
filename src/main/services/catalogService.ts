@@ -35,6 +35,9 @@ const CLAUDE_VERSIONS_DIR = path.join(HOME, '.local', 'share', 'claude', 'versio
 const GROK_MODELS_CACHE = path.join(HOME, '.grok', 'models_cache.json');
 const ACP_AGENTS_PATH = path.join(HOME, '.config', 'super-harness', 'acp-agents.json');
 const ACP_MODELS_PATH = path.join(HOME, '.config', 'super-harness', 'acp-models.json');
+const PI_MODELS_PATH = path.join(HOME, '.pi', 'agent', 'models.json');
+const PI_AUTH_PATH = path.join(HOME, '.pi', 'agent', 'auth.json');
+const PI_SETTINGS_PATH = path.join(HOME, '.pi', 'agent', 'settings.json');
 const CODEX_MODELS_CACHE_MAX_AGE_MS = 15 * 60_000;
 const AGY_APP_DB = path.join(HOME, '.gemini', 'antigravity', 'conversation_summaries.db');
 const AGY_CLI_DB = path.join(HOME, '.gemini', 'antigravity-cli', 'conversation_summaries.db');
@@ -1086,6 +1089,9 @@ export function computeCatalogSourceFingerprint(): string {
     MUSE_SETTINGS_PATH,
     ACP_AGENTS_PATH,
     ACP_MODELS_PATH,
+    PI_MODELS_PATH,
+    PI_AUTH_PATH,
+    PI_SETTINGS_PATH,
   ];
   let claudeTarget = '';
   try {

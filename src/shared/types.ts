@@ -753,12 +753,12 @@ export interface StartAtLoginState {
   enabled: boolean;
 }
 
-export type SummaryProvider = 'claude' | 'local';
+export type SummaryProvider = 'claude' | 'codex' | 'local';
 
 export interface SummarySettings {
   enabled: boolean;
   model: string;
-  /** Summary backend: 'claude' (default) or 'local' (built-in 350M CPU sidecar). */
+  /** Summary backend: 'claude' (default), 'codex' (ephemeral codex exec), or 'local' (built-in 350M CPU sidecar). */
   provider?: SummaryProvider;
 }
 
