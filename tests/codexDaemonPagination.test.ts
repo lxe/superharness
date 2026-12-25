@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   fetchCodexDaemonItemsForLimit,
+  parseTruncatedCodexItem,
   type CodexDaemonListPage,
 } from '../src/main/adapters/codexAdapter';
 
@@ -159,5 +160,43 @@ describe('fetchCodexDaemonItemsForLimit', () => {
     );
     expect(res.cursorExhausted).toBe(true);
     expect(res.pagesFetched).toBe(2);
+  });
+
+  it('extracts metadata cleanly from truncated SQLite item_json prefixes without parsing megabytes', () => {
+    const fc = parseTruncatedCodexItem(
+      'fileChange',
+      '{"type":"fileChange","id":"exec-1","status":"completed","changes":[{"path":"/dev/shm/tree/photo.png","kind":{"type":"add"},"diff":"iVBORw0KGgoAAAANS',
+      1_840_000
+    );
+    expect(fc.role).toBe('assistant');
+    expect(fc.blocks[0]).toMatchObject({
+      type: 'file_change',
+      status: 'completed',
+      changes: [{ path: '/dev/shm/tree/photo.png', kind: 'add', diff: '[large diff omitted (1797 KB)]' }],
+    });
+
+    const cmd = parseTruncatedCodexItem(
+      'commandExecution',
+      '{"type":"commandExecution","id":"exec-2","command":"rg -n foo /tmp","cwd":"/home/lxe","status":"completed","exitCode":0,"aggregatedOutput":"line1\\nline2',
+      65_536
+    );
+    expect(cmd.blocks[0]).toMatchObject({
+      type: 'command',
+      command: 'rg -n foo /tmp',
+      cwd: '/home/lxe',
+      exitCode: 0,
+    });
+
+    const mcp = parseTruncatedCodexItem(
+      'mcpToolCall',
+      '{"type":"mcpToolCall","id":"exec-3","server":"codex_apps","tool":"gmail.read_email","status":"completed","result":"very long body',
+      98_304
+    );
+    expect(mcp.blocks[0]).toMatchObject({
+      type: 'tool_call',
+      name: 'gmail.read_email',
+      server: 'codex_apps',
+      output: '[large tool payload omitted (96 KB)]',
+    });
   });
 });

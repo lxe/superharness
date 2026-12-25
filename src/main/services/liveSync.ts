@@ -13,6 +13,10 @@ interface PaneWatch {
   lastDriverFingerprint: string | null;
   checkingDriverFp: boolean;
   watchedFiles: string[];
+  pushInFlight: boolean;
+  pushPending: boolean;
+  lastPushEndAt: number;
+  lastPushDurationMs: number;
 }
 
 /**
@@ -161,9 +165,9 @@ export class LiveSyncService {
   private scheduleGlobalRefresh(): void {
     if (this.globalDebounce) clearTimeout(this.globalDebounce);
     // Keep fast 250ms leading response after quiet periods, while capping sustained
-    // fs.watch storms during active agent writes to at most one full discovery per 1.2s.
+    // fs.watch storms during active agent writes to at most one full discovery per 2.5s.
     const elapsed = Date.now() - this.lastGlobalRefreshAt;
-    const delayMs = elapsed >= 1200 ? 250 : Math.max(250, 1200 - elapsed);
+    const delayMs = elapsed >= 2500 ? 250 : Math.max(250, 2500 - elapsed);
     this.globalDebounce = setTimeout(() => {
       this.globalDebounce = null;
       this.lastGlobalRefreshAt = Date.now();
@@ -223,6 +227,10 @@ export class LiveSyncService {
       lastFingerprint: this.computeFilesFingerprint(watchedFiles),
       lastDriverFingerprint: null,
       checkingDriverFp: false,
+      pushInFlight: false,
+      pushPending: false,
+      lastPushEndAt: 0,
+      lastPushDurationMs: 0,
     };
 
     // Watch parent directories so atomic renames/appends & WAL writes always fire reliably
@@ -311,18 +319,37 @@ export class LiveSyncService {
   }
 
   private schedulePanePush(pw: PaneWatch, delayMs: number): void {
+    if (pw.pushInFlight) {
+      pw.pushPending = true;
+      return;
+    }
     if (pw.debounceTimer) clearTimeout(pw.debounceTimer);
+    // Keep normal fast transcripts snappy (65-150ms), while adaptively cooling down
+    // heavy threads so rapid streaming events never pin the main thread.
+    const minIntervalMs = Math.min(1500, Math.max(delayMs, Math.round(pw.lastPushDurationMs * 5)));
+    const elapsed = Date.now() - pw.lastPushEndAt;
+    const effectiveDelay = Math.max(delayMs, minIntervalMs - elapsed);
     pw.debounceTimer = setTimeout(async () => {
       pw.debounceTimer = null;
-      // Ensure this pane is still watching the same session
       if (this.paneWatches.get(pw.paneId) !== pw) return;
+      pw.pushInFlight = true;
+      pw.pushPending = false;
+      const t0 = Date.now();
       try {
         const res = await this.registry.getTranscript(pw.sessionId, pw.limit);
         this.onTranscriptPushed(res);
       } catch {
         // ignore transient read errors mid-write
+      } finally {
+        pw.lastPushDurationMs = Date.now() - t0;
+        pw.lastPushEndAt = Date.now();
+        pw.pushInFlight = false;
+        if (pw.pushPending && this.paneWatches.get(pw.paneId) === pw) {
+          pw.pushPending = false;
+          this.schedulePanePush(pw, 150);
+        }
       }
-    }, delayMs);
+    }, effectiveDelay);
   }
 
   private computeFilesFingerprint(files: string[]): string {

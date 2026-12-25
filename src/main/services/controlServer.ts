@@ -1095,6 +1095,10 @@ export class ControlServer {
       const metricTransport = requestTransport ?? 'local';
       const acceptsGzip = String(req.headers['accept-encoding'] || '').includes('gzip');
       const sendJson = (payload: unknown, statusCode = 200): void => {
+        if (res.headersSent || res.writableEnded) {
+          if (!res.writableEnded) res.end();
+          return;
+        }
         const buf = Buffer.from(JSON.stringify(payload), 'utf8');
         // Conditional GETs: on reconnect/foreground the phone re-requests bootstrap and the
         // open transcript; when nothing changed it gets an empty 304 instead of the payload

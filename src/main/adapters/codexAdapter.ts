@@ -113,6 +113,7 @@ interface CodexItemRow {
   item_id: string;
   item_type: string;
   item_json: string;
+  raw_len?: number;
   created_at_ms: number | null;
   rollout_ordinal: number;
 }
@@ -1095,7 +1096,96 @@ interface ParsedCodexItem {
 }
 
 const MAX_TOOL_BLOCKS_PER_ASSISTANT_MESSAGE = 160;
-const HEAVY_CODEX_SQLITE_BYTES_THRESHOLD = 8 * 1024 * 1024; // 8 MB
+const SQLITE_ITEM_TRUNCATE_BYTES = 16_384;
+const SQLITE_ITEM_PREFIX_CHARS = 1_536;
+const HEAVY_CODEX_TAIL_BYTES_THRESHOLD = 1_500_000; // 1.5 MB across tail 200 items
+const HEAVY_CODEX_MIN_ITEMS_THRESHOLD = 800;
+
+/**
+ * Extracts key fields from a truncated SQLite `substr(item_json, 1, 1536)` prefix when an
+ * oversized `thread_items` row (>16 KB, e.g. a 1.8 MB base64 `fileChange` blob) was clipped
+ * inside SQLite without walking hundreds of overflow pages or running `json_extract()`.
+ */
+function extractJsonStringField(prefix: string, field: string): string | undefined {
+  const re = new RegExp(`"${field}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`);
+  const m = re.exec(prefix);
+  if (!m) return undefined;
+  try {
+    return JSON.parse(`"${m[1]}"`) as string;
+  } catch {
+    return m[1];
+  }
+}
+
+export function parseTruncatedCodexItem(
+  itemType: string,
+  prefix: string,
+  rawLen: number
+): { role: 'user' | 'assistant' | 'system'; blocks: UnifiedBlock[] } {
+  const kb = Math.max(1, Math.round(rawLen / 1024));
+  if (itemType === 'fileChange') {
+    const filePath = extractJsonStringField(prefix, 'path') || 'file';
+    const kindMatch = /"kind"\s*:\s*(?:\{\s*"type"\s*:\s*"([^"]+)"|"([^"]+)")/.exec(prefix);
+    const kind = kindMatch?.[1] || kindMatch?.[2] || 'update';
+    const status = extractJsonStringField(prefix, 'status');
+    return {
+      role: 'assistant',
+      blocks: [
+        {
+          type: 'file_change',
+          changes: [{ path: filePath, kind, diff: `[large diff omitted (${kb} KB)]` }],
+          status,
+        },
+      ],
+    };
+  }
+  if (itemType === 'commandExecution') {
+    const command = extractJsonStringField(prefix, 'command') || '(command)';
+    const cwd = extractJsonStringField(prefix, 'cwd');
+    const status = extractJsonStringField(prefix, 'status');
+    const exitMatch = /"exitCode"\s*:\s*(-?\d+)/.exec(prefix);
+    const exitCode = exitMatch ? Number(exitMatch[1]) : null;
+    const output = extractJsonStringField(prefix, 'aggregatedOutput')?.slice(0, 1200) ||
+      `[large command output omitted (${kb} KB)]`;
+    return {
+      role: 'assistant',
+      blocks: [{ type: 'command', command, cwd, output, exitCode, status }],
+    };
+  }
+  if (
+    itemType === 'mcpToolCall' ||
+    itemType === 'dynamicToolCall' ||
+    itemType === 'collabAgentToolCall'
+  ) {
+    const name =
+      extractJsonStringField(prefix, 'tool') ||
+      extractJsonStringField(prefix, 'name') ||
+      itemType;
+    const server = extractJsonStringField(prefix, 'server');
+    const status = extractJsonStringField(prefix, 'status');
+    return {
+      role: 'assistant',
+      blocks: [
+        {
+          type: 'tool_call',
+          name,
+          server,
+          output: `[large tool payload omitted (${kb} KB)]`,
+          status,
+        },
+      ],
+    };
+  }
+  if (itemType === 'agentMessage') {
+    const text = extractJsonStringField(prefix, 'text') || prefix.slice(0, 1000);
+    return { role: 'assistant', blocks: [{ type: 'text', text }] };
+  }
+  if (itemType === 'userMessage') {
+    const text = extractJsonStringField(prefix, 'text') || prefix.slice(0, 1000);
+    return { role: 'user', blocks: [{ type: 'text', text }] };
+  }
+  return { role: 'assistant', blocks: [] };
+}
 
 function isCodexToolLikeBlock(b: UnifiedBlock): boolean {
   return (
@@ -1429,47 +1519,19 @@ export async function loadCodexTranscriptFromPaths(
   let totalItemCount = 0;
   let fetchedItemCount = 0;
 
+  // Fast substr-only projection: SQLite reads only the first 1.5 KB of oversized rows (>16 KB)
+  // instead of walking hundreds of overflow pages for `json_extract()` (~7ms vs ~300ms on 430 MB).
   const BOUNDED_THREAD_ITEMS_PROJECTION = `
   turn_id,
   item_id,
   item_type,
   CASE
-    WHEN length(item_json) > 24576 AND item_type = 'fileChange' THEN
-      json_object(
-        'type', 'fileChange',
-        'id', item_id,
-        'status', json_extract(item_json, '$.status'),
-        'changes', json_array(json_object(
-          'path', coalesce(json_extract(item_json, '$.changes[0].path'), 'file'),
-          'kind', coalesce(json_extract(item_json, '$.changes[0].kind.type'), json_extract(item_json, '$.changes[0].kind'), 'update'),
-          'diff', '[large diff omitted (' || printf('%.0f', length(item_json)/1024.0) || ' KB)]'
-        ))
-      )
-    WHEN length(item_json) > 32768 AND item_type = 'commandExecution' THEN
-      json_object(
-        'type', 'commandExecution',
-        'id', item_id,
-        'command', substr(coalesce(json_extract(item_json, '$.command'), ''), 1, 2000),
-        'cwd', json_extract(item_json, '$.cwd'),
-        'status', json_extract(item_json, '$.status'),
-        'exitCode', json_extract(item_json, '$.exitCode'),
-        'durationMs', json_extract(item_json, '$.durationMs'),
-        'aggregatedOutput', substr(coalesce(json_extract(item_json, '$.aggregatedOutput'), ''), 1, 4000)
-      )
-    WHEN length(item_json) > 32768 AND item_type IN ('mcpToolCall', 'dynamicToolCall', 'collabAgentToolCall') THEN
-      json_object(
-        'type', item_type,
-        'id', item_id,
-        'tool', json_extract(item_json, '$.tool'),
-        'name', json_extract(item_json, '$.name'),
-        'server', json_extract(item_json, '$.server'),
-        'status', json_extract(item_json, '$.status'),
-        'durationMs', json_extract(item_json, '$.durationMs'),
-        'arguments', substr(coalesce(json_extract(item_json, '$.arguments'), ''), 1, 2000),
-        'result', '[large tool output omitted (' || printf('%.0f', length(item_json)/1024.0) || ' KB)]'
-      )
+    WHEN length(item_json) > ${SQLITE_ITEM_TRUNCATE_BYTES}
+         AND item_type IN ('fileChange', 'commandExecution', 'mcpToolCall', 'dynamicToolCall', 'collabAgentToolCall')
+    THEN substr(item_json, 1, ${SQLITE_ITEM_PREFIX_CHARS})
     ELSE item_json
   END AS item_json,
+  length(item_json) AS raw_len,
   created_at_ms,
   rollout_ordinal
 `;
@@ -1517,13 +1579,19 @@ export async function loadCodexTranscriptFromPaths(
         beforeOrdinal = descRows[descRows.length - 1].rollout_ordinal;
 
         for (const r of descRows) {
-          let parsed: Record<string, unknown>;
-          try {
-            parsed = JSON.parse(r.item_json) as Record<string, unknown>;
-          } catch {
-            continue;
+          let role: 'user' | 'assistant' | 'system';
+          let blocks: UnifiedBlock[];
+          if (typeof r.raw_len === 'number' && r.raw_len > SQLITE_ITEM_TRUNCATE_BYTES && r.item_json.length <= SQLITE_ITEM_PREFIX_CHARS) {
+            ({ role, blocks } = parseTruncatedCodexItem(r.item_type, r.item_json, r.raw_len));
+          } else {
+            let parsed: Record<string, unknown>;
+            try {
+              parsed = JSON.parse(r.item_json) as Record<string, unknown>;
+            } catch {
+              continue;
+            }
+            ({ role, blocks } = parseCodexItemToBlocks(r.item_type, parsed));
           }
-          const { role, blocks } = parseCodexItemToBlocks(r.item_type, parsed);
           if (blocks.length === 0) continue;
           parsedDesc.push({
             turnId: r.turn_id,
@@ -1911,19 +1979,27 @@ export function createCodexDriver(): HarnessDriver {
       const cx = remoteHost ? remote.clientFor(remoteHost) : appServer;
       if (!cx) return remoteUnreachableTranscript(session);
 
-      // For massive local threads (>= 8 MB of raw item_json in SQLite, e.g. hundreds of MB of
-      // base64 fileChange payloads), read via the bounded SQLite projection instead of forcing
-      // codex app-server to serialize hundreds of MB over its WebSocket, while still overlaying
-      // live daemon state (working status, queued items, pending questions).
+      // For massive local threads (>= 800 items or >= 1.5 MB across the tail 200 items),
+      // read via the fast substr-only bounded SQLite projection (~7ms instead of pushing
+      // hundreds of MB through codex app-server's WebSocket or scanning full SUM(length)).
       let preferLocalBoundedSqlite = false;
       if (!remoteHost && fs.existsSync(HISTORY_DB)) {
         try {
-          const sizeRows = await querySqliteReadOnly<{ totalBytes: number }>(
+          const probeRows = await querySqliteReadOnly<{ totalCount: number; tailBytes: number }>(
             HISTORY_DB,
-            'SELECT COALESCE(SUM(length(item_json)), 0) as totalBytes FROM thread_items WHERE thread_id = ?',
-            [session.nativeId]
+            `SELECT
+               (SELECT COUNT(*) FROM thread_items WHERE thread_id = ?) AS totalCount,
+               (SELECT COALESCE(SUM(length(item_json)), 0)
+                  FROM (SELECT item_json FROM thread_items WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 200)
+               ) AS tailBytes`,
+            [session.nativeId, session.nativeId]
           );
-          if (Number(sizeRows[0]?.totalBytes ?? 0) >= HEAVY_CODEX_SQLITE_BYTES_THRESHOLD) {
+          const totalCount = Number(probeRows[0]?.totalCount ?? 0);
+          const tailBytes = Number(probeRows[0]?.tailBytes ?? 0);
+          if (
+            totalCount >= HEAVY_CODEX_MIN_ITEMS_THRESHOLD ||
+            tailBytes >= HEAVY_CODEX_TAIL_BYTES_THRESHOLD
+          ) {
             preferLocalBoundedSqlite = true;
           }
         } catch {
