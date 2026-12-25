@@ -80,7 +80,46 @@ describe('fetchCodexDaemonItemsForLimit', () => {
     expect(res.messages.filter((m) => m.role === 'user')).toHaveLength(6);
     expect(res.messages.filter((m) => m.role === 'assistant')).toHaveLength(6);
     expect(res.messages[0].role).toBe('user');
-    expect(res.messages[res.messages.length - 1].role).toBe('assistant');
+    const lastAsst = res.messages[res.messages.length - 1];
+    expect(lastAsst.role).toBe('assistant');
+    // Mega-turn with 460 tool calls is capped to 160 recent tool blocks + omission notice,
+    // while keeping the final prose reply intact.
+    expect(lastAsst.blocks.some((b) => b.type === 'notice' && b.title.includes('omitted'))).toBe(true);
+    expect(lastAsst.blocks.some((b) => b.type === 'text' && b.text === 'Final genealogy answer')).toBe(true);
+  });
+
+  it('omits huge base64 fileChange payloads instead of retaining megabytes in V8 heap', async () => {
+    const hugeBase64 = 'iVBORw0KGgoAAAANSUhEUgAA'.repeat(20_000); // ~480 KB single-line base64
+    const res = await fetchCodexDaemonItemsForLimit(
+      async () => ({
+        data: [
+          {
+            turnId: 't1',
+            startedAtMs: 1_700_000_002_000,
+            item: { type: 'agentMessage', id: 'a1', text: 'Saved PNG attachment' },
+          },
+          {
+            turnId: 't1',
+            startedAtMs: 1_700_000_001_000,
+            item: {
+              type: 'fileChange',
+              id: 'fc1',
+              changes: [{ path: '/dev/shm/tree/photo.png', kind: { type: 'add' }, diff: hugeBase64 }],
+            },
+          },
+          makeUserEntry(0, 't1', 'Extract photo'),
+        ],
+        nextCursor: null,
+      }),
+      20
+    );
+    const asst = res.messages.find((m) => m.role === 'assistant');
+    const fc = asst?.blocks.find((b) => b.type === 'file_change');
+    expect(fc?.type).toBe('file_change');
+    if (fc?.type === 'file_change') {
+      expect(fc.changes[0].diff).toMatch(/binary\/base64 payload omitted/);
+      expect((fc.changes[0].diff ?? '').length).toBeLessThan(100);
+    }
   });
 
   it('stops early once strictly more than limit coalesced messages are gathered', async () => {

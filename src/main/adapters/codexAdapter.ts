@@ -904,7 +904,7 @@ function parseCodexItemToBlocks(itemType: string, raw: Record<string, unknown>):
     const command = typeof raw.command === 'string' ? raw.command : '(command)';
     const output =
       typeof raw.aggregatedOutput === 'string'
-        ? raw.aggregatedOutput.slice(0, 12000)
+        ? raw.aggregatedOutput.slice(0, 6000)
         : undefined;
     return {
       role: 'assistant',
@@ -933,10 +933,23 @@ function parseCodexItemToBlocks(itemType: string, raw: Record<string, unknown>):
           : typeof kindObj?.type === 'string'
             ? kindObj.type
             : 'update';
+      let diff: string | undefined;
+      if (typeof obj.diff === 'string') {
+        const rawDiff = obj.diff;
+        if (
+          rawDiff.length > 1024 &&
+          !rawDiff.slice(0, 512).includes('\n') &&
+          /^[A-Za-z0-9+/=\r\n]+$/.test(rawDiff.slice(0, 256))
+        ) {
+          diff = `[binary/base64 payload omitted (${Math.round(rawDiff.length / 1024)} KB)]`;
+        } else {
+          diff = rawDiff.slice(0, 4000);
+        }
+      }
       return {
         path: String(obj.path ?? 'unknown'),
         kind,
-        diff: typeof obj.diff === 'string' ? obj.diff.slice(0, 10000) : undefined,
+        diff,
       };
     });
     if (changes.length === 0) return { role: 'assistant', blocks: [] };
@@ -958,17 +971,17 @@ function parseCodexItemToBlocks(itemType: string, raw: Record<string, unknown>):
     const args =
       raw.arguments !== undefined
         ? typeof raw.arguments === 'string'
-          ? raw.arguments.slice(0, 4000)
-          : JSON.stringify(raw.arguments, null, 2).slice(0, 4000)
+          ? raw.arguments.slice(0, 2000)
+          : JSON.stringify(raw.arguments, null, 2).slice(0, 2000)
         : undefined;
     let output: string | undefined;
     if (raw.error) {
-      output = typeof raw.error === 'string' ? raw.error : JSON.stringify(raw.error, null, 2);
+      output = typeof raw.error === 'string' ? raw.error.slice(0, 4000) : JSON.stringify(raw.error, null, 2).slice(0, 4000);
     } else if (raw.result !== undefined) {
       output =
         typeof raw.result === 'string'
-          ? raw.result.slice(0, 8000)
-          : JSON.stringify(raw.result, null, 2).slice(0, 8000);
+          ? raw.result.slice(0, 4000)
+          : JSON.stringify(raw.result, null, 2).slice(0, 4000);
     }
     return {
       role: 'assistant',
@@ -1071,12 +1084,160 @@ export async function getCodexTranscriptFingerprint(
   return `codex:${itemsPart}|${rolloutPart}|${queuePart}`;
 }
 
-export function coalesceCodexItemRows(rowsAsc: CodexItemRow[]): UnifiedMessage[] {
+interface ParsedCodexItem {
+  turnId: string;
+  itemId: string;
+  itemType: string;
+  rolloutOrdinal: number;
+  role: 'user' | 'assistant' | 'system';
+  timestamp: number;
+  blocks: UnifiedBlock[];
+}
+
+const MAX_TOOL_BLOCKS_PER_ASSISTANT_MESSAGE = 160;
+const HEAVY_CODEX_SQLITE_BYTES_THRESHOLD = 8 * 1024 * 1024; // 8 MB
+
+function isCodexToolLikeBlock(b: UnifiedBlock): boolean {
+  return (
+    b.type === 'command' ||
+    b.type === 'tool_call' ||
+    b.type === 'file_change' ||
+    b.type === 'thinking' ||
+    b.type === 'web_search'
+  );
+}
+
+/**
+ * Caps pathological mega-turns (hundreds or thousands of tool/file/reasoning blocks inside a
+ * single assistant turn) while preserving 100% of prose `text`, `image`, `video`, `question`,
+ * and `notice` blocks plus the most recent `MAX_TOOL_BLOCKS_PER_ASSISTANT_MESSAGE` tool steps.
+ */
+function capMegaTurnBlocks(messages: UnifiedMessage[]): void {
+  const total = messages.length;
+  for (let mIdx = 0; mIdx < total; mIdx++) {
+    const msg = messages[mIdx];
+    if (msg.role !== 'assistant' || msg.blocks.length <= MAX_TOOL_BLOCKS_PER_ASSISTANT_MESSAGE) {
+      continue;
+    }
+    let toolCount = 0;
+    for (const b of msg.blocks) {
+      if (isCodexToolLikeBlock(b)) toolCount++;
+    }
+    if (toolCount <= MAX_TOOL_BLOCKS_PER_ASSISTANT_MESSAGE) continue;
+
+    const toDrop = toolCount - MAX_TOOL_BLOCKS_PER_ASSISTANT_MESSAGE;
+    let dropped = 0;
+    const kept: UnifiedBlock[] = [];
+    let insertedNotice = false;
+    for (const b of msg.blocks) {
+      if (isCodexToolLikeBlock(b) && dropped < toDrop) {
+        if (!insertedNotice) {
+          kept.push({
+            type: 'notice',
+            title: `${toDrop} earlier tool steps omitted`,
+            detail: `Showing all replies plus the latest ${MAX_TOOL_BLOCKS_PER_ASSISTANT_MESSAGE} tool/reasoning steps in this turn`,
+          });
+          insertedNotice = true;
+        }
+        dropped++;
+        continue;
+      }
+      kept.push(b);
+    }
+    msg.blocks = kept;
+  }
+
+  // Also trim bulky collapsed payloads on historical messages (older than the last 2) so
+  // multi-hundred-MB research threads never bloat IPC or V8 heap.
+  for (let mIdx = 0; mIdx < total - 2; mIdx++) {
+    const msg = messages[mIdx];
+    if (msg.role !== 'assistant') continue;
+    for (let i = 0; i < msg.blocks.length; i++) {
+      const b = msg.blocks[i];
+      if (b.type === 'command' && b.output && b.output.length > 800) {
+        msg.blocks[i] = { ...b, output: `${b.output.slice(0, 800)}…` };
+      } else if (b.type === 'tool_call') {
+        const nextArgs = b.args && b.args.length > 600 ? `${b.args.slice(0, 600)}…` : b.args;
+        const nextOut = b.output && b.output.length > 800 ? `${b.output.slice(0, 800)}…` : b.output;
+        if (nextArgs !== b.args || nextOut !== b.output) {
+          msg.blocks[i] = { ...b, args: nextArgs, output: nextOut };
+        }
+      } else if (b.type === 'file_change') {
+        const hasBigDiff = b.changes.some((c) => c.diff && c.diff.length > 600);
+        if (hasBigDiff) {
+          msg.blocks[i] = {
+            ...b,
+            changes: b.changes.map((c) =>
+              c.diff && c.diff.length > 600 ? { ...c, diff: `${c.diff.slice(0, 600)}…` } : c
+            ),
+          };
+        }
+      }
+    }
+  }
+}
+
+function coalesceParsedCodexItems(itemsAsc: ParsedCodexItem[]): UnifiedMessage[] {
   const messages: UnifiedMessage[] = [];
   const uniqueId = createUniqueIdGenerator();
 
   let currentAssistant: UnifiedMessage | null = null;
   let lastUserImagePaths = new Set<string>();
+  for (const r of itemsAsc) {
+    if (r.blocks.length === 0) continue;
+    if (r.role === 'user') {
+      currentAssistant = null;
+      lastUserImagePaths = new Set(
+        r.blocks
+          .filter((b): b is Extract<UnifiedBlock, { type: 'image' }> => b.type === 'image' && Boolean(b.path))
+          .map((b) => b.path)
+      );
+      messages.push({
+        id: uniqueId(r.itemId || `u-${r.rolloutOrdinal}`),
+        role: 'user',
+        timestamp: r.timestamp,
+        blocks: r.blocks,
+        harnessMeta: { turnId: r.turnId },
+      });
+    } else if (r.role === 'system') {
+      currentAssistant = null;
+      messages.push({
+        id: uniqueId(r.itemId || `s-${r.rolloutOrdinal}`),
+        role: 'system',
+        timestamp: r.timestamp,
+        blocks: r.blocks,
+      });
+    } else {
+      // Avoid duplicating the user's own attached image when Codex immediately calls imageView on it
+      const filteredBlocks =
+        r.itemType === 'imageView'
+          ? r.blocks.filter(
+              (b) => !(b.type === 'image' && b.path && lastUserImagePaths.has(b.path))
+            )
+          : r.blocks;
+      if (filteredBlocks.length === 0) continue;
+
+      if (!currentAssistant || currentAssistant.harnessMeta?.turnId !== r.turnId) {
+        currentAssistant = {
+          id: uniqueId(r.itemId || `a-${r.rolloutOrdinal}`),
+          role: 'assistant',
+          timestamp: r.timestamp,
+          blocks: [...filteredBlocks],
+          harnessMeta: { turnId: r.turnId },
+        };
+        messages.push(currentAssistant);
+      } else {
+        currentAssistant.blocks.push(...filteredBlocks);
+        currentAssistant.timestamp = r.timestamp;
+      }
+    }
+  }
+  capMegaTurnBlocks(messages);
+  return messages;
+}
+
+export function coalesceCodexItemRows(rowsAsc: CodexItemRow[]): UnifiedMessage[] {
+  const parsedItems: ParsedCodexItem[] = [];
   for (const r of rowsAsc) {
     let parsed: Record<string, unknown>;
     try {
@@ -1086,56 +1247,17 @@ export function coalesceCodexItemRows(rowsAsc: CodexItemRow[]): UnifiedMessage[]
     }
     const { role, blocks } = parseCodexItemToBlocks(r.item_type, parsed);
     if (blocks.length === 0) continue;
-    const ts = normalizeTimestamp(r.created_at_ms);
-
-    if (role === 'user') {
-      currentAssistant = null;
-      lastUserImagePaths = new Set(
-        blocks
-          .filter((b): b is Extract<UnifiedBlock, { type: 'image' }> => b.type === 'image' && Boolean(b.path))
-          .map((b) => b.path)
-      );
-      messages.push({
-        id: uniqueId(r.item_id || `u-${r.rollout_ordinal}`),
-        role: 'user',
-        timestamp: ts,
-        blocks,
-        harnessMeta: { turnId: r.turn_id },
-      });
-    } else if (role === 'system') {
-      currentAssistant = null;
-      messages.push({
-        id: uniqueId(r.item_id || `s-${r.rollout_ordinal}`),
-        role: 'system',
-        timestamp: ts,
-        blocks,
-      });
-    } else {
-      // Avoid duplicating the user's own attached image when Codex immediately calls imageView on it
-      const filteredBlocks =
-        r.item_type === 'imageView'
-          ? blocks.filter(
-              (b) => !(b.type === 'image' && b.path && lastUserImagePaths.has(b.path))
-            )
-          : blocks;
-      if (filteredBlocks.length === 0) continue;
-
-      if (!currentAssistant || currentAssistant.harnessMeta?.turnId !== r.turn_id) {
-        currentAssistant = {
-          id: uniqueId(r.item_id || `a-${r.rollout_ordinal}`),
-          role: 'assistant',
-          timestamp: ts,
-          blocks: [...filteredBlocks],
-          harnessMeta: { turnId: r.turn_id },
-        };
-        messages.push(currentAssistant);
-      } else {
-        currentAssistant.blocks.push(...filteredBlocks);
-        currentAssistant.timestamp = ts;
-      }
-    }
+    parsedItems.push({
+      turnId: r.turn_id,
+      itemId: r.item_id,
+      itemType: r.item_type,
+      rolloutOrdinal: r.rollout_ordinal,
+      role,
+      timestamp: normalizeTimestamp(r.created_at_ms),
+      blocks,
+    });
   }
-  return messages;
+  return coalesceParsedCodexItems(parsedItems);
 }
 
 function parseCodexRolloutLines(lines: string[]): UnifiedMessage[] {
@@ -1307,6 +1429,51 @@ export async function loadCodexTranscriptFromPaths(
   let totalItemCount = 0;
   let fetchedItemCount = 0;
 
+  const BOUNDED_THREAD_ITEMS_PROJECTION = `
+  turn_id,
+  item_id,
+  item_type,
+  CASE
+    WHEN length(item_json) > 24576 AND item_type = 'fileChange' THEN
+      json_object(
+        'type', 'fileChange',
+        'id', item_id,
+        'status', json_extract(item_json, '$.status'),
+        'changes', json_array(json_object(
+          'path', coalesce(json_extract(item_json, '$.changes[0].path'), 'file'),
+          'kind', coalesce(json_extract(item_json, '$.changes[0].kind.type'), json_extract(item_json, '$.changes[0].kind'), 'update'),
+          'diff', '[large diff omitted (' || printf('%.0f', length(item_json)/1024.0) || ' KB)]'
+        ))
+      )
+    WHEN length(item_json) > 32768 AND item_type = 'commandExecution' THEN
+      json_object(
+        'type', 'commandExecution',
+        'id', item_id,
+        'command', substr(coalesce(json_extract(item_json, '$.command'), ''), 1, 2000),
+        'cwd', json_extract(item_json, '$.cwd'),
+        'status', json_extract(item_json, '$.status'),
+        'exitCode', json_extract(item_json, '$.exitCode'),
+        'durationMs', json_extract(item_json, '$.durationMs'),
+        'aggregatedOutput', substr(coalesce(json_extract(item_json, '$.aggregatedOutput'), ''), 1, 4000)
+      )
+    WHEN length(item_json) > 32768 AND item_type IN ('mcpToolCall', 'dynamicToolCall', 'collabAgentToolCall') THEN
+      json_object(
+        'type', item_type,
+        'id', item_id,
+        'tool', json_extract(item_json, '$.tool'),
+        'name', json_extract(item_json, '$.name'),
+        'server', json_extract(item_json, '$.server'),
+        'status', json_extract(item_json, '$.status'),
+        'durationMs', json_extract(item_json, '$.durationMs'),
+        'arguments', substr(coalesce(json_extract(item_json, '$.arguments'), ''), 1, 2000),
+        'result', '[large tool output omitted (' || printf('%.0f', length(item_json)/1024.0) || ' KB)]'
+      )
+    ELSE item_json
+  END AS item_json,
+  created_at_ms,
+  rollout_ordinal
+`;
+
   if (fs.existsSync(dbs.historyDb)) {
     const countRows = await querySqliteReadOnly<{ cnt: number }>(
       dbs.historyDb,
@@ -1316,29 +1483,72 @@ export async function loadCodexTranscriptFromPaths(
     totalItemCount = Number(countRows[0]?.cnt ?? 0);
 
     if (totalItemCount > 0) {
-      let rowBudget = Math.min(totalItemCount, Math.max(limit * 16, 400));
+      // Page in bounded 500-row chunks using keyset pagination on rollout_ordinal DESC and
+      // parse-and-discard raw JSON immediately so multi-hundred-MB threads stay <15 MB RAM.
+      const pageSize = 500;
       const maxRowBudget = Math.min(totalItemCount, 25_000);
+      const parsedDesc: ParsedCodexItem[] = [];
+      let beforeOrdinal: number | null = null;
+      let coalescedAtItems = 0;
 
-      while (true) {
-        const descRows = await querySqliteReadOnly<CodexItemRow>(
-          dbs.historyDb,
-          `SELECT turn_id, item_id, item_type, item_json, created_at_ms, rollout_ordinal
-           FROM thread_items
-           WHERE thread_id = ?
-           ORDER BY rollout_ordinal DESC
-           LIMIT ?`,
-          [nativeId, rowBudget]
-        );
-        fetchedItemCount = descRows.length;
-        const rowsAsc = descRows.reverse();
-        messages = coalesceCodexItemRows(rowsAsc);
-        truncated = fetchedItemCount < totalItemCount;
+      while (fetchedItemCount < maxRowBudget) {
+        const descRows: CodexItemRow[] =
+          beforeOrdinal === null
+            ? await querySqliteReadOnly<CodexItemRow>(
+                dbs.historyDb,
+                `SELECT ${BOUNDED_THREAD_ITEMS_PROJECTION}
+                 FROM thread_items
+                 WHERE thread_id = ?
+                 ORDER BY rollout_ordinal DESC
+                 LIMIT ?`,
+                [nativeId, pageSize]
+              )
+            : await querySqliteReadOnly<CodexItemRow>(
+                dbs.historyDb,
+                `SELECT ${BOUNDED_THREAD_ITEMS_PROJECTION}
+                 FROM thread_items
+                 WHERE thread_id = ? AND rollout_ordinal < ?
+                 ORDER BY rollout_ordinal DESC
+                 LIMIT ?`,
+                [nativeId, beforeOrdinal, pageSize]
+              );
+        if (descRows.length === 0) break;
+        fetchedItemCount += descRows.length;
+        beforeOrdinal = descRows[descRows.length - 1].rollout_ordinal;
 
-        if (!truncated || messages.length >= limit || rowBudget >= maxRowBudget) {
-          break;
+        for (const r of descRows) {
+          let parsed: Record<string, unknown>;
+          try {
+            parsed = JSON.parse(r.item_json) as Record<string, unknown>;
+          } catch {
+            continue;
+          }
+          const { role, blocks } = parseCodexItemToBlocks(r.item_type, parsed);
+          if (blocks.length === 0) continue;
+          parsedDesc.push({
+            turnId: r.turn_id,
+            itemId: r.item_id,
+            itemType: r.item_type,
+            rolloutOrdinal: r.rollout_ordinal,
+            role,
+            timestamp: normalizeTimestamp(r.created_at_ms),
+            blocks,
+          });
         }
-        rowBudget = Math.min(maxRowBudget, rowBudget * 4);
+
+        const reachedStart = descRows.length < pageSize || fetchedItemCount >= totalItemCount;
+        if (reachedStart) break;
+        if (estimateCoalescedMessageCountParsedDesc(parsedDesc) > limit) {
+          messages = coalesceParsedCodexItems(parsedDesc.slice().reverse());
+          coalescedAtItems = parsedDesc.length;
+          if (messages.length > limit) break;
+        }
       }
+
+      if (parsedDesc.length > coalescedAtItems) {
+        messages = coalesceParsedCodexItems(parsedDesc.slice().reverse());
+      }
+      truncated = fetchedItemCount < totalItemCount;
     }
   }
 
@@ -1472,18 +1682,18 @@ export interface CodexDaemonItemsFetchResult {
  * Codex items contains. Used to avoid re-running `JSON.parse` / `coalesceCodexItemRows`
  * on every page while still stopping as soon as we have enough complete turns.
  */
-function estimateCoalescedMessageCountDesc(rowsDesc: CodexItemRow[]): number {
+function estimateCoalescedMessageCountParsedDesc(itemsDesc: ParsedCodexItem[]): number {
   let count = 0;
   let inAssistantTurnId: string | null = null;
-  for (let i = rowsDesc.length - 1; i >= 0; i--) {
-    const r = rowsDesc[i];
-    if (r.item_type === 'userMessage' || r.item_type === 'contextCompaction') {
+  for (let i = itemsDesc.length - 1; i >= 0; i--) {
+    const r = itemsDesc[i];
+    if (r.role === 'user' || r.role === 'system') {
       count++;
       inAssistantTurnId = null;
-    } else if (r.item_type) {
-      if (inAssistantTurnId === null || inAssistantTurnId !== r.turn_id) {
+    } else {
+      if (inAssistantTurnId === null || inAssistantTurnId !== r.turnId) {
         count++;
-        inAssistantTurnId = r.turn_id;
+        inAssistantTurnId = r.turnId;
       }
     }
   }
@@ -1495,22 +1705,25 @@ function estimateCoalescedMessageCountDesc(rowsDesc: CodexItemRow[]): number {
  * at least `limit + 1` coalesced messages (so the oldest returned message is never cut
  * mid-turn), the thread beginning is reached, or safety caps are hit.
  *
- * Codex's daemon caps each `thread/items/list` page server-side (~100 items), so heavy
- * tool-use turns (400–1,000+ items in a single turn) require more than 4 pages just to
- * reach the preceding user message.
+ * Parses each page immediately into compact `ParsedCodexItem`s and drops raw RPC objects
+ * (e.g. multi-MB base64 `fileChange` diffs) before requesting the next page so peak V8 heap
+ * stays bounded even on massive research threads.
  */
 export async function fetchCodexDaemonItemsForLimit(
   listItemsPage: (limit: number, cursor: string | null) => Promise<CodexDaemonListPage>,
   limit: number,
-  opts?: { maxItems?: number; maxPages?: number }
+  opts?: { maxItems?: number; maxPages?: number; maxElapsedMs?: number }
 ): Promise<CodexDaemonItemsFetchResult> {
   const pageLimit = Math.min(2000, Math.max(400, limit * 16));
-  const maxItems = Math.max(pageLimit, opts?.maxItems ?? 25_000);
-  const maxPages = Math.max(4, opts?.maxPages ?? 250);
-  const rowsDesc: CodexItemRow[] = [];
+  const maxItems = Math.max(pageLimit, opts?.maxItems ?? 12_000);
+  const maxPages = Math.max(4, opts?.maxPages ?? 120);
+  const maxElapsedMs = opts?.maxElapsedMs ?? 4_000;
+  const startedAt = Date.now();
+  const parsedDesc: ParsedCodexItem[] = [];
   const seenCursors = new Set<string>();
   let cursor: string | null = null;
   let ordinal = 0;
+  let itemsFetched = 0;
   let pagesFetched = 0;
   let messages: UnifiedMessage[] = [];
   let coalescedAtItems = 0;
@@ -1523,15 +1736,24 @@ export async function fetchCodexDaemonItemsForLimit(
       break;
     }
     for (const entry of res.data) {
+      itemsFetched++;
       const item = (entry.item ?? {}) as Record<string, unknown>;
-      rowsDesc.push({
-        turn_id: typeof entry.turnId === 'string' ? entry.turnId : '',
-        item_id: typeof item.id === 'string' ? item.id : `rpc-${ordinal}`,
-        item_type: typeof item.type === 'string' ? item.type : '',
-        item_json: JSON.stringify(item),
-        created_at_ms:
-          typeof entry.startedAtMs === 'number' ? entry.startedAtMs : null,
-        rollout_ordinal: ordinal++,
+      const itemType = typeof item.type === 'string' ? item.type : '';
+      const turnId = typeof entry.turnId === 'string' ? entry.turnId : '';
+      const itemId = typeof item.id === 'string' ? item.id : `rpc-${ordinal}`;
+      const rowOrd = ordinal++;
+      const { role, blocks } = parseCodexItemToBlocks(itemType, item);
+      if (blocks.length === 0) continue;
+      parsedDesc.push({
+        turnId,
+        itemId,
+        itemType,
+        rolloutOrdinal: rowOrd,
+        role,
+        timestamp: normalizeTimestamp(
+          typeof entry.startedAtMs === 'number' ? entry.startedAtMs : null
+        ),
+        blocks,
       });
     }
 
@@ -1543,30 +1765,30 @@ export async function fetchCodexDaemonItemsForLimit(
     seenCursors.add(nextCursor);
     cursor = nextCursor;
 
-    if (rowsDesc.length >= maxItems) {
+    if (itemsFetched >= maxItems || Date.now() - startedAt >= maxElapsedMs) {
       break;
     }
 
     // Only coalesce to verify completion once our fast boundary scan says we may have
     // strictly more than `limit` messages (ensuring the oldest displayed turn is intact).
-    if (estimateCoalescedMessageCountDesc(rowsDesc) > limit) {
-      messages = coalesceCodexItemRows(rowsDesc.slice().reverse());
-      coalescedAtItems = rowsDesc.length;
+    if (estimateCoalescedMessageCountParsedDesc(parsedDesc) > limit) {
+      messages = coalesceParsedCodexItems(parsedDesc.slice().reverse());
+      coalescedAtItems = parsedDesc.length;
       if (messages.length > limit) {
         break;
       }
     }
   }
 
-  if (rowsDesc.length > coalescedAtItems) {
-    messages = coalesceCodexItemRows(rowsDesc.slice().reverse());
+  if (parsedDesc.length > coalescedAtItems) {
+    messages = coalesceParsedCodexItems(parsedDesc.slice().reverse());
   }
 
   return {
     messages,
     cursorExhausted: cursor === null,
     pagesFetched,
-    itemsFetched: rowsDesc.length,
+    itemsFetched,
   };
 }
 
@@ -1688,6 +1910,84 @@ export function createCodexDriver(): HarnessDriver {
       const remoteHost = session.hostAddress;
       const cx = remoteHost ? remote.clientFor(remoteHost) : appServer;
       if (!cx) return remoteUnreachableTranscript(session);
+
+      // For massive local threads (>= 8 MB of raw item_json in SQLite, e.g. hundreds of MB of
+      // base64 fileChange payloads), read via the bounded SQLite projection instead of forcing
+      // codex app-server to serialize hundreds of MB over its WebSocket, while still overlaying
+      // live daemon state (working status, queued items, pending questions).
+      let preferLocalBoundedSqlite = false;
+      if (!remoteHost && fs.existsSync(HISTORY_DB)) {
+        try {
+          const sizeRows = await querySqliteReadOnly<{ totalBytes: number }>(
+            HISTORY_DB,
+            'SELECT COALESCE(SUM(length(item_json)), 0) as totalBytes FROM thread_items WHERE thread_id = ?',
+            [session.nativeId]
+          );
+          if (Number(sizeRows[0]?.totalBytes ?? 0) >= HEAVY_CODEX_SQLITE_BYTES_THRESHOLD) {
+            preferLocalBoundedSqlite = true;
+          }
+        } catch {
+          // ignore size probe errors
+        }
+      }
+
+      if (preferLocalBoundedSqlite) {
+        const localRes = await loadCodexTranscript(session.nativeId, session.transcriptPath, limit);
+        if (cx.isSocketAvailable()) {
+          void cx.resumeThread(session.nativeId).catch(() => {});
+          let queuedMessages = localRes.liveActivity?.queuedMessages;
+          try {
+            const q = await cx.queueList(session.nativeId);
+            if (q.length > 0) queuedMessages = q;
+          } catch {
+            // keep SQLite queue
+          }
+          const rolloutActivity = inspectCodexRolloutActivity(session.transcriptPath, true);
+          let daemonTurns: Array<Record<string, unknown>> = [];
+          if (!cx.hasActiveTurn(session.nativeId)) {
+            try {
+              daemonTurns = await cx.listTurns(session.nativeId, 3);
+            } catch {
+              // keep rollout signal
+            }
+          }
+          const pendingQ = cx.getPendingQuestion(session.nativeId);
+          const isWorking = pendingQ
+            ? false
+            : resolveCodexWorkingState({
+                ownActiveTurn: cx.hasOwnActiveTurn(session.nativeId),
+                foreignActiveTurn: cx.hasForeignActiveTurn(session.nativeId),
+                daemonTurns,
+                rolloutActivity,
+              });
+          const messages = localRes.messages.slice();
+          if (pendingQ) {
+            const last = messages[messages.length - 1];
+            if (last && last.role === 'assistant') {
+              messages[messages.length - 1] = { ...last, blocks: [...last.blocks, pendingQ.block] };
+            } else {
+              messages.push({
+                id: `codex-question-${pendingQ.itemId}`,
+                role: 'assistant',
+                timestamp: pendingQ.createdAt,
+                blocks: [pendingQ.block],
+              });
+            }
+          }
+          return {
+            ...localRes,
+            messages,
+            liveActivity: {
+              isWorking,
+              focus: isWorking ? 'Codex turn in progress' : undefined,
+              queuedMessages,
+              lastEventAt: Math.max(localRes.sourceMtimeMs, pendingQ?.createdAt ?? 0) || undefined,
+            },
+          };
+        }
+        return localRes;
+      }
+
       // Native mirror first: thread/items/list on the shared app-server
       // daemon (the API Codex Desktop renders). SQLite/rollout below stays
       // only as the offline cold fallback when no daemon can answer.
