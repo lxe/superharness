@@ -1172,7 +1172,11 @@ export const SessionPane: React.FC<Props> = ({
                   setLimit((prev) => prev + 60);
                 }}
               >
-                {loadingEarlier ? 'Loading earlier…' : `Load earlier (${totalCount - messages.length})`}
+                {loadingEarlier
+                  ? 'Loading earlier…'
+                  : totalCount > messages.length
+                    ? `Load earlier (${totalCount - messages.length})`
+                    : 'Load earlier'}
               </Button>
             </div>
           )}

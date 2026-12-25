@@ -1455,6 +1455,121 @@ export function isCodexActiveWriterError(text: string): boolean {
   );
 }
 
+export interface CodexDaemonListPage {
+  data: Array<Record<string, unknown>>;
+  nextCursor: string | null;
+}
+
+export interface CodexDaemonItemsFetchResult {
+  messages: UnifiedMessage[];
+  cursorExhausted: boolean;
+  pagesFetched: number;
+  itemsFetched: number;
+}
+
+/**
+ * Fast upper-bound estimate of how many coalesced messages a descending list of raw
+ * Codex items contains. Used to avoid re-running `JSON.parse` / `coalesceCodexItemRows`
+ * on every page while still stopping as soon as we have enough complete turns.
+ */
+function estimateCoalescedMessageCountDesc(rowsDesc: CodexItemRow[]): number {
+  let count = 0;
+  let inAssistantTurnId: string | null = null;
+  for (let i = rowsDesc.length - 1; i >= 0; i--) {
+    const r = rowsDesc[i];
+    if (r.item_type === 'userMessage' || r.item_type === 'contextCompaction') {
+      count++;
+      inAssistantTurnId = null;
+    } else if (r.item_type) {
+      if (inAssistantTurnId === null || inAssistantTurnId !== r.turn_id) {
+        count++;
+        inAssistantTurnId = r.turn_id;
+      }
+    }
+  }
+  return count;
+}
+
+/**
+ * Fetches descending pages from Codex app-server's `thread/items/list` until we have
+ * at least `limit + 1` coalesced messages (so the oldest returned message is never cut
+ * mid-turn), the thread beginning is reached, or safety caps are hit.
+ *
+ * Codex's daemon caps each `thread/items/list` page server-side (~100 items), so heavy
+ * tool-use turns (400–1,000+ items in a single turn) require more than 4 pages just to
+ * reach the preceding user message.
+ */
+export async function fetchCodexDaemonItemsForLimit(
+  listItemsPage: (limit: number, cursor: string | null) => Promise<CodexDaemonListPage>,
+  limit: number,
+  opts?: { maxItems?: number; maxPages?: number }
+): Promise<CodexDaemonItemsFetchResult> {
+  const pageLimit = Math.min(2000, Math.max(400, limit * 16));
+  const maxItems = Math.max(pageLimit, opts?.maxItems ?? 25_000);
+  const maxPages = Math.max(4, opts?.maxPages ?? 250);
+  const rowsDesc: CodexItemRow[] = [];
+  const seenCursors = new Set<string>();
+  let cursor: string | null = null;
+  let ordinal = 0;
+  let pagesFetched = 0;
+  let messages: UnifiedMessage[] = [];
+  let coalescedAtItems = 0;
+
+  for (let page = 0; page < maxPages; page++) {
+    const res = await listItemsPage(pageLimit, cursor);
+    pagesFetched++;
+    if (res.data.length === 0) {
+      cursor = null;
+      break;
+    }
+    for (const entry of res.data) {
+      const item = (entry.item ?? {}) as Record<string, unknown>;
+      rowsDesc.push({
+        turn_id: typeof entry.turnId === 'string' ? entry.turnId : '',
+        item_id: typeof item.id === 'string' ? item.id : `rpc-${ordinal}`,
+        item_type: typeof item.type === 'string' ? item.type : '',
+        item_json: JSON.stringify(item),
+        created_at_ms:
+          typeof entry.startedAtMs === 'number' ? entry.startedAtMs : null,
+        rollout_ordinal: ordinal++,
+      });
+    }
+
+    const nextCursor = res.nextCursor;
+    if (!nextCursor || seenCursors.has(nextCursor)) {
+      cursor = null;
+      break;
+    }
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
+
+    if (rowsDesc.length >= maxItems) {
+      break;
+    }
+
+    // Only coalesce to verify completion once our fast boundary scan says we may have
+    // strictly more than `limit` messages (ensuring the oldest displayed turn is intact).
+    if (estimateCoalescedMessageCountDesc(rowsDesc) > limit) {
+      messages = coalesceCodexItemRows(rowsDesc.slice().reverse());
+      coalescedAtItems = rowsDesc.length;
+      if (messages.length > limit) {
+        break;
+      }
+    }
+  }
+
+  if (rowsDesc.length > coalescedAtItems) {
+    messages = coalesceCodexItemRows(rowsDesc.slice().reverse());
+  }
+
+  return {
+    messages,
+    cursorExhausted: cursor === null,
+    pagesFetched,
+    itemsFetched: rowsDesc.length,
+  };
+}
+
 /**
  * Cohesive HarnessDriver encapsulating all OpenAI Codex integration
  * (SQLite state/history/queue stores, rollouts, app-server daemon, CLI).
@@ -1581,30 +1696,14 @@ export function createCodexDriver(): HarnessDriver {
           // Read without resuming first: items/list is store-backed on the
           // daemon, while resume would load (and potentially claim) a
           // thread another client owns. Subscribe afterwards, best-effort.
-          const pageLimit = Math.min(2000, Math.max(400, limit * 16));
-          const rowsDesc: CodexItemRow[] = [];
-          let cursor: string | null = null;
-          let ordinal = 0;
-          for (let page = 0; page < 4; page++) {
-            const res = await cx.listItemsPage(session.nativeId, pageLimit, cursor);
-            for (const entry of res.data) {
-              const item = (entry.item ?? {}) as Record<string, unknown>;
-              rowsDesc.push({
-                turn_id: typeof entry.turnId === 'string' ? entry.turnId : '',
-                item_id: typeof item.id === 'string' ? item.id : `rpc-${ordinal}`,
-                item_type: typeof item.type === 'string' ? item.type : '',
-                item_json: JSON.stringify(item),
-                created_at_ms:
-                  typeof entry.startedAtMs === 'number' ? entry.startedAtMs : null,
-                rollout_ordinal: ordinal++,
-              });
-            }
-            cursor = res.nextCursor;
-            if (!cursor) break;
-          }
-          if (rowsDesc.length > 0) {
+          const fetched = await fetchCodexDaemonItemsForLimit(
+            (pageLimit, cursor) => cx.listItemsPage(session.nativeId, pageLimit, cursor),
+            limit
+          );
+          if (fetched.itemsFetched > 0) {
             void cx.resumeThread(session.nativeId).catch(() => {});
-            const messagesAll = coalesceCodexItemRows(rowsDesc.reverse());
+            const messagesAll = fetched.messages;
+            const cursorExhausted = fetched.cursorExhausted;
             let queuedMessages: QueuedMessageItem[] | undefined;
             try {
               const q = await cx.queueList(session.nativeId);
@@ -1658,11 +1757,14 @@ export function createCodexDriver(): HarnessDriver {
               latestQueueTs,
               pendingQ?.createdAt ?? 0
             );
+            const hasMore = messagesAll.length > limit || !cursorExhausted;
             return {
               sessionId: session.id,
               messages: sliced,
-              totalCount: messagesAll.length,
-              hasMore: messagesAll.length > limit || cursor !== null,
+              totalCount: !cursorExhausted
+                ? Math.max(messagesAll.length + 1, sliced.length + 1)
+                : messagesAll.length,
+              hasMore,
               sourceMtimeMs: stableMtimeMs,
               liveActivity: {
                 isWorking,
