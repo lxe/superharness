@@ -255,6 +255,7 @@ public final class AppStore {
         static let hostURL = "sh.hostURL"
         static let groupBy = "sh.sidebarGroupBy"
         static let activityWindowFilter = "sh.sidebarActivityWindow"
+        static let childExpandedOverrides = "sh.childExpandedOverrides"
         static let tokenAccount = "desktop-control-server"
         static let dictationURL = "sh.dictationURL"
         static let dictationTokenAccount = "yapyap-dictation-token"
@@ -583,6 +584,16 @@ public final class AppStore {
     public var activityWindowFilter: ActivityWindowFilter = .anyTime {
         didSet { defaults.set(activityWindowFilter.rawValue, forKey: StorageKey.activityWindowFilter) }
     }
+    /// Per-parent-session manual expand/collapse state for nested child subagent threads.
+    /// Persisted in UserDefaults so collapsed/expanded state survives navigation, layout
+    /// changes, tab switches, and app relaunches.
+    public var childExpandedOverrides: [String: Bool] = [:] {
+        didSet {
+            if let encoded = try? JSONEncoder().encode(childExpandedOverrides) {
+                defaults.set(encoded, forKey: StorageKey.childExpandedOverrides)
+            }
+        }
+    }
     public var showArchived: Bool = false
     public var showHidden: Bool = false
 
@@ -897,6 +908,10 @@ public final class AppStore {
         if let rawWindow = defaults.string(forKey: StorageKey.activityWindowFilter),
            let window = ActivityWindowFilter(rawValue: rawWindow) {
             self.activityWindowFilter = window
+        }
+        if let rawOverrides = defaults.data(forKey: StorageKey.childExpandedOverrides),
+           let decoded = try? JSONDecoder().decode([String: Bool].self, from: rawOverrides) {
+            self.childExpandedOverrides = decoded
         }
 
         if let injected = client {
@@ -3059,6 +3074,34 @@ public final class AppStore {
         childSessionsByParentId[parentId] ?? []
     }
 
+    public func setChildThreadsExpanded(_ expanded: Bool, for parentId: String) {
+        childExpandedOverrides[parentId] = expanded
+    }
+
+    /// Resolves whether a parent thread's child subagent rows should be expanded.
+    /// Explicit user collapse/expand overrides are preserved across navigation; search
+    /// temporarily reveals matching child threads without overwriting the stored preference.
+    public func shouldExpandChildThreads(
+        for parentId: String,
+        children: [UnifiedSession]? = nil
+    ) -> Bool {
+        let kids = children ?? childSessions(for: parentId)
+        guard !kids.isEmpty else { return false }
+        if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        if let override = childExpandedOverrides[parentId] {
+            return override
+        }
+        if let selected = selectedSessionId, kids.contains(where: { $0.id == selected }) {
+            return true
+        }
+        if kids.contains(where: { isSessionBusy($0.id) || $0.isUnread }) {
+            return true
+        }
+        return kids.count <= 3
+    }
+
     public func parentSession(for session: UnifiedSession) -> UnifiedSession? {
         guard let parentId = session.parentSessionId, !parentId.isEmpty else { return nil }
         return sessions.first(where: { $0.id == parentId })
@@ -3608,6 +3651,17 @@ public final class AppStore {
     }
 
     public func selectSession(_ sessionId: String?) {
+        // If opening a child thread whose parent was already visibly expanded (e.g., auto-expanded
+        // because this child was unread/busy) and has no explicit override yet, lock it expanded
+        // before clearing `unread` so navigating back does not unexpectedly collapse the parent.
+        if let sessionId,
+           let target = sessions.first(where: { $0.id == sessionId }),
+           target.isSubagent == true,
+           let parentId = target.parentSessionId,
+           childExpandedOverrides[parentId] == nil,
+           shouldExpandChildThreads(for: parentId) {
+            childExpandedOverrides[parentId] = true
+        }
         selectedSessionId = sessionId
         if let sessionId {
             // Stop background prefetching so the user-selected thread gets full bandwidth

@@ -281,6 +281,39 @@ export function buildChildSessionsMap(
   return map;
 }
 
+export const CHILD_EXPANDED_STORAGE_KEY = 'sh:sidebarChildExpanded';
+
+export function loadChildExpandedOverrides(
+  storage: Pick<Storage, 'getItem'> | undefined = typeof localStorage !== 'undefined' ? localStorage : undefined
+): Record<string, boolean> {
+  if (!storage) return {};
+  try {
+    const raw = storage.getItem(CHILD_EXPANDED_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, boolean> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === 'boolean') out[key] = value;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveChildExpandedOverrides(
+  overrides: Record<string, boolean>,
+  storage: Pick<Storage, 'setItem'> | undefined = typeof localStorage !== 'undefined' ? localStorage : undefined
+): void {
+  if (!storage) return;
+  try {
+    storage.setItem(CHILD_EXPANDED_STORAGE_KEY, JSON.stringify(overrides));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function shouldExpandChildThreads(
   parentId: string,
   children: UnifiedSession[],
@@ -291,9 +324,9 @@ export function shouldExpandChildThreads(
 ): boolean {
   if (children.length === 0) return false;
   if (query && query.trim()) return true;
+  if (parentId in overrides) return Boolean(overrides[parentId]);
   if (activeSessionId && children.some((c) => c.id === activeSessionId)) return true;
   if (splitSessionId && children.some((c) => c.id === splitSessionId)) return true;
-  if (parentId in overrides) return Boolean(overrides[parentId]);
   if (children.some((c) => c.status === 'running' || Boolean(c.unread))) return true;
   return children.length <= 3;
 }

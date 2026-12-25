@@ -4155,4 +4155,74 @@ extension AppStoreTests {
         XCTAssertFalse(SHPDFPreviewSupport.isPDFPath("/tmp/recording.mp4"))
         XCTAssertFalse(SHPDFPreviewSupport.isPDFPath("/tmp/photo.png"))
     }
+
+    func testChildThreadExpandCollapseStatePreservedAcrossNavigationAndRelaunch() async {
+        let suiteName = "AppStoreTests.childExpand.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+
+        let parent = UnifiedSession(id: "antigravity:parent-1", harness: .antigravity, title: "Parent")
+        let childA = UnifiedSession(
+            id: "antigravity:child-a",
+            harness: .antigravity,
+            title: "Child A",
+            isSubagent: true,
+            parentSessionId: parent.id
+        )
+        let childB = UnifiedSession(
+            id: "antigravity:child-b",
+            harness: .antigravity,
+            title: "Child B",
+            isSubagent: true,
+            parentSessionId: parent.id
+        )
+
+        let bigParent = UnifiedSession(id: "antigravity:parent-big", harness: .antigravity, title: "Big Parent")
+        let bigChildren = (0..<4).map { idx in
+            UnifiedSession(
+                id: "antigravity:big-child-\(idx)",
+                harness: .antigravity,
+                title: "Worker \(idx)",
+                isSubagent: true,
+                parentSessionId: bigParent.id,
+                unread: idx == 0
+            )
+        }
+
+        let first = AppStore(client: MockSuperHarnessClient(), keychain: InMemoryKeychainStore(), defaults: defaults)
+        defer { first.stopEventStream() }
+        first.sessions = [parent, childA, childB, bigParent] + bigChildren
+
+        // Default: <=3 children expanded; manually collapsing persists across navigation to child and back.
+        XCTAssertTrue(first.shouldExpandChildThreads(for: parent.id))
+        first.setChildThreadsExpanded(false, for: parent.id)
+        XCTAssertFalse(first.shouldExpandChildThreads(for: parent.id))
+
+        first.selectSession(childA.id)
+        XCTAssertFalse(first.shouldExpandChildThreads(for: parent.id))
+        first.clearDetailRoute()
+        XCTAssertFalse(first.shouldExpandChildThreads(for: parent.id))
+
+        // Search temporarily reveals children without overwriting the collapsed preference.
+        first.searchQuery = "Child A"
+        XCTAssertTrue(first.shouldExpandChildThreads(for: parent.id))
+        first.searchQuery = ""
+        XCTAssertFalse(first.shouldExpandChildThreads(for: parent.id))
+
+        // Auto-expanded >3-child parent (due to unread child) stays expanded after reading that child and navigating back.
+        XCTAssertTrue(first.shouldExpandChildThreads(for: bigParent.id))
+        first.selectSession(bigChildren[0].id)
+        first.clearDetailRoute()
+        XCTAssertTrue(first.shouldExpandChildThreads(for: bigParent.id))
+
+        // Relaunch / fresh store restores both persisted overrides from UserDefaults.
+        let second = AppStore(client: MockSuperHarnessClient(), keychain: InMemoryKeychainStore(), defaults: defaults)
+        defer { second.stopEventStream() }
+        second.sessions = [parent, childA, childB, bigParent] + bigChildren.map { c in
+            var copy = c
+            copy.unread = false
+            return copy
+        }
+        XCTAssertFalse(second.shouldExpandChildThreads(for: parent.id))
+        XCTAssertTrue(second.shouldExpandChildThreads(for: bigParent.id))
+    }
 }

@@ -63,9 +63,11 @@ import {
   getGlobalPinnedSessions,
   groupSessionsForSidebar,
   isSingleHarnessFilter,
+  loadChildExpandedOverrides,
   parseActivityWindowDays,
   partitionGroupsByActivityWindow,
   rankSearchResults,
+  saveChildExpandedOverrides,
   shouldExpandChildThreads,
   SIDEBAR_SORT_OPTIONS,
   sortSidebarGroups,
@@ -743,7 +745,9 @@ export const Sidebar: React.FC<Props> = React.memo(({
     return {};
   });
   const [creatingFolder, setCreatingFolder] = useState(false);
-  const [childExpandedOverrides, setChildExpandedOverrides] = useState<Record<string, boolean>>({});
+  const [childExpandedOverrides, setChildExpandedOverrides] = useState<Record<string, boolean>>(() =>
+    loadChildExpandedOverrides()
+  );
   const [expandedOlderSections, setExpandedOlderSections] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
@@ -758,6 +762,10 @@ export const Sidebar: React.FC<Props> = React.memo(({
       // ignore
     }
   }, [collapsed]);
+
+  useEffect(() => {
+    saveChildExpandedOverrides(childExpandedOverrides);
+  }, [childExpandedOverrides]);
 
   useEffect(() => {
     try {
@@ -1887,7 +1895,13 @@ export const Sidebar: React.FC<Props> = React.memo(({
       return;
     }
 
-    // Normal click clears multi-select and opens the conversation
+    // Normal click clears multi-select and opens the conversation.
+    // If clicking a visible child thread whose parent has no explicit override yet, lock the
+    // parent expanded so clearing `unread` or navigating away does not collapse it unexpectedly.
+    if (s.isSubagent && s.parentSessionId && !(s.parentSessionId in childExpandedOverrides)) {
+      const parentId = s.parentSessionId;
+      setChildExpandedOverrides((prev) => (parentId in prev ? prev : { ...prev, [parentId]: true }));
+    }
     if (selectedIds.size > 0) setSelectedIds(new Set());
     setAnchorId(s.id);
     onSelectSession(s.id);

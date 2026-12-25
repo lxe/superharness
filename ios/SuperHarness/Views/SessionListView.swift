@@ -182,7 +182,6 @@ public struct SessionListView: View {
     @State private var isManageFoldersPresented: Bool = false
     @State private var isSearchActive: Bool = false
     @State private var isErrorDetailExpanded: Bool = false
-    @State private var childExpandedOverrides: [String: Bool] = [:]
     @State private var expandedOlderSectionIds: Set<String> = []
     @FocusState private var isSearchFieldFocused: Bool
 
@@ -869,20 +868,7 @@ public struct SessionListView: View {
     }
 
     private func shouldExpandChildren(for parentId: String, children: [UnifiedSession]) -> Bool {
-        guard !children.isEmpty else { return false }
-        if !store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return true
-        }
-        if let selected = store.selectedSessionId, children.contains(where: { $0.id == selected }) {
-            return true
-        }
-        if let override = childExpandedOverrides[parentId] {
-            return override
-        }
-        if children.contains(where: { store.isSessionBusy($0.id) || $0.isUnread }) {
-            return true
-        }
-        return children.count <= 3
+        store.shouldExpandChildThreads(for: parentId, children: children)
     }
 
     @ViewBuilder
@@ -918,7 +904,7 @@ public struct SessionListView: View {
                 hasBusyChild: hasBusyChild,
                 onToggleChildren: children.isEmpty ? nil : {
                     withAnimation(.easeInOut(duration: 0.18)) {
-                        childExpandedOverrides[session.id] = !childrenExpanded
+                        store.setChildThreadsExpanded(!childrenExpanded, for: session.id)
                     }
                 }
             )

@@ -10,7 +10,10 @@ import {
 import { extractLocalMarkdownImageBlocks } from '../src/main/adapters/types';
 import {
   buildChildSessionsMap,
+  CHILD_EXPANDED_STORAGE_KEY,
   filterSidebarSessions,
+  loadChildExpandedOverrides,
+  saveChildExpandedOverrides,
   shouldExpandChildThreads,
 } from '../src/renderer/utils/sidebarGrouping';
 import type { UnifiedSession } from '../src/shared/types';
@@ -142,12 +145,15 @@ describe('Sidebar child thread grouping and expansion', () => {
     expect(map.get(parent.id)?.map((s) => s.id)).toEqual([childIdle.id, childRunning.id]);
   });
 
-  it('auto-expands parents with <=3 children, running/unread/active children, and respects manual collapse', () => {
+  it('auto-expands parents with <=3 children or running/unread/active children when unset, and preserves manual collapse/expand across navigation', () => {
     const kids = [childRunning, childIdle];
     expect(shouldExpandChildThreads(parent.id, kids, {}, null)).toBe(true);
     expect(shouldExpandChildThreads(parent.id, kids, { [parent.id]: false }, null)).toBe(false);
-    // Selecting a child forces expansion even when manually collapsed
-    expect(shouldExpandChildThreads(parent.id, kids, { [parent.id]: false }, childIdle.id)).toBe(true);
+    // Manual collapse stays preserved even when navigating to a child thread (primary or split),
+    // while active search still reveals matching child threads.
+    expect(shouldExpandChildThreads(parent.id, kids, { [parent.id]: false }, childIdle.id)).toBe(false);
+    expect(shouldExpandChildThreads(parent.id, kids, { [parent.id]: false }, null, childIdle.id)).toBe(false);
+    expect(shouldExpandChildThreads(parent.id, kids, { [parent.id]: false }, null, null, 'verifier')).toBe(true);
 
     const manyIdle = Array.from({ length: 4 }, (_, i) =>
       makeSession({
@@ -159,7 +165,29 @@ describe('Sidebar child thread grouping and expansion', () => {
       })
     );
     expect(shouldExpandChildThreads(parent.id, manyIdle, {}, null)).toBe(false);
+    // Without a manual override, navigating to a child auto-expands even when >3 children exist
+    expect(shouldExpandChildThreads(parent.id, manyIdle, {}, manyIdle[0].id)).toBe(true);
     expect(shouldExpandChildThreads(parent.id, manyIdle, { [parent.id]: true }, null)).toBe(true);
+    expect(shouldExpandChildThreads(parent.id, manyIdle, { [parent.id]: false }, manyIdle[0].id)).toBe(false);
+  });
+
+  it('persists and loads manual child-thread expand/collapse overrides safely', () => {
+    const bag = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => bag.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        bag.set(k, v);
+      },
+    };
+    saveChildExpandedOverrides({ [parent.id]: false, 'codex:other': true }, storage);
+    expect(bag.has(CHILD_EXPANDED_STORAGE_KEY)).toBe(true);
+    expect(loadChildExpandedOverrides(storage)).toEqual({
+      [parent.id]: false,
+      'codex:other': true,
+    });
+
+    bag.set(CHILD_EXPANDED_STORAGE_KEY, '{not-json');
+    expect(loadChildExpandedOverrides(storage)).toEqual({});
   });
 
   it('keeps parent visible when search query or live filter matches a child thread', () => {
