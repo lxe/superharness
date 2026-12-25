@@ -2147,6 +2147,7 @@ function serveLocalMedia(request: Request): Response | Promise<Response> {
       '.mov': 'video/quicktime',
       '.mkv': 'video/x-matroska',
       '.avi': 'video/x-msvideo',
+      '.pdf': 'application/pdf',
     };
     const contentType = videoMime[ext];
     if (contentType) {

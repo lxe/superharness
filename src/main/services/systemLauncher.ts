@@ -223,6 +223,15 @@ export async function readFilePreview(
         sizeBytes: st.size,
       };
     }
+    if (ext === '.pdf') {
+      return {
+        path: filePath,
+        name,
+        isDirectory: false,
+        kind: 'pdf',
+        sizeBytes: st.size,
+      };
+    }
 
     const readBytes = Math.min(st.size, MAX_PREVIEW_BYTES);
     const fd = fs.openSync(filePath, 'r');

@@ -1,5 +1,8 @@
 import AVFoundation
 import AVKit
+#if canImport(PDFKit)
+import PDFKit
+#endif
 import Photos
 import SwiftUI
 
@@ -844,6 +847,13 @@ private struct FilePreviewSheet: View {
     @State private var preview: FilePreviewData? = nil
     @State private var highlightedDoc: SHCodeSyntaxHighlighter.HighlightedDocument? = nil
     @State private var imageData: Data? = nil
+    @State private var pdfData: Data? = nil
+    #if canImport(PDFKit)
+    @State private var pdfDocument: PDFDocument? = nil
+    #endif
+    @State private var pdfLoadError: String? = nil
+    @State private var pdfCurrentPage: Int = 1
+    @State private var pdfPageCount: Int = 0
     @State private var isLoading: Bool = true
     @State private var loadError: String? = nil
     @State private var showRawMarkdown: Bool = false
@@ -861,6 +871,10 @@ private struct FilePreviewSheet: View {
 
     private var isVideoPreview: Bool {
         preview?.kind == "video" || LightboxPayload.isVideoPath(activeTarget.path)
+    }
+
+    private var isPDFPreview: Bool {
+        preview?.kind == "pdf" || SHPDFPreviewSupport.isPDFPath(activeTarget.path)
     }
 
     var body: some View {
@@ -936,6 +950,20 @@ private struct FilePreviewSheet: View {
                         }
                         .disabled(isDownloadingFile || videoController.isDownloading)
                         .accessibilityLabel("Share or Save Video")
+                    }
+                    if isPDFPreview && preview != nil {
+                        Button {
+                            Task { await downloadAndShareActiveFile() }
+                        } label: {
+                            if isDownloadingFile {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "square.and.arrow.up")
+                            }
+                        }
+                        .disabled(isDownloadingFile)
+                        .accessibilityLabel("Share or Save PDF")
                     }
 
                     Menu {
@@ -1026,7 +1054,9 @@ private struct FilePreviewSheet: View {
             copyWithFeedback(activeTarget.path, label: "Path copied")
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: preview?.isDirectory == true ? "folder.fill" : "doc.text")
+                Image(systemName: preview?.isDirectory == true
+                    ? "folder.fill"
+                    : (isPDFPreview ? "doc.richtext" : (isVideoPreview ? "film" : "doc.text")))
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(SHColor.inkMuted)
                 Text(activeTarget.path)
@@ -1064,7 +1094,9 @@ private struct FilePreviewSheet: View {
             return "\(preview.entries?.count ?? 0) items"
         }
         var parts: [String] = []
-        if let lc = preview.lineCount, lc > 0 {
+        if isPDFPreview && pdfPageCount > 0 {
+            parts.append(pdfPageCount == 1 ? "1 page" : "\(pdfPageCount) pages")
+        } else if let lc = preview.lineCount, lc > 0 {
             parts.append("\(lc) lines")
         }
         if preview.sizeBytes > 0 {
@@ -1126,6 +1158,10 @@ private struct FilePreviewSheet: View {
                         Task { await downloadAndShareActiveFile() }
                     }
                 )
+            case "pdf":
+                pdfPreviewView(preview: preview)
+            case _ where SHPDFPreviewSupport.isPDFPath(activeTarget.path):
+                pdfPreviewView(preview: preview)
             case "markdown" where !showRawMarkdown:
                 ScrollView {
                     SHMarkdownView(text: preview.content ?? "", isUserBubble: false)
@@ -1285,7 +1321,9 @@ private struct FilePreviewSheet: View {
                 HStack(spacing: 10) {
                     Image(systemName: entry.isDirectory
                         ? "folder.fill"
-                        : (LightboxPayload.isVideoPath(entry.path) ? "film" : "doc.text"))
+                        : (LightboxPayload.isVideoPath(entry.path)
+                            ? "film"
+                            : (SHPDFPreviewSupport.isPDFPath(entry.path) ? "doc.richtext" : "doc.text")))
                         .font(.system(size: 15))
                         .foregroundStyle(entry.isDirectory ? SHColor.brandAntigravity : SHColor.inkMuted)
                         .frame(width: 22)
@@ -1327,6 +1365,125 @@ private struct FilePreviewSheet: View {
         }
     }
 
+    @ViewBuilder
+    private func pdfPreviewView(preview: FilePreviewData) -> some View {
+        #if canImport(PDFKit) && canImport(UIKit)
+        if let pdfDocument {
+            ZStack(alignment: .bottom) {
+                SHNativePDFView(
+                    document: pdfDocument,
+                    onPageChanged: { current, total in
+                        pdfCurrentPage = current
+                        pdfPageCount = total
+                    }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .ignoresSafeArea(edges: .bottom)
+
+                if pdfPageCount > 1 {
+                    Text("\(pdfCurrentPage) / \(pdfPageCount)")
+                        .font(SHTypography.micro.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(SHColor.inkPrimary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(
+                            Capsule().stroke(SHColor.lineSubtle, lineWidth: 0.75)
+                        )
+                        .padding(.bottom, 14)
+                        .allowsHitTesting(false)
+                }
+            }
+        } else if let pdfLoadError {
+            VStack(spacing: 14) {
+                Image(systemName: "doc.richtext")
+                    .font(.system(size: 34))
+                    .foregroundStyle(SHColor.statusWarning)
+                Text("Couldn't render PDF")
+                    .font(SHTypography.label.weight(.semibold))
+                    .foregroundStyle(SHColor.inkPrimary)
+                Text(pdfLoadError)
+                    .font(SHTypography.caption)
+                    .foregroundStyle(SHColor.inkMuted)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+                HStack(spacing: 10) {
+                    Button {
+                        Task { await loadPDFData(path: preview.path) }
+                    } label: {
+                        Text("Retry")
+                            .font(SHTypography.label.weight(.semibold))
+                            .foregroundStyle(SHColor.inkPrimary)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .background(SHColor.surfaceBubble, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        Task { await downloadAndShareActiveFile() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.down.circle.fill")
+                            Text("Download & Share")
+                                .font(SHTypography.label.weight(.semibold))
+                        }
+                        .foregroundStyle(SHColor.surfaceCanvas)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                        .background(SHColor.porcelain, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isDownloadingFile)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            VStack(spacing: 10) {
+                ProgressView()
+                Text("Loading PDF…")
+                    .font(SHTypography.caption)
+                    .foregroundStyle(SHColor.inkMuted)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        #else
+        VStack(spacing: 10) {
+            Text(preview.name)
+                .font(SHTypography.label.weight(.semibold))
+                .foregroundStyle(SHColor.inkPrimary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        #endif
+    }
+
+    private func loadPDFData(path: String) async {
+        pdfData = nil
+        #if canImport(PDFKit)
+        pdfDocument = nil
+        #endif
+        pdfLoadError = nil
+        pdfCurrentPage = 1
+        pdfPageCount = 0
+        do {
+            let data = try await store.downloadHostFile(path: path)
+            guard activeTarget.path == path || preview?.path == path else { return }
+            #if canImport(PDFKit)
+            guard let doc = PDFDocument(data: data), doc.pageCount > 0 else {
+                pdfLoadError = "The file is not a valid PDF document."
+                return
+            }
+            pdfDocument = doc
+            pdfPageCount = doc.pageCount
+            pdfCurrentPage = 1
+            #endif
+            pdfData = data
+        } catch {
+            guard activeTarget.path == path || preview?.path == path else { return }
+            pdfLoadError = error.localizedDescription
+        }
+    }
+
     private func navigateTo(_ target: FilePreviewTarget) {
         showRawMarkdown = false
         navStack.append(target)
@@ -1339,6 +1496,13 @@ private struct FilePreviewSheet: View {
         preview = nil
         highlightedDoc = nil
         imageData = nil
+        pdfData = nil
+        #if canImport(PDFKit)
+        pdfDocument = nil
+        #endif
+        pdfLoadError = nil
+        pdfCurrentPage = 1
+        pdfPageCount = 0
         let target = activeTarget
         do {
             let result = try await store.fetchFilePreview(
@@ -1366,6 +1530,8 @@ private struct FilePreviewSheet: View {
                     store: store,
                     autoPlay: true
                 )
+            } else if result.kind == "pdf" || SHPDFPreviewSupport.isPDFPath(target.path) {
+                await loadPDFData(path: result.path)
             }
         } catch {
             loadError = error.localizedDescription
@@ -1399,13 +1565,17 @@ private struct FilePreviewSheet: View {
                 return
             }
             let data: Data
-            do {
-                data = try await store.downloadHostFile(path: target.path)
-            } catch {
-                if preview?.kind == "image", let existingImage = imageData {
-                    data = existingImage
-                } else {
-                    throw error
+            if isPDFPreview, let existingPDF = pdfData {
+                data = existingPDF
+            } else {
+                do {
+                    data = try await store.downloadHostFile(path: target.path)
+                } catch {
+                    if preview?.kind == "image", let existingImage = imageData {
+                        data = existingImage
+                    } else {
+                        throw error
+                    }
                 }
             }
             let dir = FileManager.default.temporaryDirectory
@@ -1420,6 +1590,100 @@ private struct FilePreviewSheet: View {
         }
     }
 }
+
+enum SHPDFPreviewSupport {
+    nonisolated static func isPDFPath(_ path: String?) -> Bool {
+        guard let raw = path?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return false
+        }
+        let withoutQuery = raw.split(separator: "?", maxSplits: 1).first.map(String.init) ?? raw
+        let withoutHash = withoutQuery.split(separator: "#", maxSplits: 1).first.map(String.init) ?? withoutQuery
+        return withoutHash.lowercased().hasSuffix(".pdf")
+    }
+}
+
+#if canImport(PDFKit) && canImport(UIKit)
+private struct SHNativePDFView: UIViewRepresentable {
+    let document: PDFDocument
+    let onPageChanged: (Int, Int) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPageChanged: onPageChanged)
+    }
+
+    func makeUIView(context: Context) -> PDFView {
+        let view = PDFView()
+        view.autoScales = true
+        view.displayMode = .singlePageContinuous
+        view.displayDirection = .vertical
+        view.usePageViewController(false)
+        view.pageShadowsEnabled = true
+        view.backgroundColor = UIColor(SHColor.surfaceCanvas)
+        view.document = document
+        context.coordinator.attach(to: view)
+        return view
+    }
+
+    func updateUIView(_ uiView: PDFView, context: Context) {
+        context.coordinator.onPageChanged = onPageChanged
+        if uiView.document !== document {
+            uiView.document = document
+            context.coordinator.reportPage(for: uiView)
+        }
+    }
+
+    static func dismantleUIView(_ uiView: PDFView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var onPageChanged: (Int, Int) -> Void
+        private var observer: NSObjectProtocol?
+
+        init(onPageChanged: @escaping (Int, Int) -> Void) {
+            self.onPageChanged = onPageChanged
+        }
+
+        func attach(to pdfView: PDFView) {
+            detach()
+            observer = NotificationCenter.default.addObserver(
+                forName: .PDFViewPageChanged,
+                object: pdfView,
+                queue: .main
+            ) { [weak self, weak pdfView] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let pdfView else { return }
+                    self.reportPage(for: pdfView)
+                }
+            }
+            DispatchQueue.main.async { [weak self, weak pdfView] in
+                guard let self, let pdfView else { return }
+                self.reportPage(for: pdfView)
+            }
+        }
+
+        func detach() {
+            if let observer {
+                NotificationCenter.default.removeObserver(observer)
+                self.observer = nil
+            }
+        }
+
+        func reportPage(for pdfView: PDFView) {
+            guard let doc = pdfView.document else { return }
+            let total = doc.pageCount
+            let idx: Int
+            if let current = pdfView.currentPage {
+                idx = doc.index(for: current) + 1
+            } else {
+                idx = 1
+            }
+            onPageChanged(max(1, idx), max(0, total))
+        }
+    }
+}
+#endif
 
 #if canImport(UIKit)
 private struct SHFileShareSheet: UIViewControllerRepresentable {

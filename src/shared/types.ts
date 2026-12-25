@@ -502,7 +502,7 @@ export interface FilePreviewData {
   path: string;
   name: string;
   isDirectory: boolean;
-  kind: 'markdown' | 'code' | 'image' | 'video' | 'directory' | 'binary';
+  kind: 'markdown' | 'code' | 'image' | 'video' | 'pdf' | 'directory' | 'binary';
   content?: string;
   sizeBytes: number;
   lineCount?: number;

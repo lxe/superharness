@@ -304,6 +304,12 @@ export const FilePreviewDrawer: React.FC<Props> = ({
               className="max-w-full max-h-[75vh] rounded-xl border border-line-subtle bg-black"
             />
           </div>
+        ) : data?.kind === 'pdf' ? (
+          <iframe
+            src={mediaUrlForPath(data.path)}
+            title={data.name}
+            className="w-full h-full min-h-[400px] border-0 bg-neutral-900"
+          />
         ) : data?.kind === 'directory' ? (
           <div className="p-2.5 space-y-0.5">
             {target.path !== '/' && (

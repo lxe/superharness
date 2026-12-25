@@ -4142,4 +4142,17 @@ extension AppStoreTests {
         XCTAssertEqual(store.effectiveMasterEngine.model, "gemini-4-neon-medium")
         XCTAssertEqual(store.sessions.first(where: { $0.isMaster })?.model, "gemini-4-neon-medium")
     }
+
+    func testPDFPathDetectionSupportsUnicodeCaseAndQueryStrings() {
+        XCTAssertTrue(SHPDFPreviewSupport.isPDFPath("/home/lxe/Documents/Разговор с папой.pdf"))
+        XCTAssertTrue(SHPDFPreviewSupport.isPDFPath("/tmp/REPORT.PDF"))
+        XCTAssertTrue(SHPDFPreviewSupport.isPDFPath("/tmp/report.pdf?download=1#page=2"))
+        XCTAssertTrue(SHPDFPreviewSupport.isPDFPath("  /tmp/invoice.Pdf  "))
+
+        XCTAssertFalse(SHPDFPreviewSupport.isPDFPath(nil))
+        XCTAssertFalse(SHPDFPreviewSupport.isPDFPath(""))
+        XCTAssertFalse(SHPDFPreviewSupport.isPDFPath("/tmp/notes.pdf.txt"))
+        XCTAssertFalse(SHPDFPreviewSupport.isPDFPath("/tmp/recording.mp4"))
+        XCTAssertFalse(SHPDFPreviewSupport.isPDFPath("/tmp/photo.png"))
+    }
 }
