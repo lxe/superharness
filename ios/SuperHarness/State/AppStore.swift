@@ -5137,11 +5137,17 @@ public final class AppStore {
 
     /// The host reads at most 55 MB per upload; the app stops a little short of that.
     nonisolated public static let maxAttachmentBytes = 50 * 1024 * 1024
+    /// Maximum number of image, video, or file attachments allowed on a single composer message.
+    nonisolated public static let maxAttachmentsPerMessage = 25
 
     nonisolated public static func oversizeAttachmentMessage(name: String, bytes: Int) -> String {
         let size = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
         let limit = ByteCountFormatter.string(fromByteCount: Int64(maxAttachmentBytes), countStyle: .file)
         return "“\(name)” is \(size). The host accepts attachments up to \(limit)."
+    }
+
+    nonisolated public static func tooManyAttachmentsMessage() -> String {
+        "You can attach up to \(maxAttachmentsPerMessage) items per message."
     }
 
     /// Immediately attaches any image, video, or file to the composer with an instant local preview
@@ -5153,6 +5159,10 @@ public final class AppStore {
         filename: String,
         previewImageData: Data? = nil
     ) async {
+        guard (draftAttachments[sessionId]?.count ?? 0) < Self.maxAttachmentsPerMessage else {
+            attachmentNotice = Self.tooManyAttachmentsMessage()
+            return
+        }
         guard data.count <= Self.maxAttachmentBytes else {
             attachmentNotice = Self.oversizeAttachmentMessage(name: filename, bytes: data.count)
             return

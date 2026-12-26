@@ -582,7 +582,7 @@ public struct ComposerView: View {
         .photosPicker(
             isPresented: $isPhotoPickerPresented,
             selection: $selectedMediaItems,
-            maxSelectionCount: 4,
+            maxSelectionCount: Self.remainingPhotoSelectionLimit(existingCount: attachments.count),
             matching: .any(of: [.images, .videos])
         )
         .onChange(of: selectedMediaItems) { _, newItems in
@@ -1004,7 +1004,7 @@ public struct ComposerView: View {
 
         // 1. Direct UIImage(s) on pasteboard (screenshots, copied photos, browser images)
         if let images = pb.images, !images.isEmpty {
-            let picked = Array(images.prefix(4))
+            let picked = Array(images.prefix(AppStore.maxAttachmentsPerMessage))
             Task {
                 for (idx, img) in picked.enumerated() {
                     let jpeg = await Task.detached(priority: .userInitiated) { () -> Data? in
@@ -1029,7 +1029,7 @@ public struct ComposerView: View {
                 || ClipboardAttachables.fileTypeIdentifier(in: prov.registeredTypeIdentifiers) != nil
         }
         if !mediaProviders.isEmpty {
-            for (idx, prov) in mediaProviders.prefix(4).enumerated() {
+            for (idx, prov) in mediaProviders.prefix(AppStore.maxAttachmentsPerMessage).enumerated() {
                 if prov.hasItemConformingToTypeIdentifier(UTType.movie.identifier)
                     || prov.hasItemConformingToTypeIdentifier(UTType.video.identifier) {
                     let typeId = prov.hasItemConformingToTypeIdentifier(UTType.mpeg4Movie.identifier)
@@ -1126,6 +1126,13 @@ public struct ComposerView: View {
 
     // MARK: - Media & File Picking Helpers
 
+    nonisolated public static func remainingPhotoSelectionLimit(
+        existingCount: Int,
+        maxAttachments: Int = AppStore.maxAttachmentsPerMessage
+    ) -> Int {
+        max(1, maxAttachments - max(0, existingCount))
+    }
+
     private func handlePickedMediaItems(_ items: [PhotosPickerItem]) {
         Task {
             for (index, item) in items.enumerated() {
@@ -1157,7 +1164,7 @@ public struct ComposerView: View {
     private func handleImportedFiles(_ result: Result<[URL], Error>) {
         guard case .success(let urls) = result else { return }
         Task {
-            for url in urls.prefix(4) {
+            for url in urls.prefix(AppStore.maxAttachmentsPerMessage) {
                 let accessed = url.startAccessingSecurityScopedResource()
                 let prepared = await Task.detached(priority: .userInitiated) { () -> (Data, String, String, Data?)? in
                     defer {

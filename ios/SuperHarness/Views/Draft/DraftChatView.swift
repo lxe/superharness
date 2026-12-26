@@ -279,6 +279,17 @@ public struct DraftChatView: View {
         .onChange(of: store.harnesses) { _, _ in
             ensureValidSelectedHarness()
         }
+        .alert(
+            "Attachment",
+            isPresented: Binding(
+                get: { store.attachmentNotice != nil },
+                set: { if !$0 { store.attachmentNotice = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) { store.attachmentNotice = nil }
+        } message: {
+            Text(store.attachmentNotice ?? "")
+        }
         .onChange(of: store.settings.enabledHarnesses) { _, _ in
             ensureValidSelectedHarness()
         }

@@ -4225,4 +4225,40 @@ extension AppStoreTests {
         XCTAssertFalse(second.shouldExpandChildThreads(for: parent.id))
         XCTAssertTrue(second.shouldExpandChildThreads(for: bigParent.id))
     }
+
+    func testAllowsUpTo25ImageAndVideoAttachmentsAndRejects26th() async {
+        XCTAssertEqual(AppStore.maxAttachmentsPerMessage, 25)
+        XCTAssertEqual(ComposerView.remainingPhotoSelectionLimit(existingCount: 0), 25)
+        XCTAssertEqual(ComposerView.remainingPhotoSelectionLimit(existingCount: 10), 15)
+        XCTAssertEqual(ComposerView.remainingPhotoSelectionLimit(existingCount: 25), 1)
+        XCTAssertEqual(ComposerView.remainingPhotoSelectionLimit(existingCount: 30), 1)
+
+        let store = await makeStore()
+        defer { store.stopEventStream() }
+        let sid = "codex:attach-25-test"
+        let tinyBytes = Data([0xFF, 0xD8, 0xFF, 0xD9])
+
+        for idx in 1...25 {
+            let isVideo = idx % 5 == 0
+            await store.addFileAttachment(
+                for: sid,
+                data: tinyBytes,
+                mimeType: isVideo ? "video/mp4" : "image/jpeg",
+                filename: isVideo ? "clip-\(idx).mp4" : "photo-\(idx).jpg"
+            )
+        }
+
+        XCTAssertEqual(store.draftAttachments[sid]?.count, 25)
+        XCTAssertNil(store.attachmentNotice)
+
+        // 26th attachment is rejected with a clear notice
+        await store.addFileAttachment(
+            for: sid,
+            data: tinyBytes,
+            mimeType: "image/jpeg",
+            filename: "photo-26.jpg"
+        )
+        XCTAssertEqual(store.draftAttachments[sid]?.count, 25)
+        XCTAssertEqual(store.attachmentNotice, AppStore.tooManyAttachmentsMessage())
+    }
 }
