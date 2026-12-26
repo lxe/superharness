@@ -1316,7 +1316,7 @@ export class CodexAppServerClient {
   async listThreads(
     params: {
       limit?: number;
-      sortKey?: 'created_at' | 'updated_at';
+      sortKey?: 'created_at' | 'updated_at' | 'recency_at';
       archived?: boolean;
       sourceKinds?: readonly string[];
     } = {}

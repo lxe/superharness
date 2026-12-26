@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { CODEX_ALL_USER_SOURCE_KINDS } from '../src/main/services/codexAppServerClient';
 import {
+  resolveRemoteCodexUpdatedAt,
   resolveTargetRemoteCodexHosts,
   sameMachineName,
   type CodexRemoteEnvironment,
@@ -72,6 +73,34 @@ describe('remote Codex tunnel reconnect wait', () => {
     const { tunnelFailedAtAfter } = await import('../src/main/services/remoteCodex');
     expect(tunnelFailedAtAfter(1_000, new Error('SSH forwarding did not come up'), 5_000)).toBe(5_000);
     expect(tunnelFailedAtAfter(0, new Error('x'), 5_000)).toBe(5_000);
+  });
+});
+
+describe('remote Codex recency timestamps', () => {
+  it('prefers recencyAt over rollout-mtime updatedAt for idle remote threads', () => {
+    // Untouched 3-month-old thread whose rollout mtime (updatedAt) was touched to "now"
+    const idleTouched = {
+      createdAt: 1789754860,
+      updatedAt: 1798313766,
+      recencyAt: 1790525841,
+    };
+    expect(resolveRemoteCodexUpdatedAt(idleTouched, false)).toBe(1790525841 * 1000);
+  });
+
+  it('uses max(recencyAt, updatedAt) for actively running remote threads', () => {
+    const active = {
+      createdAt: 1798313866,
+      updatedAt: 1798314298,
+      recencyAt: 1798313866,
+    };
+    expect(resolveRemoteCodexUpdatedAt(active, true)).toBe(1798314298 * 1000);
+  });
+
+  it('falls back to updatedAt when older remote Codex daemons omit recencyAt', () => {
+    expect(resolveRemoteCodexUpdatedAt({ updatedAt: 1795000000 }, false)).toBe(1795000000 * 1000);
+    expect(resolveRemoteCodexUpdatedAt({ updatedAt: 1795000000, recencyAt: 0 }, false)).toBe(
+      1795000000 * 1000
+    );
   });
 });
 

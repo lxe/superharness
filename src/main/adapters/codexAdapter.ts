@@ -2010,7 +2010,6 @@ export function createCodexDriver(): HarnessDriver {
       if (preferLocalBoundedSqlite) {
         const localRes = await loadCodexTranscript(session.nativeId, session.transcriptPath, limit);
         if (cx.isSocketAvailable()) {
-          void cx.resumeThread(session.nativeId).catch(() => {});
           let queuedMessages = localRes.liveActivity?.queuedMessages;
           try {
             const q = await cx.queueList(session.nativeId);
@@ -2036,6 +2035,12 @@ export function createCodexDriver(): HarnessDriver {
                 daemonTurns,
                 rolloutActivity,
               });
+          // Only subscribe via thread/resume when the thread is actively working. Resuming an
+          // idle thread makes Codex app-server load it (and touch its rollout mtime), which
+          // would falsely bump untouched threads to "now" on background reads/summaries/indexing.
+          if (isWorking || session.status === 'running' || cx.hasActiveTurn(session.nativeId)) {
+            void cx.resumeThread(session.nativeId).catch(() => {});
+          }
           const messages = localRes.messages.slice();
           if (pendingQ) {
             const last = messages[messages.length - 1];
@@ -2077,7 +2082,6 @@ export function createCodexDriver(): HarnessDriver {
             limit
           );
           if (fetched.itemsFetched > 0) {
-            void cx.resumeThread(session.nativeId).catch(() => {});
             const messagesAll = fetched.messages;
             const cursorExhausted = fetched.cursorExhausted;
             let queuedMessages: QueuedMessageItem[] | undefined;
@@ -2105,6 +2109,12 @@ export function createCodexDriver(): HarnessDriver {
                   daemonTurns,
                   rolloutActivity,
                 });
+            // Only subscribe via thread/resume when the thread is actively working; passive
+            // transcript reads (summaries, search index, viewing idle threads) must not resume
+            // idle threads because Codex touches rollout mtime and boots MCP servers on resume.
+            if (isWorking || session.status === 'running' || cx.hasActiveTurn(session.nativeId)) {
+              void cx.resumeThread(session.nativeId).catch(() => {});
+            }
             const sliced =
               messagesAll.length > limit
                 ? messagesAll.slice(messagesAll.length - limit)

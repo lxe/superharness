@@ -92,6 +92,28 @@ interface RemoteCodexHost {
   failedAt: number;
   lastSessions: UnifiedSession[];
   lastSeenAt: number;
+  supportsRecencySort: boolean;
+}
+
+/**
+ * Resolves a remote Codex thread's true activity timestamp.
+ *
+ * Codex app-server's `updatedAt` reflects rollout file `mtime` (which gets bumped whenever
+ * Codex touches/resumes/migrates a thread even with zero new messages), whereas `recencyAt`
+ * tracks actual conversation turns. Prefer `recencyAt` for idle threads so untouched remote
+ * threads never jump to "now" in the sidebar; for actively running threads take the max.
+ */
+export function resolveRemoteCodexUpdatedAt(
+  t: Record<string, unknown>,
+  isActive: boolean
+): number {
+  const updatedAt =
+    (typeof t.updatedAt === 'number' && Number.isFinite(t.updatedAt) ? t.updatedAt : 0) * 1000;
+  const recencyAt =
+    (typeof t.recencyAt === 'number' && Number.isFinite(t.recencyAt) ? t.recencyAt : 0) * 1000;
+  if (isActive) return Math.max(recencyAt, updatedAt);
+  if (recencyAt > 0) return recencyAt;
+  return updatedAt;
 }
 
 /**
@@ -236,6 +258,7 @@ export class RemoteCodexHosts {
           failedAt: 0,
           lastSessions: [],
           lastSeenAt: 0,
+          supportsRecencySort: true,
         });
       } else {
         const existing = this.hosts.get(target.host)!;
@@ -252,12 +275,37 @@ export class RemoteCodexHosts {
       try {
         await this.ensureTunnel(h);
         await h.client.ensureConnected();
-        const threads = await h.client.listThreads({
-          limit: this.maxThreadsPerHost,
-          sortKey: 'updated_at',
-          archived: false,
-          sourceKinds: CODEX_ALL_USER_SOURCE_KINDS,
-        });
+        let threads: Array<Record<string, unknown>>;
+        if (h.supportsRecencySort) {
+          try {
+            threads = await h.client.listThreads({
+              limit: this.maxThreadsPerHost,
+              sortKey: 'recency_at',
+              archived: false,
+              sourceKinds: CODEX_ALL_USER_SOURCE_KINDS,
+            });
+          } catch (sortErr) {
+            const msg = sortErr instanceof Error ? sortErr.message : String(sortErr);
+            if (/recency_at|sortKey|invalid params|unknown variant/i.test(msg)) {
+              h.supportsRecencySort = false;
+              threads = await h.client.listThreads({
+                limit: this.maxThreadsPerHost,
+                sortKey: 'updated_at',
+                archived: false,
+                sourceKinds: CODEX_ALL_USER_SOURCE_KINDS,
+              });
+            } else {
+              throw sortErr;
+            }
+          }
+        } else {
+          threads = await h.client.listThreads({
+            limit: this.maxThreadsPerHost,
+            sortKey: 'updated_at',
+            archived: false,
+            sourceKinds: CODEX_ALL_USER_SOURCE_KINDS,
+          });
+        }
         const hostSessions = threads.map((t) => this.toSession(h, t));
         h.lastSessions = hostSessions;
         h.lastSeenAt = Date.now();
@@ -333,7 +381,8 @@ export class RemoteCodexHosts {
       (typeof t.preview === 'string' && t.preview.trim().slice(0, 90)) ||
       'Codex Session';
     const status = (t.status as { type?: string } | undefined)?.type;
-    const updatedAt = (typeof t.updatedAt === 'number' ? t.updatedAt : 0) * 1000;
+    const isActive = status === 'active';
+    const updatedAt = resolveRemoteCodexUpdatedAt(t, isActive);
     const createdAt = (typeof t.createdAt === 'number' ? t.createdAt : 0) * 1000 || updatedAt;
     const forkedFromId = typeof t.forkedFromId === 'string' ? t.forkedFromId : undefined;
     return {
