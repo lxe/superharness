@@ -1,6 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ChevronLeft, ChevronRight, ImageOff, X } from 'lucide-react';
+import { Check, ChevronLeft, ChevronRight, Copy, ImageOff, X } from 'lucide-react';
 
 export interface PreviewImageItem {
   src: string;
@@ -28,10 +28,61 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
     Math.max(0, Math.min(initialIndex, Math.max(0, images.length - 1)))
   );
   const [brokenSrcs, setBrokenSrcs] = useState<Record<string, boolean>>({});
+  const [copied, setCopied] = useState(false);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     setIndex(Math.max(0, Math.min(initialIndex, Math.max(0, images.length - 1))));
+    setCopied(false);
   }, [initialIndex, images.length]);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+    };
+  }, []);
+
+  const current = images[index];
+
+  const handleCopyCurrent = useCallback(async () => {
+    if (!current || brokenSrcs[current.src]) return;
+    let ok = false;
+    try {
+      if (window.superHarness?.copyImage) {
+        ok = await window.superHarness.copyImage(current.src, current.path);
+      }
+      // Fallback for WebP/SVG/remote images or web mode: rasterize loaded <img> to PNG
+      if (!ok && imgRef.current && imgRef.current.complete && imgRef.current.naturalWidth > 0) {
+        const canvas = document.createElement('canvas');
+        canvas.width = imgRef.current.naturalWidth;
+        canvas.height = imgRef.current.naturalHeight;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(imgRef.current, 0, 0);
+          if (window.superHarness?.copyImage) {
+            ok = await window.superHarness.copyImage(canvas.toDataURL('image/png'));
+          }
+          if (!ok && typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+            const blob = await new Promise<Blob | null>((resolve) =>
+              canvas.toBlob((b) => resolve(b), 'image/png')
+            );
+            if (blob) {
+              await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+              ok = true;
+            }
+          }
+        }
+      }
+    } catch {
+      ok = false;
+    }
+    if (ok) {
+      setCopied(true);
+      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = window.setTimeout(() => setCopied(false), 1600);
+    }
+  }, [current, brokenSrcs]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -44,13 +95,18 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
       } else if (e.key === 'ArrowRight' && images.length > 1) {
         e.preventDefault();
         setIndex((i) => (i + 1) % images.length);
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'c') {
+        const sel = window.getSelection?.()?.toString() ?? '';
+        if (!sel) {
+          e.preventDefault();
+          void handleCopyCurrent();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [images.length, onClose]);
+  }, [images.length, onClose, handleCopyCurrent]);
 
-  const current = images[index];
   if (!current) return null;
 
   const overlay = (
@@ -76,18 +132,44 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
             </span>
           )}
         </div>
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            onClose();
-          }}
-          title="Close preview (Esc)"
-          aria-label="Close preview (Esc)"
-          className="sh-no-drag w-9 h-9 rounded-full bg-surface-popover/90 border border-line-subtle text-ink-secondary hover:text-ink-primary hover:bg-surface-raised hover:border-line-strong flex items-center justify-center transition-colors cursor-pointer shrink-0 focus:outline-none focus-visible:shadow-none"
-        >
-          <X className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          {!brokenSrcs[current.src] && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                void handleCopyCurrent();
+              }}
+              title={copied ? 'Copied image' : 'Copy image (Ctrl+C)'}
+              aria-label={copied ? 'Copied image' : 'Copy image'}
+              className="sh-no-drag h-9 px-3 rounded-full bg-surface-popover/90 border border-line-subtle text-ink-secondary hover:text-ink-primary hover:bg-surface-raised hover:border-line-strong flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 focus:outline-none focus-visible:shadow-none"
+            >
+              {copied ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  <span className="text-micro font-medium text-emerald-400">Copied</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" />
+                  <span className="text-micro font-medium">Copy</span>
+                </>
+              )}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onClose();
+            }}
+            title="Close preview (Esc)"
+            aria-label="Close preview (Esc)"
+            className="sh-no-drag w-9 h-9 rounded-full bg-surface-popover/90 border border-line-subtle text-ink-secondary hover:text-ink-primary hover:bg-surface-raised hover:border-line-strong flex items-center justify-center transition-colors cursor-pointer shrink-0 focus:outline-none focus-visible:shadow-none"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
       {/* Main image canvas — clicking empty space around the image closes cleanly */}
@@ -125,6 +207,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
           </div>
         ) : (
           <img
+            ref={imgRef}
             src={current.src}
             alt={current.name || 'Preview'}
             onError={() =>

@@ -1098,6 +1098,8 @@ export interface SuperHarnessApi {
     filename?: string
   ) => Promise<ImageAttachment>;
   readClipboardImage: () => Promise<ImageAttachment | null>;
+  /** Copies an image (by `sh-media://` URL, `data:` URL, or local path) to the OS clipboard. */
+  copyImage: (src: string, filePath?: string) => Promise<boolean>;
   /** Opens a file picker for any file type; images come back with an inline preview. */
   pickAttachmentFiles: () => Promise<ImageAttachment[]>;
   /** Absolute path of a dropped/pasted File, or null when it has none (e.g. dragged from a browser). */

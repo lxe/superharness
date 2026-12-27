@@ -28,6 +28,7 @@ export const INVOKE_CHANNELS: { readonly [K in InvokeMethod]: { channel: string;
   captureTmux: { channel: 'sh:capture-tmux', web: true },
   saveAttachment: { channel: 'sh:save-attachment', web: true },
   readClipboardImage: { channel: 'sh:read-clipboard-image', web: false },
+  copyImage: { channel: 'sh:copy-image', web: false },
   pickAttachmentFiles: { channel: 'sh:pick-attachment-files', web: false },
   sendMessage: { channel: 'sh:send', web: true },
   queueMessage: { channel: 'sh:queue-message', web: true },

@@ -1,5 +1,10 @@
 import { isJsonObject, readPrivateJson, writePrivateJson } from './store/privateJson';
-import { app, BrowserWindow, clipboard, dialog, ipcMain, net, Notification, powerMonitor, protocol, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, net, Notification, powerMonitor, protocol, shell, type MenuItemConstructorOptions } from 'electron';
+import {
+  decodeImageDataUrl,
+  extractLocalPathFromImageSrc,
+  suggestSaveImageFilename,
+} from './imageClipboard';
 import { buildMainWindowChromeOptions } from './windowOptions';
 import { DesktopPresence, systemIdleSupported } from './services/desktopPresence';
 import { spawn } from 'node:child_process';
@@ -1525,6 +1530,66 @@ function createWindow(opts?: {
     return { action: 'deny' };
   });
 
+  // Native right-click context menu for images (Copy Image, Save Image As…, Copy Path, Open)
+  // plus standard clipboard actions on selected text and editable inputs.
+  win.webContents.on('context-menu', (_event, params) => {
+    if (params.mediaType === 'image') {
+      const extracted = extractLocalPathFromImageSrc(params.srcURL);
+      const localPath = extracted ? resolveLocalMediaPath(extracted) : null;
+      const template: MenuItemConstructorOptions[] = [
+        {
+          label: 'Copy Image',
+          click: () => {
+            copyImageToClipboard(params.srcURL, localPath ?? undefined, () => {
+              win.webContents.copyImageAt(params.x, params.y);
+            });
+          },
+        },
+        {
+          label: 'Save Image As…',
+          click: () => {
+            void saveImageFromSrc(win, params.srcURL, localPath);
+          },
+        },
+      ];
+      if (localPath) {
+        template.push(
+          { type: 'separator' },
+          {
+            label: 'Copy Image Path',
+            click: () => {
+              clipboard.writeText(localPath);
+            },
+          },
+          {
+            label: 'Open in Default App',
+            click: () => {
+              void shell.openPath(localPath);
+            },
+          }
+        );
+      }
+      Menu.buildFromTemplate(template).popup({ window: win });
+      return;
+    }
+
+    if (params.isEditable) {
+      const template: MenuItemConstructorOptions[] = [
+        { role: 'cut', enabled: params.editFlags.canCut },
+        { role: 'copy', enabled: params.editFlags.canCopy },
+        { role: 'paste', enabled: params.editFlags.canPaste },
+        { type: 'separator' },
+        { role: 'selectAll', enabled: params.editFlags.canSelectAll },
+      ];
+      Menu.buildFromTemplate(template).popup({ window: win });
+      return;
+    }
+
+    if (params.selectionText.trim().length > 0) {
+      Menu.buildFromTemplate([{ role: 'copy' }]).popup({ window: win });
+    }
+  });
+
   // Auto-recover if the Chromium renderer process ever crashes (e.g. GPU reset or memory spike)
   win.webContents.on('render-process-gone', (_event, details) => {
     if (details.reason === 'clean-exit') return;
@@ -1744,6 +1809,10 @@ function registerIpcHandlers(): void {
       // ignore clipboard read errors
     }
     return null;
+  });
+
+  handle('sh:copy-image', async (_ev, src: string, filePath?: string): Promise<boolean> => {
+    return copyImageToClipboard(src, filePath);
   });
 
   // Attach any file. Images get an inline preview; other files are referenced by their path
@@ -2116,6 +2185,76 @@ function resolveLocalMediaPath(rawPath: string): string | null {
     if (fs.existsSync(localCacheAtt)) return localCacheAtt;
   }
   return null;
+}
+
+/**
+ * Writes an image to the native OS clipboard from a local path, `sh-media://` URL, or
+ * `data:image/...` URL. Falls back to Chromium's `webContents.copyImageAt` when available
+ * (which also handles WebP/AVIF/SVG and remote HTTP images).
+ */
+function copyImageToClipboard(
+  srcUrl: string,
+  explicitPath?: string,
+  fallbackCopyAt?: () => void
+): boolean {
+  try {
+    const candidatePath = explicitPath || extractLocalPathFromImageSrc(srcUrl);
+    const resolvedPath = candidatePath ? resolveLocalMediaPath(candidatePath) : null;
+    if (resolvedPath) {
+      const img = nativeImage.createFromPath(resolvedPath);
+      if (!img.isEmpty()) {
+        clipboard.writeImage(img);
+        return true;
+      }
+    }
+    if (srcUrl.startsWith('data:image/')) {
+      const img = nativeImage.createFromDataURL(srcUrl);
+      if (!img.isEmpty()) {
+        clipboard.writeImage(img);
+        return true;
+      }
+    }
+    if (fallbackCopyAt) {
+      fallbackCopyAt();
+      return true;
+    }
+  } catch {
+    // ignore clipboard errors
+  }
+  return false;
+}
+
+async function saveImageFromSrc(
+  win: BrowserWindow,
+  srcUrl: string,
+  localPath: string | null
+): Promise<void> {
+  try {
+    const decoded = srcUrl.startsWith('data:image/') ? decodeImageDataUrl(srcUrl) : null;
+    const defaultName = suggestSaveImageFilename(localPath, srcUrl, decoded?.mimeType);
+    const res = await dialog.showSaveDialog(win, {
+      defaultPath: path.join(app.getPath('downloads'), defaultName),
+    });
+    if (res.canceled || !res.filePath) return;
+
+    if (localPath && fs.existsSync(localPath)) {
+      fs.copyFileSync(localPath, res.filePath);
+      return;
+    }
+    if (decoded) {
+      fs.writeFileSync(res.filePath, decoded.buffer);
+      return;
+    }
+    if (srcUrl.startsWith('http://') || srcUrl.startsWith('https://')) {
+      const response = await net.fetch(srcUrl);
+      if (response.ok) {
+        const buf = Buffer.from(await response.arrayBuffer());
+        fs.writeFileSync(res.filePath, buf);
+      }
+    }
+  } catch {
+    // ignore save dialog / I/O errors
+  }
 }
 
 /** Serves `sh-media://local?path=…` (and `media?path=…` in web mode). */

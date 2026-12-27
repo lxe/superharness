@@ -285,6 +285,7 @@ export function bridgeScript(): string {
   const unavailable = async () => ({ ok: false, error: 'Not available in the browser' });
   api.getPathForFile = () => null;
   api.readClipboardImage = async () => null;
+  api.copyImage = async () => false;
   api.setShortcutRecording = () => {};
   api.getSystemApps = async () => ({ editors: [], fileManagers: [], terminals: [] });
   api.openPath = async () => ({ ok: true, action: 'internal' });
