@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { ORCHESTRATOR_MEMORY_PATH, readOrchestratorMemory, writeOrchestratorMemory } from './orchestratorMemory';
 import { DictationError, audioExtensionFor, checkDictationServer, transcribeAudio } from './dictation';
 import { LEGACY_TOKEN_RETIRED, type AuthResult, type PairingService } from './pairing';
+import { getMediaSnapshotCache } from './mediaSnapshotCache';
 import type net from 'node:net';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -1560,15 +1561,22 @@ export class ControlServer {
           const rawPath = url.searchParams.get('path') || '';
           const expanded = normalizeLocalFilePath(rawPath);
           let filePath = expanded;
+          const snapshotCache = getMediaSnapshotCache();
           if (filePath && !fs.existsSync(filePath)) {
-            const base = path.basename(filePath);
-            if (base && base !== '.' && base !== '..') {
-              const localConfigAtt = path.join(os.homedir(), '.config', 'super-harness', 'attachments', base);
-              const localCacheAtt = path.join(os.homedir(), '.cache', 'super-harness', 'attachments', base);
-              if (fs.existsSync(localConfigAtt)) filePath = localConfigAtt;
-              else if (fs.existsSync(localCacheAtt)) filePath = localCacheAtt;
+            const snapshotFallback = snapshotCache.getLatestSnapshotPath(filePath);
+            if (snapshotFallback) {
+              filePath = snapshotFallback;
+            } else {
+              const base = path.basename(filePath);
+              if (base && base !== '.' && base !== '..') {
+                const localConfigAtt = path.join(os.homedir(), '.config', 'super-harness', 'attachments', base);
+                const localCacheAtt = path.join(os.homedir(), '.cache', 'super-harness', 'attachments', base);
+                if (fs.existsSync(localConfigAtt)) filePath = localConfigAtt;
+                else if (fs.existsSync(localCacheAtt)) filePath = localCacheAtt;
+              }
             }
           }
+          const isImmutableSnapshot = Boolean(filePath && snapshotCache.isSnapshotBlobPath(filePath));
           const ext = path.extname(filePath).toLowerCase();
           const contentType = MEDIA_MIME_TYPES[ext];
           if (!filePath || !contentType || !fs.existsSync(filePath)) {
@@ -1585,8 +1593,9 @@ export class ControlServer {
 
           // A file changed in the last two seconds is probably still being written (e.g. an
           // image generator flushing a PNG). Ask the client to retry instead of handing it a
-          // truncated body that it might cache.
-          if (Date.now() - stat.mtimeMs < MEDIA_SETTLE_MS) {
+          // truncated body that it might cache. Content-addressed snapshot blobs are written
+          // atomically via rename, so they are always immediately complete.
+          if (!isImmutableSnapshot && Date.now() - stat.mtimeMs < MEDIA_SETTLE_MS) {
             res.writeHead(503, { 'Retry-After': '2', 'Cache-Control': 'no-store', 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: 'Media is still being written; retry shortly' }));
             return;
@@ -1611,10 +1620,13 @@ export class ControlServer {
             typeof req.headers['if-none-match'] === 'string'
               ? req.headers['if-none-match'].trim()
               : '';
+          const cacheControlHeader = isImmutableSnapshot
+            ? 'public, max-age=31536000, immutable'
+            : 'no-cache';
           if (!rangeHeader && ifNoneMatch && ifNoneMatch === etag) {
             res.writeHead(304, {
               ETag: etag,
-              'Cache-Control': 'no-cache',
+              'Cache-Control': cacheControlHeader,
             });
             res.end();
             return;
@@ -1651,7 +1663,7 @@ export class ControlServer {
                 'Content-Type': 'image/webp',
                 'Content-Length': String(webpStat.size),
                 ETag: etag,
-                'Cache-Control': 'no-cache',
+                'Cache-Control': cacheControlHeader,
               });
               streamMedia(res, cachedWebp, webpStat.size);
               return;
@@ -1690,7 +1702,7 @@ export class ControlServer {
             ETag: etag,
             // Transcoding was wanted but failed (often a damaged or partial image): don't let
             // clients cache this body.
-            'Cache-Control': shouldCompressWebp ? 'no-store' : 'no-cache',
+            'Cache-Control': shouldCompressWebp ? 'no-store' : cacheControlHeader,
           });
           streamMedia(res, filePath, stat.size);
           return;

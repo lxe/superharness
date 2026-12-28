@@ -5,6 +5,7 @@ import {
   extractLocalPathFromImageSrc,
   suggestSaveImageFilename,
 } from './imageClipboard';
+import { getMediaSnapshotCache } from './services/mediaSnapshotCache';
 import { buildMainWindowChromeOptions } from './windowOptions';
 import { DesktopPresence, systemIdleSupported } from './services/desktopPresence';
 import { spawn } from 'node:child_process';
@@ -2177,6 +2178,8 @@ function resolveLocalMediaPath(rawPath: string): string | null {
   if (!rawPath) return null;
   const expanded = rawPath.startsWith('~/') ? path.join(os.homedir(), rawPath.slice(2)) : rawPath;
   if (fs.existsSync(expanded)) return expanded;
+  const snapshotFallback = getMediaSnapshotCache().getLatestSnapshotPath(expanded);
+  if (snapshotFallback) return snapshotFallback;
   const base = path.basename(expanded);
   if (base && base !== '.' && base !== '..') {
     const localConfigAtt = path.join(os.homedir(), '.config', 'super-harness', 'attachments', base);
@@ -2323,6 +2326,32 @@ function serveLocalMedia(request: Request): Response | Promise<Response> {
         },
       });
     }
+    const imageMime: Record<string, string> = {
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.webp': 'image/webp',
+      '.gif': 'image/gif',
+      '.bmp': 'image/bmp',
+      '.avif': 'image/avif',
+      '.svg': 'image/svg+xml',
+    };
+    const imgContentType = imageMime[ext];
+    if (imgContentType) {
+      const stat = fs.statSync(filePath);
+      const isImmutableSnapshot = getMediaSnapshotCache().isSnapshotBlobPath(filePath);
+      const stream = fs.createReadStream(filePath);
+      return new Response(Readable.toWeb(stream) as never, {
+        status: 200,
+        headers: {
+          'Content-Type': imgContentType,
+          'Content-Length': String(stat.size),
+          'Cache-Control': isImmutableSnapshot
+            ? 'public, max-age=31536000, immutable'
+            : 'no-store',
+        },
+      });
+    }
     return net.fetch(pathToFileURL(filePath).toString());
   } catch {
     return new Response('Bad request', { status: 400 });
@@ -2396,6 +2425,7 @@ app.whenReady().then(async () => {
 
 app.on('before-quit', () => {
   appQuitting = true;
+  getMediaSnapshotCache().flushSync();
   appTray.destroy();
   liveActivitySync.dispose();
   pushToTalkMonitor.dispose();

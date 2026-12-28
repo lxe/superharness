@@ -21,6 +21,7 @@ import type {
 import { canForkSession } from '../../shared/forking';
 import { resolveMasterHarness } from '../../shared/harnessAvailability';
 import { TranscriptCache } from '../services/transcriptCache';
+import { getMediaSnapshotCache, type MediaSnapshotCache } from '../services/mediaSnapshotCache';
 import { canonicalClaudeModelId } from '../services/catalogService';
 import { detectHarnessAuth } from '../services/harnessAuth';
 import type { ConfigStore } from '../store/configStore';
@@ -61,7 +62,11 @@ export class HarnessRegistry {
     this.heldMessagesLookup = fn;
   }
 
-  constructor(private readonly store: ConfigStore, drivers: HarnessDriver[] = createDefaultDrivers()) {
+  constructor(
+    private readonly store: ConfigStore,
+    drivers: HarnessDriver[] = createDefaultDrivers(),
+    private readonly mediaSnapshots: MediaSnapshotCache = getMediaSnapshotCache()
+  ) {
     this.drivers = drivers;
     this.driverMap = new Map(drivers.map((d) => [d.id, d]));
   }
@@ -442,9 +447,10 @@ export class HarnessRegistry {
     // Drivers' live activity pushes (daemon or LS streams, remote polls) change what a load returns
     // before any watched file does, so they advance the cache key too.
     const fp = `${await driver.getTranscriptFingerprint(target)}|g:${this.activityGen.get(sessionId) ?? 0}`;
-    const loaded = await this.transcriptCache.getOrLoad(sessionId, fp, limit, () =>
-      driver.loadTranscript(target, limit)
-    );
+    const loaded = await this.transcriptCache.getOrLoad(sessionId, fp, limit, async () => {
+      const res = await driver.loadTranscript(target, limit);
+      return this.mediaSnapshots.snapshotTranscript(sessionId, res);
+    });
     if (!loaded.liveActivity?.isWorking && loaded.messages.length > 0) {
       this.noteTranscriptForWaitingCheck(sessionId, loaded.messages, target.updatedAt);
     }
@@ -533,7 +539,10 @@ export class HarnessRegistry {
     origin: ForkOrigin
   ): Promise<SessionTranscriptResult> {
     const fp = `${await driver.getTranscriptFingerprint(session)}|g:${this.activityGen.get(session.id) ?? 0}`;
-    let res = await this.transcriptCache.getOrLoad(session.id, fp, limit, () => driver.loadTranscript(session, limit));
+    let res = await this.transcriptCache.getOrLoad(session.id, fp, limit, async () => {
+      const loaded = await driver.loadTranscript(session, limit);
+      return this.mediaSnapshots.snapshotTranscript(session.id, loaded);
+    });
     const source = this.sessionMap.get(origin.sessionId);
     const parent =
       source && source.harnessGroup === session.harnessGroup && origin.sessionId !== session.id
