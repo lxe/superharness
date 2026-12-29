@@ -566,6 +566,13 @@ function sanitizeHtml(html: string): string {
       el.outerHTML = math;
     }
   }
+  for (const table of Array.from(body.querySelectorAll('table'))) {
+    if (table.parentElement?.classList.contains('sh-md-table-wrap')) continue;
+    const wrap = body.ownerDocument.createElement('div');
+    wrap.className = 'sh-md-table-wrap';
+    table.parentNode?.insertBefore(wrap, table);
+    wrap.appendChild(table);
+  }
   return body.innerHTML
     .replace(/(<button [^>]*data-sh-copy-code="true"[^>]*>)<\/button>/g, `$1${COPY_BTN_ICONS}</button>`);
 }

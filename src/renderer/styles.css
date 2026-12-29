@@ -208,6 +208,8 @@ body,
   line-height: 1.68;
   color: #e8eaef;
   word-break: break-word;
+  min-width: 0;
+  max-width: 100%;
 }
 .sh-markdown > *:first-child {
   margin-top: 0;
@@ -402,17 +404,69 @@ body,
   padding-left: 0.85rem;
   color: var(--sh-ink-muted);
 }
+.sh-markdown .sh-md-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  margin: 0.7rem 0;
+  border: 1px solid var(--sh-line-hairline);
+  border-radius: var(--radius-lg, 0.75rem);
+  background: var(--sh-surface-canvas);
+}
+.sh-markdown .sh-md-table-wrap > table {
+  width: max-content;
+  min-width: 100%;
+  border-collapse: collapse;
+  margin: 0;
+  font-size: 0.875rem;
+  font-variant-numeric: tabular-nums;
+}
 .sh-markdown table {
   width: 100%;
   border-collapse: collapse;
   margin: 0.7rem 0;
   font-size: 0.875rem;
+  font-variant-numeric: tabular-nums;
 }
 .sh-markdown th,
 .sh-markdown td {
   border: 1px solid var(--sh-line-hairline);
-  padding: 0.45rem 0.65rem;
+  padding: 0.5rem 0.75rem;
   text-align: left;
+  vertical-align: top;
+  word-break: normal;
+  overflow-wrap: break-word;
+  min-width: 5.5rem;
+  max-width: 24rem;
+}
+.sh-markdown th[align="right"],
+.sh-markdown td[align="right"] {
+  text-align: right;
+}
+.sh-markdown th[align="center"],
+.sh-markdown td[align="center"] {
+  text-align: center;
+}
+.sh-markdown .sh-md-table-wrap > table th:first-child,
+.sh-markdown .sh-md-table-wrap > table td:first-child {
+  border-left: none;
+}
+.sh-markdown .sh-md-table-wrap > table th:last-child,
+.sh-markdown .sh-md-table-wrap > table td:last-child {
+  border-right: none;
+}
+.sh-markdown .sh-md-table-wrap > table thead tr:first-child > th,
+.sh-markdown .sh-md-table-wrap > table > tr:first-child > th,
+.sh-markdown .sh-md-table-wrap > table > tr:first-child > td {
+  border-top: none;
+}
+.sh-markdown .sh-md-table-wrap > table tbody tr:last-child > td,
+.sh-markdown .sh-md-table-wrap > table > tr:last-child > td {
+  border-bottom: none;
+}
+.sh-markdown td code {
+  white-space: nowrap;
 }
 /* KaTeX math. Display math scrolls sideways instead of widening the message. */
 .sh-markdown .katex {
@@ -433,6 +487,7 @@ body,
 .sh-markdown th {
   background: var(--sh-surface-subtle);
   font-weight: 600;
+  white-space: nowrap;
 }
 
 .sh-markdown .sh-md-figure {

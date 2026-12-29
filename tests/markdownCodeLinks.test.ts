@@ -27,4 +27,16 @@ describe('inline code that is a web address', () => {
     expect(html.match(/<a /g)).toHaveLength(1);
     expect(html).toContain('<code>http://a/b</code>');
   });
+
+  it('wraps rendered markdown tables in a horizontal scroll container', () => {
+    const md = [
+      '| Strategy / Run | Window | Net Return | CAGR | Sharpe |',
+      '| --- | --- | ---: | ---: | ---: |',
+      '| GrandFusion C2 | 2020–2026 | `+472.93%` | `+28.40%` | `1.469` |',
+    ].join('\n');
+    const html = renderMarkdownHtml(md);
+    expect(html).toContain('<div class="sh-md-table-wrap"><table>');
+    expect(html).toContain('</table></div>');
+    expect(html.match(/sh-md-table-wrap/g)).toHaveLength(1);
+  });
 });
