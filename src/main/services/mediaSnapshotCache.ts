@@ -15,6 +15,17 @@ const SNAPSHOT_IMAGE_EXTS = new Set([
   '.svg',
 ]);
 
+const EXT_BY_IMAGE_MIME: Record<string, string> = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+  'image/bmp': '.bmp',
+  'image/avif': '.avif',
+  'image/svg+xml': '.svg',
+};
+
 const DEFAULT_MAX_FILE_BYTES = 25 * 1024 * 1024; // 25 MB per image
 const DEFAULT_MAX_TOTAL_BYTES = 512 * 1024 * 1024; // 512 MB total blob cache
 const DEFAULT_MAX_SLOTS = 8_000;
@@ -192,6 +203,51 @@ export class MediaSnapshotCache {
     const candidate = this.blobPath(blobName);
     if (fs.existsSync(candidate)) return candidate;
     return null;
+  }
+
+  /**
+   * Persists a base64 `data:image/...` URL (such as Codex's native `thread/queue/list` inline
+   * image entries) into the content-addressed blob store so clients receive a lightweight file
+   * path instead of repeating hundreds of KB of base64 over SSE.
+   */
+  saveDataUrlBlob(
+    dataUrl: string
+  ): { path: string; mimeType: string; name: string; sizeBytes: number } | null {
+    const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/);
+    if (!match) return null;
+    const mimeType = match[1].toLowerCase();
+    const ext = EXT_BY_IMAGE_MIME[mimeType] ?? '.png';
+    const buf = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
+    if (buf.length === 0 || buf.length > this.maxFileBytes) return null;
+
+    const hash = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 24);
+    const blobName = `${hash}${ext}`;
+    const dest = this.blobPath(blobName);
+    try {
+      fs.mkdirSync(this.blobsDir, { recursive: true });
+      if (!fs.existsSync(dest)) {
+        const tmp = `${dest}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+        fs.writeFileSync(tmp, buf);
+        try {
+          fs.renameSync(tmp, dest);
+        } catch {
+          try {
+            fs.unlinkSync(tmp);
+          } catch {
+            // ignore cleanup failure
+          }
+          if (!fs.existsSync(dest)) return null;
+        }
+      }
+      return {
+        path: dest,
+        mimeType,
+        name: `image${ext}`,
+        sizeBytes: buf.length,
+      };
+    } catch {
+      return null;
+    }
   }
 
   private captureFileBlob(expandedPath: string, ext: string): { blobName: string; size: number; mtimeMs: number } | null {

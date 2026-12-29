@@ -4261,4 +4261,37 @@ extension AppStoreTests {
         XCTAssertEqual(store.draftAttachments[sid]?.count, 25)
         XCTAssertEqual(store.attachmentNotice, AppStore.tooManyAttachmentsMessage())
     }
+
+    func testResolveQueuedMessagesMergesOptimisticAttachmentsInsteadOfDuplicating() {
+        let hostItemWithoutImage = QueuedMessageItem(
+            id: "codex-q-01a2bf26",
+            text: "There's a bug that happens very often when the thumbstick gets stuck.",
+            attachments: nil,
+            createdAt: 1_798_503_306_000,
+            source: "native"
+        )
+        let att = ImageAttachment(
+            id: "att-1",
+            name: "photo-1.jpg",
+            path: "/home/lxe/.config/super-harness/attachments/photo-1.jpg",
+            mimeType: "image/jpeg"
+        )
+        let optimisticItemWithImage = QueuedMessageItem(
+            id: "pending-local-1",
+            text: "There's a bug that happens very often when the thumbstick gets stuck.",
+            attachments: [att],
+            createdAt: 1_798_503_305_000,
+            source: "superharness"
+        )
+
+        let resolved = AppStore.resolveQueuedMessages(
+            hostQueued: [hostItemWithoutImage],
+            optimisticQueued: [optimisticItemWithImage],
+            persistedMessages: []
+        )
+        XCTAssertEqual(resolved.count, 1)
+        XCTAssertEqual(resolved.first?.id, "codex-q-01a2bf26")
+        XCTAssertEqual(resolved.first?.attachments?.count, 1)
+        XCTAssertEqual(resolved.first?.attachments?.first?.id, "att-1")
+    }
 }

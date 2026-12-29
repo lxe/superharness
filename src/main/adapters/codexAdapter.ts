@@ -23,6 +23,7 @@ import {
   CodexAppServerClient,
   isCodexTurnInProgressStatus,
 } from '../services/codexAppServerClient';
+import { getMediaSnapshotCache } from '../services/mediaSnapshotCache';
 import { RemoteCodexHosts } from '../services/remoteCodex';
 import { querySqliteReadOnly } from '../utils/sqlite';
 import {
@@ -1433,6 +1434,7 @@ export function parseCodexQueuedPayload(payloadJson: string): {
       if (typeof item.text === 'string' && item.text.trim()) {
         texts.push(item.text.trim());
       } else if (
+        t === 'localImage' ||
         t === 'local_image' ||
         t === 'image' ||
         t === 'input_image'
@@ -1450,6 +1452,28 @@ export function parseCodexQueuedPayload(payloadJson: string): {
             path: imgPath,
             mimeType: typeof item.mime_type === 'string' ? item.mime_type : 'image/png',
           });
+          continue;
+        }
+        const rawUrl =
+          typeof item.url === 'string'
+            ? item.url
+            : typeof item.image_url === 'string'
+              ? item.image_url
+              : typeof item.image_url === 'object' &&
+                  item.image_url !== null &&
+                  typeof (item.image_url as Record<string, unknown>).url === 'string'
+                ? String((item.image_url as Record<string, unknown>).url)
+                : '';
+        if (rawUrl.startsWith('data:image/')) {
+          const saved = getMediaSnapshotCache().saveDataUrlBlob(rawUrl);
+          if (saved) {
+            attachments.push({
+              id: `codex-q-att-${attachments.length + 1}`,
+              name: saved.name,
+              path: saved.path,
+              mimeType: saved.mimeType,
+            });
+          }
         }
       }
     }
@@ -1459,7 +1483,9 @@ export function parseCodexQueuedPayload(payloadJson: string): {
     const p = JSON.parse(payloadJson) as Record<string, unknown>;
     const userInput = (p.UserInput ?? p.user_input) as Record<string, unknown> | undefined;
     if (userInput && typeof userInput === 'object') {
-      if (Array.isArray(userInput.content)) {
+      if (Array.isArray(userInput.items)) {
+        collectParts(userInput.items);
+      } else if (Array.isArray(userInput.content)) {
         collectParts(userInput.content);
       } else if (typeof userInput.text === 'string') {
         texts.push(userInput.text.trim());

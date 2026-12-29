@@ -6,6 +6,7 @@ import net, { type Socket } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import type { AbortRunResult, ImageAttachment, QueuedMessageItem, StreamEvent, UnifiedBlock } from '../../shared/types';
+import { getMediaSnapshotCache } from './mediaSnapshotCache';
 import { resolveClaudeQuestionAnswers } from '../adapters/claudeQuestionTui';
 
 /** Matches both camelCase (`inProgress`) and snake_case (`in_progress`) turn statuses. */
@@ -323,15 +324,60 @@ export function mapCodexQueuedSubmission(raw: unknown): QueuedMessageItem | null
   for (const part of input) {
     if (!part || typeof part !== 'object') continue;
     const p = part as Record<string, unknown>;
-    if (p.type === 'text' && typeof p.text === 'string' && p.text.trim()) {
+    const t = String(p.type || '');
+    if (t === 'text' && typeof p.text === 'string' && p.text.trim()) {
       texts.push(p.text.trim());
-    } else if (p.type === 'localImage' && typeof p.path === 'string' && p.path) {
-      attachments.push({
-        id: `codex-q-att-${attachments.length + 1}`,
-        name: path.basename(p.path),
-        path: p.path,
-        mimeType: 'image/png',
-      });
+    } else if (
+      (t === 'localImage' || t === 'local_image') &&
+      (typeof p.path === 'string' || typeof p.image_path === 'string')
+    ) {
+      const imgPath = (typeof p.path === 'string' ? p.path : String(p.image_path || '')).trim();
+      if (imgPath) {
+        attachments.push({
+          id: `codex-q-att-${attachments.length + 1}`,
+          name: path.basename(imgPath),
+          path: imgPath,
+          mimeType: typeof p.mime_type === 'string' ? p.mime_type : 'image/png',
+        });
+      }
+    } else if (t === 'image' || t === 'input_image') {
+      const rawUrl =
+        typeof p.url === 'string'
+          ? p.url
+          : typeof p.image_url === 'string'
+            ? p.image_url
+            : typeof p.image_url === 'object' &&
+                p.image_url !== null &&
+                typeof (p.image_url as Record<string, unknown>).url === 'string'
+              ? String((p.image_url as Record<string, unknown>).url)
+              : '';
+      if (rawUrl.startsWith('data:image/')) {
+        const saved = getMediaSnapshotCache().saveDataUrlBlob(rawUrl);
+        if (saved) {
+          attachments.push({
+            id: `codex-q-att-${attachments.length + 1}`,
+            name: saved.name,
+            path: saved.path,
+            mimeType: saved.mimeType,
+          });
+        } else if (rawUrl.length <= 2_000_000) {
+          attachments.push({
+            id: `codex-q-att-${attachments.length + 1}`,
+            name: `image-${attachments.length + 1}.png`,
+            path: '',
+            mimeType: 'image/png',
+            previewDataUrl: rawUrl,
+          });
+        }
+      } else if (rawUrl.startsWith('http://') || rawUrl.startsWith('https://')) {
+        attachments.push({
+          id: `codex-q-att-${attachments.length + 1}`,
+          name: `image-${attachments.length + 1}.png`,
+          path: '',
+          mimeType: 'image/png',
+          previewDataUrl: rawUrl,
+        });
+      }
     }
   }
   const text = texts.join('\n').trim();

@@ -114,6 +114,37 @@ describe('mapCodexQueuedSubmission (thread/queue/list -> queue tray)', () => {
     ]);
   });
 
+  it('extracts inline data:image parts returned by Codex thread/queue/list into snapshot blobs', async () => {
+    const tinyJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64');
+    const mapped = mapCodexQueuedSubmission({
+      id: 'q-img',
+      input: [
+        { type: 'text', text: 'thumbstick bug', text_elements: [] },
+        { type: 'image', url: `data:image/jpeg;base64,${tinyJpeg}` },
+      ],
+    });
+    expect(mapped).toMatchObject({ id: 'codex-q-q-img', text: 'thumbstick bug', source: 'native' });
+    expect(mapped?.attachments).toHaveLength(1);
+    expect(mapped?.attachments?.[0].mimeType).toBe('image/jpeg');
+    expect(mapped?.attachments?.[0].path).toMatch(/\.jpg$/);
+    expect(mapped?.attachments?.[0].previewDataUrl).toBeUndefined();
+
+    const { parseCodexQueuedPayload } = await import('../src/main/adapters/codexAdapter');
+    const sqliteParsed = parseCodexQueuedPayload(
+      JSON.stringify({
+        UserInput: {
+          items: [
+            { type: 'text', text: 'thumbstick bug' },
+            { type: 'image', image_url: `data:image/jpeg;base64,${tinyJpeg}` },
+          ],
+        },
+      })
+    );
+    expect(sqliteParsed.text).toBe('thumbstick bug');
+    expect(sqliteParsed.attachments).toHaveLength(1);
+    expect(sqliteParsed.attachments?.[0].path).toBe(mapped?.attachments?.[0].path);
+  });
+
   it('returns null for empty submissions', () => {
     expect(mapCodexQueuedSubmission({ id: 'q2', input: [] })).toBeNull();
     expect(mapCodexQueuedSubmission(null)).toBeNull();

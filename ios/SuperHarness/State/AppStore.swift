@@ -4289,9 +4289,26 @@ public final class AppStore {
         for opt in optimisticQueued {
             guard hasContent(opt) else { continue }
             if matchesPersisted(opt) { continue }
-            if !resolved.contains(where: { isSameQueuedItem($0, opt) }) {
-                resolved.append(opt)
+            if let existingIdx = resolved.firstIndex(where: { isSameQueuedItem($0, opt) }) {
+                if (resolved[existingIdx].attachments ?? []).isEmpty,
+                   let optAtts = opt.attachments, !optAtts.isEmpty {
+                    resolved[existingIdx].attachments = optAtts
+                }
+                continue
             }
+            // If a host queued item (e.g. an older host omitting native queue image attachments)
+            // already matches this optimistic item's non-empty text, merge the optimistic item's
+            // attachments onto the host item instead of showing a duplicate row.
+            let optNorm = normalizeForDedup(opt.text)
+            if !optNorm.isEmpty,
+               let optAtts = opt.attachments, !optAtts.isEmpty,
+               let textMatchIdx = resolved.firstIndex(where: {
+                   normalizeForDedup($0.text) == optNorm && ($0.attachments ?? []).isEmpty
+               }) {
+                resolved[textMatchIdx].attachments = optAtts
+                continue
+            }
+            resolved.append(opt)
         }
 
         return resolved
