@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertCircle,
@@ -9,6 +9,7 @@ import {
   ChevronDown,
   ChevronUp,
   Circle,
+  Copy,
   FileCode2,
   FileText,
   Globe,
@@ -1522,6 +1523,29 @@ export const UserMessageView: React.FC<UserMessageViewProps> = React.memo(
   }
 );
 
+/**
+ * Extracts the complete user-facing prose output from an assistant turn for
+ * one-click clipboard copy (excluding internal thinking/tool traces).
+ */
+export function extractAssistantTurnOutputText(blocks: UnifiedBlock[]): string {
+  const parts: string[] = [];
+  for (const b of blocks) {
+    if (b.type !== 'text') continue;
+    if (b.text.includes('::browser-complete{')) {
+      for (const expanded of parseCodexDirectiveBlocks(b.text)) {
+        if (expanded.type === 'text') {
+          const trimmed = expanded.text.trim();
+          if (trimmed) parts.push(trimmed);
+        }
+      }
+    } else {
+      const trimmed = b.text.trim();
+      if (trimmed) parts.push(trimmed);
+    }
+  }
+  return parts.join('\n\n');
+}
+
 interface AssistantMessageViewProps {
   msg: UnifiedMessage;
   suppressedQuestionBlockIndex?: number;
@@ -1534,6 +1558,17 @@ interface AssistantMessageViewProps {
 
 export const AssistantMessageView: React.FC<AssistantMessageViewProps> = React.memo(
   ({ msg, suppressedQuestionBlockIndex, onOpenPath, onOpenSessionLink, onOpenSidecarLink, onQuickReply, onPreviewImage }) => {
+    const [copiedTurn, setCopiedTurn] = useState(false);
+    const copiedTimerRef = useRef<number | null>(null);
+
+    useEffect(() => {
+      return () => {
+        if (copiedTimerRef.current !== null) {
+          window.clearTimeout(copiedTimerRef.current);
+        }
+      };
+    }, []);
+
     const blocksToRender = useMemo(
       () =>
         suppressedQuestionBlockIndex === undefined
@@ -1542,6 +1577,45 @@ export const AssistantMessageView: React.FC<AssistantMessageViewProps> = React.m
       [msg.blocks, suppressedQuestionBlockIndex]
     );
     const segments = useMemo(() => segmentBlocks(blocksToRender), [blocksToRender]);
+    const copyableText = useMemo(
+      () => (msg.role === 'assistant' ? extractAssistantTurnOutputText(blocksToRender) : ''),
+      [msg.role, blocksToRender]
+    );
+
+    const handleCopyTurn = useCallback(async () => {
+      if (!copyableText) return;
+      let ok = false;
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(copyableText);
+          ok = true;
+        }
+      } catch {
+        ok = false;
+      }
+      if (!ok) {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = copyableText;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          ok = document.execCommand('copy');
+          document.body.removeChild(ta);
+        } catch {
+          ok = false;
+        }
+      }
+      if (ok) {
+        setCopiedTurn(true);
+        if (copiedTimerRef.current !== null) {
+          window.clearTimeout(copiedTimerRef.current);
+        }
+        copiedTimerRef.current = window.setTimeout(() => setCopiedTurn(false), 1600);
+      }
+    }, [copyableText]);
+
     if (segments.length === 0 && !msg.streaming && !msg.error) {
       return null;
     }
@@ -1602,6 +1676,30 @@ export const AssistantMessageView: React.FC<AssistantMessageViewProps> = React.m
         {msg.error && (
           <div className="rounded-xl border border-rose-500/25 bg-rose-500/[0.06] px-3.5 py-2.5 text-caption text-rose-300 font-mono">
             {msg.error}
+          </div>
+        )}
+        {!msg.streaming && copyableText && (
+          <div className="flex items-center pt-0.5">
+            <button
+              type="button"
+              onClick={() => void handleCopyTurn()}
+              title={copiedTurn ? 'Copied turn output' : 'Copy turn output'}
+              aria-label={copiedTurn ? 'Copied turn output' : 'Copy turn output'}
+              className={`inline-flex items-center gap-1.5 h-6 px-1.5 -ml-1.5 rounded-md text-micro transition-colors cursor-pointer select-none focus:outline-none focus-visible:shadow-none ${
+                copiedTurn
+                  ? 'text-status-success'
+                  : 'text-ink-faint hover:text-ink-primary hover:bg-white/[0.06]'
+              }`}
+            >
+              {copiedTurn ? (
+                <>
+                  <Check className="w-3.5 h-3.5" />
+                  <span>Copied</span>
+                </>
+              ) : (
+                <Copy className="w-3.5 h-3.5" />
+              )}
+            </button>
           </div>
         )}
       </div>

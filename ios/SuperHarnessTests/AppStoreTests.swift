@@ -4186,6 +4186,23 @@ extension AppStoreTests {
         XCTAssertEqual(SHFileShareSupport.downloadFileName(targetName: "", isDirectory: false), "download")
     }
 
+    func testTurnOutputCopyExtractsOnlyProseTextBlocks() {
+        let blocks: [UnifiedBlock] = [
+            .thinking(text: "internal thoughts"),
+            .text(text: "First paragraph."),
+            .command(command: "ls -la", output: "ok", exitCode: 0, durationMs: nil, status: "completed"),
+            .image(path: "/tmp/chart.png", name: "chart.png", dataUrl: nil),
+            .text(text: "  Second paragraph. \n"),
+        ]
+        XCTAssertEqual(SHMessageCopySupport.turnOutputText(from: blocks), "First paragraph.\n\nSecond paragraph.")
+
+        let traceOnly: [UnifiedBlock] = [
+            .thinking(text: "only thinking"),
+            .text(text: "   \n  "),
+        ]
+        XCTAssertEqual(SHMessageCopySupport.turnOutputText(from: traceOnly), "")
+    }
+
     func testChildThreadExpandCollapseStatePreservedAcrossNavigationAndRelaunch() async {
         let suiteName = "AppStoreTests.childExpand.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!

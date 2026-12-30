@@ -1352,8 +1352,14 @@ private struct MessageBubbleView: View, Equatable {
                 if case .traceGroup = segments[idx] { return true }
                 return false
             }
+            let copyableText: String = message.role == .assistant
+                ? SHMessageCopySupport.turnOutputText(from: renderedBlocks)
+                : ""
             VStack(alignment: .leading, spacing: metrics.blockGap) {
                 assistantSegmentsContent(segments: segments, timestampLabel: timestampLabel, lastTraceIndex: lastTraceIndex)
+                if message.streaming != true && !copyableText.isEmpty {
+                    SHCopyTurnButton(text: copyableText)
+                }
             }
         }
     }
@@ -1410,6 +1416,67 @@ private struct MessageBubbleView: View, Equatable {
             }
         }
     }
+
+enum SHMessageCopySupport {
+    /// Extracts the complete user-facing prose output from an assistant turn for
+    /// one-tap clipboard copy (excluding internal thinking/tool traces).
+    nonisolated static func turnOutputText(from blocks: [UnifiedBlock]) -> String {
+        var parts: [String] = []
+        for block in blocks {
+            if case .text(let raw) = block {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    parts.append(trimmed)
+                }
+            }
+        }
+        return parts.joined(separator: "\n\n")
+    }
+}
+
+private struct SHCopyTurnButton: View {
+    let text: String
+    @State private var copied = false
+    @State private var resetTask: Task<Void, Never>? = nil
+
+    var body: some View {
+        Button {
+            #if canImport(UIKit)
+            UIPasteboard.general.string = text
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            #endif
+            copied = true
+            resetTask?.cancel()
+            resetTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(1600))
+                if !Task.isCancelled {
+                    copied = false
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 12, weight: copied ? .semibold : .regular))
+                if copied {
+                    Text("Copied")
+                        .font(SHTypography.micro.weight(.medium))
+                }
+            }
+            .foregroundStyle(copied ? SHColor.statusSuccess : SHColor.inkFaint)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 5)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.leading, -6)
+        .accessibilityLabel(copied ? "Copied turn output" : "Copy turn output")
+        .accessibilityIdentifier("message.copyTurn")
+        .onDisappear {
+            resetTask?.cancel()
+            resetTask = nil
+        }
+    }
+}
 
 /// A problem with one session, shown inside its thread: what went wrong in a sentence, the raw
 /// error behind a chevron, and Dismiss. It uses the look of the failed-send line.
