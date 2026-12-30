@@ -274,6 +274,12 @@ export type UnifiedBlock =
       server?: string;
       args?: string;
       output?: string;
+      media?: Array<{
+        kind: 'image' | 'video';
+        path: string;
+        name?: string;
+        mimeType?: string;
+      }>;
       status?: string;
       durationMs?: number;
     }

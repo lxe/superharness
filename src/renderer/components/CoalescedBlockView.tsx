@@ -49,12 +49,13 @@ export function isTraceBlock(b: UnifiedBlock): b is TraceBlock {
 
 export type BlockSegment =
   | { kind: 'single'; block: UnifiedBlock }
+  | { kind: 'images'; blocks: Array<Extract<UnifiedBlock, { type: 'image' }>> }
   | { kind: 'trace'; blocks: TraceBlock[] };
 
 /**
  * Groups consecutive trace blocks (thinking / commands / file_changes / tool_calls)
- * into a single collapsible summary while leaving prose, images, and questions
- * directly visible.
+ * into a single collapsible summary and consecutive image blocks into a horizontal
+ * thumbnail strip, while leaving prose and questions directly visible.
  */
 export function segmentBlocks(blocks: UnifiedBlock[]): BlockSegment[] {
   const expanded: UnifiedBlock[] = [];
@@ -74,6 +75,15 @@ export function segmentBlocks(blocks: UnifiedBlock[]): BlockSegment[] {
       } else {
         segments.push({ kind: 'trace', blocks: [b] });
       }
+    } else if (b.type === 'image') {
+      const last = segments[segments.length - 1];
+      if (last && last.kind === 'images') {
+        last.blocks.push(b);
+      } else if (last && last.kind === 'single' && last.block.type === 'image') {
+        segments[segments.length - 1] = { kind: 'images', blocks: [last.block, b] };
+      } else {
+        segments.push({ kind: 'single', block: b });
+      }
     } else {
       segments.push({ kind: 'single', block: b });
     }
@@ -85,6 +95,7 @@ interface TraceGroupProps {
   blocks: TraceBlock[];
   onOpenPath?: (filePath: string, opts?: { startLine?: number; endLine?: number }) => void;
   onOpenSessionLink?: (href: string) => void;
+  onPreviewImage?: (images: PreviewImageItem[], index: number) => void;
 }
 
 const CoalescedTerminalBody: React.FC<{
@@ -151,7 +162,7 @@ const SYSTEM_NOTICE_TITLES = new Set([
   'Subagent activity',
 ]);
 
-export const CollapsedTraceGroup: React.FC<TraceGroupProps> = React.memo(({ blocks, onOpenPath, onOpenSessionLink }) => {
+export const CollapsedTraceGroup: React.FC<TraceGroupProps> = React.memo(({ blocks, onOpenPath, onOpenSessionLink, onPreviewImage }) => {
   const { summary, hiddenNoticeBlock } = useMemo(() => {
     let thinkCount = 0;
     let cmdCount = 0;
@@ -241,6 +252,7 @@ export const CollapsedTraceGroup: React.FC<TraceGroupProps> = React.memo(({ bloc
             block={item.block}
             onOpenPath={onOpenPath}
             onOpenSessionLink={onOpenSessionLink}
+            onPreviewImage={onPreviewImage}
           />
         )
       )}
@@ -801,6 +813,19 @@ export const CoalescedBlockView: React.FC<Props> = React.memo(
   }
 
   if (block.type === 'tool_call') {
+    const toolMedia = block.media ?? [];
+    const toolImages: PreviewImageItem[] = toolMedia
+      .filter((m) => m.kind === 'image')
+      .map((m) => ({
+        src: mediaUrlForPath(m.path),
+        name: m.name || m.path.split('/').pop() || 'Image',
+        path: m.path,
+      }));
+    const hideBinaryPlaceholder =
+      toolMedia.length > 0 &&
+      Boolean(block.output) &&
+      /^Showing binary file of type (image|video)\//i.test(block.output!.trim());
+
     return (
       <CollapsibleCard
         variant="plain"
@@ -811,16 +836,66 @@ export const CoalescedBlockView: React.FC<Props> = React.memo(
             {block.name}
           </span>
         }
-        bodyClassName="space-y-2 max-h-64 overflow-y-auto overflow-x-hidden"
+        bodyClassName={`space-y-2 ${toolMedia.length > 0 ? 'max-h-[420px]' : 'max-h-64'} overflow-y-auto overflow-x-hidden`}
       >
-        {(block.args || block.output) && (
+        {(block.args || (block.output && !hideBinaryPlaceholder) || toolMedia.length > 0) && (
           <div className="rounded-xl bg-surface-code shadow-[inset_0_1px_2px_rgba(0,0,0,0.28)] px-3.5 py-2.5 space-y-2">
             {block.args && (
               <pre className="text-micro font-mono text-ink-muted whitespace-pre-wrap break-all">
                 {block.args}
               </pre>
             )}
-            {block.output && (
+            {toolMedia.length > 0 && (
+              <div className="border-t border-line-hairline pt-2.5 flex flex-wrap items-start gap-2.5">
+                {toolMedia.map((m, idx) => {
+                  const src = mediaUrlForPath(m.path);
+                  const label = m.name || m.path.split('/').pop() || (m.kind === 'video' ? 'Video' : 'Image');
+                  if (m.kind === 'video') {
+                    return (
+                      <div
+                        key={`${m.path}-${idx}`}
+                        className="max-w-sm rounded-lg overflow-hidden border border-line-subtle bg-black/50"
+                      >
+                        <video
+                          src={src}
+                          controls
+                          preload="metadata"
+                          playsInline
+                          className="max-h-52 block bg-black"
+                        />
+                        <div className="px-2 py-1 text-micro font-mono text-ink-muted truncate">
+                          {label}
+                        </div>
+                      </div>
+                    );
+                  }
+                  const imgIdx = toolImages.findIndex((img) => img.path === m.path);
+                  return (
+                    <button
+                      key={`${m.path}-${idx}`}
+                      type="button"
+                      onClick={() =>
+                        onPreviewImage?.(toolImages, Math.max(0, imgIdx))
+                      }
+                      title={`Preview ${label}`}
+                      className="group/thumb flex flex-col rounded-lg overflow-hidden border border-line-subtle hover:border-line-strong bg-black/40 transition-all cursor-pointer text-left max-w-[320px]"
+                    >
+                      <img
+                        src={src}
+                        alt={label}
+                        loading="lazy"
+                        decoding="async"
+                        className="max-h-44 w-auto max-w-[320px] object-contain block group-hover/thumb:brightness-110 transition-all"
+                      />
+                      <span className="px-2 py-1 text-micro font-mono text-ink-muted group-hover/thumb:text-ink-primary truncate border-t border-line-hairline/70">
+                        {label}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            {block.output && !hideBinaryPlaceholder && (
               <pre className="text-micro font-mono text-ink-secondary border-t border-line-hairline pt-2 whitespace-pre-wrap break-all">
                 {block.output}
               </pre>
@@ -1479,7 +1554,38 @@ export const AssistantMessageView: React.FC<AssistantMessageViewProps> = React.m
               blocks={seg.blocks}
               onOpenPath={onOpenPath}
               onOpenSessionLink={onOpenSessionLink}
+              onPreviewImage={onPreviewImage}
             />
+          ) : seg.kind === 'images' ? (
+            <div key={idx} className="flex flex-wrap items-center gap-2 my-1">
+              {(() => {
+                const items: PreviewImageItem[] = seg.blocks.map((img) => ({
+                  src: img.dataUrl || mediaUrlForPath(img.path),
+                  name: img.name || img.path.split('/').pop() || 'Image',
+                  path: img.path,
+                }));
+                return seg.blocks.map((img, i) => {
+                  const src = items[i].src;
+                  return (
+                    <button
+                      key={`${img.path || i}-${i}`}
+                      type="button"
+                      onClick={() => onPreviewImage?.(items, i)}
+                      title={items[i].name ? `Preview ${items[i].name}` : 'Preview image'}
+                      className="inline-block rounded-xl overflow-hidden border border-line-subtle hover:border-line-strong hover:brightness-110 transition-all cursor-pointer bg-black/40"
+                    >
+                      <img
+                        src={src}
+                        alt={items[i].name || 'Image'}
+                        loading="lazy"
+                        decoding="async"
+                        className="h-20 w-auto max-w-[160px] object-cover block"
+                      />
+                    </button>
+                  );
+                });
+              })()}
+            </div>
           ) : (
             <CoalescedBlockView
               key={idx}

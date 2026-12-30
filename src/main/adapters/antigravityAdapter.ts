@@ -1389,7 +1389,7 @@ export function parseAntigravityJsonlLines(
   let lastStepType = '';
   let lastPlannerHadToolCalls = false;
   let lastEventAt = sourceMtimeMs;
-  const pendingOutputBlocks: Array<Extract<UnifiedBlock, { type: 'command' | 'tool_call' }>> = [];
+  const pendingOutputBlocks: Array<Extract<UnifiedBlock, { type: 'command' | 'tool_call' }> | null> = [];
   let pendingQuestionBlock: Extract<UnifiedBlock, { type: 'question' }> | null = null;
   const runningTasks = new Map<string, RunningTaskItem>();
   const oneShotTimerIds = new Set<string>();
@@ -1583,16 +1583,19 @@ export function parseAntigravityJsonlLines(
       continue;
     }
 
-    if (stepType === 'GENERIC' && typeof obj.content === 'string' && obj.content.trim()) {
+    const hasGenericContent = typeof obj.content === 'string' && obj.content.trim().length > 0;
+    const genericMediaArr = Array.isArray(obj.media) ? obj.media : [];
+    if (stepType === 'GENERIC' && (hasGenericContent || genericMediaArr.length > 0)) {
+      const rawContent = typeof obj.content === 'string' ? obj.content : '';
       // Detect newly backgrounded tasks (status: RUNNING + task id line)
-      if (obj.status === 'RUNNING') {
-        const taskMatch = obj.content.match(
+      if (obj.status === 'RUNNING' && rawContent) {
+        const taskMatch = rawContent.match(
           /Tool is running as a background task with task id:\s*([a-zA-Z0-9_-]+\/task-\d+)/
         );
         if (taskMatch) {
           const taskId = taskMatch[1];
-          const logMatch = obj.content.match(/Task logs are available at:\s*file:\/\/([^\s\n]+)/);
-          const taskDesc = extractAntigravityTaskDescription(obj.content);
+          const logMatch = rawContent.match(/Task logs are available at:\s*file:\/\/([^\s\n]+)/);
+          const taskDesc = extractAntigravityTaskDescription(rawContent);
           const metaInfo = matchPendingBgMeta(pendingBgCmdMeta, taskDesc);
           runningTasks.set(taskId, {
             id: taskId,
@@ -1605,12 +1608,12 @@ export function parseAntigravityJsonlLines(
             logPath: logMatch?.[1],
             isDaemon: metaInfo?.isDaemon ?? false,
           });
-          if (metaInfo?.isOneShotTimer || /Task Description:\s*Timer:/i.test(obj.content)) {
+          if (metaInfo?.isOneShotTimer || /Task Description:\s*Timer:/i.test(rawContent)) {
             oneShotTimerIds.add(taskId);
           }
         }
-      } else {
-        const listInfo = parseManageTaskListOutput(obj.content, obj.truncated_fields);
+      } else if (rawContent) {
+        const listInfo = parseManageTaskListOutput(rawContent, obj.truncated_fields);
         if (listInfo.matched && !listInfo.truncated) {
           runningTasks.clear();
           oneShotTimerIds.clear();
@@ -1631,7 +1634,7 @@ export function parseAntigravityJsonlLines(
             }
           }
         } else {
-          const statusInfo = parseManageTaskStatusOutput(obj.content);
+          const statusInfo = parseManageTaskStatusOutput(rawContent);
           if (statusInfo) {
             if (statusInfo.status === 'running') {
               if (!runningTasks.has(statusInfo.id)) {
@@ -1650,7 +1653,7 @@ export function parseAntigravityJsonlLines(
         }
       }
 
-      const cleaned = obj.content
+      const cleaned = rawContent
         .replace(/^(?:Created At:.*\n|Completed At:.*\n)+/gm, '')
         .trim()
         .slice(0, 8000);
@@ -1661,9 +1664,113 @@ export function parseAntigravityJsonlLines(
         continue;
       }
 
-      const target = pendingOutputBlocks.shift();
+      const target = pendingOutputBlocks.shift() ?? null;
       if (target && cleaned) {
         target.output = cleaned;
+      }
+
+      // Extract original filename from `read_file` / tool args so Lightbox shows e.g. `ks-zoom-matrix.png`
+      // while the image path points to Antigravity's immutable per-step snapshot (`step_343_media_0.png`).
+      let argPath: string | undefined;
+      if (target?.type === 'tool_call' && target.args) {
+        try {
+          const parsedArgs = JSON.parse(target.args) as Record<string, unknown>;
+          const rawArgPath = parsedArgs.Path ?? parsedArgs.path ?? parsedArgs.filePath;
+          if (typeof rawArgPath === 'string') {
+            const stripped = rawArgPath.trim().replace(/^"|"$/g, '').trim();
+            if (stripped) argPath = stripped.replace(/^file:\/\//i, '');
+          }
+        } catch {
+          // ignore malformed JSON args
+        }
+      }
+      const argDisplayName = argPath ? path.basename(argPath) : undefined;
+
+      const stepMedia: Array<{
+        kind: 'image' | 'video';
+        path: string;
+        name?: string;
+        mimeType?: string;
+      }> = [];
+      for (const m of genericMediaArr) {
+        const mo = m as Record<string, unknown>;
+        if (typeof mo?.uri !== 'string' || !mo.uri.trim()) continue;
+        let resolvedPath = mo.uri.trim();
+        if (/^file:\/\//i.test(resolvedPath)) {
+          try {
+            resolvedPath = decodeURIComponent(new URL(resolvedPath).pathname);
+          } catch {
+            resolvedPath = resolvedPath.replace(/^file:\/\//i, '');
+          }
+        }
+        const mime = String(mo.mime_type || '').toLowerCase();
+        const displayName =
+          argDisplayName ||
+          (typeof mo.name === 'string' && mo.name.trim() ? mo.name.trim() : path.basename(resolvedPath));
+        if (mime.startsWith('video/') || /\.(mp4|mov|webm|mkv|m4v|avi)$/i.test(resolvedPath)) {
+          stepMedia.push({
+            kind: 'video',
+            path: resolvedPath,
+            name: displayName,
+            mimeType: mime.startsWith('video/') ? mime : undefined,
+          });
+        } else if (mime.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(resolvedPath)) {
+          stepMedia.push({
+            kind: 'image',
+            path: resolvedPath,
+            name: displayName,
+            mimeType: mime.startsWith('image/') ? mime : undefined,
+          });
+        }
+      }
+
+      // Fallback if a transcript recorded "Showing binary file of type image/..." without a `media` array
+      if (stepMedia.length === 0 && argPath && /^Showing binary file of type (image|video)\//im.test(cleaned)) {
+        const mimeMatch = cleaned.match(/^Showing binary file of type ((image|video)\/[^\s]+)/im);
+        const kind = mimeMatch?.[2]?.toLowerCase() === 'video' ? 'video' : 'image';
+        stepMedia.push({
+          kind,
+          path: argPath,
+          name: argDisplayName || path.basename(argPath),
+          mimeType: mimeMatch?.[1]?.toLowerCase(),
+        });
+      }
+
+      if (stepMedia.length > 0) {
+        if (target?.type === 'tool_call') {
+          target.media = stepMedia;
+        }
+        const inlineMediaBlocks: UnifiedBlock[] = stepMedia.map((item) =>
+          item.kind === 'video'
+            ? { type: 'video', path: item.path, name: item.name, mimeType: item.mimeType }
+            : { type: 'image', path: item.path, name: item.name }
+        );
+        if (!currentAssistant) {
+          currentAssistant = {
+            id: uniqueId(`agy-a-${obj.step_index ?? seq++}`),
+            role: 'assistant',
+            timestamp: ts,
+            blocks: inlineMediaBlocks,
+          };
+          messages.push(currentAssistant);
+        } else {
+          const existingMediaPaths = new Set(
+            currentAssistant.blocks
+              .filter(
+                (b): b is Extract<UnifiedBlock, { type: 'image' | 'video' }> =>
+                  b.type === 'image' || b.type === 'video'
+              )
+              .map((b) => b.path)
+          );
+          for (const mb of inlineMediaBlocks) {
+            if (mb.type === 'image' || mb.type === 'video') {
+              if (existingMediaPaths.has(mb.path)) continue;
+              existingMediaPaths.add(mb.path);
+            }
+            currentAssistant.blocks.push(mb);
+          }
+          currentAssistant.timestamp = ts;
+        }
       }
       continue;
     }
@@ -1723,6 +1830,7 @@ export function parseAntigravityJsonlLines(
           if (typeof argsObj.focus === 'string' && argsObj.focus.trim()) {
             latestFocus = argsObj.focus.trim().replace(/^"|"$/g, '');
           }
+          pendingOutputBlocks.push(null);
           continue;
         }
 
@@ -1741,6 +1849,7 @@ export function parseAntigravityJsonlLines(
               }))
               .filter((s) => s.title);
           }
+          pendingOutputBlocks.push(null);
           continue;
         }
 
@@ -1786,11 +1895,13 @@ export function parseAntigravityJsonlLines(
               },
             ],
           });
+          pendingOutputBlocks.push(null);
         } else if (name === 'search_web') {
           blocks.push({
             type: 'web_search',
             query: String(argsObj.query ?? 'Web search'),
           });
+          pendingOutputBlocks.push(null);
         } else {
           const tcBlock: Extract<UnifiedBlock, { type: 'tool_call' }> = {
             type: 'tool_call',
