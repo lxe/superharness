@@ -4188,16 +4188,16 @@ extension AppStoreTests {
 
     func testTurnOutputCopyExtractsOnlyProseTextBlocks() {
         let blocks: [UnifiedBlock] = [
-            .thinking(text: "internal thoughts"),
+            .thinking(text: "internal thoughts", summary: nil),
             .text(text: "First paragraph."),
-            .command(command: "ls -la", output: "ok", exitCode: 0, durationMs: nil, status: "completed"),
+            .command(command: "ls -la", cwd: nil, output: "ok", exitCode: 0, durationMs: nil, status: "completed"),
             .image(path: "/tmp/chart.png", name: "chart.png", dataUrl: nil),
             .text(text: "  Second paragraph. \n"),
         ]
         XCTAssertEqual(SHMessageCopySupport.turnOutputText(from: blocks), "First paragraph.\n\nSecond paragraph.")
 
         let traceOnly: [UnifiedBlock] = [
-            .thinking(text: "only thinking"),
+            .thinking(text: "only thinking", summary: nil),
             .text(text: "   \n  "),
         ]
         XCTAssertEqual(SHMessageCopySupport.turnOutputText(from: traceOnly), "")
