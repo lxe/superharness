@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpLeft,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Code2,
   Copy,
   ExternalLink,
@@ -34,6 +36,12 @@ export interface PreviewTarget {
 interface Props {
   target: PreviewTarget;
   width?: number;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
+  onNavigateBack?: () => void;
+  onNavigateForward?: () => void;
+  onPointerEnter?: () => void;
+  onPointerLeave?: () => void;
   onClose: () => void;
   onNavigate: (next: PreviewTarget) => void;
   onLaunchExternal: (
@@ -57,6 +65,12 @@ const SVG_CHECKERBOARD_STYLE: React.CSSProperties = {
 export const FilePreviewDrawer: React.FC<Props> = ({
   target,
   width = 520,
+  canGoBack = false,
+  canGoForward = false,
+  onNavigateBack,
+  onNavigateForward,
+  onPointerEnter,
+  onPointerLeave,
   onClose,
   onNavigate,
   onLaunchExternal,
@@ -197,6 +211,9 @@ export const FilePreviewDrawer: React.FC<Props> = ({
     <aside
       tabIndex={-1}
       data-select-scope-root="true"
+      data-preview-browser="true"
+      onPointerEnter={onPointerEnter}
+      onPointerLeave={onPointerLeave}
       style={{ width }}
       className="max-w-[calc(100%-320px)] shrink-0 h-full flex flex-col border-l border-line-subtle bg-surface-rail focus:outline-none focus-visible:shadow-none"
     >
@@ -204,6 +221,26 @@ export const FilePreviewDrawer: React.FC<Props> = ({
         className={`sh-drag-region h-12 px-4 border-b border-line-hairline flex items-center justify-between gap-2 shrink-0 ${windowCloseInset}`}
       >
         <div className="flex items-center gap-2 min-w-0">
+          {(onNavigateBack || onNavigateForward) && (
+            <div className="flex items-center gap-0.5 shrink-0 -ml-1.5">
+              <IconButton
+                size="xs"
+                label="Back in preview (Alt+← / Mouse Back)"
+                disabled={!canGoBack}
+                onClick={onNavigateBack}
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </IconButton>
+              <IconButton
+                size="xs"
+                label="Forward in preview (Alt+→ / Mouse Forward)"
+                disabled={!canGoForward}
+                onClick={onNavigateForward}
+              >
+                <ChevronRight className="w-4 h-4" />
+              </IconButton>
+            </div>
+          )}
           {data?.isDirectory ? (
             <Folder className="w-4 h-4 text-ink-secondary shrink-0" />
           ) : data?.kind === 'html' ? (

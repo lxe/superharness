@@ -45,11 +45,18 @@ import {
   WindowEdgeContext,
 } from './components/WindowCloseButton';
 import {
+  canStepPreviewHistory,
   canStepSessionHistory,
+  createPreviewHistory,
   createSessionHistory,
+  isTargetInPreviewBrowser,
+  pushPreviewHistory,
   pushSessionHistory,
+  resolveBackForwardScope,
+  stepPreviewHistory,
   stepSessionHistory,
   type HistoryDirection,
+  type PreviewHistoryState,
   type SessionHistoryState,
 } from './utils/navigationHistory';
 
@@ -317,7 +324,31 @@ export const App: React.FC = () => {
     setShowSettings(true);
   }, []);
   const [previewTarget, setPreviewTarget] = useState<PreviewTarget | null>(null);
+  const previewTargetRef = useRef<PreviewTarget | null>(previewTarget);
+  previewTargetRef.current = previewTarget;
+  const [previewHistory, setPreviewHistory] = useState<PreviewHistoryState>(() => createPreviewHistory());
+  const previewHistoryRef = useRef(previewHistory);
+  previewHistoryRef.current = previewHistory;
+  const isPointerInPreviewRef = useRef(false);
   const [swarmDrawerSessionId, setSwarmDrawerSessionId] = useState<string | null>(null);
+
+  const openPreviewTarget = useCallback((next: PreviewTarget) => {
+    setSwarmDrawerSessionId(null);
+    setPreviewTarget(next);
+    setPreviewHistory((prev) => {
+      const updated = pushPreviewHistory(prev, next);
+      previewHistoryRef.current = updated;
+      return updated;
+    });
+  }, []);
+
+  const closePreviewDrawer = useCallback(() => {
+    isPointerInPreviewRef.current = false;
+    setPreviewTarget(null);
+    const empty = createPreviewHistory();
+    previewHistoryRef.current = empty;
+    setPreviewHistory(empty);
+  }, []);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -962,15 +993,14 @@ export const App: React.FC = () => {
         return;
       }
       if (res.action === 'internal') {
-        setSwarmDrawerSessionId(null);
-        setPreviewTarget({
+        openPreviewTarget({
           path: filePath,
           startLine: opts?.startLine,
           endLine: opts?.endLine,
         });
       }
     },
-    [showToast]
+    [openPreviewTarget, showToast]
   );
 
   // Prune optimistic pending sessions as soon as real discovery picks them up
@@ -1119,17 +1149,70 @@ export const App: React.FC = () => {
     setActiveSessionId(step.targetId);
   }, []);
 
+  const canPreviewGoBack = useMemo(
+    () => canStepPreviewHistory(previewHistory, 'back'),
+    [previewHistory]
+  );
+
+  const canPreviewGoForward = useMemo(
+    () => canStepPreviewHistory(previewHistory, 'forward'),
+    [previewHistory]
+  );
+
+  const handleNavigatePreviewHistory = useCallback((direction: HistoryDirection) => {
+    const now = Date.now();
+    const last = lastHistoryNavRef.current;
+    if (last && last.direction === direction && now - last.at < 80) {
+      return;
+    }
+    lastHistoryNavRef.current = { direction, at: now };
+    const step = stepPreviewHistory(previewHistoryRef.current, direction);
+    if (!step) return;
+    previewHistoryRef.current = step.nextState;
+    setPreviewHistory(step.nextState);
+    setPreviewTarget(step.target);
+  }, []);
+
+  const handleNavigatePreviewBack = useCallback(
+    () => handleNavigatePreviewHistory('back'),
+    [handleNavigatePreviewHistory]
+  );
+  const handleNavigatePreviewForward = useCallback(
+    () => handleNavigatePreviewHistory('forward'),
+    [handleNavigatePreviewHistory]
+  );
+
   const handleNavigateBack = useCallback(() => handleNavigateHistory('back'), [handleNavigateHistory]);
   const handleNavigateForward = useCallback(() => handleNavigateHistory('forward'), [handleNavigateHistory]);
 
   // Listen for mouse Back/Forward side buttons (buttons 3 & 4), OS/window app-command/swipe
   // events, and keyboard Back/Forward shortcuts (Alt+←/→, Cmd/Ctrl+[/], BrowserBack/Forward).
+  // When focused on or targeting the File/HTML Preview browser drawer, Back/Forward operates
+  // exclusively on that browser view and never switches the chat session underneath.
   useEffect(() => {
     const isMac = /mac/i.test(navigator.platform || navigator.userAgent);
     const isEditable = (target: EventTarget | null): boolean => {
       if (!(target instanceof HTMLElement)) return false;
       const tag = target.tagName;
       return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+    };
+    const dispatchScopedNav = (
+      direction: HistoryDirection,
+      source: 'mouse' | 'keyboard' | 'ipc',
+      target?: EventTarget | null
+    ) => {
+      const scope = resolveBackForwardScope({
+        previewOpen: Boolean(previewTargetRef.current),
+        source,
+        targetInPreview: isTargetInPreviewBrowser(target),
+        activeElementInPreview: isTargetInPreviewBrowser(document.activeElement),
+        pointerInPreview: isPointerInPreviewRef.current,
+      });
+      if (scope === 'preview') {
+        handleNavigatePreviewHistory(direction);
+      } else {
+        handleNavigateHistory(direction);
+      }
     };
     const onMouseDown = (e: MouseEvent) => {
       if (e.button === 3 || e.button === 4) {
@@ -1139,10 +1222,10 @@ export const App: React.FC = () => {
     const onMouseUp = (e: MouseEvent) => {
       if (e.button === 3) {
         e.preventDefault();
-        handleNavigateHistory('back');
+        dispatchScopedNav('back', 'mouse', e.target);
       } else if (e.button === 4) {
         e.preventDefault();
-        handleNavigateHistory('forward');
+        dispatchScopedNav('forward', 'mouse', e.target);
       }
     };
     const onAuxClick = (e: MouseEvent) => {
@@ -1154,32 +1237,32 @@ export const App: React.FC = () => {
       const mod = e.ctrlKey || e.metaKey;
       if (e.key === 'BrowserBack') {
         e.preventDefault();
-        handleNavigateHistory('back');
+        dispatchScopedNav('back', 'keyboard', e.target);
         return;
       }
       if (e.key === 'BrowserForward') {
         e.preventDefault();
-        handleNavigateHistory('forward');
+        dispatchScopedNav('forward', 'keyboard', e.target);
         return;
       }
       if (mod && !e.shiftKey && !e.altKey && e.key === '[') {
         e.preventDefault();
-        handleNavigateHistory('back');
+        dispatchScopedNav('back', 'keyboard', e.target);
         return;
       }
       if (mod && !e.shiftKey && !e.altKey && e.key === ']') {
         e.preventDefault();
-        handleNavigateHistory('forward');
+        dispatchScopedNav('forward', 'keyboard', e.target);
         return;
       }
       if (e.altKey && !mod && !e.shiftKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
         if (isMac && isEditable(e.target)) return;
         e.preventDefault();
-        handleNavigateHistory(e.key === 'ArrowLeft' ? 'back' : 'forward');
+        dispatchScopedNav(e.key === 'ArrowLeft' ? 'back' : 'forward', 'keyboard', e.target);
       }
     };
     const offIpc = window.superHarness?.onNavigateHistory?.((dir) => {
-      handleNavigateHistory(dir);
+      dispatchScopedNav(dir, 'ipc');
     });
     window.addEventListener('mousedown', onMouseDown, true);
     window.addEventListener('mouseup', onMouseUp, true);
@@ -1192,7 +1275,7 @@ export const App: React.FC = () => {
       window.removeEventListener('auxclick', onAuxClick, true);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [handleNavigateHistory]);
+  }, [handleNavigateHistory, handleNavigatePreviewHistory]);
 
   const handleSelectSession = useCallback((id: string) => {
     setActiveSessionId(id);
@@ -1247,7 +1330,7 @@ export const App: React.FC = () => {
       const parsed = parseSidecarLinkHref(href);
       if (!parsed) return;
       if (parsed.isSwarmBoard && targetSession) {
-        setPreviewTarget(null);
+        closePreviewDrawer();
         setSwarmDrawerSessionId(targetSession.id);
         return;
       }
@@ -1588,8 +1671,18 @@ export const App: React.FC = () => {
                 <FilePreviewDrawer
                   target={previewTarget}
                   width={previewWidth}
-                  onClose={() => setPreviewTarget(null)}
-                  onNavigate={(next) => setPreviewTarget(next)}
+                  canGoBack={canPreviewGoBack}
+                  canGoForward={canPreviewGoForward}
+                  onNavigateBack={handleNavigatePreviewBack}
+                  onNavigateForward={handleNavigatePreviewForward}
+                  onPointerEnter={() => {
+                    isPointerInPreviewRef.current = true;
+                  }}
+                  onPointerLeave={() => {
+                    isPointerInPreviewRef.current = false;
+                  }}
+                  onClose={closePreviewDrawer}
+                  onNavigate={openPreviewTarget}
                   onLaunchExternal={(p, mode, line) =>
                     void handleOpenPath(p, { mode, startLine: line })
                   }
