@@ -57,10 +57,10 @@ body,
   app-region: no-drag;
 }
 
-/* Ultra-subtle scrollbars (no native arrow buttons) */
+/* Ultra-subtle scrollbars (no native arrow buttons, generous hit target via transparent padding) */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 10px;
+  height: 10px;
 }
 ::-webkit-scrollbar-button {
   display: none;
@@ -71,11 +71,15 @@ body,
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.12);
+  border: 2px solid transparent;
+  background-clip: content-box;
   border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.28);
+  border: 2px solid transparent;
+  background-clip: content-box;
 }
 
 /* Hover-only hairline scrollbar for compact menus and popovers */

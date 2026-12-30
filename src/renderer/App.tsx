@@ -202,33 +202,54 @@ export const App: React.FC = () => {
     }
     return 312;
   });
+  const sidebarWidthRef = useRef(sidebarWidth);
+  sidebarWidthRef.current = sidebarWidth;
   const [resizingSidebar, setResizingSidebar] = useState(false);
 
   useEffect(() => {
     if (!resizingSidebar) return;
-    const onMove = (e: MouseEvent) => {
-      const clamped = Math.max(240, Math.min(560, e.clientX));
-      setSidebarWidth(clamped);
-    };
-    const onUp = () => {
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
       setResizingSidebar(false);
       try {
-        localStorage.setItem('sh:sidebarWidth', String(sidebarWidth));
+        localStorage.setItem('sh:sidebarWidth', String(sidebarWidthRef.current));
       } catch {
         // ignore
       }
     };
+    const onMove = (e: MouseEvent) => {
+      if ((e.buttons & 1) === 0) {
+        finish();
+        return;
+      }
+      const clamped = Math.max(240, Math.min(560, Math.round(e.clientX)));
+      sidebarWidthRef.current = clamped;
+      setSidebarWidth(clamped);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') finish();
+    };
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    window.addEventListener('mousemove', onMove, true);
+    window.addEventListener('mouseup', finish, true);
+    window.addEventListener('pointerup', finish, true);
+    window.addEventListener('pointercancel', finish, true);
+    window.addEventListener('blur', finish);
+    window.addEventListener('keydown', onKeyDown, true);
     return () => {
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('mousemove', onMove, true);
+      window.removeEventListener('mouseup', finish, true);
+      window.removeEventListener('pointerup', finish, true);
+      window.removeEventListener('pointercancel', finish, true);
+      window.removeEventListener('blur', finish);
+      window.removeEventListener('keydown', onKeyDown, true);
     };
-  }, [resizingSidebar, sidebarWidth]);
+  }, [resizingSidebar]);
 
   const [previewWidth, setPreviewWidth] = useState<number>(() => {
     try {
@@ -245,13 +266,10 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (!resizingPreview) return;
-    const onMove = (e: MouseEvent) => {
-      const maxWidth = Math.max(320, window.innerWidth - sidebarWidth - 320);
-      const next = Math.max(320, Math.min(maxWidth, Math.round(window.innerWidth - e.clientX)));
-      previewWidthRef.current = next;
-      setPreviewWidth(next);
-    };
-    const onUp = () => {
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
       setResizingPreview(false);
       try {
         localStorage.setItem('sh:previewWidth', String(previewWidthRef.current));
@@ -259,17 +277,38 @@ export const App: React.FC = () => {
         // ignore
       }
     };
+    const onMove = (e: MouseEvent) => {
+      if ((e.buttons & 1) === 0) {
+        finish();
+        return;
+      }
+      const maxWidth = Math.max(320, window.innerWidth - sidebarWidthRef.current - 320);
+      const next = Math.max(320, Math.min(maxWidth, Math.round(window.innerWidth - e.clientX)));
+      previewWidthRef.current = next;
+      setPreviewWidth(next);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') finish();
+    };
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    window.addEventListener('mousemove', onMove, true);
+    window.addEventListener('mouseup', finish, true);
+    window.addEventListener('pointerup', finish, true);
+    window.addEventListener('pointercancel', finish, true);
+    window.addEventListener('blur', finish);
+    window.addEventListener('keydown', onKeyDown, true);
     return () => {
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('mousemove', onMove, true);
+      window.removeEventListener('mouseup', finish, true);
+      window.removeEventListener('pointerup', finish, true);
+      window.removeEventListener('pointercancel', finish, true);
+      window.removeEventListener('blur', finish);
+      window.removeEventListener('keydown', onKeyDown, true);
     };
-  }, [resizingPreview, sidebarWidth]);
+  }, [resizingPreview]);
 
   const [showSettings, setShowSettings] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab | undefined>(undefined);
@@ -1305,9 +1344,16 @@ export const App: React.FC = () => {
         }
       />
 
-      {/* Draggable sidebar resize handle */}
+      {/* Draggable sidebar resize handle (extends right only so it never covers the sidebar scrollbar) */}
       <div
-        onMouseDown={() => setResizingSidebar(true)}
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize sidebar"
+        onMouseDown={(e) => {
+          if (e.button !== 0) return;
+          e.preventDefault();
+          setResizingSidebar(true);
+        }}
         onDoubleClick={() => {
           setSidebarWidth(312);
           try {
@@ -1316,7 +1362,7 @@ export const App: React.FC = () => {
             // ignore
           }
         }}
-        className={`w-1.5 -ml-0.5 -mr-1 shrink-0 cursor-col-resize transition-colors z-10 ${
+        className={`sh-no-drag w-1.5 -mr-1.5 shrink-0 cursor-col-resize transition-colors z-10 ${
           resizingSidebar ? 'bg-zinc-400/50' : 'bg-transparent hover:bg-white/[0.14]'
         }`}
       />
@@ -1515,11 +1561,16 @@ export const App: React.FC = () => {
 
         {(previewTarget || swarmDrawerSession) && (
           <>
+            {/* Extends right into the drawer edge only so the left chat scrollbar remains 100% clickable */}
             <div
               role="separator"
               aria-orientation="vertical"
               aria-label={previewTarget ? 'Resize preview panel' : 'Resize Swarm Board panel'}
-              onMouseDown={() => setResizingPreview(true)}
+              onMouseDown={(e) => {
+                if (e.button !== 0) return;
+                e.preventDefault();
+                setResizingPreview(true);
+              }}
               onDoubleClick={() => {
                 setPreviewWidth(520);
                 try {
@@ -1528,7 +1579,7 @@ export const App: React.FC = () => {
                   // ignore
                 }
               }}
-              className={`sh-no-drag w-1.5 -ml-1 -mr-0.5 shrink-0 cursor-col-resize transition-colors z-10 ${
+              className={`sh-no-drag w-1.5 -mr-1.5 shrink-0 cursor-col-resize transition-colors z-10 ${
                 resizingPreview ? 'bg-zinc-400/50' : 'bg-transparent hover:bg-white/[0.14]'
               }`}
             />
@@ -1575,6 +1626,14 @@ export const App: React.FC = () => {
         )}
         <WindowCloseButton />
       </main>
+
+      {/* Transparent pointer shield during pane resize so embedded iframes (HTML/PDF previews) cannot swallow mouseup */}
+      {(resizingSidebar || resizingPreview) && (
+        <div
+          aria-hidden="true"
+          className="fixed inset-0 z-[90] cursor-col-resize select-none"
+        />
+      )}
 
       {showSettings && state && (
         <SettingsModal

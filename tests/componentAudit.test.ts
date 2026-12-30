@@ -111,4 +111,20 @@ describe('Component-level UI & Electron overlay contract audit', () => {
     const src = readRel('src/renderer/components/QueuedMessagesTray.tsx');
     expect(src).not.toContain('translate-y-[1px]');
   });
+
+  it('keeps pane resize handles off left-side scrollbars and shields iframes while resizing', () => {
+    const appSrc = readRel('src/renderer/App.tsx');
+    const handleLines = appSrc
+      .split('\n')
+      .filter((line) => line.includes('cursor-col-resize') && line.includes('w-1.5'));
+    expect(handleLines.length).toBeGreaterThanOrEqual(2);
+    for (const line of handleLines) {
+      expect(line, 'Resize handle must not pull negatively over the left pane scrollbar').not.toMatch(
+        /-ml-\S+/
+      );
+    }
+    expect(appSrc).toContain('(resizingSidebar || resizingPreview)');
+    expect(appSrc).toContain('(e.buttons & 1) === 0');
+    expect(appSrc).toContain("window.addEventListener('blur', finish)");
+  });
 });
