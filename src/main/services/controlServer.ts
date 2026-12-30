@@ -3,6 +3,7 @@ import { ORCHESTRATOR_MEMORY_PATH, readOrchestratorMemory, writeOrchestratorMemo
 import { DictationError, audioExtensionFor, checkDictationServer, transcribeAudio } from './dictation';
 import { LEGACY_TOKEN_RETIRED, type AuthResult, type PairingService } from './pairing';
 import { getMediaSnapshotCache } from './mediaSnapshotCache';
+import { FolderZipError, zipDirectoryToTempFile } from './folderZip';
 import { readSwarmBoard } from './swarmBoard';
 import type net from 'node:net';
 import crypto from 'node:crypto';
@@ -2300,10 +2301,41 @@ export class ControlServer {
             res.end(JSON.stringify({ error: 'File not found' }));
             return;
           }
+          if (stat.isDirectory()) {
+            try {
+              const zipped = await zipDirectoryToTempFile(filePath, {
+                maxArchiveBytes: MAX_FILE_DOWNLOAD_BYTES,
+              });
+              res.writeHead(200, {
+                'Content-Type': 'application/zip',
+                'Content-Length': String(zipped.sizeBytes),
+                'Content-Disposition': `attachment; filename="${zipped.fileName}"`,
+                'Cache-Control': 'no-store',
+              });
+              const zipStream = fs.createReadStream(zipped.zipPath);
+              zipStream.on('close', zipped.cleanup);
+              zipStream.on('error', () => {
+                zipped.cleanup();
+                if (!res.headersSent) {
+                  res.statusCode = 500;
+                }
+                res.end();
+              });
+              res.on('close', zipped.cleanup);
+              zipStream.pipe(res);
+            } catch (err) {
+              const status = err instanceof FolderZipError ? err.statusCode : 500;
+              const message = err instanceof Error ? err.message : 'Failed to zip folder';
+              res.statusCode = status;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ error: message }));
+            }
+            return;
+          }
           if (!stat.isFile()) {
             res.statusCode = 400;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: 'Path is not a file' }));
+            res.end(JSON.stringify({ error: 'Path is not a file or folder' }));
             return;
           }
           if (stat.size > MAX_FILE_DOWNLOAD_BYTES) {

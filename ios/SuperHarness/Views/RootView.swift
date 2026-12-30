@@ -892,6 +892,10 @@ private struct FilePreviewSheet: View {
         preview?.kind == "svg" || SHWebPreviewSupport.isSVGPath(activeTarget.path)
     }
 
+    private var isDirectoryPreview: Bool {
+        preview?.isDirectory == true || preview?.kind == "directory"
+    }
+
     private var isRenderableSourcePreview: Bool {
         preview?.kind == "markdown" || isHTMLPreview || isSVGPreview
     }
@@ -911,6 +915,30 @@ private struct FilePreviewSheet: View {
             VStack(spacing: 0) {
                 pathBreadcrumbBar
                 Divider().overlay(SHColor.lineSubtle)
+                if let downloadError {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(SHColor.statusWarning)
+                        Text(downloadError)
+                            .font(SHTypography.caption)
+                            .foregroundStyle(SHColor.inkPrimary)
+                            .lineLimit(2)
+                        Spacer(minLength: 4)
+                        Button {
+                            self.downloadError = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(SHColor.inkMuted)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(SHColor.statusDanger.opacity(0.14))
+                    Divider().overlay(SHColor.lineSubtle)
+                }
                 contentBody
             }
             .background(SHColor.surfaceCanvas)
@@ -1002,7 +1030,7 @@ private struct FilePreviewSheet: View {
                         .disabled(isDownloadingFile || videoController.isDownloading)
                         .accessibilityLabel("Share or Save Video")
                     }
-                    if (isPDFPreview || isHTMLPreview || isSVGPreview) && preview != nil {
+                    if (isPDFPreview || isHTMLPreview || isSVGPreview || isDirectoryPreview) && preview != nil {
                         Button {
                             Task { await downloadAndShareActiveFile() }
                         } label: {
@@ -1014,7 +1042,7 @@ private struct FilePreviewSheet: View {
                             }
                         }
                         .disabled(isDownloadingFile)
-                        .accessibilityLabel("Share or Save File")
+                        .accessibilityLabel(isDirectoryPreview ? "Zip & Share Folder" : "Share or Save File")
                     }
 
                     Menu {
@@ -1040,7 +1068,17 @@ private struct FilePreviewSheet: View {
                                 Label("Reload Preview", systemImage: "arrow.clockwise")
                             }
                         }
-                        if preview?.isDirectory != true {
+                        if isDirectoryPreview {
+                            Button {
+                                Task { await downloadAndShareActiveFile() }
+                            } label: {
+                                Label(
+                                    isDownloadingFile ? "Zipping Folder…" : "Zip & Share Folder",
+                                    systemImage: "doc.zipper"
+                                )
+                            }
+                            .disabled(isDownloadingFile)
+                        } else if preview != nil {
                             Button {
                                 Task { await downloadAndShareActiveFile() }
                             } label: {
@@ -1689,6 +1727,7 @@ private struct FilePreviewSheet: View {
         pdfPageCount = 0
         webDocumentData = nil
         webLoadError = nil
+        downloadError = nil
         let target = activeTarget
         showRawSource = target.startLine != nil
         do {
@@ -1775,13 +1814,31 @@ private struct FilePreviewSheet: View {
             let dir = FileManager.default.temporaryDirectory
                 .appendingPathComponent("sh-downloads", isDirectory: true)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let safeName = target.fileName.isEmpty ? "download" : target.fileName
+            let safeName = SHFileShareSupport.downloadFileName(
+                targetName: preview?.name ?? target.fileName,
+                isDirectory: isDirectoryPreview
+            )
             let outURL = dir.appendingPathComponent(safeName)
             try data.write(to: outURL, options: .atomic)
             shareFileURL = outURL
         } catch {
             downloadError = error.localizedDescription
         }
+    }
+}
+
+enum SHFileShareSupport {
+    nonisolated static func downloadFileName(targetName: String, isDirectory: Bool) -> String {
+        let trimmed = targetName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = trimmed
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/\\"))
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+        if isDirectory {
+            let base = cleaned.isEmpty || cleaned == "." || cleaned == ".." ? "folder" : cleaned
+            return base.lowercased().hasSuffix(".zip") ? base : "\(base).zip"
+        }
+        return cleaned.isEmpty ? "download" : cleaned
     }
 }
 

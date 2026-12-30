@@ -4176,6 +4176,16 @@ extension AppStoreTests {
         XCTAssertTrue(darkHtml.contains("#121318"))
     }
 
+    func testFolderShareZipFileName() {
+        XCTAssertEqual(SHFileShareSupport.downloadFileName(targetName: "v009", isDirectory: true), "v009.zip")
+        XCTAssertEqual(SHFileShareSupport.downloadFileName(targetName: "v009/", isDirectory: true), "v009.zip")
+        XCTAssertEqual(SHFileShareSupport.downloadFileName(targetName: "bundle.zip", isDirectory: true), "bundle.zip")
+        XCTAssertEqual(SHFileShareSupport.downloadFileName(targetName: "/", isDirectory: true), "folder.zip")
+        XCTAssertEqual(SHFileShareSupport.downloadFileName(targetName: "", isDirectory: true), "folder.zip")
+        XCTAssertEqual(SHFileShareSupport.downloadFileName(targetName: "README.md", isDirectory: false), "README.md")
+        XCTAssertEqual(SHFileShareSupport.downloadFileName(targetName: "", isDirectory: false), "download")
+    }
+
     func testChildThreadExpandCollapseStatePreservedAcrossNavigationAndRelaunch() async {
         let suiteName = "AppStoreTests.childExpand.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!

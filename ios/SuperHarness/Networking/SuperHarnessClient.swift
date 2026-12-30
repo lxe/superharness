@@ -691,7 +691,13 @@ public final class LiveSuperHarnessClient: SuperHarnessClientProtocol, Sendable 
         case 404:
             throw SuperHarnessAPIError.notFound("/api/files/download")
         default:
-            let message = String(data: data, encoding: .utf8) ?? "Download failed"
+            let message: String
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let errText = obj["error"] as? String, !errText.isEmpty {
+                message = errText
+            } else {
+                message = String(data: data, encoding: .utf8) ?? "Download failed"
+            }
             throw SuperHarnessAPIError.httpError(http.statusCode, message)
         }
     }
