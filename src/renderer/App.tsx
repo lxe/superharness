@@ -909,7 +909,7 @@ export const App: React.FC = () => {
       opts?: {
         startLine?: number;
         endLine?: number;
-        mode?: 'auto' | 'internal' | 'editor' | 'file-manager' | 'terminal';
+        mode?: 'auto' | 'internal' | 'editor' | 'file-manager' | 'terminal' | 'system';
         tmuxSession?: string;
       }
     ) => {

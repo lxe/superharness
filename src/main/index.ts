@@ -2286,14 +2286,26 @@ function serveLocalMedia(request: Request): Response | Promise<Response> {
       return new Response('Not found', { status: 404 });
     }
     const ext = path.extname(filePath).toLowerCase();
-    if (u.searchParams.get('embed') === '1' && (ext === '.html' || ext === '.htm')) {
-      const rawHtml = fs.readFileSync(filePath, 'utf8');
-      const token = u.searchParams.get('token') || '';
-      const html = injectEmbedPreviewRuntime(rawHtml, token);
-      return new Response(html, {
+    if (ext === '.html' || ext === '.htm') {
+      if (u.searchParams.get('embed') === '1') {
+        const rawHtml = fs.readFileSync(filePath, 'utf8');
+        const token = u.searchParams.get('token') || '';
+        const html = injectEmbedPreviewRuntime(rawHtml, token);
+        return new Response(html, {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+          },
+        });
+      }
+      const stat = fs.statSync(filePath);
+      const stream = fs.createReadStream(filePath);
+      return new Response(Readable.toWeb(stream) as never, {
         status: 200,
         headers: {
           'Content-Type': 'text/html; charset=utf-8',
+          'Content-Length': String(stat.size),
           'Cache-Control': 'no-store',
         },
       });

@@ -452,6 +452,8 @@ const MEDIA_MIME_TYPES: Record<string, string> = {
   '.webp': 'image/webp',
   '.gif': 'image/gif',
   '.svg': 'image/svg+xml',
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
   '.pdf': 'application/pdf',
   '.mp4': 'video/mp4',
   '.m4v': 'video/mp4',
@@ -1607,8 +1609,9 @@ export class ControlServer {
           const hasExplicitWidth = Number.isFinite(widthParam) && widthParam > 0;
           const shouldCompressWebp =
             !rawRequested &&
-            TRANSCODABLE_IMAGE_EXTS.has(ext) &&
-            (ext === '.png' || hasExplicitWidth || stat.size > 45_000);
+            ((TRANSCODABLE_IMAGE_EXTS.has(ext) &&
+              (ext === '.png' || hasExplicitWidth || stat.size > 45_000)) ||
+              (ext === '.svg' && hasExplicitWidth));
           const mediaVariant =
             !rawRequested && hasExplicitWidth && contentType.startsWith('video/')
               ? `poster-${Math.max(64, Math.min(1600, Math.round(widthParam)))}`

@@ -214,7 +214,11 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
               setBrokenSrcs((prev) => (prev[current.src] ? prev : { ...prev, [current.src]: true }))
             }
             onClick={(e) => e.stopPropagation()}
-            className="max-w-full max-h-[78vh] rounded-xl border border-line-subtle bg-black/50 object-contain shadow-2xl select-none"
+            className={`max-w-full max-h-[78vh] rounded-xl border border-line-subtle object-contain shadow-2xl select-none ${
+              /\.svg(?:$|[?#])/i.test(current.path || current.name || current.src)
+                ? 'bg-white p-2'
+                : 'bg-black/50'
+            }`}
           />
         )}
 

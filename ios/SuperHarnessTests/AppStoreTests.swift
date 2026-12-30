@@ -4156,6 +4156,26 @@ extension AppStoreTests {
         XCTAssertFalse(SHPDFPreviewSupport.isPDFPath("/tmp/photo.png"))
     }
 
+    func testHTMLAndSVGPathDetectionAndCanvasHTML() {
+        XCTAssertTrue(SHWebPreviewSupport.isHTMLPath("/tmp/12-year-chart.html"))
+        XCTAssertTrue(SHWebPreviewSupport.isHTMLPath("/tmp/REPORT.HTM?v=2#section"))
+        XCTAssertFalse(SHWebPreviewSupport.isHTMLPath("/tmp/chart.html.bak"))
+        XCTAssertFalse(SHWebPreviewSupport.isHTMLPath("/tmp/chart.svg"))
+
+        XCTAssertTrue(SHWebPreviewSupport.isSVGPath("/tmp/chart.svg"))
+        XCTAssertTrue(SHWebPreviewSupport.isSVGPath("/tmp/DIAGRAM.SVG#zoom"))
+        XCTAssertFalse(SHWebPreviewSupport.isSVGPath("/tmp/chart.svg.gz"))
+        XCTAssertFalse(SHWebPreviewSupport.isSVGPath("/tmp/chart.html"))
+
+        let svgData = Data("<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".utf8)
+        let lightHtml = SHWebPreviewSupport.svgCanvasHTML(svgData: svgData, backdrop: .light)
+        XCTAssertTrue(lightHtml.contains("data:image/svg+xml;base64,\(svgData.base64EncodedString())"))
+        XCTAssertTrue(lightHtml.contains("#ffffff"))
+
+        let darkHtml = SHWebPreviewSupport.svgCanvasHTML(svgData: svgData, backdrop: .dark)
+        XCTAssertTrue(darkHtml.contains("#121318"))
+    }
+
     func testChildThreadExpandCollapseStatePreservedAcrossNavigationAndRelaunch() async {
         let suiteName = "AppStoreTests.childExpand.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!

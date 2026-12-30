@@ -5,6 +5,9 @@ import PDFKit
 #endif
 import Photos
 import SwiftUI
+#if canImport(WebKit)
+import WebKit
+#endif
 
 public struct RootView: View {
     @Bindable var store: AppStore
@@ -854,9 +857,13 @@ private struct FilePreviewSheet: View {
     @State private var pdfLoadError: String? = nil
     @State private var pdfCurrentPage: Int = 1
     @State private var pdfPageCount: Int = 0
+    @State private var webDocumentData: Data? = nil
+    @State private var webLoadError: String? = nil
+    @State private var webReloadNonce: Int = 0
+    @State private var svgBackdrop: SHSVGBackdrop = .light
     @State private var isLoading: Bool = true
     @State private var loadError: String? = nil
-    @State private var showRawMarkdown: Bool = false
+    @State private var showRawSource: Bool = false
     @State private var wrapLines: Bool = false
     @State private var copiedFeedback: String? = nil
     @State private var inlineLightboxPayload: LightboxPayload? = nil
@@ -875,6 +882,28 @@ private struct FilePreviewSheet: View {
 
     private var isPDFPreview: Bool {
         preview?.kind == "pdf" || SHPDFPreviewSupport.isPDFPath(activeTarget.path)
+    }
+
+    private var isHTMLPreview: Bool {
+        preview?.kind == "html" || SHWebPreviewSupport.isHTMLPath(activeTarget.path)
+    }
+
+    private var isSVGPreview: Bool {
+        preview?.kind == "svg" || SHWebPreviewSupport.isSVGPath(activeTarget.path)
+    }
+
+    private var isRenderableSourcePreview: Bool {
+        preview?.kind == "markdown" || isHTMLPreview || isSVGPreview
+    }
+
+    private var sourceTextContent: String? {
+        if let content = preview?.content, !content.isEmpty {
+            return content
+        }
+        if let webDocumentData, let decoded = String(data: webDocumentData, encoding: .utf8), !decoded.isEmpty {
+            return decoded
+        }
+        return nil
     }
 
     var body: some View {
@@ -901,15 +930,37 @@ private struct FilePreviewSheet: View {
                     }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    if preview?.kind == "markdown" {
-                        Button {
-                            showRawMarkdown.toggle()
+                    if isSVGPreview && !showRawSource && preview != nil {
+                        Menu {
+                            ForEach(SHSVGBackdrop.allCases) { option in
+                                Button {
+                                    svgBackdrop = option
+                                } label: {
+                                    if svgBackdrop == option {
+                                        Label(option.label, systemImage: "checkmark")
+                                    } else {
+                                        Text(option.label)
+                                    }
+                                }
+                            }
                         } label: {
-                            Image(systemName: showRawMarkdown ? "doc.richtext" : "chevron.left.forwardslash.chevron.right")
+                            Image(systemName: svgBackdrop.iconName)
                         }
-                        .accessibilityLabel(showRawMarkdown ? "Rendered Markdown" : "Raw Source")
+                        .accessibilityLabel("SVG Canvas Background")
                     }
-                    if preview?.kind == "code" || (preview?.kind == "markdown" && showRawMarkdown) {
+                    if isRenderableSourcePreview && preview != nil {
+                        Button {
+                            showRawSource.toggle()
+                        } label: {
+                            Image(
+                                systemName: showRawSource
+                                    ? (isHTMLPreview ? "globe" : (isSVGPreview ? "photo" : "doc.richtext"))
+                                    : "chevron.left.forwardslash.chevron.right"
+                            )
+                        }
+                        .accessibilityLabel(showRawSource ? "Rendered Preview" : "Raw Source")
+                    }
+                    if (preview?.kind == "code" && !isHTMLPreview && !isSVGPreview) || (isRenderableSourcePreview && showRawSource) {
                         Button {
                             wrapLines.toggle()
                         } label: {
@@ -951,7 +1002,7 @@ private struct FilePreviewSheet: View {
                         .disabled(isDownloadingFile || videoController.isDownloading)
                         .accessibilityLabel("Share or Save Video")
                     }
-                    if isPDFPreview && preview != nil {
+                    if (isPDFPreview || isHTMLPreview || isSVGPreview) && preview != nil {
                         Button {
                             Task { await downloadAndShareActiveFile() }
                         } label: {
@@ -963,7 +1014,7 @@ private struct FilePreviewSheet: View {
                             }
                         }
                         .disabled(isDownloadingFile)
-                        .accessibilityLabel("Share or Save PDF")
+                        .accessibilityLabel("Share or Save File")
                     }
 
                     Menu {
@@ -981,6 +1032,14 @@ private struct FilePreviewSheet: View {
                             }
                             .disabled(videoController.isSavingToPhotos)
                         }
+                        if (isHTMLPreview || isSVGPreview) && !showRawSource {
+                            Button {
+                                webReloadNonce += 1
+                                Task { await loadActiveTarget() }
+                            } label: {
+                                Label("Reload Preview", systemImage: "arrow.clockwise")
+                            }
+                        }
                         if preview?.isDirectory != true {
                             Button {
                                 Task { await downloadAndShareActiveFile() }
@@ -994,7 +1053,7 @@ private struct FilePreviewSheet: View {
                         } label: {
                             Label("Copy Path", systemImage: "doc.on.doc")
                         }
-                        if let content = preview?.content, !content.isEmpty {
+                        if let content = sourceTextContent {
                             Button {
                                 copyWithFeedback(content, label: "Contents copied")
                             } label: {
@@ -1056,7 +1115,11 @@ private struct FilePreviewSheet: View {
             HStack(spacing: 8) {
                 Image(systemName: preview?.isDirectory == true
                     ? "folder.fill"
-                    : (isPDFPreview ? "doc.richtext" : (isVideoPreview ? "film" : "doc.text")))
+                    : (isHTMLPreview
+                        ? "globe"
+                        : (isSVGPreview
+                            ? "photo"
+                            : (isPDFPreview ? "doc.richtext" : (isVideoPreview ? "film" : "doc.text")))))
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(SHColor.inkMuted)
                 Text(activeTarget.path)
@@ -1134,6 +1197,22 @@ private struct FilePreviewSheet: View {
             switch preview.kind {
             case "directory":
                 directoryView(preview.entries ?? [])
+            case _ where isHTMLPreview && !showRawSource:
+                webPreviewView(preview: preview, isSVG: false)
+            case _ where isSVGPreview && !showRawSource:
+                webPreviewView(preview: preview, isSVG: true)
+            case "html", "svg":
+                codePreviewView(
+                    content: sourceTextContent ?? "",
+                    highlightStart: activeTarget.startLine ?? preview.startLine,
+                    highlightEnd: activeTarget.endLine ?? preview.endLine
+                )
+            case _ where isHTMLPreview || isSVGPreview:
+                codePreviewView(
+                    content: sourceTextContent ?? "",
+                    highlightStart: activeTarget.startLine ?? preview.startLine,
+                    highlightEnd: activeTarget.endLine ?? preview.endLine
+                )
             case "image":
                 imagePreviewView
             case "video":
@@ -1162,7 +1241,7 @@ private struct FilePreviewSheet: View {
                 pdfPreviewView(preview: preview)
             case _ where SHPDFPreviewSupport.isPDFPath(activeTarget.path):
                 pdfPreviewView(preview: preview)
-            case "markdown" where !showRawMarkdown:
+            case "markdown" where !showRawSource:
                 ScrollView {
                     SHMarkdownView(text: preview.content ?? "", isUserBubble: false)
                         .environment(\.shMarkdownMedia, SHMarkdownMediaContext(
@@ -1321,9 +1400,13 @@ private struct FilePreviewSheet: View {
                 HStack(spacing: 10) {
                     Image(systemName: entry.isDirectory
                         ? "folder.fill"
-                        : (LightboxPayload.isVideoPath(entry.path)
-                            ? "film"
-                            : (SHPDFPreviewSupport.isPDFPath(entry.path) ? "doc.richtext" : "doc.text")))
+                        : (SHWebPreviewSupport.isHTMLPath(entry.path)
+                            ? "globe"
+                            : (SHWebPreviewSupport.isSVGPath(entry.path)
+                                ? "photo"
+                                : (LightboxPayload.isVideoPath(entry.path)
+                                    ? "film"
+                                    : (SHPDFPreviewSupport.isPDFPath(entry.path) ? "doc.richtext" : "doc.text")))))
                         .font(.system(size: 15))
                         .foregroundStyle(entry.isDirectory ? SHColor.brandAntigravity : SHColor.inkMuted)
                         .frame(width: 22)
@@ -1484,8 +1567,109 @@ private struct FilePreviewSheet: View {
         }
     }
 
+    @ViewBuilder
+    private func webPreviewView(preview: FilePreviewData, isSVG: Bool) -> some View {
+        #if canImport(WebKit) && canImport(UIKit)
+        if let webDocumentData {
+            SHNativeWebView(
+                documentData: webDocumentData,
+                isSVG: isSVG,
+                svgBackdrop: svgBackdrop,
+                documentKey: "\(preview.path)|\(isSVG ? "svg" : "html")|\(svgBackdrop.rawValue)|\(webReloadNonce)|\(webDocumentData.count)"
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .ignoresSafeArea(edges: .bottom)
+        } else if let webLoadError {
+            VStack(spacing: 14) {
+                Image(systemName: isSVG ? "photo" : "globe")
+                    .font(.system(size: 34))
+                    .foregroundStyle(SHColor.statusWarning)
+                Text(isSVG ? "Couldn't render SVG" : "Couldn't render HTML")
+                    .font(SHTypography.label.weight(.semibold))
+                    .foregroundStyle(SHColor.inkPrimary)
+                Text(webLoadError)
+                    .font(SHTypography.caption)
+                    .foregroundStyle(SHColor.inkMuted)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+                HStack(spacing: 10) {
+                    Button {
+                        Task { await loadWebDocumentData(preview: preview) }
+                    } label: {
+                        Text("Retry")
+                            .font(SHTypography.label.weight(.semibold))
+                            .foregroundStyle(SHColor.inkPrimary)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .background(SHColor.surfaceBubble, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    if sourceTextContent != nil {
+                        Button {
+                            showRawSource = true
+                        } label: {
+                            Text("View Source")
+                                .font(SHTypography.label.weight(.semibold))
+                                .foregroundStyle(SHColor.surfaceCanvas)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 10)
+                                .background(SHColor.porcelain, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            VStack(spacing: 10) {
+                ProgressView()
+                Text(isSVG ? "Loading SVG…" : "Loading HTML…")
+                    .font(SHTypography.caption)
+                    .foregroundStyle(SHColor.inkMuted)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        #else
+        codePreviewView(
+            content: sourceTextContent ?? "",
+            highlightStart: activeTarget.startLine ?? preview.startLine,
+            highlightEnd: activeTarget.endLine ?? preview.endLine
+        )
+        #endif
+    }
+
+    private func loadWebDocumentData(preview: FilePreviewData) async {
+        webDocumentData = nil
+        webLoadError = nil
+        if let content = preview.content, !content.isEmpty {
+            let utf8 = Data(content.utf8)
+            // Reuse inline preview content immediately when the server sent the complete file.
+            if preview.sizeBytes <= 0 || utf8.count >= preview.sizeBytes {
+                webDocumentData = utf8
+                return
+            }
+        }
+        do {
+            let data = try await store.downloadHostFile(path: preview.path)
+            guard activeTarget.path == preview.path || self.preview?.path == preview.path else { return }
+            guard !data.isEmpty else {
+                webLoadError = "File is empty."
+                return
+            }
+            webDocumentData = data
+        } catch {
+            guard activeTarget.path == preview.path || self.preview?.path == preview.path else { return }
+            if let fallback = preview.content, !fallback.isEmpty {
+                webDocumentData = Data(fallback.utf8)
+            } else {
+                webLoadError = error.localizedDescription
+            }
+        }
+    }
+
     private func navigateTo(_ target: FilePreviewTarget) {
-        showRawMarkdown = false
+        showRawSource = target.startLine != nil
         navStack.append(target)
     }
 
@@ -1503,14 +1687,20 @@ private struct FilePreviewSheet: View {
         pdfLoadError = nil
         pdfCurrentPage = 1
         pdfPageCount = 0
+        webDocumentData = nil
+        webLoadError = nil
         let target = activeTarget
+        showRawSource = target.startLine != nil
         do {
             let result = try await store.fetchFilePreview(
                 path: target.path,
                 startLine: target.startLine,
                 endLine: target.endLine
             )
-            if (result.kind == "code" || result.kind == "markdown"), let content = result.content {
+            let isHTML = result.kind == "html" || SHWebPreviewSupport.isHTMLPath(target.path)
+            let isSVG = result.kind == "svg" || SHWebPreviewSupport.isSVGPath(target.path)
+            if (result.kind == "code" || result.kind == "markdown" || isHTML || isSVG),
+               let content = result.content {
                 let fileName = target.fileName
                 highlightedDoc = await Task.detached(priority: .userInitiated) {
                     SHCodeSyntaxHighlighter.highlight(
@@ -1521,7 +1711,9 @@ private struct FilePreviewSheet: View {
             }
             preview = result
             isLoading = false
-            if result.kind == "image" {
+            if isHTML || isSVG {
+                await loadWebDocumentData(preview: result)
+            } else if result.kind == "image" {
                 imageData = await store.loadMediaData(path: result.path, forceRevalidate: true)
             } else if result.kind == "video" || LightboxPayload.isVideoPath(target.path) {
                 videoController.load(
@@ -1567,6 +1759,8 @@ private struct FilePreviewSheet: View {
             let data: Data
             if isPDFPreview, let existingPDF = pdfData {
                 data = existingPDF
+            } else if (isHTMLPreview || isSVGPreview), let existingWeb = webDocumentData {
+                data = existingWeb
             } else {
                 do {
                     data = try await store.downloadHostFile(path: target.path)
@@ -1601,6 +1795,204 @@ enum SHPDFPreviewSupport {
         return withoutHash.lowercased().hasSuffix(".pdf")
     }
 }
+
+enum SHSVGBackdrop: String, CaseIterable, Identifiable, Sendable {
+    case light
+    case grid
+    case dark
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .light: return "Light Canvas"
+        case .grid: return "Checkerboard"
+        case .dark: return "Dark Canvas"
+        }
+    }
+
+    var iconName: String {
+        switch self {
+        case .light: return "sun.max"
+        case .grid: return "checkerboard.rectangle"
+        case .dark: return "moon"
+        }
+    }
+}
+
+enum SHWebPreviewSupport {
+    nonisolated private static func normalizedPath(_ path: String?) -> String? {
+        guard let raw = path?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let withoutQuery = raw.split(separator: "?", maxSplits: 1).first.map(String.init) ?? raw
+        let withoutHash = withoutQuery.split(separator: "#", maxSplits: 1).first.map(String.init) ?? withoutQuery
+        return withoutHash.lowercased()
+    }
+
+    nonisolated static func isHTMLPath(_ path: String?) -> Bool {
+        guard let p = normalizedPath(path) else { return false }
+        return p.hasSuffix(".html") || p.hasSuffix(".htm")
+    }
+
+    nonisolated static func isSVGPath(_ path: String?) -> Bool {
+        guard let p = normalizedPath(path) else { return false }
+        return p.hasSuffix(".svg")
+    }
+
+    /// Builds a self-contained, pinch-zoomable HTML stage that renders raw SVG bytes via
+    /// a `data:image/svg+xml;base64,...` `<img>` (isolating untrusted SVG scripts while keeping
+    /// WebKit's crisp vector re-rasterization on pinch-zoom).
+    nonisolated static func svgCanvasHTML(svgData: Data, backdrop: SHSVGBackdrop) -> String {
+        let base64 = svgData.base64EncodedString()
+        let bgCSS: String
+        switch backdrop {
+        case .light:
+            bgCSS = "background: #ffffff;"
+        case .dark:
+            bgCSS = "background: #121318;"
+        case .grid:
+            bgCSS = """
+            background-color: #e5e7eb;
+            background-image:
+              linear-gradient(45deg, #cbd5e1 25%, transparent 25%),
+              linear-gradient(-45deg, #cbd5e1 25%, transparent 25%),
+              linear-gradient(45deg, transparent 75%, #cbd5e1 75%),
+              linear-gradient(-45deg, transparent 75%, #cbd5e1 75%);
+            background-size: 16px 16px;
+            background-position: 0 0, 0 8px, 8px -8px, -8px 0px;
+            """
+        }
+        return """
+        <!doctype html>
+        <html>
+        <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=10.0, user-scalable=yes" />
+        <style>
+          html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            min-height: 100vh;
+            \(bgCSS)
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            box-sizing: border-box;
+          }
+          body {
+            padding: 12px;
+          }
+          #sh-svg {
+            display: block;
+            max-width: 100%;
+            height: auto;
+            margin: auto;
+          }
+        </style>
+        </head>
+        <body>
+          <img id="sh-svg" src="data:image/svg+xml;base64,\(base64)" alt="SVG Preview" onload="if (this.naturalWidth === 0) { this.style.width = '100%'; }" />
+        </body>
+        </html>
+        """
+    }
+}
+
+#if canImport(WebKit) && canImport(UIKit)
+private struct SHNativeWebView: UIViewRepresentable {
+    let documentData: Data
+    let isSVG: Bool
+    let svgBackdrop: SHSVGBackdrop
+    let documentKey: String
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.allowsInlineMediaPlayback = true
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
+        webView.allowsBackForwardNavigationGestures = false
+        webView.scrollView.bouncesZoom = true
+        webView.scrollView.maximumZoomScale = 8.0
+        webView.isOpaque = true
+        webView.backgroundColor = isSVG && svgBackdrop == .dark
+            ? UIColor(red: 18/255, green: 19/255, blue: 24/255, alpha: 1)
+            : .white
+        webView.scrollView.backgroundColor = webView.backgroundColor
+        context.coordinator.loadIfNeeded(
+            webView: webView,
+            documentData: documentData,
+            isSVG: isSVG,
+            svgBackdrop: svgBackdrop,
+            documentKey: documentKey
+        )
+        return webView
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        uiView.backgroundColor = isSVG && svgBackdrop == .dark
+            ? UIColor(red: 18/255, green: 19/255, blue: 24/255, alpha: 1)
+            : .white
+        uiView.scrollView.backgroundColor = uiView.backgroundColor
+        context.coordinator.loadIfNeeded(
+            webView: uiView,
+            documentData: documentData,
+            isSVG: isSVG,
+            svgBackdrop: svgBackdrop,
+            documentKey: documentKey
+        )
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        private var lastRenderedKey: String = ""
+
+        func loadIfNeeded(
+            webView: WKWebView,
+            documentData: Data,
+            isSVG: Bool,
+            svgBackdrop: SHSVGBackdrop,
+            documentKey: String
+        ) {
+            guard lastRenderedKey != documentKey else { return }
+            lastRenderedKey = documentKey
+            if isSVG {
+                let html = SHWebPreviewSupport.svgCanvasHTML(svgData: documentData, backdrop: svgBackdrop)
+                webView.loadHTMLString(html, baseURL: nil)
+            } else {
+                webView.load(
+                    documentData,
+                    mimeType: "text/html",
+                    characterEncodingName: "utf-8",
+                    baseURL: URL(string: "https://localhost/")!
+                )
+            }
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
+        ) {
+            if navigationAction.navigationType == .linkActivated,
+               let url = navigationAction.request.url,
+               let scheme = url.scheme?.lowercased(),
+               scheme == "http" || scheme == "https" {
+                UIApplication.shared.open(url)
+                decisionHandler(.cancel)
+                return
+            }
+            decisionHandler(.allow)
+        }
+    }
+}
+#endif
 
 #if canImport(PDFKit) && canImport(UIKit)
 private struct SHNativePDFView: UIViewRepresentable {

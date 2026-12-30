@@ -18,9 +18,11 @@ import { resolveCodexBinary, whichBinary } from '../utils/system';
 
 const execFileAsync = promisify(execFile);
 
-const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg', '.bmp', '.ico']);
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.ico']);
 const VIDEO_EXTS = new Set(['.mp4', '.mov', '.m4v', '.webm', '.mkv', '.avi', '.3gp']);
 const MARKDOWN_EXTS = new Set(['.md', '.mdx', '.markdown']);
+const HTML_EXTS = new Set(['.html', '.htm']);
+const SVG_EXTS = new Set(['.svg']);
 const MAX_PREVIEW_BYTES = 512 * 1024;
 
 let cachedApps: DetectedSystemApps | null = null;
@@ -257,11 +259,19 @@ export async function readFilePreview(
     }
     const lineCount = content.split('\n').length;
 
+    const kind: FilePreviewData['kind'] = MARKDOWN_EXTS.has(ext)
+      ? 'markdown'
+      : HTML_EXTS.has(ext)
+        ? 'html'
+        : SVG_EXTS.has(ext)
+          ? 'svg'
+          : 'code';
+
     return {
       path: filePath,
       name,
       isDirectory: false,
-      kind: MARKDOWN_EXTS.has(ext) ? 'markdown' : 'code',
+      kind,
       content,
       sizeBytes: st.size,
       lineCount,
