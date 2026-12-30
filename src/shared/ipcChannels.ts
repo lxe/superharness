@@ -49,6 +49,7 @@ export const INVOKE_CHANNELS: { readonly [K in InvokeMethod]: { channel: string;
   pickDirectory: { channel: 'sh:pick-directory', web: false },
   getSystemApps: { channel: 'sh:system-apps', web: false },
   readFilePreview: { channel: 'sh:read-file-preview', web: true },
+  getSwarmBoard: { channel: 'sh:swarm-board', web: true },
   openPath: { channel: 'sh:open-path', web: false },
   openExternalUrl: { channel: 'sh:open-external', web: false },
   openInHarness: { channel: 'sh:open-in-harness', web: false },

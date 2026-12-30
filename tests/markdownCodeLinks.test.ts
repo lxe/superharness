@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
-import { renderMarkdownHtml } from '../src/renderer/utils/format';
+import { parseSidecarLinkHref, renderMarkdownHtml } from '../src/renderer/utils/format';
 
 describe('inline code that is a web address', () => {
   it('renders as a link around the code chip', () => {
@@ -38,5 +38,23 @@ describe('inline code that is a web address', () => {
     expect(html).toContain('<div class="sh-md-table-wrap"><table>');
     expect(html).toContain('</table></div>');
     expect(html.match(/sh-md-table-wrap/g)).toHaveLength(1);
+  });
+
+  it('preserves sidecar:// UI plugin links through DOMPurify', () => {
+    const html = renderMarkdownHtml('[Open the Swarm UI](sidecar://swarm/swarm_board/?auto_open=false)');
+    expect(html).toContain('href="sidecar://swarm/swarm_board/?auto_open=false"');
+    expect(html).toContain('>Open the Swarm UI</a>');
+
+    expect(parseSidecarLinkHref('sidecar://swarm/swarm_board/?auto_open=false')).toEqual({
+      sidecarId: 'swarm/swarm_board',
+      viewPath: '/?auto_open=false',
+      isSwarmBoard: true,
+    });
+    expect(parseSidecarLinkHref('sidecar://figma/canvas?node=1')).toEqual({
+      sidecarId: 'figma/canvas',
+      viewPath: '?node=1',
+      isSwarmBoard: false,
+    });
+    expect(parseSidecarLinkHref('https://example.com')).toBeNull();
   });
 });

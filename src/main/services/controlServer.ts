@@ -3,6 +3,7 @@ import { ORCHESTRATOR_MEMORY_PATH, readOrchestratorMemory, writeOrchestratorMemo
 import { DictationError, audioExtensionFor, checkDictationServer, transcribeAudio } from './dictation';
 import { LEGACY_TOKEN_RETIRED, type AuthResult, type PairingService } from './pairing';
 import { getMediaSnapshotCache } from './mediaSnapshotCache';
+import { readSwarmBoard } from './swarmBoard';
 import type net from 'node:net';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -2234,6 +2235,31 @@ export class ControlServer {
             body: typeof body.body === 'string' ? body.body : undefined,
           });
           sendJson({ ok: true, result });
+          return;
+        }
+
+        if (req.method === 'GET' && url.pathname === '/api/swarm') {
+          const sessionId = (url.searchParams.get('sessionId') || '').trim();
+          if (!sessionId) {
+            sendJson({ error: 'sessionId required' }, 400);
+            return;
+          }
+          const limitRaw = url.searchParams.get('limit');
+          const limit = limitRaw && Number.isFinite(Number(limitRaw)) ? Number(limitRaw) : undefined;
+          const session = this.registry.getSession(sessionId);
+          const nativeId = session?.nativeId || sessionId;
+          const parentNativeId = session?.parentSessionId
+            ? this.registry.getSession(session.parentSessionId)?.nativeId || session.parentSessionId
+            : undefined;
+          const board = readSwarmBoard(nativeId, {
+            parentConversationId: parentNativeId,
+            limit,
+          });
+          if (!board) {
+            sendJson({ error: 'Swarm board not found for session' }, 404);
+            return;
+          }
+          sendJson(board);
           return;
         }
 

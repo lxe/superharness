@@ -532,7 +532,7 @@ const SANITIZE_CONFIG = {
   // http(s), mail, local media, and the session deep-link schemes parseSessionLinkHref knows;
   // relative URLs (web mode's `media?…`) pass. `data:` is allowed on <img> only (DOMPurify default).
   ALLOWED_URI_REGEXP:
-    /^(?:(?:https?|mailto|tel|file|blob|sh-media|conversation|session|sh|super-harness|superharness|antigravity|agy|codex|claude|muse|pi|opencode|grok|acp):|[^a-z]|[a-z+.-]+(?:[^a-z+.\-:]|$))/i,
+    /^(?:(?:https?|mailto|tel|file|blob|sh-media|sidecar|conversation|session|sh|super-harness|superharness|antigravity|agy|codex|claude|muse|pi|opencode|grok|acp):|[^a-z]|[a-z+.-]+(?:[^a-z+.\-:]|$))/i,
 };
 
 let purifier: ReturnType<typeof DOMPurify> | null = null;
@@ -623,6 +623,37 @@ export function renderMarkdownHtml(md: string, opts?: { baseDir?: string }): str
     mathSlots = prevSlots;
     activeMarkdownBaseDir = prevBaseDir;
   }
+}
+
+export interface ParsedSidecarLink {
+  sidecarId: string;
+  viewPath: string;
+  isSwarmBoard: boolean;
+}
+
+/**
+ * Parses Antigravity UI plugin links emitted via the `sidecar://` scheme
+ * (e.g. `sidecar://swarm/swarm_board/?auto_open=false`).
+ */
+export function parseSidecarLinkHref(href: string): ParsedSidecarLink | null {
+  const trimmed = href.trim();
+  if (!/^sidecar:\/\//i.test(trimmed)) return null;
+  const rest = trimmed.slice('sidecar://'.length);
+  const [withoutQuery] = rest.split(/[?#]/, 1);
+  const segments = withoutQuery.split('/').filter(Boolean);
+  if (segments.length === 0) return null;
+
+  // Plugin sidecars use `<plugin>/<sidecar-folder>/<view-path>` (e.g. `swarm/swarm_board/...`).
+  const isSwarmBoard =
+    segments[0].toLowerCase() === 'swarm' &&
+    (segments.length === 1 || segments[1].toLowerCase() === 'swarm_board');
+  const sidecarId = isSwarmBoard
+    ? 'swarm/swarm_board'
+    : segments.length >= 2
+      ? `${segments[0]}/${segments[1]}`
+      : segments[0];
+  const viewPath = rest.slice(sidecarId.length) || '/';
+  return { sidecarId, viewPath, isSwarmBoard };
 }
 
 /** Web mode (see webServer.ts) serves local files at `media?…` instead of the `sh-media:` protocol. */

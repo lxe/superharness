@@ -489,6 +489,25 @@ body,
   font-weight: 600;
   white-space: nowrap;
 }
+.sh-markdown a[href^="sidecar:"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.2rem 0.65rem;
+  border-radius: 9999px;
+  border: 1px solid rgba(99, 102, 241, 0.32);
+  background: rgba(99, 102, 241, 0.12);
+  color: #a5b4fc;
+  font-size: 0.85rem;
+  font-weight: 500;
+  text-decoration: none;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+.sh-markdown a[href^="sidecar:"]:hover {
+  background: rgba(99, 102, 241, 0.22);
+  border-color: rgba(129, 140, 248, 0.55);
+  color: #c7d2fe;
+}
 
 .sh-markdown .sh-md-figure {
   margin: 0.75rem 0;

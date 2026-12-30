@@ -145,6 +145,7 @@ interface Props {
     }
   ) => void;
   onOpenSessionLink?: (href: string) => void;
+  onOpenSidecarLink?: (href: string) => void;
   onToggleSplit: () => void;
   onCloseSplit?: () => void;
   onClearMaster: () => void;
@@ -182,6 +183,7 @@ export const SessionPane: React.FC<Props> = ({
   onArchiveSession,
   onOpenPath,
   onOpenSessionLink,
+  onOpenSidecarLink,
   onToggleSplit,
   onCloseSplit,
   onClearMaster,
@@ -1069,6 +1071,9 @@ export const SessionPane: React.FC<Props> = ({
   const stableOpenSessionLink = useStableCallback((...args: Parameters<NonNullable<typeof onOpenSessionLink>>) =>
     onOpenSessionLink?.(...args)
   );
+  const stableOpenSidecarLink = useStableCallback((...args: Parameters<NonNullable<typeof onOpenSidecarLink>>) =>
+    onOpenSidecarLink?.(...args)
+  );
 
   const runPromoteToTmux = useCallback(async () => {
     if (!session) return;
@@ -1242,6 +1247,7 @@ export const SessionPane: React.FC<Props> = ({
                         block={b}
                         onOpenPath={stableOpenPath}
                         onOpenSessionLink={stableOpenSessionLink}
+                        onOpenSidecarLink={stableOpenSidecarLink}
                         onPreviewImage={stablePreviewImage}
                       />
                     ))}
@@ -1258,6 +1264,7 @@ export const SessionPane: React.FC<Props> = ({
                   }
                   onOpenPath={stableOpenPath}
                   onOpenSessionLink={stableOpenSessionLink}
+                  onOpenSidecarLink={stableOpenSidecarLink}
                   onQuickReply={stableQuickReply}
                   onPreviewImage={stablePreviewImage}
                 />
@@ -1272,7 +1279,12 @@ export const SessionPane: React.FC<Props> = ({
                 <CollapsedTraceGroup blocks={visibleStreaming.showBlocks.filter(isTraceBlock)} />
               )}
               {visibleStreaming.showText && (
-                <CoalescedBlockView block={{ type: 'text', text: visibleStreaming.showText }} />
+                <CoalescedBlockView
+                  block={{ type: 'text', text: visibleStreaming.showText }}
+                  onOpenPath={stableOpenPath}
+                  onOpenSessionLink={stableOpenSessionLink}
+                  onOpenSidecarLink={stableOpenSidecarLink}
+                />
               )}
             </div>
           )}

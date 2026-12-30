@@ -16,12 +16,13 @@ import type {
 import { DraftSessionPane, type DraftConversation } from './components/DraftSessionPane';
 import { getStartableHarnessGroups, preferredClaudeStartHarness } from '../shared/harnessAvailability';
 import { FilePreviewDrawer, type PreviewTarget } from './components/FilePreviewDrawer';
+import { SwarmBoardDrawer } from './components/SwarmBoardDrawer';
 import { SessionPane } from './components/SessionPane';
 import { EMPTY_DRAFT, getComposerDraft, setComposerDraft } from './utils/composerDraftStore';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal';
 import { DictationProvider } from './components/DictationButton';
 import { Sidebar, type SidebarFilterTab } from './components/Sidebar';
-import { resolveSessionLink } from './utils/format';
+import { parseSidecarLinkHref, resolveSessionLink } from './utils/format';
 import {
   isBusyDispatchError,
   loadStoredQueues,
@@ -277,6 +278,7 @@ export const App: React.FC = () => {
     setShowSettings(true);
   }, []);
   const [previewTarget, setPreviewTarget] = useState<PreviewTarget | null>(null);
+  const [swarmDrawerSessionId, setSwarmDrawerSessionId] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -921,6 +923,7 @@ export const App: React.FC = () => {
         return;
       }
       if (res.action === 'internal') {
+        setSwarmDrawerSessionId(null);
         setPreviewTarget({
           path: filePath,
           startLine: opts?.startLine,
@@ -1006,6 +1009,11 @@ export const App: React.FC = () => {
   const splitSession = useMemo(
     () => findSessionResilient(effectiveSessions, splitSessionId),
     [effectiveSessions, splitSessionId, findSessionResilient]
+  );
+
+  const swarmDrawerSession = useMemo(
+    () => (swarmDrawerSessionId ? findSessionResilient(effectiveSessions, swarmDrawerSessionId) ?? null : null),
+    [effectiveSessions, swarmDrawerSessionId, findSessionResilient]
   );
 
   const activeSubagents = useMemo(
@@ -1181,6 +1189,48 @@ export const App: React.FC = () => {
     [handleOpenSessionLink]
   );
 
+  const handleOpenSessionInAntigravity = useCallback(
+    async (target: UnifiedSession) => {
+      try {
+        const res = await window.superHarness.openInHarness(target.id);
+        if (!res.ok) {
+          showToast(res.error || 'Could not open session in Antigravity');
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not open session in Antigravity');
+      }
+    },
+    [showToast]
+  );
+
+  const handleOpenSidecarLink = useCallback(
+    (href: string, targetSession: UnifiedSession | undefined) => {
+      const parsed = parseSidecarLinkHref(href);
+      if (!parsed) return;
+      if (parsed.isSwarmBoard && targetSession) {
+        setPreviewTarget(null);
+        setSwarmDrawerSessionId(targetSession.id);
+        return;
+      }
+      if (targetSession) {
+        void handleOpenSessionInAntigravity(targetSession);
+      } else {
+        showToast(`Sidecar panel "${parsed.sidecarId}" is only available inside Antigravity`);
+      }
+    },
+    [handleOpenSessionInAntigravity, showToast]
+  );
+
+  const handleOpenSidecarLinkPrimary = useCallback(
+    (href: string) => handleOpenSidecarLink(href, activeSession),
+    [handleOpenSidecarLink, activeSession]
+  );
+
+  const handleOpenSidecarLinkSplit = useCallback(
+    (href: string) => handleOpenSidecarLink(href, splitSession),
+    [handleOpenSidecarLink, splitSession]
+  );
+
   const handleOpenSettings = useCallback(() => {
     setShowSettings(true);
   }, []);
@@ -1272,7 +1322,7 @@ export const App: React.FC = () => {
       />
 
       <main className="flex-1 min-w-0 h-full flex relative">
-        <WindowEdgeContext.Provider value={!splitSessionId && !previewTarget}>
+        <WindowEdgeContext.Provider value={!splitSessionId && !previewTarget && !swarmDrawerSession}>
         {activeDraft ? (
           <DraftSessionPane
             draft={activeDraft}
@@ -1413,6 +1463,7 @@ export const App: React.FC = () => {
             onArchiveSession={handleArchiveSession}
             onOpenPath={handleOpenPath}
             onOpenSessionLink={handleOpenSessionLinkPrimary}
+            onOpenSidecarLink={handleOpenSidecarLinkPrimary}
             onToggleSplit={handleToggleSplitPrimary}
             onClearMaster={handleClearMaster}
             masterConfig={state?.settings.master}
@@ -1428,7 +1479,7 @@ export const App: React.FC = () => {
         </WindowEdgeContext.Provider>
 
         {splitSessionId && (
-          <WindowEdgeContext.Provider value={!previewTarget}>
+          <WindowEdgeContext.Provider value={!previewTarget && !swarmDrawerSession}>
           <SessionPane
             session={splitSession}
             initialLoading={initialLoading}
@@ -1446,6 +1497,7 @@ export const App: React.FC = () => {
             onArchiveSession={handleArchiveSession}
             onOpenPath={handleOpenPath}
             onOpenSessionLink={handleOpenSessionLinkSplit}
+            onOpenSidecarLink={handleOpenSidecarLinkSplit}
             onToggleSplit={handleCloseSplit}
             onCloseSplit={handleCloseSplit}
             onClearMaster={handleClearMaster}
@@ -1461,12 +1513,12 @@ export const App: React.FC = () => {
           </WindowEdgeContext.Provider>
         )}
 
-        {previewTarget && (
+        {(previewTarget || swarmDrawerSession) && (
           <>
             <div
               role="separator"
               aria-orientation="vertical"
-              aria-label="Resize preview panel"
+              aria-label={previewTarget ? 'Resize preview panel' : 'Resize Swarm Board panel'}
               onMouseDown={() => setResizingPreview(true)}
               onDoubleClick={() => {
                 setPreviewWidth(520);
@@ -1481,15 +1533,29 @@ export const App: React.FC = () => {
               }`}
             />
             <WindowEdgeContext.Provider value>
-            <FilePreviewDrawer
-              target={previewTarget}
-              width={previewWidth}
-              onClose={() => setPreviewTarget(null)}
-              onNavigate={(next) => setPreviewTarget(next)}
-              onLaunchExternal={(p, mode, line) =>
-                void handleOpenPath(p, { mode, startLine: line })
-              }
-            />
+              {previewTarget ? (
+                <FilePreviewDrawer
+                  target={previewTarget}
+                  width={previewWidth}
+                  onClose={() => setPreviewTarget(null)}
+                  onNavigate={(next) => setPreviewTarget(next)}
+                  onLaunchExternal={(p, mode, line) =>
+                    void handleOpenPath(p, { mode, startLine: line })
+                  }
+                />
+              ) : (
+                swarmDrawerSession && (
+                  <SwarmBoardDrawer
+                    session={swarmDrawerSession}
+                    width={previewWidth}
+                    onClose={() => setSwarmDrawerSessionId(null)}
+                    onSelectSession={handleSelectSession}
+                    onOpenPath={(fp, opts) => void handleOpenPath(fp, opts)}
+                    onOpenSessionLink={handleOpenSessionLinkPrimary}
+                    onOpenInAntigravity={(s) => void handleOpenSessionInAntigravity(s)}
+                  />
+                )
+              )}
             </WindowEdgeContext.Provider>
           </>
         )}

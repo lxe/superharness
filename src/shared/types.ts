@@ -512,6 +512,53 @@ export interface FilePreviewData {
   error?: string;
 }
 
+export interface SwarmMemberInfo {
+  name: string;
+  conversationId: string;
+  role: 'coordinator' | 'worker' | string;
+  phase: string;
+  wakeMode: string;
+  model?: string;
+  workspaceMode?: string;
+  lastReadSeq?: number;
+  waitSince?: number;
+  killed?: boolean;
+}
+
+export interface SwarmPlanThread {
+  id: string;
+  title: string;
+  goal?: string;
+  tasks: string[];
+}
+
+export interface SwarmPlan {
+  goalTitle?: string;
+  goalLine?: string;
+  tasks: Record<string, string>;
+  threads: SwarmPlanThread[];
+}
+
+export interface SwarmBoardMessage {
+  seq: number;
+  agent: string;
+  text: string;
+  time: string;
+  kind?: string;
+  mentions: string[];
+}
+
+export interface SwarmBoardData {
+  swarmId: string;
+  title: string;
+  createdAt?: string;
+  plan?: SwarmPlan;
+  members: SwarmMemberInfo[];
+  messages: SwarmBoardMessage[];
+  totalMessages: number;
+  hasMore: boolean;
+}
+
 export type MobileTransport = 'tailscale' | 'tailcat' | 'lan';
 
 export interface MobileApiSettings {
@@ -1162,6 +1209,10 @@ export interface SuperHarnessApi {
     startLine?: number,
     endLine?: number
   ) => Promise<FilePreviewData>;
+  getSwarmBoard: (
+    sessionId: string,
+    opts?: { limit?: number }
+  ) => Promise<SwarmBoardData | null>;
   openPath: (
     targetPath: string,
     mode?: 'auto' | 'internal' | 'editor' | 'file-manager' | 'terminal' | 'system',

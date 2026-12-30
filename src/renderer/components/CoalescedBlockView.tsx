@@ -30,6 +30,7 @@ import {
   mediaUrlForPath,
   parseFileLinkHref,
   parseSessionLinkHref,
+  parseSidecarLinkHref,
   parseTaskNotification,
   renderMarkdownHtml,
   splitAgentEmbeds,
@@ -473,11 +474,12 @@ interface Props {
   onQuickReply?: (text: string) => void;
   onOpenPath?: (filePath: string, opts?: { startLine?: number; endLine?: number }) => void;
   onOpenSessionLink?: (href: string) => void;
+  onOpenSidecarLink?: (href: string) => void;
   onPreviewImage?: (images: PreviewImageItem[], index: number) => void;
 }
 
 export const CoalescedBlockView: React.FC<Props> = React.memo(
-  ({ block, onQuickReply, onOpenPath, onOpenSessionLink, onPreviewImage }) => {
+  ({ block, onQuickReply, onOpenPath, onOpenSessionLink, onOpenSidecarLink, onPreviewImage }) => {
   const [imageBroken, setImageBroken] = useState(false);
   const textContent = block.type === 'text' ? block.text : '';
   const textSegments = useMemo(() => {
@@ -499,6 +501,11 @@ export const CoalescedBlockView: React.FC<Props> = React.memo(
     if (!href) return;
     e.preventDefault();
     e.stopPropagation();
+
+    if (parseSidecarLinkHref(href)) {
+      onOpenSidecarLink?.(href);
+      return;
+    }
 
     if (parseSessionLinkHref(href)) {
       onOpenSessionLink?.(href);
@@ -536,6 +543,7 @@ export const CoalescedBlockView: React.FC<Props> = React.memo(
                   onQuickReply={onQuickReply}
                   onOpenPath={onOpenPath}
                   onOpenSessionLink={onOpenSessionLink}
+                  onOpenSidecarLink={onOpenSidecarLink}
                   onPreviewImage={onPreviewImage}
                 />
               )
@@ -1444,12 +1452,13 @@ interface AssistantMessageViewProps {
   suppressedQuestionBlockIndex?: number;
   onOpenPath?: (filePath: string, opts?: { startLine?: number; endLine?: number }) => void;
   onOpenSessionLink?: (href: string) => void;
+  onOpenSidecarLink?: (href: string) => void;
   onQuickReply?: (text: string) => void;
   onPreviewImage?: (images: PreviewImageItem[], index: number) => void;
 }
 
 export const AssistantMessageView: React.FC<AssistantMessageViewProps> = React.memo(
-  ({ msg, suppressedQuestionBlockIndex, onOpenPath, onOpenSessionLink, onQuickReply, onPreviewImage }) => {
+  ({ msg, suppressedQuestionBlockIndex, onOpenPath, onOpenSessionLink, onOpenSidecarLink, onQuickReply, onPreviewImage }) => {
     const blocksToRender = useMemo(
       () =>
         suppressedQuestionBlockIndex === undefined
@@ -1477,6 +1486,7 @@ export const AssistantMessageView: React.FC<AssistantMessageViewProps> = React.m
               block={seg.block}
               onOpenPath={onOpenPath}
               onOpenSessionLink={onOpenSessionLink}
+              onOpenSidecarLink={onOpenSidecarLink}
               onQuickReply={onQuickReply}
               onPreviewImage={onPreviewImage}
             />

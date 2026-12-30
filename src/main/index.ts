@@ -6,6 +6,7 @@ import {
   suggestSaveImageFilename,
 } from './imageClipboard';
 import { getMediaSnapshotCache } from './services/mediaSnapshotCache';
+import { readSwarmBoard } from './services/swarmBoard';
 import { buildMainWindowChromeOptions } from './windowOptions';
 import { DesktopPresence, systemIdleSupported } from './services/desktopPresence';
 import { spawn } from 'node:child_process';
@@ -2088,6 +2089,21 @@ function registerIpcHandlers(): void {
     'sh:read-file-preview',
     async (_ev, filePath: string, startLine?: number, endLine?: number) => {
       return readFilePreview(filePath, startLine, endLine);
+    }
+  );
+
+  handle(
+    'sh:swarm-board',
+    async (_ev, sessionId: string, opts?: { limit?: number }) => {
+      const session = registry.getSession(sessionId);
+      const nativeId = session?.nativeId || sessionId;
+      const parentNativeId = session?.parentSessionId
+        ? registry.getSession(session.parentSessionId)?.nativeId || session.parentSessionId
+        : undefined;
+      return readSwarmBoard(nativeId, {
+        parentConversationId: parentNativeId,
+        limit: opts?.limit,
+      });
     }
   );
 
