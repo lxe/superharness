@@ -2933,15 +2933,21 @@ public struct SHMarkdownMediaContext: Sendable {
     public var baseDirectory: String?
     public var loadImageData: (@MainActor @Sendable (_ path: String, _ maxWidth: Int?) async -> Data?)?
     public var onOpenImage: (@MainActor @Sendable (_ path: String, _ caption: String?) -> Void)?
+    public var loadEmbedHTML: (@MainActor @Sendable (_ path: String) async throws -> String)?
+    public var onOpenEmbed: (@MainActor @Sendable (_ path: String) -> Void)?
 
     public init(
         baseDirectory: String? = nil,
         loadImageData: (@MainActor @Sendable (_ path: String, _ maxWidth: Int?) async -> Data?)? = nil,
-        onOpenImage: (@MainActor @Sendable (_ path: String, _ caption: String?) -> Void)? = nil
+        onOpenImage: (@MainActor @Sendable (_ path: String, _ caption: String?) -> Void)? = nil,
+        loadEmbedHTML: (@MainActor @Sendable (_ path: String) async throws -> String)? = nil,
+        onOpenEmbed: (@MainActor @Sendable (_ path: String) -> Void)? = nil
     ) {
         self.baseDirectory = baseDirectory
         self.loadImageData = loadImageData
         self.onOpenImage = onOpenImage
+        self.loadEmbedHTML = loadEmbedHTML
+        self.onOpenEmbed = onOpenEmbed
     }
 }
 

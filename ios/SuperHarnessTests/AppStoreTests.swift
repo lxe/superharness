@@ -4217,6 +4217,45 @@ extension AppStoreTests {
         )
     }
 
+    func testAgentEmbedParsingIgnoresCodeAndInjectsThemeRuntime() {
+        let md = """
+        Here is the chart:
+
+        <agent-embed src="file:///home/lxe/.gemini/antigravity/brain/conv1/hill_climb_inline.html"></agent-embed>
+
+        Example in code stays untouched: `<agent-embed src="file:///tmp/ignored.html"></agent-embed>`
+
+        ```html
+        <agent-embed src="file:///tmp/fenced.html"></agent-embed>
+        ```
+        """
+        let segs = SHAgentEmbedSupport.split(md)
+        XCTAssertEqual(segs.count, 3)
+        if case .markdown(let first) = segs[0] {
+            XCTAssertTrue(first.contains("Here is the chart:"))
+        } else {
+            XCTFail("Expected leading markdown segment")
+        }
+        XCTAssertEqual(
+            segs[1],
+            .embed(
+                filePath: "/home/lxe/.gemini/antigravity/brain/conv1/hill_climb_inline.html",
+                title: "hill_climb_inline.html"
+            )
+        )
+        if case .markdown(let tail) = segs[2] {
+            XCTAssertTrue(tail.contains("ignored.html"))
+            XCTAssertTrue(tail.contains("fenced.html"))
+        } else {
+            XCTFail("Expected trailing markdown segment")
+        }
+
+        let injected = SHAgentEmbedSupport.injectEmbedRuntime(html: "<html><head><title>Hi</title></head><body><div>Chart</div></body></html>")
+        XCTAssertTrue(injected.contains("data-sh-embed-theme"))
+        XCTAssertTrue(injected.contains("window.webkit.messageHandlers.shEmbed"))
+        XCTAssertTrue(injected.contains("--chart-1:"))
+    }
+
     func testChildThreadExpandCollapseStatePreservedAcrossNavigationAndRelaunch() async {
         let suiteName = "AppStoreTests.childExpand.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!

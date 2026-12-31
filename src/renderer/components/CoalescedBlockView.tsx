@@ -16,6 +16,7 @@ import {
   HelpCircle,
   History,
   ImageOff,
+  Maximize2,
   Play,
   RotateCcw,
   Square,
@@ -318,22 +319,25 @@ const AgentEmbedFrame: React.FC<AgentEmbedFrameProps> = React.memo(
               <button
                 type="button"
                 onClick={() => onOpenPath(filePath)}
-                title="Open HTML source"
-                className="px-1.5 py-0.5 rounded hover:bg-white/5 hover:text-ink-primary transition-colors cursor-pointer"
+                title="Open in full preview panel"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-white/5 hover:text-ink-primary transition-colors cursor-pointer"
               >
-                Source
+                <Maximize2 className="w-3 h-3" />
+                <span>Open</span>
               </button>
             )}
           </div>
         </div>
-        <iframe
-          key={reloadKey}
-          src={src}
-          title={title}
-          sandbox="allow-scripts"
-          style={{ height }}
-          className="w-full border-0 block bg-transparent"
-        />
+        <div className="p-3">
+          <iframe
+            key={reloadKey}
+            src={src}
+            title={title}
+            sandbox="allow-scripts allow-forms allow-popups allow-downloads"
+            style={{ height }}
+            className="w-full border-0 block bg-transparent"
+          />
+        </div>
       </div>
     );
   }

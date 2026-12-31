@@ -5,6 +5,9 @@ import UIKit
 #if canImport(QuickLook)
 import QuickLook
 #endif
+#if canImport(WebKit)
+import WebKit
+#endif
 
 // MARK: - Block Coalescing
 
@@ -711,6 +714,545 @@ public struct UnifiedBlockView: View, Equatable {
 
 // MARK: - 1. Markdown Text + Copyable Fenced Code Blocks (Powered by SHMarkdownView GFM Engine)
 
+enum SHTextEmbedSegment: Equatable, Sendable {
+    case markdown(String)
+    case embed(filePath: String, title: String)
+}
+
+enum SHAgentEmbedSupport {
+    nonisolated private static let tokenRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: "(```[\\s\\S]*?```|`[^`\\n]+`|<agent-embed\\b([^>]*?)(?:/>|>\\s*</agent-embed>))",
+        options: [.caseInsensitive]
+    )
+
+    nonisolated private static let srcAttrRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: "\\bsrc\\s*=\\s*(?:\"([^\"]+)\"|'([^']+)'|([^\\s>]+))",
+        options: [.caseInsensitive]
+    )
+
+    nonisolated static func decodeEmbedFilePath(_ src: String) -> String? {
+        let trimmed = src.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.lowercased().hasPrefix("file://") {
+            if let url = URL(string: trimmed), url.isFileURL {
+                return url.path
+            }
+            let stripped = String(trimmed.dropFirst("file://".count))
+            return stripped.removingPercentEncoding ?? stripped
+        }
+        if trimmed.lowercased().hasPrefix("sandbox:") {
+            var stripped = trimmed.replacingOccurrences(
+                of: "^sandbox:/{0,2}",
+                with: "",
+                options: [.regularExpression, .caseInsensitive]
+            )
+            stripped = stripped.removingPercentEncoding ?? stripped
+            if !stripped.isEmpty && !stripped.hasPrefix("/") {
+                stripped = "/" + stripped
+            }
+            return stripped.isEmpty ? nil : stripped
+        }
+        if trimmed.hasPrefix("/") {
+            return trimmed
+        }
+        return nil
+    }
+
+    /// Splits markdown text containing `<agent-embed src="file:///...html">` tags into
+    /// alternating markdown and inline HTML widget segments, ignoring examples inside
+    /// fenced code blocks or inline code spans.
+    nonisolated static func split(_ raw: String) -> [SHTextEmbedSegment] {
+        guard !raw.isEmpty, raw.range(of: "<agent-embed", options: .caseInsensitive) != nil,
+              let tokenRegex else {
+            return [.markdown(raw)]
+        }
+
+        let nsRaw = raw as NSString
+        let matches = tokenRegex.matches(in: raw, options: [], range: NSRange(location: 0, length: nsRaw.length))
+        guard !matches.isEmpty else { return [.markdown(raw)] }
+
+        var segments: [SHTextEmbedSegment] = []
+        var cursor = 0
+
+        func pushMarkdown(_ chunk: String) {
+            guard !chunk.isEmpty else { return }
+            if case .markdown(let prev) = segments.last {
+                segments[segments.count - 1] = .markdown(prev + chunk)
+            } else {
+                segments.append(.markdown(chunk))
+            }
+        }
+
+        for match in matches {
+            let fullRange = match.range(at: 0)
+            let attrsRange = match.range(at: 2)
+            if attrsRange.location == NSNotFound {
+                let end = fullRange.location + fullRange.length
+                pushMarkdown(nsRaw.substring(with: NSRange(location: cursor, length: end - cursor)))
+                cursor = end
+                continue
+            }
+
+            let attrs = nsRaw.substring(with: attrsRange)
+            var rawSrc = ""
+            if let srcAttrRegex,
+               let srcMatch = srcAttrRegex.firstMatch(in: attrs, options: [], range: NSRange(location: 0, length: (attrs as NSString).length)) {
+                for g in 1...3 {
+                    let r = srcMatch.range(at: g)
+                    if r.location != NSNotFound {
+                        rawSrc = (attrs as NSString).substring(with: r)
+                        break
+                    }
+                }
+            }
+
+            guard let filePath = decodeEmbedFilePath(rawSrc),
+                  filePath.lowercased().hasSuffix(".html") || filePath.lowercased().hasSuffix(".htm") else {
+                let end = fullRange.location + fullRange.length
+                pushMarkdown(nsRaw.substring(with: NSRange(location: cursor, length: end - cursor)))
+                cursor = end
+                continue
+            }
+
+            let before = nsRaw.substring(with: NSRange(location: cursor, length: fullRange.location - cursor))
+            if !before.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                pushMarkdown(before)
+            }
+            let fileName = (filePath as NSString).lastPathComponent
+            segments.append(.embed(filePath: filePath, title: fileName.isEmpty ? "Interactive preview" : fileName))
+            cursor = fullRange.location + fullRange.length
+        }
+
+        let tail = nsRaw.substring(from: cursor)
+        if !tail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || segments.isEmpty {
+            pushMarkdown(tail)
+        }
+        return segments
+    }
+
+    /// Injects Superharness's dark theme CSS custom properties and a `WKScriptMessageHandler`
+    /// auto-height & clipboard bridge matching Desktop's `injectEmbedPreviewRuntime`.
+    nonisolated static func injectEmbedRuntime(html: String) -> String {
+        let headInjection = """
+        <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+        <style data-sh-embed-theme>
+        :root {
+          color-scheme: dark;
+          --background: #16171b;
+          --content: #16171b;
+          --card: #1d1f25;
+          --sidebar: #131418;
+          --card-border: rgba(255, 255, 255, 0.09);
+          --border: rgba(255, 255, 255, 0.11);
+          --foreground: #f4f4f5;
+          --muted-foreground: #a1a1aa;
+          --placeholder: #71717a;
+          --code-foreground: #e4e4e7;
+          --primary: #3b82f6;
+          --primary-foreground: #ffffff;
+          --secondary: #27272a;
+          --secondary-foreground: #f4f4f5;
+          --accent: #27272a;
+          --link: #60a5fa;
+          --success: #34d399;
+          --warning: #fbbf24;
+          --error: #f87171;
+          --chart-1: #60a5fa;
+          --chart-2: #34d399;
+          --chart-3: #c084fc;
+          --chart-4: #fbbf24;
+          --chart-5: #f87171;
+          --chart-6: #22d3ee;
+        }
+        html, body {
+          margin: 0;
+          padding: 0;
+          background: transparent;
+          color: var(--foreground);
+          font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+          font-size: 14px;
+          overflow-x: hidden;
+          -webkit-text-size-adjust: 100%;
+        }
+        </style>
+        <script data-sh-embed-bridge>
+        (function () {
+          var lastHeight = 0;
+          function post(msg) {
+            try {
+              if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.shEmbed) {
+                window.webkit.messageHandlers.shEmbed.postMessage(msg);
+              }
+            } catch (e) {}
+          }
+          function measureContentHeight() {
+            try {
+              var body = document.body;
+              if (!body) return 0;
+              var maxBottom = 0;
+              var children = body.children;
+              for (var i = 0; i < children.length; i++) {
+                var el = children[i];
+                if (el.tagName === 'SCRIPT' || el.tagName === 'STYLE') continue;
+                var rect = el.getBoundingClientRect();
+                if (rect.bottom > maxBottom) maxBottom = rect.bottom;
+              }
+              var h = Math.ceil(Math.max(maxBottom, body.scrollHeight || 0, body.offsetHeight || 0));
+              return h;
+            } catch (e) {
+              return 0;
+            }
+          }
+          function reportHeight() {
+            var h = measureContentHeight();
+            if (h > 0 && Math.abs(h - lastHeight) > 2) {
+              lastHeight = h;
+              post({ type: 'resize', height: h });
+            }
+          }
+          try {
+            var proxyWrite = function (text) {
+              post({ type: 'copy', text: String(text || '') });
+              return Promise.resolve();
+            };
+            if (navigator.clipboard) {
+              try { navigator.clipboard.writeText = proxyWrite; } catch (e) {}
+            } else {
+              try { Object.defineProperty(navigator, 'clipboard', { value: { writeText: proxyWrite } }); } catch (e) {}
+            }
+          } catch (e) {}
+          window.addEventListener('load', function () {
+            reportHeight();
+            setTimeout(reportHeight, 150);
+            setTimeout(reportHeight, 600);
+            setTimeout(reportHeight, 1500);
+            if (typeof ResizeObserver !== 'undefined' && document.body) {
+              var ro = new ResizeObserver(reportHeight);
+              ro.observe(document.body);
+              if (document.body.firstElementChild) {
+                ro.observe(document.body.firstElementChild);
+              }
+            }
+          });
+          document.addEventListener('DOMContentLoaded', reportHeight);
+        })();
+        </script>
+        """
+        if let headRange = html.range(of: "<head\\b[^>]*>", options: [.regularExpression, .caseInsensitive]) {
+            var out = html
+            out.insert(contentsOf: "\n" + headInjection, at: headRange.upperBound)
+            return out
+        }
+        return headInjection + "\n" + html
+    }
+}
+
+@MainActor
+private final class SHInlineEmbedCache {
+    static let shared = SHInlineEmbedCache()
+    private var htmlByPath: [String: String] = [:]
+    private var heightByPath: [String: CGFloat] = [:]
+    private var order: [String] = []
+
+    func html(for path: String) -> String? { htmlByPath[path] }
+    func height(for path: String) -> CGFloat? { heightByPath[path] }
+
+    func storeHTML(_ html: String, for path: String) {
+        htmlByPath[path] = html
+        order.removeAll { $0 == path }
+        order.append(path)
+        if order.count > 24, let evicted = order.first {
+            order.removeFirst()
+            htmlByPath.removeValue(forKey: evicted)
+        }
+    }
+
+    func storeHeight(_ height: CGFloat, for path: String) {
+        heightByPath[path] = height
+    }
+
+    func invalidate(_ path: String) {
+        htmlByPath.removeValue(forKey: path)
+    }
+}
+
+private struct SHInlineAgentEmbedCard: View {
+    let filePath: String
+    let title: String
+    @Environment(\.shMarkdownMedia) private var media
+
+    @State private var rawHTML: String? = nil
+    @State private var loadError: String? = nil
+    @State private var isLoading: Bool = false
+    @State private var measuredHeight: CGFloat = 280
+    @State private var contentHeight: CGFloat = 280
+    @State private var reloadNonce: Int = 0
+
+    private static let minHeight: CGFloat = 96
+    private static let maxHeight: CGFloat = 640
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "globe")
+                    .font(.system(size: 11))
+                    .foregroundStyle(SHColor.inkMuted)
+                Text(title)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(SHColor.inkSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 6)
+                Button {
+                    SHInlineEmbedCache.shared.invalidate(filePath)
+                    reloadNonce += 1
+                    Task { await loadEmbed(forceReload: true) }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(SHColor.inkMuted)
+                        .padding(5)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Reload embed")
+
+                if media.onOpenEmbed != nil {
+                    Button {
+                        media.onOpenEmbed?(filePath)
+                    } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(SHColor.inkMuted)
+                            .padding(5)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Open embed full screen")
+                }
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(SHColor.surfaceBubble.opacity(0.65))
+
+            Divider().overlay(SHColor.lineHairline)
+
+            #if canImport(WebKit) && canImport(UIKit)
+            if let rawHTML {
+                SHInlineEmbedWebView(
+                    html: SHAgentEmbedSupport.injectEmbedRuntime(html: rawHTML),
+                    documentKey: "\(filePath)|\(reloadNonce)|\(rawHTML.count)",
+                    allowsVerticalScroll: contentHeight > Self.maxHeight,
+                    onResize: { reported in
+                        contentHeight = reported
+                        let clamped = min(Self.maxHeight, max(Self.minHeight, ceil(reported) + 4))
+                        if abs(clamped - measuredHeight) > 2 {
+                            measuredHeight = clamped
+                            SHInlineEmbedCache.shared.storeHeight(clamped, for: filePath)
+                        }
+                    }
+                )
+                .frame(height: measuredHeight)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+            } else if let loadError {
+                VStack(spacing: 8) {
+                    Text(loadError)
+                        .font(SHTypography.caption)
+                        .foregroundStyle(SHColor.inkMuted)
+                        .multilineTextAlignment(.center)
+                    HStack(spacing: 10) {
+                        Button("Retry") {
+                            Task { await loadEmbed(forceReload: true) }
+                        }
+                        .font(SHTypography.caption.weight(.semibold))
+                        .foregroundStyle(SHColor.inkPrimary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(SHColor.surfaceBubble, in: Capsule())
+                        .buttonStyle(.plain)
+
+                        if media.onOpenEmbed != nil {
+                            Button("Open File") {
+                                media.onOpenEmbed?(filePath)
+                            }
+                            .font(SHTypography.caption.weight(.semibold))
+                            .foregroundStyle(SHColor.accentInfo)
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 18)
+                .frame(maxWidth: .infinity)
+            } else {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Loading interactive widget…")
+                        .font(SHTypography.caption)
+                        .foregroundStyle(SHColor.inkMuted)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 120)
+            }
+            #else
+            Button {
+                media.onOpenEmbed?(filePath)
+            } label: {
+                Text("Open \(title)")
+                    .font(SHTypography.caption.weight(.medium))
+                    .foregroundStyle(SHColor.accentInfo)
+                    .padding(12)
+            }
+            .buttonStyle(.plain)
+            #endif
+        }
+        .background(SHColor.surfacePopover.opacity(0.65))
+        .clipShape(RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous)
+                .stroke(SHColor.lineHairline, lineWidth: 0.75)
+        )
+        .onAppear {
+            if let cachedH = SHInlineEmbedCache.shared.height(for: filePath) {
+                measuredHeight = cachedH
+            }
+            if rawHTML == nil, let cachedHTML = SHInlineEmbedCache.shared.html(for: filePath) {
+                rawHTML = cachedHTML
+            }
+        }
+        .task(id: filePath) {
+            await loadEmbed(forceReload: false)
+        }
+    }
+
+    private func loadEmbed(forceReload: Bool) async {
+        if !forceReload, let cached = SHInlineEmbedCache.shared.html(for: filePath) {
+            rawHTML = cached
+            loadError = nil
+            return
+        }
+        guard let loader = media.loadEmbedHTML else {
+            loadError = "Interactive embed unavailable"
+            return
+        }
+        isLoading = true
+        loadError = nil
+        defer { isLoading = false }
+        do {
+            let html = try await loader(filePath)
+            guard !html.isEmpty else {
+                loadError = "Embed file is empty"
+                return
+            }
+            SHInlineEmbedCache.shared.storeHTML(html, for: filePath)
+            rawHTML = html
+        } catch {
+            loadError = error.localizedDescription
+        }
+    }
+}
+
+#if canImport(WebKit) && canImport(UIKit)
+@MainActor
+private final class SHWeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var delegate: WKScriptMessageHandler?
+    init(delegate: WKScriptMessageHandler) {
+        self.delegate = delegate
+    }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        delegate?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+private struct SHInlineEmbedWebView: UIViewRepresentable {
+    let html: String
+    let documentKey: String
+    let allowsVerticalScroll: Bool
+    let onResize: (CGFloat) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onResize: onResize)
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let controller = WKUserContentController()
+        controller.add(SHWeakScriptMessageHandler(delegate: context.coordinator), name: "shEmbed")
+        let config = WKWebViewConfiguration()
+        config.userContentController = controller
+        config.allowsInlineMediaPlayback = true
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
+        webView.isOpaque = false
+        webView.backgroundColor = .clear
+        webView.scrollView.backgroundColor = .clear
+        webView.scrollView.bounces = false
+        webView.scrollView.isScrollEnabled = allowsVerticalScroll
+        webView.allowsBackForwardNavigationGestures = false
+        context.coordinator.loadIfNeeded(webView: webView, html: html, documentKey: documentKey)
+        return webView
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        context.coordinator.onResize = onResize
+        if uiView.scrollView.isScrollEnabled != allowsVerticalScroll {
+            uiView.scrollView.isScrollEnabled = allowsVerticalScroll
+        }
+        context.coordinator.loadIfNeeded(webView: uiView, html: html, documentKey: documentKey)
+    }
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.configuration.userContentController.removeScriptMessageHandler(forName: "shEmbed")
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+        var onResize: (CGFloat) -> Void
+        private var lastKey: String = ""
+
+        init(onResize: @escaping (CGFloat) -> Void) {
+            self.onResize = onResize
+        }
+
+        func loadIfNeeded(webView: WKWebView, html: String, documentKey: String) {
+            guard lastKey != documentKey else { return }
+            lastKey = documentKey
+            webView.loadHTMLString(html, baseURL: URL(string: "https://localhost/")!)
+        }
+
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard message.name == "shEmbed", let dict = message.body as? [String: Any],
+                  let type = dict["type"] as? String else { return }
+            if type == "resize", let h = dict["height"] as? Double, h.isFinite, h > 0 {
+                onResize(CGFloat(h))
+            } else if type == "copy", let text = dict["text"] as? String {
+                UIPasteboard.general.string = text
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
+        ) {
+            if navigationAction.navigationType == .linkActivated,
+               let url = navigationAction.request.url,
+               let scheme = url.scheme?.lowercased(),
+               scheme == "http" || scheme == "https" {
+                UIApplication.shared.open(url)
+                decisionHandler(.cancel)
+                return
+            }
+            decisionHandler(.allow)
+        }
+    }
+}
+#endif
+
 private struct MarkdownTextBlockView: View, Equatable {
     let text: String
     let isUserBubble: Bool
@@ -720,7 +1262,25 @@ private struct MarkdownTextBlockView: View, Equatable {
     }
 
     var body: some View {
-        SHMarkdownView(text: text, isUserBubble: isUserBubble)
+        if !isUserBubble && text.range(of: "<agent-embed", options: .caseInsensitive) != nil {
+            let segments = SHAgentEmbedSupport.split(text)
+            if segments.count == 1, case .markdown(let md) = segments[0] {
+                SHMarkdownView(text: md, isUserBubble: false)
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(Array(segments.enumerated()), id: \.offset) { _, seg in
+                        switch seg {
+                        case .markdown(let md):
+                            SHMarkdownView(text: md, isUserBubble: false)
+                        case .embed(let filePath, let title):
+                            SHInlineAgentEmbedCard(filePath: filePath, title: title)
+                        }
+                    }
+                }
+            }
+        } else {
+            SHMarkdownView(text: text, isUserBubble: isUserBubble)
+        }
     }
 }
 

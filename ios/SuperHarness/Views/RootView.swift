@@ -131,6 +131,13 @@ public struct RootView: View {
             onOpenImage: { [store] path, caption in
                 let title = (caption?.isEmpty == false ? caption! : (path as NSString).lastPathComponent)
                 store.lightboxPayload = LightboxPayload(title: title, dataUrl: nil, path: path)
+            },
+            loadEmbedHTML: { [store] path in
+                let data = try await store.downloadHostFile(path: path)
+                return String(decoding: data, as: UTF8.self)
+            },
+            onOpenEmbed: { [store] path in
+                store.filePreviewTarget = FilePreviewTarget(path: path)
             }
         )
     }
@@ -1290,6 +1297,13 @@ private struct FilePreviewSheet: View {
                             onOpenImage: { path, caption in
                                 let title = (caption?.isEmpty == false ? caption! : (path as NSString).lastPathComponent)
                                 inlineLightboxPayload = LightboxPayload(title: title, dataUrl: nil, path: path)
+                            },
+                            loadEmbedHTML: { [store] path in
+                                let data = try await store.downloadHostFile(path: path)
+                                return String(decoding: data, as: UTF8.self)
+                            },
+                            onOpenEmbed: { path in
+                                navigateTo(FilePreviewTarget(path: path))
                             }
                         ))
                         .frame(maxWidth: .infinity, alignment: .leading)

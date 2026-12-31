@@ -350,8 +350,13 @@ html, body {
     reportHeight();
     setTimeout(reportHeight, 150);
     setTimeout(reportHeight, 600);
-    if (typeof ResizeObserver !== 'undefined' && document.body && document.body.firstElementChild) {
-      new ResizeObserver(reportHeight).observe(document.body.firstElementChild);
+    setTimeout(reportHeight, 1500);
+    if (typeof ResizeObserver !== 'undefined' && document.body) {
+      var ro = new ResizeObserver(reportHeight);
+      ro.observe(document.body);
+      if (document.body.firstElementChild) {
+        ro.observe(document.body.firstElementChild);
+      }
     }
   });
   document.addEventListener('DOMContentLoaded', reportHeight);
