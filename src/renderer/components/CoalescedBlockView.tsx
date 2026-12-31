@@ -1679,13 +1679,13 @@ export const AssistantMessageView: React.FC<AssistantMessageViewProps> = React.m
           </div>
         )}
         {!msg.streaming && copyableText && (
-          <div className="flex items-center pt-0.5">
+          <div className="flex items-center justify-end !-mt-1">
             <button
               type="button"
               onClick={() => void handleCopyTurn()}
               title={copiedTurn ? 'Copied turn output' : 'Copy turn output'}
               aria-label={copiedTurn ? 'Copied turn output' : 'Copy turn output'}
-              className={`inline-flex items-center gap-1.5 h-6 px-1.5 -ml-1.5 rounded-md text-micro transition-colors cursor-pointer select-none focus:outline-none focus-visible:shadow-none ${
+              className={`inline-flex items-center gap-1.5 h-6 px-1.5 -mr-1.5 rounded-md text-micro transition-colors cursor-pointer select-none focus:outline-none focus-visible:shadow-none ${
                 copiedTurn
                   ? 'text-status-success'
                   : 'text-ink-faint hover:text-ink-primary hover:bg-white/[0.06]'

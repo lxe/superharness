@@ -257,6 +257,27 @@ private struct CompactTraceRowView: View {
                 }
             }
             .shRecessedWell(cornerRadius: SHRadius.lg)
+            .contextMenu {
+                Button {
+                    SHTraceCopySupport.copyToClipboard(cleanCmd)
+                } label: {
+                    Label("Copy Command", systemImage: "terminal")
+                }
+                if let output, !output.isEmpty {
+                    Button {
+                        SHTraceCopySupport.copyToClipboard(output)
+                    } label: {
+                        Label("Copy Output", systemImage: "doc.plaintext")
+                    }
+                    Button {
+                        SHTraceCopySupport.copyToClipboard(
+                            SHTraceCopySupport.formatCommandCopyText(command: cleanCmd, output: output)
+                        )
+                    } label: {
+                        Label("Copy Command & Output", systemImage: "doc.on.doc")
+                    }
+                }
+            }
 
         case .thinking(let text, let summary):
             let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -273,6 +294,7 @@ private struct CompactTraceRowView: View {
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .first(where: { !$0.isEmpty }) ?? "Thought"
             let displaySource = isDetailOpen ? rawHeader : collapsedHeaderLine
+            let copyThoughtText = !trimmedText.isEmpty ? trimmedText : rawHeader
             VStack(alignment: .leading, spacing: 4) {
                 Button {
                     withAnimation(.easeInOut(duration: 0.14)) { isDetailOpen.toggle() }
@@ -312,11 +334,33 @@ private struct CompactTraceRowView: View {
                     .padding(.bottom, 6)
                 }
             }
+            .contextMenu {
+                if !copyThoughtText.isEmpty {
+                    Button {
+                        SHTraceCopySupport.copyToClipboard(copyThoughtText)
+                    } label: {
+                        Label("Copy Thought", systemImage: "doc.on.doc")
+                    }
+                }
+                if hasDistinctSummary, let trimmedSummary, !trimmedSummary.isEmpty {
+                    Button {
+                        SHTraceCopySupport.copyToClipboard(trimmedSummary)
+                    } label: {
+                        Label("Copy Summary", systemImage: "text.quote")
+                    }
+                }
+            }
 
         case .toolCall(let name, let server, let args, let output, let status, _):
             let label = [server, name].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: " · ")
             let hasBody = !(args ?? "").isEmpty || !(output ?? "").isEmpty
             let isRunning = status?.lowercased() == "running"
+            let fullToolCopy = SHTraceCopySupport.formatToolCallCopyText(
+                name: name,
+                server: server,
+                args: args,
+                output: output
+            )
             VStack(alignment: .leading, spacing: 4) {
                 Button {
                     if hasBody {
@@ -373,6 +417,27 @@ private struct CompactTraceRowView: View {
                     .shRecessedWell(cornerRadius: SHRadius.lg)
                 }
             }
+            .contextMenu {
+                if let output, !output.isEmpty {
+                    Button {
+                        SHTraceCopySupport.copyToClipboard(output)
+                    } label: {
+                        Label("Copy Output", systemImage: "doc.plaintext")
+                    }
+                }
+                if let args, !args.isEmpty {
+                    Button {
+                        SHTraceCopySupport.copyToClipboard(args)
+                    } label: {
+                        Label("Copy Arguments", systemImage: "curlybraces")
+                    }
+                }
+                Button {
+                    SHTraceCopySupport.copyToClipboard(fullToolCopy)
+                } label: {
+                    Label(hasBody ? "Copy Tool Call" : "Copy Tool Name", systemImage: "doc.on.doc")
+                }
+            }
 
         case .fileChange(let changes, _):
             CoalescedFileListCard(changes: changes)
@@ -391,6 +456,14 @@ private struct CompactTraceRowView: View {
             }
             .padding(.vertical, 5)
             // No side inset: expanded rows line up with the row that opens them.
+            .contentShape(Rectangle())
+            .contextMenu {
+                Button {
+                    SHTraceCopySupport.copyToClipboard(query)
+                } label: {
+                    Label("Copy Search Query", systemImage: "doc.on.doc")
+                }
+            }
 
         default:
             UnifiedBlockView(
@@ -1323,6 +1396,55 @@ private struct ThinkingBlockView: View, Equatable {
             }
         }
         .shRaisedSurface(SHColor.surfacePopover, cornerRadius: SHRadius.lg)
+        .contextMenu {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                Button {
+                    SHTraceCopySupport.copyToClipboard(trimmed)
+                } label: {
+                    Label("Copy Thought", systemImage: "doc.on.doc")
+                }
+            }
+        }
+    }
+}
+
+enum SHTraceCopySupport {
+    @MainActor
+    static func copyToClipboard(_ value: String) {
+        #if canImport(UIKit)
+        UIPasteboard.general.string = value
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        #endif
+    }
+
+    nonisolated static func formatCommandCopyText(command: String, output: String?) -> String {
+        let cmd = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        let out = output?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if out.isEmpty { return cmd }
+        if cmd.isEmpty { return out }
+        return "$ \(cmd)\n\n\(out)"
+    }
+
+    nonisolated static func formatToolCallCopyText(
+        name: String,
+        server: String?,
+        args: String?,
+        output: String?
+    ) -> String {
+        let header = [server, name]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " · ")
+        var parts: [String] = []
+        if !header.isEmpty { parts.append(header) }
+        if let args = args?.trimmingCharacters(in: .whitespacesAndNewlines), !args.isEmpty {
+            parts.append(args)
+        }
+        if let output = output?.trimmingCharacters(in: .whitespacesAndNewlines), !output.isEmpty {
+            parts.append(output)
+        }
+        return parts.joined(separator: "\n\n")
     }
 }
 
@@ -1716,6 +1838,34 @@ private struct ToolCallBlockView: View, Equatable {
             }
         }
         .shRaisedSurface(SHColor.surfacePopover, cornerRadius: SHRadius.lg)
+        .contextMenu {
+            if let output, !output.isEmpty {
+                Button {
+                    SHTraceCopySupport.copyToClipboard(output)
+                } label: {
+                    Label("Copy Output", systemImage: "doc.plaintext")
+                }
+            }
+            if let args, !args.isEmpty {
+                Button {
+                    SHTraceCopySupport.copyToClipboard(args)
+                } label: {
+                    Label("Copy Arguments", systemImage: "curlybraces")
+                }
+            }
+            Button {
+                SHTraceCopySupport.copyToClipboard(
+                    SHTraceCopySupport.formatToolCallCopyText(
+                        name: name,
+                        server: server,
+                        args: args,
+                        output: output
+                    )
+                )
+            } label: {
+                Label("Copy Tool Call", systemImage: "doc.on.doc")
+            }
+        }
     }
 }
 

@@ -1358,7 +1358,11 @@ private struct MessageBubbleView: View, Equatable {
             VStack(alignment: .leading, spacing: metrics.blockGap) {
                 assistantSegmentsContent(segments: segments, timestampLabel: timestampLabel, lastTraceIndex: lastTraceIndex)
                 if message.streaming != true && !copyableText.isEmpty {
-                    SHCopyTurnButton(text: copyableText)
+                    HStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        SHCopyTurnButton(text: copyableText)
+                    }
+                    .padding(.top, -max(0, metrics.blockGap - 2))
                 }
             }
         }
@@ -1464,11 +1468,11 @@ private struct SHCopyTurnButton: View {
             }
             .foregroundStyle(copied ? SHColor.statusSuccess : SHColor.inkFaint)
             .padding(.horizontal, 6)
-            .padding(.vertical, 5)
+            .padding(.vertical, 4)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .padding(.leading, -6)
+        .padding(.trailing, -6)
         .accessibilityLabel(copied ? "Copied turn output" : "Copy turn output")
         .accessibilityIdentifier("message.copyTurn")
         .onDisappear {

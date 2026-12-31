@@ -4201,6 +4201,20 @@ extension AppStoreTests {
             .text(text: "   \n  "),
         ]
         XCTAssertEqual(SHMessageCopySupport.turnOutputText(from: traceOnly), "")
+
+        XCTAssertEqual(
+            SHTraceCopySupport.formatToolCallCopyText(
+                name: "read_board",
+                server: "swarm",
+                args: "{\"limit\": 10}",
+                output: "3 messages"
+            ),
+            "swarm · read_board\n\n{\"limit\": 10}\n\n3 messages"
+        )
+        XCTAssertEqual(
+            SHTraceCopySupport.formatCommandCopyText(command: "pytest -q", output: "10 passed"),
+            "$ pytest -q\n\n10 passed"
+        )
     }
 
     func testChildThreadExpandCollapseStatePreservedAcrossNavigationAndRelaunch() async {
