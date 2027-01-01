@@ -4256,6 +4256,22 @@ extension AppStoreTests {
         XCTAssertTrue(injected.contains("--chart-1:"))
     }
 
+    func testSVGDataSupportDetectsAndSizesInlineSVGs() {
+        let svg = Data(#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440"><rect width="100%" height="100%"/></svg>"#.utf8)
+        XCTAssertTrue(SHSVGDataSupport.isSVGData(svg))
+        let xmlSvg = Data(#"<?xml version="1.0" encoding="UTF-8"?><svg width="800" height="400"></svg>"#.utf8)
+        XCTAssertTrue(SHSVGDataSupport.isSVGData(xmlSvg))
+        XCTAssertFalse(SHSVGDataSupport.isSVGData(Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])))
+
+        let ratio = SHSVGDataSupport.aspectRatio(for: svg) ?? 0
+        XCTAssertEqual(ratio, CGFloat(960.0 / 440.0), accuracy: 0.01)
+        let xmlRatio = SHSVGDataSupport.aspectRatio(for: xmlSvg) ?? 0
+        XCTAssertEqual(xmlRatio, 2.0, accuracy: 0.01)
+
+        let html = SHSVGDataSupport.inlineHTML(svgData: svg)
+        XCTAssertTrue(html.contains("data:image/svg+xml;base64,"))
+    }
+
     func testChildThreadExpandCollapseStatePreservedAcrossNavigationAndRelaunch() async {
         let suiteName = "AppStoreTests.childExpand.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!

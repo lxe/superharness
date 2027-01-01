@@ -3776,9 +3776,12 @@ public final class AppStore {
     ) async -> Data? {
         guard !path.isEmpty else { return nil }
         let requestedKey = maxWidth.map { "w\($0):\(path)" } ?? path
-        // If full-resolution bytes are already cached, revalidate that variant instead of
-        // downgrading to a thumbnail variant.
-        let useFullCached = mediaCache[path] != nil
+        // If full-resolution raster bytes are already cached, revalidate that variant instead of
+        // downgrading to a thumbnail variant. Never let raw SVG XML bytes cached under `path`
+        // hijack a sized raster image request (`maxWidth != nil`).
+        let isSVGPath = (path as NSString).pathExtension.lowercased() == "svg"
+        let cachedFull = mediaCache[path]
+        let useFullCached = cachedFull != nil && (!isSVGPath || MediaDataValidator.isCompleteImage(cachedFull!))
         let cacheKey = useFullCached ? path : requestedKey
         let effectiveMaxWidth = useFullCached ? nil : maxWidth
         let existingData = mediaCache[cacheKey]

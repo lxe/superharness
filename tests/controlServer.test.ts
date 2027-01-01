@@ -589,4 +589,41 @@ describe('ControlServer mobile API gateway', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('rasterizes /api/media SVGs to WebP by default (even without w=) while raw=1 returns raw SVG XML', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-media-svg-'));
+    const svgPath = path.join(tmpDir, 'chart.svg');
+    const svgText = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100" width="200" height="100"><rect width="200" height="100" fill="#0f172a"/></svg>';
+    fs.writeFileSync(svgPath, svgText);
+    const past = new Date(Date.now() - 10_000);
+    fs.utimesSync(svgPath, past, past);
+
+    try {
+      const { server } = makeFixtureServer();
+      activeServer = server;
+      await server.start();
+      const mobilePort = await server.syncMobileListener({
+        enabled: true,
+        bindHost: '127.0.0.1',
+        port: 0,
+        token: 'test-svg-token',
+      });
+      const base = `http://127.0.0.1:${mobilePort}`;
+      const auth = { Authorization: 'Bearer test-svg-token' };
+
+      const rawRes = await fetch(`${base}/api/media?path=${encodeURIComponent(svgPath)}&raw=1`, { headers: auth });
+      expect(rawRes.status).toBe(200);
+      expect(rawRes.headers.get('content-type')).toBe('image/svg+xml');
+      expect(await rawRes.text()).toBe(svgText);
+
+      const rasterRes = await fetch(`${base}/api/media?path=${encodeURIComponent(svgPath)}`, { headers: auth });
+      expect(rasterRes.status).toBe(200);
+      expect(rasterRes.headers.get('content-type')).toBe('image/webp');
+      const webp = Buffer.from(await rasterRes.arrayBuffer());
+      expect(webp.subarray(0, 4).toString('ascii')).toBe('RIFF');
+      expect(webp.subarray(8, 12).toString('ascii')).toBe('WEBP');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

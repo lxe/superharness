@@ -901,9 +901,10 @@ export class ControlServer {
     maxWidth: number,
     quality: number
   ): Promise<string | null> {
+    const isSvg = path.extname(filePath).toLowerCase() === '.svg';
     const key = crypto
       .createHash('sha256')
-      .update(`${filePath}|${stat.mtimeMs}|${stat.size}|w${maxWidth}|q${quality}`)
+      .update(`${filePath}|${stat.mtimeMs}|${stat.size}|w${maxWidth}|q${quality}${isSvg ? '|rsvg' : ''}`)
       .digest('hex');
     const cachePath = path.join(WEBP_CACHE_DIR, `${key}.webp`);
     if (fs.existsSync(cachePath)) {
@@ -913,12 +914,38 @@ export class ControlServer {
     if (existing) return existing;
 
     const job = (async (): Promise<string | null> => {
+      const tmpPath = `${cachePath}.${process.pid}.${Date.now()}.tmp.webp`;
+      const tmpPng = isSvg ? `${cachePath}.${process.pid}.${Date.now()}.tmp.png` : null;
       try {
         fs.mkdirSync(WEBP_CACHE_DIR, { recursive: true });
-        const tmpPath = `${cachePath}.${process.pid}.${Date.now()}.tmp.webp`;
+        if (isSvg && tmpPng) {
+          // Prefer `rsvg-convert` (fast pure librsvg, ~80ms, no concurrent GTK/Inkscape contention)
+          // before falling back to ImageMagick's SVG delegate.
+          let rsvgOk = false;
+          try {
+            await execFileAsync(
+              'rsvg-convert',
+              ['-w', String(maxWidth), '--keep-aspect-ratio', filePath, '-o', tmpPng],
+              { timeout: 12_000 }
+            );
+            rsvgOk = fs.existsSync(tmpPng);
+          } catch {
+            rsvgOk = false;
+          }
+          if (rsvgOk) {
+            await execFileAsync(
+              'magick',
+              [tmpPng, '-strip', '-quality', String(quality), `webp:${tmpPath}`],
+              { timeout: 12_000 }
+            );
+            fs.renameSync(tmpPath, cachePath);
+            return cachePath;
+          }
+        }
         await execFileAsync(
           'magick',
           [
+            ...(isSvg ? ['-background', 'none', '-density', '192'] : []),
             filePath,
             '-auto-orient',
             '-strip',
@@ -935,6 +962,10 @@ export class ControlServer {
       } catch {
         return null;
       } finally {
+        if (tmpPng) {
+          try { fs.unlinkSync(tmpPng); } catch { /* ignore */ }
+        }
+        try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch { /* ignore */ }
         this.webpInFlight.delete(key);
       }
     })();
@@ -1612,7 +1643,7 @@ export class ControlServer {
             !rawRequested &&
             ((TRANSCODABLE_IMAGE_EXTS.has(ext) &&
               (ext === '.png' || hasExplicitWidth || stat.size > 45_000)) ||
-              (ext === '.svg' && hasExplicitWidth));
+              ext === '.svg');
           const mediaVariant =
             !rawRequested && hasExplicitWidth && contentType.startsWith('video/')
               ? `poster-${Math.max(64, Math.min(1600, Math.round(widthParam)))}`

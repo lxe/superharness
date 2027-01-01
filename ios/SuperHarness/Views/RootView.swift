@@ -129,6 +129,10 @@ public struct RootView: View {
                 await store.loadMediaData(path: path, maxWidth: maxWidth)
             },
             onOpenImage: { [store] path, caption in
+                if SHWebPreviewSupport.isSVGPath(path) {
+                    store.filePreviewTarget = FilePreviewTarget(path: path)
+                    return
+                }
                 let title = (caption?.isEmpty == false ? caption! : (path as NSString).lastPathComponent)
                 store.lightboxPayload = LightboxPayload(title: title, dataUrl: nil, path: path)
             },
@@ -1295,6 +1299,10 @@ private struct FilePreviewSheet: View {
                                 await store.loadMediaData(path: path, maxWidth: maxWidth)
                             },
                             onOpenImage: { path, caption in
+                                if SHWebPreviewSupport.isSVGPath(path) {
+                                    navigateTo(FilePreviewTarget(path: path))
+                                    return
+                                }
                                 let title = (caption?.isEmpty == false ? caption! : (path as NSString).lastPathComponent)
                                 inlineLightboxPayload = LightboxPayload(title: title, dataUrl: nil, path: path)
                             },

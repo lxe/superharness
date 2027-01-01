@@ -2,6 +2,9 @@ import SwiftUI
 #if canImport(UIKit)
 import UIKit
 #endif
+#if canImport(WebKit)
+import WebKit
+#endif
 
 // MARK: - CommonMark + GFM Block AST
 
@@ -2962,6 +2965,124 @@ public extension EnvironmentValues {
     }
 }
 
+public enum SHSVGDataSupport {
+    nonisolated private static let viewBoxRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"viewBox\s*=\s*["']\s*[-+]?\d*\.?\d+[\s,]+[-+]?\d*\.?\d+[\s,]+(\d*\.?\d+)[\s,]+(\d*\.?\d+)\s*["']"#,
+        options: [.caseInsensitive]
+    )
+    nonisolated private static let widthRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"<svg\b[^>]*\bwidth\s*=\s*["']\s*(\d*\.?\d+)(?:px)?\s*["']"#,
+        options: [.caseInsensitive, .dotMatchesLineSeparators]
+    )
+    nonisolated private static let heightRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"<svg\b[^>]*\bheight\s*=\s*["']\s*(\d*\.?\d+)(?:px)?\s*["']"#,
+        options: [.caseInsensitive, .dotMatchesLineSeparators]
+    )
+
+    nonisolated public static func isSVGData(_ data: Data) -> Bool {
+        guard !data.isEmpty else { return false }
+        let prefix = String(decoding: data.prefix(512), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if prefix.hasPrefix("<svg") { return true }
+        if prefix.hasPrefix("<?xml") || prefix.hasPrefix("<!--") || prefix.hasPrefix("<!doctype svg") {
+            return prefix.contains("<svg")
+        }
+        return false
+    }
+
+    nonisolated public static func aspectRatio(for svgData: Data) -> CGFloat? {
+        let head = String(decoding: svgData.prefix(2048), as: UTF8.self)
+        let range = NSRange(head.startIndex..<head.endIndex, in: head)
+        if let match = viewBoxRegex?.firstMatch(in: head, options: [], range: range),
+           match.numberOfRanges >= 3,
+           let wRange = Range(match.range(at: 1), in: head),
+           let hRange = Range(match.range(at: 2), in: head),
+           let w = Double(head[wRange]),
+           let h = Double(head[hRange]),
+           w > 0, h > 0 {
+            return CGFloat(min(max(w / h, 0.4), 4.0))
+        }
+        if let wMatch = widthRegex?.firstMatch(in: head, options: [], range: range),
+           let hMatch = heightRegex?.firstMatch(in: head, options: [], range: range),
+           let wRange = Range(wMatch.range(at: 1), in: head),
+           let hRange = Range(hMatch.range(at: 1), in: head),
+           let w = Double(head[wRange]),
+           let h = Double(head[hRange]),
+           w > 0, h > 0 {
+            return CGFloat(min(max(w / h, 0.4), 4.0))
+        }
+        return nil
+    }
+
+    nonisolated public static func inlineHTML(svgData: Data) -> String {
+        let base64 = svgData.base64EncodedString()
+        return """
+        <!doctype html>
+        <html>
+        <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+        <style>
+          html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            background: transparent;
+            overflow: hidden;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+          }
+          img {
+            display: block;
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
+          }
+        </style>
+        </head>
+        <body>
+          <img src="data:image/svg+xml;base64,\(base64)" alt="" />
+        </body>
+        </html>
+        """
+    }
+}
+
+#if canImport(UIKit) && canImport(WebKit)
+private struct SHInlineSVGWebView: UIViewRepresentable {
+    let svgData: Data
+
+    final class Coordinator {
+        var lastDataHash: Int?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.isOpaque = false
+        webView.backgroundColor = .clear
+        webView.scrollView.backgroundColor = .clear
+        webView.scrollView.isScrollEnabled = false
+        webView.scrollView.bounces = false
+        webView.isUserInteractionEnabled = false
+        return webView
+    }
+
+    func updateUIView(_ webView: WKWebView, context: Context) {
+        let hash = svgData.hashValue
+        guard context.coordinator.lastDataHash != hash else { return }
+        context.coordinator.lastDataHash = hash
+        webView.loadHTMLString(SHSVGDataSupport.inlineHTML(svgData: svgData), baseURL: nil)
+    }
+}
+#endif
+
 private struct SHMarkdownImageView: View {
     let alt: String
     let source: String
@@ -2970,8 +3091,10 @@ private struct SHMarkdownImageView: View {
     #if canImport(UIKit)
     @State private var loadedImage: UIImage? = nil
     #endif
+    @State private var loadedSVGData: Data? = nil
     @State private var isLoading: Bool = false
     @State private var didFail: Bool = false
+    @State private var reloadNonce: Int = 0
 
     private var resolved: SHMarkdownResolvedMedia? {
         SHMarkdownMediaResolver.resolve(source, baseDirectory: media.baseDirectory)
@@ -3001,7 +3124,7 @@ private struct SHMarkdownImageView: View {
                     .padding(.horizontal, 2)
             }
         }
-        .task(id: cacheKey) {
+        .task(id: "\(cacheKey)|\(reloadNonce)") {
             await loadIfNeeded()
         }
     }
@@ -3046,20 +3169,54 @@ private struct SHMarkdownImageView: View {
             .buttonStyle(.plain)
             .disabled(localPathForTap == nil)
             .accessibilityLabel(alt.isEmpty ? (isVideoTarget ? "Play video" : "Open image preview") : alt)
+        } else if let svgData = loadedSVGData {
+            #if canImport(WebKit)
+            let aspect = SHSVGDataSupport.aspectRatio(for: svgData) ?? (16.0 / 9.0)
+            Button {
+                if let path = localPathForTap {
+                    media.onOpenImage?(path, alt.isEmpty ? nil : alt)
+                }
+            } label: {
+                ZStack {
+                    SHColor.surfaceCode
+                    SHInlineSVGWebView(svgData: svgData)
+                        .aspectRatio(aspect, contentMode: .fit)
+                        .frame(maxWidth: .infinity, maxHeight: 360)
+                }
+                .frame(maxWidth: .infinity)
+                .clipShape(RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: SHRadius.lg, style: .continuous)
+                        .stroke(SHColor.lineHairline, lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(localPathForTap == nil)
+            .accessibilityLabel(alt.isEmpty ? "Open SVG preview" : alt)
+            #else
+            EmptyView()
+            #endif
         } else if didFail {
             Button {
                 if isVideoTarget, let path = localPathForTap {
                     media.onOpenImage?(path, alt.isEmpty ? nil : alt)
+                } else {
+                    didFail = false
+                    reloadNonce += 1
                 }
             } label: {
                 HStack(spacing: SHSpacing.sm) {
-                    Image(systemName: isVideoTarget ? "play.rectangle.fill" : "photo")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(isVideoTarget ? SHColor.accentInfo : SHColor.inkFaint)
-                    Text(alt.isEmpty ? (cacheKey as NSString).lastPathComponent : alt)
-                        .font(SHTypography.micro)
-                        .foregroundStyle(isVideoTarget ? SHColor.inkPrimary : SHColor.inkMuted)
-                        .lineLimit(2)
+                    Image(systemName: isVideoTarget ? "play.rectangle.fill" : "arrow.clockwise")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(isVideoTarget ? SHColor.accentInfo : SHColor.inkMuted)
+                    Text(
+                        isVideoTarget
+                            ? (alt.isEmpty ? (cacheKey as NSString).lastPathComponent : alt)
+                            : "\((cacheKey as NSString).lastPathComponent) · Tap to retry"
+                    )
+                    .font(SHTypography.micro)
+                    .foregroundStyle(isVideoTarget ? SHColor.inkPrimary : SHColor.inkMuted)
+                    .lineLimit(2)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, SHSpacing.md)
@@ -3071,7 +3228,7 @@ private struct SHMarkdownImageView: View {
                 )
             }
             .buttonStyle(.plain)
-            .disabled(!isVideoTarget || localPathForTap == nil)
+            .disabled(isVideoTarget && localPathForTap == nil)
         } else {
             ZStack {
                 SHColor.surfaceCode
@@ -3097,6 +3254,7 @@ private struct SHMarkdownImageView: View {
         let hadCached: Bool
         if let cached = SHMediaImageCache.shared.image(for: cacheKey) {
             loadedImage = cached
+            loadedSVGData = nil
             didFail = false
             hadCached = true
         } else {
@@ -3111,31 +3269,61 @@ private struct SHMarkdownImageView: View {
             didFail = false
         }
         defer { isLoading = false }
+        let retryDelays: [Double] = hadCached ? [0] : [0, 1.5, 4.0]
         switch resolved {
         case .localPath(let path):
             guard let loader = media.loadImageData else {
                 if !hadCached { didFail = true }
                 return
             }
-            // Always revalidate local host files via ETag/If-None-Match even when cached
-            // so images regenerated at the same filename update in place without flashing.
-            if let data = await loader(path, 1200), let img = UIImage(data: data) {
-                if !hadCached || SHMediaImageCache.shared.image(for: path) == nil {
-                    SHMediaImageCache.shared.store(img, for: path)
+            for delay in retryDelays {
+                if delay > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                 }
-                loadedImage = img
-                didFail = false
-            } else if !hadCached {
+                if Task.isCancelled { return }
+                // Always revalidate local host files via ETag/If-None-Match even when cached
+                // so images regenerated at the same filename update in place without flashing.
+                if let data = await loader(path, 1200) {
+                    if let img = UIImage(data: data) {
+                        if !hadCached || SHMediaImageCache.shared.image(for: path) == nil {
+                            SHMediaImageCache.shared.store(img, for: path)
+                        }
+                        loadedImage = img
+                        loadedSVGData = nil
+                        didFail = false
+                        return
+                    } else if SHSVGDataSupport.isSVGData(data) {
+                        loadedSVGData = data
+                        didFail = false
+                        return
+                    }
+                }
+            }
+            if !hadCached {
                 didFail = true
             }
         case .remoteURL(let url):
             guard !hadCached else { return }
-            if let (data, _) = try? await URLSession.shared.data(from: url), let img = UIImage(data: data) {
-                SHMediaImageCache.shared.store(img, for: url.absoluteString)
-                loadedImage = img
-            } else {
-                didFail = true
+            for delay in retryDelays {
+                if delay > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                }
+                if Task.isCancelled { return }
+                if let (data, _) = try? await URLSession.shared.data(from: url) {
+                    if let img = UIImage(data: data) {
+                        SHMediaImageCache.shared.store(img, for: url.absoluteString)
+                        loadedImage = img
+                        loadedSVGData = nil
+                        didFail = false
+                        return
+                    } else if SHSVGDataSupport.isSVGData(data) {
+                        loadedSVGData = data
+                        didFail = false
+                        return
+                    }
+                }
             }
+            didFail = true
         }
         #endif
     }
