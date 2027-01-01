@@ -18,11 +18,12 @@ import {
   readGrokFollowUpBehavior,
   readGrokModelsCache,
   readGrokSessionStats,
+  resolveGrokModelsCachePath,
   unwrapGrokInterjection,
 } from '../src/main/adapters/grokAdapter';
 import { createDefaultDrivers } from '../src/main/adapters/index';
 import { grokPermissionMeta, buildGrokPromptBlocks, describeGrokTurnError, grokLiveToolBlock, pickGrokPermissionOption, summarizeGrokError } from '../src/main/services/grokAcpClient';
-import { parseGrokModels, parseGrokModelsDefault } from '../src/main/services/catalogService';
+import { parseGrokModels, parseGrokModelsDefault, parseGrokModelsOutput } from '../src/main/services/catalogService';
 import { parseGrokLatest } from '../src/main/services/harnessUpdates';
 import { parseGrokUsageTurns } from '../src/main/services/usageService';
 import { readLastUserText } from '../src/main/utils/lastUserText';
@@ -236,10 +237,122 @@ describe('Grok config files', () => {
         id: 'grok-build',
         label: 'grok-build',
         description: 'grok-build · 256K context',
+        contextWindowTokens: 256000,
         isDefault: true,
         reasoningLevels: ['low', 'medium', 'high'],
         defaultReasoningLevel: 'medium',
       },
+    ]);
+  });
+
+  it('parses Grok 2.0 unified agent-host models_cache.json and merges live grok models output', () => {
+    const d = tmp('grok-unified-');
+    const legacyPath = path.join(d, 'models_cache.json');
+    const agentHostDir = path.join(d, 'agent-host');
+    fs.mkdirSync(agentHostDir, { recursive: true });
+    const unifiedPath = path.join(agentHostDir, 'models_cache.json');
+
+    fs.writeFileSync(legacyPath, JSON.stringify({ models: { 'grok-4.5': { info: { id: 'grok-4.5', name: 'Grok 4.5' } } } }));
+    const oldTime = new Date('2026-12-09T17:50:47Z');
+    fs.utimesSync(legacyPath, oldTime, oldTime);
+
+    fs.writeFileSync(
+      unifiedPath,
+      JSON.stringify({
+        grok_version: '2.0.31',
+        models: {
+          '0000': {
+            name: 'default',
+            clientDisplayName: 'Auto',
+            supportsThinking: false,
+            variants: [{ displayName: 'Auto', isDefaultNonMaxConfig: true }],
+          },
+          '0001': {
+            name: 'grok-4.7',
+            clientDisplayName: 'Grok 4.7',
+            contextTokenLimit: 256000,
+            parameterDefinitions: [
+              {
+                id: 'reasoning_effort',
+                parameterType: {
+                  enumParameter: { values: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }, { value: 'xhigh' }] },
+                },
+              },
+            ],
+            variants: [
+              { isDefaultNonMaxConfig: true, parameterValues: [{ id: 'reasoning_effort', value: 'high' }] },
+            ],
+          },
+          '0002': {
+            name: 'gpt-6.2-sol',
+            clientDisplayName: 'GPT-6.2 Sol',
+            contextTokenLimit: 272000,
+            parameterDefinitions: [
+              {
+                id: 'reasoning',
+                parameterType: {
+                  enumParameter: { values: [{ value: 'low' }, { value: 'high' }, { value: 'max' }] },
+                },
+              },
+            ],
+            variants: [
+              { isDefaultNonMaxConfig: true, parameterValues: [{ id: 'reasoning', value: 'high' }] },
+            ],
+          },
+        },
+      })
+    );
+
+    expect(resolveGrokModelsCachePath(d)).toBe(unifiedPath);
+    const cache = readGrokModelsCache(unifiedPath);
+    expect(cache.map((m) => m.id)).toEqual(['default', 'grok-4.7', 'gpt-6.2-sol']);
+    expect(cache[1]).toMatchObject({
+      id: 'grok-4.7',
+      name: 'Grok 4.7',
+      contextWindow: 256000,
+      efforts: ['low', 'medium', 'high', 'xhigh'],
+      defaultEffort: 'high',
+    });
+    expect(cache[2]).toMatchObject({
+      id: 'gpt-6.2-sol',
+      efforts: ['low', 'high', 'max'],
+      defaultEffort: 'high',
+    });
+
+    const parsedLive = parseGrokModelsOutput(
+      'You are logged in with cursor.com.\n\nDefault model: grok-4.7\n\nAvailable models:\n  - default\n  * grok-4.7 (default)\n  - grok-5-beta\n  - gpt-6.2-sol\n'
+    );
+    expect(parsedLive).toEqual({
+      defaultId: 'grok-4.7',
+      ids: ['default', 'grok-4.7', 'grok-5-beta', 'gpt-6.2-sol'],
+    });
+
+    const merged = parseGrokModels(cache, parsedLive.defaultId, parsedLive.ids);
+    expect(merged.map((m) => m.id)).toEqual(['grok-4.7', 'default', 'grok-5-beta', 'gpt-6.2-sol']);
+    expect(merged[0]).toMatchObject({
+      id: 'grok-4.7',
+      label: 'Grok 4.7',
+      isDefault: true,
+      contextWindowTokens: 256000,
+      reasoningLevels: ['low', 'medium', 'high', 'xhigh'],
+      defaultReasoningLevel: 'high',
+    });
+    expect(merged[2]).toEqual({
+      id: 'grok-5-beta',
+      label: 'grok-5-beta',
+      description: 'grok-5-beta',
+      isDefault: false,
+    });
+
+    // Unauthenticated stub does not clobber cached models.
+    const unauth = parseGrokModelsOutput(
+      'You are not authenticated.\n\nDefault model: default\n\nAvailable models:\n  * default (default)\n'
+    );
+    expect(unauth).toEqual({ defaultId: undefined, ids: [] });
+    expect(parseGrokModels(cache, unauth.defaultId, unauth.ids).map((m) => m.id)).toEqual([
+      'default',
+      'grok-4.7',
+      'gpt-6.2-sol',
     ]);
   });
 

@@ -33,6 +33,8 @@ const CLAUDE_JSON_PATH = path.join(HOME, '.claude.json');
 const CLAUDE_LOCAL_BIN = path.join(HOME, '.local', 'bin', 'claude');
 const CLAUDE_VERSIONS_DIR = path.join(HOME, '.local', 'share', 'claude', 'versions');
 const GROK_MODELS_CACHE = path.join(HOME, '.grok', 'models_cache.json');
+const GROK_AGENT_HOST_MODELS_CACHE = path.join(HOME, '.grok', 'agent-host', 'models_cache.json');
+const GROK_AUTH_PATH = path.join(HOME, '.grok', 'auth.json');
 const ACP_AGENTS_PATH = path.join(HOME, '.config', 'super-harness', 'acp-agents.json');
 const ACP_MODELS_PATH = path.join(HOME, '.config', 'super-harness', 'acp-models.json');
 const PI_MODELS_PATH = path.join(HOME, '.pi', 'agent', 'models.json');
@@ -70,18 +72,76 @@ export function parseGrokModelsDefault(stdout: string): string | undefined {
   return m?.[1];
 }
 
-/** Grok's cached model catalog → model options (hidden models left out). */
-export function parseGrokModels(models: ReturnType<typeof readGrokModelsCache>, defaultId?: string): HarnessModelOption[] {
-  const out: HarnessModelOption[] = models
-    .filter((m) => !m.hidden)
-    .map((m) => ({
-      id: m.id,
-      label: m.name || m.id,
-      description: [m.id, m.contextWindow ? `${Math.round(m.contextWindow / 1000)}K context` : undefined].filter(Boolean).join(' · '),
-      isDefault: m.id === defaultId,
-      reasoningLevels: m.efforts.length ? m.efforts : undefined,
-      defaultReasoningLevel: m.defaultEffort && m.efforts.includes(m.defaultEffort) ? m.defaultEffort : undefined,
-    }));
+/**
+ * Parses `grok models` stdout into `{ defaultId, ids }`.
+ * Ignores the unauthenticated stub (`You are not authenticated.` / sole `default` entry)
+ * so offline or logged-out CLI runs do not wipe out cached model metadata.
+ */
+export function parseGrokModelsOutput(stdout: string): { defaultId?: string; ids: string[] } {
+  const unauthenticated = /not authenticated/i.test(stdout);
+  const defaultId = unauthenticated ? undefined : parseGrokModelsDefault(stdout);
+  if (unauthenticated) return { defaultId: undefined, ids: [] };
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  let inList = false;
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (/^Available models:/i.test(line)) {
+      inList = true;
+      continue;
+    }
+    if (!inList || !line) continue;
+    const m = line.match(/^[*•-]\s+(\S+)(?:\s+\(default\))?$/);
+    if (!m) continue;
+    const id = m[1];
+    if (!seen.has(id)) {
+      seen.add(id);
+      ids.push(id);
+    }
+  }
+  if (ids.length === 1 && ids[0] === 'default') return { defaultId: undefined, ids: [] };
+  return { defaultId, ids };
+}
+
+/** Grok's model catalog → model options, preferring live `grok models` order enriched with cached metadata. */
+export function parseGrokModels(
+  models: ReturnType<typeof readGrokModelsCache>,
+  defaultId?: string,
+  liveIds?: string[]
+): HarnessModelOption[] {
+  const toOption = (m: ReturnType<typeof readGrokModelsCache>[number]): HarnessModelOption => ({
+    id: m.id,
+    label: m.name || m.id,
+    description: [m.id, m.contextWindow ? `${Math.round(m.contextWindow / 1000)}K context` : undefined].filter(Boolean).join(' · '),
+    ...(typeof m.contextWindow === 'number' && m.contextWindow > 0 ? { contextWindowTokens: m.contextWindow } : {}),
+    isDefault: m.id === defaultId,
+    reasoningLevels: m.efforts.length ? m.efforts : undefined,
+    defaultReasoningLevel: m.defaultEffort && m.efforts.includes(m.defaultEffort) ? m.defaultEffort : undefined,
+  });
+
+  const visible = models.filter((m) => !m.hidden);
+  const out: HarnessModelOption[] = [];
+  if (liveIds && liveIds.length > 0) {
+    const byId = new Map(visible.map((m) => [m.id, m]));
+    const seen = new Set<string>();
+    for (const id of liveIds) {
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const cached = byId.get(id);
+      if (cached) {
+        out.push(toOption(cached));
+      } else {
+        out.push({
+          id,
+          label: id,
+          description: id,
+          isDefault: id === defaultId,
+        });
+      }
+    }
+  } else {
+    for (const m of visible) out.push(toOption(m));
+  }
   out.sort((a, b) => Number(Boolean(b.isDefault)) - Number(Boolean(a.isDefault)));
   return out;
 }
@@ -990,19 +1050,19 @@ async function fetchPiModels(): Promise<{ models: HarnessModelOption[]; thinking
   }
 }
 
-/** Grok's own model catalog (`~/.grok/models_cache.json`); the default comes from `grok models`. */
+/** Grok's live model catalog (`grok models` + `~/.grok/agent-host/models_cache.json` / legacy cache). */
 async function fetchGrokModels(): Promise<{ models: HarnessModelOption[]; effort?: string }> {
-  let defaultId: string | undefined;
+  let parsed: { defaultId?: string; ids: string[] } = { defaultId: undefined, ids: [] };
   try {
     const bin = await resolveGrokBinary();
     if (bin) {
       const { stdout } = await execFileAsync(bin, ['--no-auto-update', 'models'], { timeout: 10_000, maxBuffer: 1024 * 1024 });
-      defaultId = parseGrokModelsDefault(stdout);
+      parsed = parseGrokModelsOutput(stdout);
     }
   } catch {
     // not signed in or offline: the cache still lists the models
   }
-  const models = parseGrokModels(readGrokModelsCache(), defaultId);
+  const models = parseGrokModels(readGrokModelsCache(), parsed.defaultId, parsed.ids);
   return { models, effort: models.find((m) => m.isDefault)?.defaultReasoningLevel };
 }
 
@@ -1086,6 +1146,8 @@ export function computeCatalogSourceFingerprint(): string {
     CLAUDE_JSON_PATH,
     CLAUDE_VERSIONS_DIR,
     GROK_MODELS_CACHE,
+    GROK_AGENT_HOST_MODELS_CACHE,
+    GROK_AUTH_PATH,
     MUSE_SETTINGS_PATH,
     ACP_AGENTS_PATH,
     ACP_MODELS_PATH,

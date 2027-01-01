@@ -1033,8 +1033,37 @@ export function enableGrokTerminalSteer(file = path.join(grokHome(), 'config.tom
   fs.writeFileSync(file, text);
 }
 
-/** Model ids and effort levels from ~/.grok/models_cache.json (what Grok last fetched). */
-export function readGrokModelsCache(file = path.join(grokHome(), 'models_cache.json')): Array<{
+/** Resolves the freshest Grok model cache (`~/.grok/agent-host/models_cache.json` for 2.0 unified, else `~/.grok/models_cache.json`). */
+export function resolveGrokModelsCachePath(home = grokHome()): string {
+  const unified = path.join(home, 'agent-host', 'models_cache.json');
+  const legacy = path.join(home, 'models_cache.json');
+  const mtime = (p: string): number => {
+    try {
+      return fs.statSync(p).mtimeMs;
+    } catch {
+      return -1;
+    }
+  };
+  const unifiedMtime = mtime(unified);
+  const legacyMtime = mtime(legacy);
+  if (unifiedMtime >= 0 && unifiedMtime >= legacyMtime) return unified;
+  if (legacyMtime >= 0) return legacy;
+  return unified;
+}
+
+const GROK_EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const GROK_EFFORT_PARAM_IDS = new Set(['reasoning_effort', 'effort', 'reasoning']);
+
+function sortGrokEfforts(efforts: string[]): string[] {
+  const rank = (e: string) => {
+    const i = GROK_EFFORT_ORDER.indexOf(e.toLowerCase());
+    return i < 0 ? 99 : i;
+  };
+  return Array.from(new Set(efforts.filter(Boolean))).sort((a, b) => rank(a) - rank(b));
+}
+
+/** Model ids and effort levels from Grok's model cache (supports both 2.0 unified agent-host and 1.0 legacy schemas). */
+export function readGrokModelsCache(file?: string): Array<{
   id: string;
   name: string;
   contextWindow?: number;
@@ -1042,29 +1071,77 @@ export function readGrokModelsCache(file = path.join(grokHome(), 'models_cache.j
   defaultEffort?: string;
   hidden: boolean;
 }> {
+  const target = file ?? resolveGrokModelsCachePath();
   try {
-    const raw = asRecord(JSON.parse(fs.readFileSync(file, 'utf8')));
+    const raw = asRecord(JSON.parse(fs.readFileSync(target, 'utf8')));
     const models = asRecord(raw.models);
     return Object.entries(models).map(([key, v]) => {
-      const info = asRecord(asRecord(v).info);
-      const efforts = (Array.isArray(info.reasoning_efforts) ? info.reasoning_efforts : [])
-        .map((e) => (typeof e === 'string' ? e : String(asRecord(e).value ?? asRecord(e).id ?? '')))
-        .filter(Boolean);
-      // Ascending, as the model pickers expect (Grok lists them highest first).
-      const rank = (e: string) => {
-        const i = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].indexOf(e);
-        return i < 0 ? 99 : i;
-      };
-      efforts.sort((a, b) => rank(a) - rank(b));
-      const def = (Array.isArray(info.reasoning_efforts) ? info.reasoning_efforts : []).map(asRecord).find((e) => e.default === true);
+      const rec = asRecord(v);
+      const info = asRecord(rec.info);
+      const isLegacy = Object.keys(info).length > 0;
+      if (isLegacy) {
+        const rawEfforts = (Array.isArray(info.reasoning_efforts) ? info.reasoning_efforts : [])
+          .map((e) => (typeof e === 'string' ? e : String(asRecord(e).value ?? asRecord(e).id ?? '')))
+          .filter(Boolean);
+        // Ascending, as the model pickers expect (Grok lists them highest first).
+        const efforts = sortGrokEfforts(rawEfforts);
+        const def = (Array.isArray(info.reasoning_efforts) ? info.reasoning_efforts : []).map(asRecord).find((e) => e.default === true);
+        return {
+          id: typeof info.id === 'string' ? info.id : key,
+          name: typeof info.name === 'string' ? info.name : key,
+          contextWindow: typeof info.context_window === 'number' ? info.context_window : undefined,
+          efforts: info.supports_reasoning_effort === false ? [] : efforts,
+          defaultEffort:
+            typeof def?.value === 'string' ? def.value : typeof info.reasoning_effort === 'string' ? info.reasoning_effort : undefined,
+          hidden: info.hidden === true,
+        };
+      }
+
+      // Grok 2.0 unified (agent-host/models_cache.json) schema
+      const id =
+        (typeof rec.name === 'string' && rec.name.trim()) ||
+        (typeof rec.serverModelName === 'string' && rec.serverModelName.trim()) ||
+        key;
+      const name =
+        (typeof rec.clientDisplayName === 'string' && rec.clientDisplayName.trim()) ||
+        (typeof rec.inputboxShortModelName === 'string' && rec.inputboxShortModelName.trim()) ||
+        id;
+      const contextWindow =
+        typeof rec.contextTokenLimit === 'number' && rec.contextTokenLimit > 0 ? rec.contextTokenLimit : undefined;
+      const paramDefs = Array.isArray(rec.parameterDefinitions) ? rec.parameterDefinitions.map(asRecord) : [];
+      const effortDef = paramDefs.find((p) => {
+        const pid = typeof p.id === 'string' ? p.id : '';
+        if (!GROK_EFFORT_PARAM_IDS.has(pid)) return false;
+        const enumVals = asRecord(asRecord(p.parameterType).enumParameter).values;
+        return Array.isArray(enumVals) && enumVals.length > 0;
+      });
+      const effortParamId = typeof effortDef?.id === 'string' ? effortDef.id : undefined;
+      const enumVals = effortDef ? asRecord(asRecord(effortDef.parameterType).enumParameter).values : undefined;
+      const efforts = Array.isArray(enumVals)
+        ? sortGrokEfforts(enumVals.map((val) => String(asRecord(val).value ?? '')).filter(Boolean))
+        : [];
+      let defaultEffort: string | undefined;
+      if (effortParamId && efforts.length > 0) {
+        const variants = Array.isArray(rec.variants) ? rec.variants.map(asRecord) : [];
+        const defVariant =
+          variants.find((variant) => variant.isDefaultNonMaxConfig === true) ??
+          variants.find((variant) => variant.isDefaultMaxConfig === true);
+        if (defVariant && Array.isArray(defVariant.parameterValues)) {
+          const match = defVariant.parameterValues
+            .map(asRecord)
+            .find((pv) => pv.id === effortParamId && typeof pv.value === 'string');
+          if (typeof match?.value === 'string' && efforts.includes(match.value)) {
+            defaultEffort = match.value;
+          }
+        }
+      }
       return {
-        id: typeof info.id === 'string' ? info.id : key,
-        name: typeof info.name === 'string' ? info.name : key,
-        contextWindow: typeof info.context_window === 'number' ? info.context_window : undefined,
-        efforts: info.supports_reasoning_effort === false ? [] : efforts,
-        defaultEffort:
-          typeof def?.value === 'string' ? def.value : typeof info.reasoning_effort === 'string' ? info.reasoning_effort : undefined,
-        hidden: info.hidden === true,
+        id,
+        name,
+        contextWindow,
+        efforts,
+        defaultEffort,
+        hidden: rec.hidden === true,
       };
     });
   } catch {
