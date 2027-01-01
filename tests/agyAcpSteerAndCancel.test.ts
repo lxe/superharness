@@ -690,6 +690,7 @@ import fs from 'node:fs';
 import readline from 'node:readline';
 
 const tokenPath = ${JSON.stringify(appToken)};
+const setModelsPath = ${JSON.stringify(path.join(geminiDir, 'set-models.json'))};
 const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
 const bootToken = fs.existsSync(tokenPath) ? fs.readFileSync(tokenPath, 'utf8').trim() : '';
 
@@ -707,6 +708,13 @@ rl.on('line', (line) => {
       return;
     }
     send({ id: msg.id, result: { sessionId: 'new-authed-sess' } });
+    return;
+  }
+  if (msg.method === 'session/set_model') {
+    const prev = fs.existsSync(setModelsPath) ? JSON.parse(fs.readFileSync(setModelsPath, 'utf8')) : [];
+    prev.push(msg.params);
+    fs.writeFileSync(setModelsPath, JSON.stringify(prev));
+    send({ id: msg.id, result: {} });
   }
 });
 `
@@ -721,5 +729,8 @@ rl.on('line', (line) => {
     const sid = await pool.createSession('antigravity-app', '/tmp');
     expect(sid).toBe('new-authed-sess');
     expect(fs.readFileSync(appToken, 'utf8')).toBe('valid-token');
+    expect(JSON.parse(fs.readFileSync(path.join(geminiDir, 'set-models.json'), 'utf8'))).toEqual([
+      { sessionId: 'new-authed-sess', modelId: 'gemini-4-neon-high' },
+    ]);
   });
 });

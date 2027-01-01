@@ -300,7 +300,8 @@ export function pickPlanModelEnum(availableModelsResponse: unknown, slug?: strin
   )?.response?.models;
   if (!models || typeof models !== 'object') return null;
 
-  const trimmed = slug?.trim();
+  const rawTrimmed = slug?.trim();
+  const trimmed = rawTrimmed && rawTrimmed.toLowerCase() === 'pro' ? 'gemini-4-neon-high' : rawTrimmed;
   if (trimmed) {
     if (typeof models[trimmed]?.model === 'string') return models[trimmed].model as string;
     const lower = trimmed.toLowerCase();

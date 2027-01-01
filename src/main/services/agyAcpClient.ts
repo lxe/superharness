@@ -17,6 +17,27 @@ const ACP_CANCEL_ACK_MS = 2_500;
 const ACP_ORPHAN_CANCEL_WAIT_MS = 1_200;
 const DAEMON_CONNECT_TIMEOUT_MS = 5_000;
 
+/**
+ * Explicit Antigravity model slug used whenever a caller passes the `"pro"` alias
+ * (which Antigravity's router maps to `gemini-helium-tiered-xhigh` instead of Neon)
+ * or omits a model when creating a new Antigravity session.
+ */
+export const DEFAULT_AGY_EXPLICIT_MODEL = 'gemini-4-neon-high';
+
+export function resolveAgyExplicitModel(
+  model?: string,
+  opts?: { requireExplicit?: boolean }
+): string | undefined {
+  const trimmed = model?.trim() ?? '';
+  if (!trimmed) {
+    return opts?.requireExplicit ? DEFAULT_AGY_EXPLICIT_MODEL : undefined;
+  }
+  if (trimmed.toLowerCase() === 'pro') {
+    return DEFAULT_AGY_EXPLICIT_MODEL;
+  }
+  return trimmed;
+}
+
 function defaultDaemonSocketPath(appDataDir: AppDataDirName): string {
   return path.join(os.homedir(), '.config', 'super-harness', 'run', `agy-acp-${appDataDir}.sock`);
 }
@@ -817,12 +838,16 @@ class AcpConnection {
     }
     const sid = String(res.sessionId || '');
     if (!sid) throw new Error('ACP session/new did not return a sessionId');
-    if (model) {
+    const explicitModel = resolveAgyExplicitModel(model, { requireExplicit: true });
+    if (explicitModel) {
       try {
-        await this.request('session/set_model', { sessionId: sid, modelId: model });
-        this.lastAppliedModel.set(sid, model);
-      } catch {
-        // Ignore if the ACP server doesn't expose session/set_model for this model
+        await this.request('session/set_model', { sessionId: sid, modelId: explicitModel });
+        this.lastAppliedModel.set(sid, explicitModel);
+      } catch (err) {
+        console.warn(
+          `[agyAcp] session/set_model failed on createSession sid=${sid} model=${explicitModel}:`,
+          err instanceof Error ? err.message : String(err)
+        );
       }
     }
     this.resumedSessions.add(sid);
@@ -862,12 +887,16 @@ class AcpConnection {
     }
     const sid = String(res.sessionId || '');
     if (!sid) throw new Error('ACP session/fork did not return a sessionId');
-    if (model) {
+    const explicitModel = resolveAgyExplicitModel(model);
+    if (explicitModel) {
       try {
-        await this.request('session/set_model', { sessionId: sid, modelId: model });
-        this.lastAppliedModel.set(sid, model);
-      } catch {
-        // Ignore if the ACP server doesn't expose session/set_model for this model
+        await this.request('session/set_model', { sessionId: sid, modelId: explicitModel });
+        this.lastAppliedModel.set(sid, explicitModel);
+      } catch (err) {
+        console.warn(
+          `[agyAcp] session/set_model failed on forkSession sid=${sid} model=${explicitModel}:`,
+          err instanceof Error ? err.message : String(err)
+        );
       }
     }
     this.resumedSessions.add(sid);
@@ -1000,12 +1029,16 @@ class AcpConnection {
 
     this.inheritedActiveSessions.delete(nativeSessionId);
 
-    if (model && this.lastAppliedModel.get(nativeSessionId) !== model) {
+    const explicitModel = resolveAgyExplicitModel(model);
+    if (explicitModel && this.lastAppliedModel.get(nativeSessionId) !== explicitModel) {
       try {
-        await this.request('session/set_model', { sessionId: nativeSessionId, modelId: model });
-        this.lastAppliedModel.set(nativeSessionId, model);
-      } catch {
-        // Ignore if the ACP server rejects session/set_model for this slug
+        await this.request('session/set_model', { sessionId: nativeSessionId, modelId: explicitModel });
+        this.lastAppliedModel.set(nativeSessionId, explicitModel);
+      } catch (err) {
+        console.warn(
+          `[agyAcp] session/set_model failed on sendPrompt sid=${nativeSessionId} model=${explicitModel}:`,
+          err instanceof Error ? err.message : String(err)
+        );
       }
     }
 

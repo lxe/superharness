@@ -15,6 +15,10 @@ import {
   pickPlanModelEnum,
   retryOnAntigravityExecutorBusy,
 } from '../src/main/services/antigravityLsClient';
+import {
+  DEFAULT_AGY_EXPLICIT_MODEL,
+  resolveAgyExplicitModel,
+} from '../src/main/services/agyAcpClient';
 
 describe('parseAntigravityHubFile', () => {
   it('parses live hub coordinates and rejects malformed files', () => {
@@ -197,5 +201,30 @@ describe('retryOnAntigravityExecutorBusy', () => {
       )
     ).rejects.toThrow('permission denied');
     expect(attempts).toBe(1);
+  });
+});
+
+describe('Antigravity explicit model routing guard', () => {
+  it('rewrites "pro" alias and omitted createSession models to explicit gemini-4-neon-high', () => {
+    expect(resolveAgyExplicitModel('pro')).toBe(DEFAULT_AGY_EXPLICIT_MODEL);
+    expect(resolveAgyExplicitModel('  PRO ')).toBe(DEFAULT_AGY_EXPLICIT_MODEL);
+    expect(resolveAgyExplicitModel(undefined, { requireExplicit: true })).toBe(DEFAULT_AGY_EXPLICIT_MODEL);
+    expect(resolveAgyExplicitModel('   ', { requireExplicit: true })).toBe(DEFAULT_AGY_EXPLICIT_MODEL);
+    expect(resolveAgyExplicitModel(undefined)).toBeUndefined();
+    expect(resolveAgyExplicitModel('gemini-4-neon-medium')).toBe('gemini-4-neon-medium');
+    expect(resolveAgyExplicitModel('claude-opus-5-5-high')).toBe('claude-opus-5-5-high');
+  });
+
+  it('maps "pro" slug in hub LS pickPlanModelEnum directly to gemini-4-neon-high', () => {
+    const resp = {
+      response: {
+        models: {
+          'gemini-helium-xhigh': { model: 'MODEL_HELIUM_XHIGH', recommended: true },
+          'gemini-4-neon-high': { model: 'MODEL_PLACEHOLDER_M532', recommended: true },
+        },
+      },
+    };
+    expect(pickPlanModelEnum(resp, 'pro')).toBe('MODEL_PLACEHOLDER_M532');
+    expect(pickPlanModelEnum(resp, 'PRO')).toBe('MODEL_PLACEHOLDER_M532');
   });
 });
